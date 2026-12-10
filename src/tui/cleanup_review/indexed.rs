@@ -31,7 +31,7 @@ use crate::{
 
 use super::super::{
     Direction,
-    input::{Action, Context, Input, LineEditor},
+    input::{Action, Context, Input, KeyboardShortcutTextColorized, LineEditor},
 };
 
 /// A page requested from the worker that owns the frozen plan or results.
@@ -1055,6 +1055,7 @@ impl IndexedCleanupReview {
 
     /// Uses the shared cleanup review title and styling; no worker I/O occurs here.
     pub fn draw(&self, area: Rect, buf: &mut Buffer, style: Style, glyphs: Glyphs) {
+        let input = &Input::new(false);
         if area.is_empty() {
             return;
         }
@@ -1121,9 +1122,13 @@ impl IndexedCleanupReview {
             if y >= footer_top.saturating_sub(1) {
                 break;
             }
-            Line::raw(line.as_str())
-                .style(accent)
-                .render(Rect::new(inner.x, y, inner.width, 1), buf);
+            let summary_line = if line.contains("Tab switches source") {
+                line.colorize_shortcuts(input, Context::IndexedCleanupReview, accent)
+                    .style(style)
+            } else {
+                Line::raw(line.as_str()).style(accent)
+            };
+            summary_line.render(Rect::new(inner.x, y, inner.width, 1), buf);
             if index == 0
                 && let Some(color) = crate::util::format::size_color(self.estimate)
                 && let Some(ink) = super::size_style(style, color)
@@ -1236,9 +1241,11 @@ impl IndexedCleanupReview {
             "Enter  Confirm    i  Inspect    Esc  Close"
         };
         let control_line = if let Some(yes) = self.choice {
-            super::choice_line(yes, inner.width, accent)
+            super::choice_line(yes, inner.width, accent, input).style(style)
         } else {
-            Line::raw(controls).style(accent)
+            controls
+                .colorize_shortcuts(input, self.context(), accent)
+                .style(style)
         };
         control_line.render(Rect::new(inner.x, footer_top, inner.width, 1), buf);
         if footer_rows > 1 {
@@ -1258,8 +1265,8 @@ impl IndexedCleanupReview {
             } else {
                 "Review the selected paths before confirming".into()
             };
-            Line::raw(text)
-                .style(accent)
+            text.colorize_shortcuts(input, self.context(), accent)
+                .style(style)
                 .render(Rect::new(inner.x, footer_top + 1, inner.width, 1), buf);
         }
     }

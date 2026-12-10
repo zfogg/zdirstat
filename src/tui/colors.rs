@@ -177,6 +177,20 @@ pub(super) fn light_review_accent(background: Color) -> Color {
 }
 
 impl TerminalPalette {
+    /// Key labels stand out without changing the surrounding panel background.
+    pub fn shortcut_ratatui(self) -> Style {
+        let ink = if self.depth == ColorDepth::Monochrome {
+            Color::Reset
+        } else {
+            match self.theme {
+                Theme::Dark => token(0x59f2df, 86, AnsiColor::BrightCyan),
+                Theme::Light => token(0x00695d, 23, AnsiColor::Blue),
+            }
+            .ratatui(self.depth)
+        };
+        Style::new().fg(ink).add_modifier(Modifier::BOLD)
+    }
+
     /// Size numbers use an inverse surface, with inks chosen for that surface.
     pub fn size_anstyle(self, color: SizeColor) -> anstyle::Style {
         if self.depth == ColorDepth::Monochrome {

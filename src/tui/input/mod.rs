@@ -2,9 +2,11 @@
 
 mod editor;
 mod help;
+mod shortcut_text;
 
 pub use editor::LineEditor;
 pub use help::ShortcutHelp;
+pub use shortcut_text::KeyboardShortcutTextColorized;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 

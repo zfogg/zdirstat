@@ -37,7 +37,7 @@ use crate::{
 
 use super::{
     Direction,
-    input::{Action, Context, Input, LineEditor},
+    input::{Action, Context, Input, KeyboardShortcutTextColorized, LineEditor},
 };
 
 pub enum ReviewEvent {
@@ -404,6 +404,7 @@ impl CleanupReview {
     }
 
     pub fn draw(&mut self, area: Rect, buf: &mut Buffer, style: Style, glyphs: Glyphs) {
+        let input = &Input::new(false);
         if area.is_empty() {
             return;
         }
@@ -513,12 +514,11 @@ impl CleanupReview {
             "Enter  Confirm    p  Permanent    t  Trash    Esc  Cancel"
         };
         let control_line = if let Some(yes) = self.choice {
-            choice_line(yes, inner.width, accent)
+            choice_line(yes, inner.width, accent, input).style(style)
         } else {
-            Line::from(vec![Span::styled(
-                controls,
-                accent.add_modifier(Modifier::BOLD),
-            )])
+            controls
+                .colorize_shortcuts(input, self.context(), accent.add_modifier(Modifier::BOLD))
+                .style(style)
         };
         control_line.render(Rect::new(footer.x, footer.y, footer.width, 1), buf);
         if footer.height > 1 {
@@ -541,8 +541,9 @@ impl CleanupReview {
             } else {
                 scroll
             };
-            Line::raw(scroll)
-                .style(accent)
+            scroll
+                .colorize_shortcuts(input, self.context(), accent.add_modifier(Modifier::BOLD))
+                .style(style)
                 .render(Rect::new(footer.x, footer.y + 1, footer.width, 1), buf);
         }
         self.display = Some(display);
@@ -691,7 +692,7 @@ impl CleanupReview {
     }
 }
 
-fn choice_line(yes: bool, width: u16, accent: Style) -> Line<'static> {
+fn choice_line(yes: bool, width: u16, accent: Style, input: &Input) -> Line<'static> {
     let selected = if matches!(accent.fg, None | Some(Color::Reset)) {
         accent.add_modifier(Modifier::REVERSED | Modifier::BOLD)
     } else if review_is_light(accent) {
@@ -711,18 +712,23 @@ fn choice_line(yes: bool, width: u16, accent: Style) -> Line<'static> {
     } else {
         "    Tab / y / n  Choose    Enter  Select    Esc  Cancel"
     };
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(
             if yes { "[Yes]" } else { " Yes " },
-            if yes { selected } else { accent },
+            if yes { selected } else { Style::default() },
         ),
         Span::raw("   "),
         Span::styled(
             if yes { " No " } else { "[No]" },
-            if yes { accent } else { selected },
+            if yes { Style::default() } else { selected },
         ),
-        Span::styled(prompt, accent),
-    ])
+    ];
+    spans.extend(
+        prompt
+            .colorize_shortcuts(input, Context::CleanupConfirm, accent)
+            .spans,
+    );
+    Line::from(spans)
 }
 
 fn review_is_light(style: Style) -> bool {
@@ -1038,6 +1044,43 @@ mod provider_preview_tests {
             assert_eq!(green_chars, "4.0");
             assert_ne!(buf[(5, 0)].fg, green, "path text is not a size value");
         }
+    }
+
+    #[test]
+    fn review_footer_colors_the_key_but_not_its_action() {
+        use crate::{
+            cleanup::FilesystemMark, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("file"), b"fixture").unwrap();
+        let snapshot = NativeSnapshotProvider.open(temp.path()).unwrap();
+        let entry = snapshot
+            .entries()
+            .find(|entry| entry.id != snapshot.root().id)
+            .unwrap();
+        let mut selection = CleanupSelection::default();
+        selection
+            .flag_filesystem(FilesystemMark::from_snapshot(&snapshot, entry.id, vec![]).unwrap());
+        let mut review =
+            CleanupReview::new(selection.plan(Some(&snapshot), CleanupMode::Permanent));
+        let area = Rect::new(0, 0, 100, 14);
+        let base = Style::default().fg(Color::White).bg(Color::Black);
+        let mut buf = Buffer::empty(area);
+        review.draw(area, &mut buf, base, Glyphs::Ascii);
+        let row = (0..area.height)
+            .find(|&y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("Esc  Cancel")
+            })
+            .unwrap();
+        let text = (0..area.width)
+            .map(|x| buf[(x, row)].symbol())
+            .collect::<String>();
+        let esc = text.find("Esc  Cancel").unwrap() as u16;
+        assert_ne!(buf[(esc, row)].fg, Color::White);
+        assert_eq!(buf[(esc + 5, row)].fg, Color::White);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use ratatui::{
 use super::{
     Direction, FrameError, FrameRequest, FrameSource, MapFrame, Options, Theme,
     colors::Colors,
-    input::{Action, Context, Input, ShortcutHelp},
+    input::{Action, Context, Input, KeyboardShortcutTextColorized, ShortcutHelp},
     panels::{Pane, Panels},
     selection::SelectionSummary,
     tree::{TreeSort, TreeWidget, entry_detail_fields},
@@ -959,7 +959,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         }
         if area.height > 2 {
             let footer = self.footer(context, area.width);
-            text(buf, row(area, area.height - 1), footer, colors.base);
+            let key_style = Style::default()
+                .fg(super::colors::help_accent(self.options.theme))
+                .add_modifier(Modifier::BOLD);
+            footer
+                .colorize_shortcuts(&self.input, context, key_style)
+                .style(colors.base)
+                .render(row(area, area.height - 1), buf);
         }
         let metric = self.area_metric();
         let size_inks = [
@@ -1183,8 +1189,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             }
         }
         let accent = super::colors::help_accent(self.options.theme);
-        self.help
-            .set_key_style(self.style(StyleRole::Focus, Style::new().fg(accent)));
+        self.help.set_key_style(Style::new().fg(accent));
         let help_area = Rect::new(
             area.x,
             regions.body.y,
