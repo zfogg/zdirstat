@@ -2301,6 +2301,11 @@ mod paged_host_races {
         indexed_root_review_case(13).await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn review_cancels_open_summary_then_summary_resumes() {
+        indexed_root_review_case(14).await;
+    }
+
     async fn indexed_root_review_case(injection: u8) {
         use crate::{
             api::{Api, ListenerConfig, Refresh, RefreshReply},
@@ -2504,18 +2509,23 @@ mod paged_host_races {
                             .unwrap();
                     }) as Arc<dyn Fn(Arc<TestSummaryJob>) + Send + Sync>
                 }),
-                summary_stage_probe: (injection == 12 || injection == 13).then(|| {
-                    Arc::new(move |open: bool, job_rejected: Arc<TestSummaryJob>| {
-                        if injection == 13 && open && !stage_used.swap(true, Ordering::AcqRel) {
-                            stage_entered.send(job_rejected).unwrap();
-                            stage_continue
-                                .lock()
-                                .unwrap()
-                                .recv_timeout(Duration::from_secs(15))
-                                .unwrap();
-                        }
-                    }) as TestHostStageProbe
-                }),
+                summary_stage_probe: (injection == 12 || injection == 13 || injection == 14).then(
+                    || {
+                        Arc::new(move |open: bool, job_rejected: Arc<TestSummaryJob>| {
+                            if (injection == 13 || injection == 14)
+                                && open
+                                && !stage_used.swap(true, Ordering::AcqRel)
+                            {
+                                stage_entered.send(job_rejected).unwrap();
+                                stage_continue
+                                    .lock()
+                                    .unwrap()
+                                    .recv_timeout(Duration::from_secs(15))
+                                    .unwrap();
+                            }
+                        }) as TestHostStageProbe
+                    },
+                ),
                 test_hold_summary_start: ui_hold_summary_start,
                 multi_execution_probe: (injection >= 7).then(|| {
                     Arc::new(move |scope: Option<usize>| {
@@ -2774,6 +2784,60 @@ mod paged_host_races {
                     state.type_mark_revisions == vec![state.revision]
                 }
         });
+        if injection == 14 {
+            let job_rejected = stage_wait
+                .recv_timeout(Duration::from_secs(25))
+                .expect("summary did not open a stage");
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Delete, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.review_open && !state.summary_active);
+            stage_release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while job_rejected.closed.load(Ordering::Acquire) == 0
+                || !job_rejected.rejected.load(Ordering::Acquire)
+            {
+                assert!(
+                    Instant::now() < deadline,
+                    "review did not cancel and close the summary stage"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+            wait(&|state| {
+                !state.review_open
+                    && state.summary_active
+                    && state.selection_apparent.as_deref() == Some("Apparent 21 B")
+            });
+            events
+                .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+                .unwrap();
+            done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+            ui.join().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while running.load(Ordering::Acquire) != 0
+                    || ranked_running.load(Ordering::Acquire) != 0
+                    || admissions
+                        .iter()
+                        .any(source_proofs::ProofAdmission::is_busy)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            refresh.api.lock().unwrap().take();
+            if let Some(shutdown) = shutdown.take() {
+                shutdown.send(()).unwrap();
+            }
+            tokio::time::timeout(Duration::from_secs(10), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            return;
+        }
         if injection == 13 {
             let job_rejected = stage_wait
                 .recv_timeout(Duration::from_secs(25))
