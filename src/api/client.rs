@@ -254,6 +254,14 @@ impl Client {
         self.post("/v1/selection/inventory", request, false).await
     }
 
+    pub async fn selection_measured_inventory(
+        &self,
+        request: &super::SelectionInventoryRequest,
+    ) -> Result<super::SelectionMeasuredInventory, Error> {
+        self.post("/v1/selection/measured-inventory", request, false)
+            .await
+    }
+
     pub async fn selection_close(&self, request: &super::SelectionSession) -> Result<bool, Error> {
         self.post("/v1/selection/close", request, false).await
     }
