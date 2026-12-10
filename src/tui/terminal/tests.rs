@@ -2338,8 +2338,14 @@ mod paged_host_races {
         let (finished, done) = std::sync::mpsc::channel();
         let (execution_entered, execution_wait) = std::sync::mpsc::sync_channel(1);
         let (execution_release, execution_continue) = std::sync::mpsc::sync_channel(1);
+        let (execution_finished, execution_done) = std::sync::mpsc::sync_channel(1);
+        let (ui_paused, ui_pause_wait) = std::sync::mpsc::sync_channel(1);
+        let (ui_resume, ui_resume_wait) = std::sync::mpsc::sync_channel(1);
+        let ui_pause_requested = Arc::new(AtomicBool::new(false));
         let execution_continue = Arc::new(std::sync::Mutex::new(execution_continue));
         let invalidator_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mark_blocked = Arc::new(AtomicBool::new(injection >= 6));
+        let ui_mark_blocked = Arc::clone(&mark_blocked);
         let docker_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let palette = TerminalPalette {
             theme: Theme::Dark,
@@ -2365,6 +2371,7 @@ mod paged_host_races {
         let ui_running = running.clone();
         let ui_invalidator = Arc::clone(&invalidator_fired);
         let ui_docker_calls = Arc::clone(&docker_calls);
+        let ui_pause_for_probe = Arc::clone(&ui_pause_requested);
         let ui = std::thread::spawn(move || {
             let workspace = Workspace {
                 client: Some(client),
@@ -2375,10 +2382,15 @@ mod paged_host_races {
                 trusted_cleanup_roots: trusted,
                 selection_jobs_running: ui_running,
                 multi_execution_probe: (injection >= 7).then(|| {
-                    Arc::new(move |scope| {
+                    Arc::new(move |scope: Option<usize>| {
+                        if scope == Some(usize::MAX) {
+                            let _ = execution_finished.send(());
+                            return;
+                        }
                         if (injection == 7 && scope.is_none())
                             || (injection == 8 && scope == Some(1))
                         {
+                            ui_pause_for_probe.store(true, Ordering::Release);
                             execution_entered.send(()).unwrap();
                             execution_continue
                                 .lock()
@@ -2389,12 +2401,18 @@ mod paged_host_races {
                     }) as TestExecutionProbe
                 }),
                 multi_docker_remove: (injection >= 7).then(|| {
-                    Box::new(move |_| {
+                    Box::new(move |_: &crate::docker::DockerObjectRef| {
                         ui_docker_calls.fetch_add(1, Ordering::SeqCst);
                         crate::cleanup::CleanupOutcome::Removed
                     }) as TestDockerRemove
                 }),
                 multi_invalidator_fired: ui_invalidator,
+                test_block_type_mark: ui_mark_blocked,
+                multi_ui_pause: (injection >= 7).then_some(TestUiPause {
+                    requested: ui_pause_requested,
+                    entered: ui_paused,
+                    resume: ui_resume_wait,
+                }),
                 before_multi_handoff: handoff,
                 observer: Some(observations),
                 ..Workspace::default()
@@ -2439,7 +2457,18 @@ mod paged_host_races {
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
         if injection >= 6 {
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
-            wait(&|state| state.types_ready);
+            wait(&|state| state.types_ready && state.type_mark_feed_ready);
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.types_marked == 0
+                    && state
+                        .message
+                        .as_deref()
+                        .is_some_and(|message| message.contains("Index is catching up"))
+            });
+            mark_blocked.store(false, Ordering::Release);
             events
                 .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
                 .unwrap();
@@ -2452,11 +2481,17 @@ mod paged_host_races {
             let commit = db.commit(&[scan]).unwrap().unwrap();
             let newer = commit.revision;
             api.publish(&[commit]).unwrap();
-            wait(&|state| state.revision == Some(newer) && state.types_ready);
+            wait(&|state| {
+                state.revision == Some(newer) && state.types_ready && state.type_mark_feed_ready
+            });
             // Escape keeps the pane visible; close then reopen it for focus.
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
-            wait(&|state| state.input_context.as_deref() == Some("Types") && state.types_ready);
+            wait(&|state| {
+                state.input_context.as_deref() == Some("Types")
+                    && state.types_ready
+                    && state.type_mark_feed_ready
+            });
             events.send(key(KeyCode::Down, KeyModifiers::NONE)).unwrap();
             events
                 .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
@@ -2483,9 +2518,17 @@ mod paged_host_races {
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&b.join("other")));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
-        wait(&|state| state.marks == 2 && state.tracked == 2 && state.quarantined == 0);
+        wait(&|state| {
+            state.marks == 2
+                && state.tracked == 2
+                && state.quarantined == 0
+                && state
+                    .selection_counts
+                    .as_deref()
+                    .is_some_and(|counts| counts.contains("2 files"))
+        });
         if injection >= 6 {
-            wait(&|state| state.types_ready);
+            wait(&|state| state.types_ready && state.type_mark_feed_ready);
         }
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
@@ -2566,7 +2609,9 @@ mod paged_host_races {
         }
         events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
         wait(&|state| {
-            state.types_ready && (injection != 6 || state.input_context.as_deref() == Some("Types"))
+            state.types_ready
+                && state.type_mark_feed_ready
+                && (injection < 6 || state.input_context.as_deref() == Some("Types"))
         });
         events
             .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
@@ -2574,7 +2619,7 @@ mod paged_host_races {
         wait(&|state| {
             state.types_marked == 1
                 && if injection >= 6 {
-                    state.type_mark_revisions.len() == 2
+                    state.type_mark_revisions.len() == 3
                         && state.type_mark_revisions.contains(&state.revision)
                 } else {
                     state.type_mark_revisions == vec![state.revision]
@@ -2771,6 +2816,10 @@ mod paged_host_races {
                 execution_wait
                     .recv_timeout(Duration::from_secs(15))
                     .expect("cleanup mutation barrier");
+                ui_pause_wait
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("UI must pause before stream invalidation");
+                assert!(!invalidator_fired.load(Ordering::Acquire));
                 fs::write(b.join("external-change.tmp"), b"outside").unwrap();
                 let scan = db.scan(&b, |_| ControlFlow::Continue(())).unwrap();
                 let commit = db.commit(&[scan]).unwrap().unwrap();
@@ -2784,19 +2833,26 @@ mod paged_host_races {
                     std::thread::sleep(Duration::from_millis(5));
                 }
                 execution_release.send(()).unwrap();
+                execution_done
+                    .recv_timeout(Duration::from_secs(15))
+                    .expect("cleanup worker must finish before UI resumes");
                 if injection == 7 {
-                    wait(&|state| state.review_closed);
                     assert!(
                         marked.exists() && a.join("marked").exists() && b.join("other").exists()
                     );
                     assert!(refresh.refreshed.lock().unwrap().is_empty());
                 } else {
-                    wait(&|state| state.review_results_ready);
                     assert!(!marked.exists() && !a.join("marked").exists());
                     assert!(b.join("other").exists());
                     assert_eq!(*refresh.refreshed.lock().unwrap(), vec![a.clone()]);
                 }
                 assert_eq!(docker_calls.load(Ordering::SeqCst), 0);
+                ui_resume.send(()).unwrap();
+                if injection == 7 {
+                    wait(&|state| state.review_closed);
+                } else {
+                    wait(&|state| state.review_results_ready);
+                }
             } else {
                 wait(&|state| state.review_results_ready);
                 assert!(

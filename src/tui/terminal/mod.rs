@@ -77,6 +77,13 @@ type TestExecutionProbe = Arc<dyn Fn(Option<usize>) + Send + Sync>;
 type TestDockerRemove =
     Box<dyn FnMut(&crate::docker::DockerObjectRef) -> crate::cleanup::CleanupOutcome + Send>;
 
+#[cfg(test)]
+struct TestUiPause {
+    requested: Arc<AtomicBool>,
+    entered: std::sync::mpsc::SyncSender<()>,
+    resume: std::sync::mpsc::Receiver<()>,
+}
+
 #[derive(Default)]
 struct Workspace {
     client: Option<Client>,
@@ -124,6 +131,10 @@ struct Workspace {
     multi_docker_remove: Option<TestDockerRemove>,
     #[cfg(test)]
     multi_invalidator_fired: Arc<AtomicBool>,
+    #[cfg(test)]
+    test_block_type_mark: Arc<AtomicBool>,
+    #[cfg(test)]
+    multi_ui_pause: Option<TestUiPause>,
     interest_blocked: bool,
     flags_changed: bool,
     file_message: Option<String>,
@@ -201,7 +212,9 @@ struct LoopObservation {
     page_loading: bool,
     search_open: bool,
     review_targets: Option<u64>,
+    selection_counts: Option<String>,
     types_ready: bool,
+    type_mark_feed_ready: bool,
     type_pending: bool,
     input_context: Option<String>,
     types_marked: usize,
@@ -3505,6 +3518,18 @@ where
     let mut next_observation = Instant::now();
     metrics::viewport(area.width, area.height);
     loop {
+        #[cfg(test)]
+        if let Some(pause) = workspace
+            .as_mut()
+            .and_then(|workspace| workspace.multi_ui_pause.as_mut())
+            && pause.requested.swap(false, Ordering::AcqRel)
+        {
+            let _ = pause.entered.send(());
+            pause
+                .resume
+                .recv_timeout(Duration::from_secs(20))
+                .map_err(io::Error::other)?;
+        }
         requested |= dirty;
         let pane = surface(app.as_ref(), workspace.as_ref(), config_open);
         if let Some(map) = &mut app {
@@ -3610,7 +3635,27 @@ where
                     .indexed_review
                     .as_ref()
                     .and_then(|modal| modal.host.terminal_test_target_count()),
+                selection_counts: app.as_ref().and_then(MapApp::selection_test_counts),
                 types_ready: app.as_ref().is_some_and(|map| map.remote_types_ready),
+                type_mark_feed_ready: workspace
+                    .displayed_page
+                    .as_ref()
+                    .zip(workspace.paged.as_ref())
+                    .is_some_and(|(frame, feed)| {
+                        app.as_ref().is_some_and(|map| {
+                            map.revision == Some(frame.page.watermark)
+                                && map.types.as_ref().is_some_and(|panel| {
+                                    let scope = panel.index().scope();
+                                    scope.revision == map.revision
+                                        && scope.source == frame.snapshot.root().path
+                                })
+                        }) && multi_feed_ready(
+                            feed,
+                            &feed.view.borrow(),
+                            frame.page.watermark,
+                            frame,
+                        )
+                    }),
                 type_pending: workspace.type_pending.is_some(),
                 input_context: app.as_ref().map(|map| format!("{:?}", map.context())),
                 types_marked: app
@@ -5250,7 +5295,22 @@ where
             && panel.mark_generation() != generation
             && panel.index().scope() == &scope
         {
-            let after = panel.marked_keys().cloned().collect();
+            let after: std::collections::BTreeSet<_> = panel.marked_keys().cloned().collect();
+            let feed_ready = workspace
+                .displayed_page
+                .as_ref()
+                .zip(workspace.paged.as_ref())
+                .is_some_and(|(frame, feed)| {
+                    map.revision == Some(frame.page.watermark)
+                        && scope.revision == map.revision
+                        && scope.source == frame.snapshot.root().path
+                        && multi_feed_ready(feed, &feed.view.borrow(), frame.page.watermark, frame)
+                });
+            #[cfg(test)]
+            let feed_ready = feed_ready && !workspace.test_block_type_mark.load(Ordering::Acquire);
+            let reject_new = workspace.paged.is_some()
+                && !feed_ready
+                && after.difference(&before).next().is_some();
             let frame = workspace.displayed_page.as_ref().filter(|frame| {
                 map.revision == Some(frame.page.watermark)
                     && scope.revision == map.revision
@@ -5264,14 +5324,22 @@ where
                         multi_feed_ready(feed, &view, frame.page.watermark, frame)
                     })
             });
-            if let Err(error) = workspace.type_marks.update(
-                &scope.source,
-                &scope.browse_path,
-                &before,
-                &after,
-                frame,
-                scope.root,
-            ) {
+            let result = if reject_new {
+                Err("Index is catching up; retry marking the file type".to_string())
+            } else {
+                workspace
+                    .type_marks
+                    .update(
+                        &scope.source,
+                        &scope.browse_path,
+                        &before,
+                        &after,
+                        frame,
+                        scope.root,
+                    )
+                    .map_err(|error| error.to_string())
+            };
+            if let Err(error) = result {
                 if let Some(panel) = map.types.as_mut() {
                     panel.restore_marked_keys(&before);
                 }

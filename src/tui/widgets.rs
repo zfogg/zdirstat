@@ -448,6 +448,11 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.flags_dirty = false;
     }
 
+    #[cfg(test)]
+    pub(super) fn selection_test_counts(&self) -> Option<String> {
+        self.selection_summary.map(SelectionSummary::counts)
+    }
+
     pub(super) fn install_remote_selection(
         &mut self,
         result: &crate::index::selection::SelectionResult,
