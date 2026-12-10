@@ -280,6 +280,7 @@ where
         |event| {
             match event {
                 Event::Discovered => scan.emit(ScanEvent::FileFound),
+                Event::DiscoveryFinished => scan.emit(ScanEvent::DiscoveryFinished),
                 Event::Processed(observation) => {
                     let parent = observation
                         .path
@@ -315,7 +316,6 @@ where
     if current.object != Some(root_object) || current.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root changed during the scan"));
     }
-    scan.emit(ScanEvent::DiscoveryFinished);
     for node in &mut scan.nodes {
         if node.entry.kind == EntryKind::Directory {
             node.entry.coverage = Coverage::Partial;

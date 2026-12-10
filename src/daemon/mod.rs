@@ -1522,6 +1522,69 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn cancelled_mft_refresh_clears_preview_and_preserves_index() {
+        use super::*;
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = mount.join("sample");
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let mut mft_used = false;
+        crate::scan::NativeSnapshotProvider
+            .scan_with_ntfs(&root, None, |event| {
+                mft_used |= matches!(event, ScanEvent::Provider("ntfs-mft"));
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(mft_used, "fixture did not use the MFT provider");
+        let fixture = tempfile::tempdir().unwrap();
+        let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+        let before = index.read().unwrap().watermark();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+        };
+        let mut retries = BTreeSet::new();
+        let events = std::sync::Mutex::new(Vec::new());
+        let preview = |event: Preview| {
+            if matches!(event, Preview::Snapshot { .. }) {
+                handle.0.stop.store(true, Ordering::Release);
+            }
+            events.lock().unwrap().push(event);
+        };
+        let result = refresh(
+            &index,
+            &Pacer::new(Settings::default().observations_per_second),
+            &handle.0,
+            &mut status,
+            &mut retries,
+            &|_| {},
+            &preview,
+            (inspect_root, true, true, Some(43)),
+        );
+        assert!(result.is_err());
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Preview::Snapshot { generation: 43, .. }))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Preview::Clear { generation: 43 })
+        ));
+        let read = index.read().unwrap();
+        assert_eq!(read.watermark(), before);
+        assert!(read.snapshot(&root).unwrap().is_none());
+    }
     #[test]
     fn failed_refresh_clears_preview_and_does_not_commit() {
         use super::*;

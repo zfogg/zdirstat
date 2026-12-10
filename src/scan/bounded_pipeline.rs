@@ -38,20 +38,23 @@ fn send<T>(sender: &SyncSender<T>, cancelled: &AtomicBool, mut value: T) -> io::
 
 /// Run a producer and worker pool, publishing results on the calling thread.
 ///
-/// `discover` must stop when `submit` returns an error, and `process` must
-/// check the cancellation flag during long operations. An error or cancelled
+/// `discover` must stop when `submit` returns an error. Each successful job
+/// must classify itself exactly once before sizing, and workers must check the
+/// cancellation flag during long operations. An error or cancelled
 /// publication discards all outstanding work. Callers must reset provisional
 /// generations before falling back after any emitted observations.
 pub(super) type Processor<'a, J, O> =
-    dyn FnMut(J, &AtomicBool, &mut dyn FnMut() -> io::Result<()>) -> io::Result<O> + 'a;
+    dyn FnMut(J, &AtomicBool, &mut dyn FnMut(bool) -> io::Result<()>) -> io::Result<O> + 'a;
 pub(super) type Drive<'a, J, O> = dyn FnMut(&mut Processor<'_, J, O>) -> io::Result<()> + 'a;
 enum Message<O> {
-    Discovered,
+    Classified(bool),
+    DiscoveryDone(usize),
     Processed(usize, io::Result<O>),
     Failed(io::Error),
 }
 pub(super) enum Event<O> {
     Discovered,
+    DiscoveryFinished,
     Processed(O),
 }
 
@@ -81,6 +84,7 @@ where
     }
     thread::scope(|scope| {
         let cancel = cancelled;
+        let discovery_events = results_tx.clone();
         let producer = scope.spawn(move || {
             let mut sequence = 0usize;
             let mut submit = |job| {
@@ -100,7 +104,8 @@ where
                     .ok_or_else(|| io::Error::other("too many scan jobs"))?;
                 Ok(())
             };
-            discover(&mut submit, cancel)
+            discover(&mut submit, cancel)?;
+            send(&discovery_events, cancel, Message::DiscoveryDone(sequence))
         });
         for _ in 0..workers {
             let jobs = Arc::clone(&jobs_rx);
@@ -118,15 +123,27 @@ where
                             .recv_timeout(Duration::from_millis(10));
                         match job {
                             Ok((sequence, job)) => {
+                                let mut classified = false;
                                 let result =
                                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                        process(job, cancel, &mut || {
-                                            send(&results, cancel, Message::Discovered)
+                                        process(job, cancel, &mut |is_file| {
+                                            if classified {
+                                                return Err(io::Error::other(
+                                                    "scan job classified twice",
+                                                ));
+                                            }
+                                            classified = true;
+                                            send(&results, cancel, Message::Classified(is_file))
                                         })
                                     }))
                                     .unwrap_or_else(|_| {
                                         Err(io::Error::other("scan worker panicked"))
                                     });
+                                let result = if result.is_ok() && !classified {
+                                    Err(io::Error::other("scan job was not classified"))
+                                } else {
+                                    result
+                                };
                                 if send(&results, cancel, Message::Processed(sequence, result))
                                     .is_err()
                                 {
@@ -152,6 +169,9 @@ where
         let mut pending = BTreeMap::new();
         let mut next = 0usize;
         let mut outcome = Ok(());
+        let mut classified = 0usize;
+        let mut discovered_total = None;
+        let mut discovery_finished = false;
         loop {
             if cancel.load(Ordering::Acquire) {
                 outcome = Err(interrupted());
@@ -163,16 +183,54 @@ where
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             };
             let (sequence, result) = match message {
-                Message::Discovered => {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        publish(Event::Discovered)
-                    })) {
-                        Ok(ControlFlow::Continue(())) => continue,
-                        Ok(ControlFlow::Break(())) => outcome = Err(interrupted()),
-                        Err(_) => outcome = Err(io::Error::other("scan publication panicked")),
+                Message::Classified(is_file) => {
+                    classified += 1;
+                    if is_file {
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            publish(Event::Discovered)
+                        })) {
+                            Ok(ControlFlow::Continue(())) => {}
+                            Ok(ControlFlow::Break(())) => outcome = Err(interrupted()),
+                            Err(_) => outcome = Err(io::Error::other("scan publication panicked")),
+                        }
                     }
-                    cancel.store(true, Ordering::Release);
-                    break;
+                    if outcome.is_err() {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    if !discovery_finished && discovered_total == Some(classified) {
+                        discovery_finished = true;
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            publish(Event::DiscoveryFinished)
+                        })) {
+                            Ok(ControlFlow::Continue(())) => {}
+                            Ok(ControlFlow::Break(())) => outcome = Err(interrupted()),
+                            Err(_) => outcome = Err(io::Error::other("scan publication panicked")),
+                        }
+                    }
+                    if outcome.is_err() {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    continue;
+                }
+                Message::DiscoveryDone(total) => {
+                    discovered_total = Some(total);
+                    if !discovery_finished && classified == total {
+                        discovery_finished = true;
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            publish(Event::DiscoveryFinished)
+                        })) {
+                            Ok(ControlFlow::Continue(())) => {}
+                            Ok(ControlFlow::Break(())) => outcome = Err(interrupted()),
+                            Err(_) => outcome = Err(io::Error::other("scan publication panicked")),
+                        }
+                    }
+                    if outcome.is_err() {
+                        cancel.store(true, Ordering::Release);
+                        break;
+                    }
+                    continue;
                 }
                 Message::Processed(sequence, result) => (sequence, result),
                 Message::Failed(error) => {
@@ -226,6 +284,76 @@ where
 mod tests {
     use super::*;
     #[test]
+    fn discovery_finishes_after_all_classifications_before_sizing_drains() {
+        let gate = AtomicBool::new(false);
+        let mut found = 0;
+        let mut sized = 0;
+        let mut finished = false;
+        run(
+            &AtomicBool::new(false),
+            2,
+            2,
+            |submit, _| {
+                submit(0)?;
+                submit(1)
+            },
+            |drive, _| {
+                drive(
+                    &mut |n, _: &AtomicBool, classified: &mut dyn FnMut(bool) -> io::Result<()>| {
+                        classified(true)?;
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while !gate.load(Ordering::Acquire) {
+                            if std::time::Instant::now() >= deadline {
+                                return Err(io::Error::other("discovery completion was delayed"));
+                            }
+                            thread::yield_now();
+                        }
+                        Ok(n)
+                    },
+                )
+            },
+            |event| {
+                match event {
+                    Event::Discovered => {
+                        assert!(!finished);
+                        found += 1;
+                    }
+                    Event::DiscoveryFinished => {
+                        assert_eq!((found, sized), (2, 0));
+                        finished = true;
+                        gate.store(true, Ordering::Release);
+                    }
+                    Event::Processed(_) => sized += 1,
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        assert!(finished);
+        assert_eq!((found, sized), (2, 2));
+    }
+
+    #[test]
+    fn missing_classification_cannot_report_discovery_complete() {
+        let mut finished = false;
+        let result = run(
+            &AtomicBool::new(false),
+            1,
+            1,
+            |submit, _| submit(()),
+            |drive, _| drive(&mut |(), _, _| Ok(())),
+            |event| {
+                finished |= matches!(event, Event::DiscoveryFinished);
+                ControlFlow::Continue(())
+            },
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "scan job was not classified"
+        );
+        assert!(!finished);
+    }
+    #[test]
     fn reports_discovery_per_file_path_before_verified_publication() {
         let mut found = 0;
         let mut sized = Vec::new();
@@ -240,10 +368,8 @@ mod tests {
             },
             |drive, _| {
                 drive(
-                    &mut |path, _: &AtomicBool, found: &mut dyn FnMut() -> io::Result<()>| {
-                        if path != "dir" {
-                            found()?;
-                        }
+                    &mut |path, _: &AtomicBool, found: &mut dyn FnMut(bool) -> io::Result<()>| {
+                        found(path != "dir")?;
                         Ok(path)
                     },
                 )
@@ -251,6 +377,7 @@ mod tests {
             |event| {
                 match event {
                     Event::Discovered => found += 1,
+                    Event::DiscoveryFinished => {}
                     Event::Processed(path) => sized.push(path),
                 };
                 ControlFlow::Continue(())
@@ -275,7 +402,8 @@ mod tests {
             },
             |drive, _| {
                 drive(
-                    &mut |n, _: &AtomicBool, _: &mut dyn FnMut() -> io::Result<()>| {
+                    &mut |n, _: &AtomicBool, classify: &mut dyn FnMut(bool) -> io::Result<()>| {
+                        classify(false)?;
                         if n == 0 {
                             thread::sleep(Duration::from_millis(20));
                         }
@@ -305,7 +433,14 @@ mod tests {
                 }
                 Ok(())
             },
-            |drive, _| drive(&mut |n, _: &AtomicBool, _: &mut dyn FnMut() -> io::Result<()>| Ok(n)),
+            |drive, _| {
+                drive(
+                    &mut |n, _: &AtomicBool, classify: &mut dyn FnMut(bool) -> io::Result<()>| {
+                        classify(false)?;
+                        Ok(n)
+                    },
+                )
+            },
             |_| ControlFlow::Break(()),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
@@ -326,10 +461,11 @@ mod tests {
             },
             |drive, _| {
                 drive(
-                    &mut |n, _: &AtomicBool, _: &mut dyn FnMut() -> io::Result<()>| {
+                    &mut |n, _: &AtomicBool, classify: &mut dyn FnMut(bool) -> io::Result<()>| {
                         if n == 1 {
                             Err(io::Error::other("verification failed"))
                         } else {
+                            classify(false)?;
                             Ok(n)
                         }
                     },
@@ -361,7 +497,7 @@ mod tests {
             |drive, _| {
                 drive(&mut |_,
                             _: &AtomicBool,
-                            _: &mut dyn FnMut() -> io::Result<()>|
+                            _: &mut dyn FnMut(bool) -> io::Result<()>|
                  -> io::Result<()> { panic!("worker failed") })
             },
             |_| ControlFlow::Continue(()),
@@ -399,7 +535,14 @@ mod tests {
                 }
                 Ok(())
             },
-            |drive, _| drive(&mut |n, _: &AtomicBool, _: &mut dyn FnMut() -> io::Result<()>| Ok(n)),
+            |drive, _| {
+                drive(
+                    &mut |n, _: &AtomicBool, classify: &mut dyn FnMut(bool) -> io::Result<()>| {
+                        classify(false)?;
+                        Ok(n)
+                    },
+                )
+            },
             |_| -> ControlFlow<()> { panic!("publication failed") },
         );
         assert_eq!(result.unwrap_err().to_string(), "scan publication panicked");
@@ -421,7 +564,7 @@ mod tests {
                 |drive, _| {
                     drive(&mut |(),
                                 stop: &AtomicBool,
-                                _: &mut dyn FnMut() -> io::Result<()>|
+                                _: &mut dyn FnMut(bool) -> io::Result<()>|
                      -> io::Result<()> {
                         while !stop.load(Ordering::Acquire) {
                             thread::yield_now();

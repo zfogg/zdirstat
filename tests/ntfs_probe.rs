@@ -667,7 +667,7 @@ fn progressive_mft_stream_reports_scoped_discovery_before_sizing() {
         .join("sample");
     let scan = LoadingScan::start(root, true, 2);
     let deadline = Instant::now() + Duration::from_secs(30);
-    let (mut found, mut sized, mut discovery, mut sized_during_discovery) = (0, 0, false, false);
+    let (mut found, mut sized, mut discovery) = (0, 0, false);
     loop {
         match scan.try_recv() {
             Ok(LoadingEvent::Reset { .. }) => panic!("MFT scan fell back"),
@@ -683,7 +683,6 @@ fn progressive_mft_stream_reports_scoped_discovery_before_sizing() {
                 if observation.kind == EntryKind::File =>
             {
                 assert!(found > sized);
-                sized_during_discovery |= !discovery;
                 sized += 1;
             }
             Ok(LoadingEvent::Finished { result, .. }) => {
@@ -698,7 +697,7 @@ fn progressive_mft_stream_reports_scoped_discovery_before_sizing() {
             Err(error) => panic!("scan stream ended early: {error}"),
         }
     }
-    assert!(discovery && sized_during_discovery);
+    assert!(discovery);
     assert_eq!((found, sized), (2, 2));
 }
 
