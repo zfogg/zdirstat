@@ -129,119 +129,6 @@ impl RecordSource for ntfs_mft::RawMft<'_> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct Fake(Vec<Option<Record>>);
-    impl RecordSource for Fake {
-        fn count(&self) -> u64 {
-            self.0.len() as u64
-        }
-        fn slot(&self, number: u64) -> io::Result<Slot> {
-            Ok(self.0[number as usize]
-                .clone()
-                .map_or(Slot::Unused, Slot::Record))
-        }
-    }
-    fn reference(number: u64, sequence: u64) -> u64 {
-        (sequence << 48) | number
-    }
-    fn link(parent: u64, name: &str) -> Link {
-        Link {
-            parent,
-            name: name.into(),
-        }
-    }
-
-    #[test]
-    fn verifies_sequences_and_paginates_all_links_without_duplicates() {
-        let parent = reference(1, 4);
-        let other = reference(2, 3);
-        let file = reference(3, 8);
-        let source = Fake(vec![
-            None,
-            Some(Record {
-                reference: parent,
-                directory: true,
-                links: vec![],
-            }),
-            Some(Record {
-                reference: other,
-                directory: true,
-                links: vec![],
-            }),
-            Some(Record {
-                reference: file,
-                directory: false,
-                links: vec![
-                    link(parent, "a"),
-                    link(other, "elsewhere"),
-                    link(parent, "b"),
-                ],
-            }),
-        ]);
-        assert_eq!(
-            read_reference(&source, reference(3, 9)).unwrap_err().kind(),
-            io::ErrorKind::NotFound
-        );
-        let mut cursor = Cursor::default();
-        let mut names = Vec::new();
-        loop {
-            let page =
-                children_page(&source, parent, cursor, 1, 1, || ControlFlow::Continue(())).unwrap();
-            names.extend(page.children.into_iter().map(|child| child.name));
-            match page.next {
-                Some(next) => cursor = next,
-                None => break,
-            }
-        }
-        assert_eq!(names, [OsString::from("a"), OsString::from("b")]);
-        assert_eq!(
-            children_page(&source, parent, Cursor::default(), 1, 1, || {
-                ControlFlow::Break(())
-            })
-            .err()
-            .unwrap()
-            .kind(),
-            io::ErrorKind::Interrupted
-        );
-    }
-
-    #[test]
-    fn unreadable_allocated_slot_is_not_silently_omitted() {
-        struct Gap(Fake);
-        impl RecordSource for Gap {
-            fn count(&self) -> u64 {
-                self.0.count()
-            }
-            fn slot(&self, n: u64) -> io::Result<Slot> {
-                if n == 2 {
-                    Err(io::Error::other("gap"))
-                } else {
-                    self.0.slot(n)
-                }
-            }
-        }
-        let parent = reference(1, 1);
-        let source = Gap(Fake(vec![
-            None,
-            Some(Record {
-                reference: parent,
-                directory: true,
-                links: vec![],
-            }),
-            None,
-        ]));
-        assert!(
-            children_page(&source, parent, Cursor::default(), 3, 10, || {
-                ControlFlow::Continue(())
-            })
-            .is_err()
-        );
-    }
-}
-
 /// Read a base record and verify its complete file reference, including sequence.
 pub fn read_reference(source: &impl RecordSource, reference: u64) -> io::Result<Record> {
     let number = reference & 0x0000_ffff_ffff_ffff;
@@ -353,4 +240,117 @@ pub fn children_page(
         children,
         next: (cursor.record < end).then_some(cursor),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake(Vec<Option<Record>>);
+    impl RecordSource for Fake {
+        fn count(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn slot(&self, number: u64) -> io::Result<Slot> {
+            Ok(self.0[number as usize]
+                .clone()
+                .map_or(Slot::Unused, Slot::Record))
+        }
+    }
+    fn reference(number: u64, sequence: u64) -> u64 {
+        (sequence << 48) | number
+    }
+    fn link(parent: u64, name: &str) -> Link {
+        Link {
+            parent,
+            name: name.into(),
+        }
+    }
+
+    #[test]
+    fn verifies_sequences_and_paginates_all_links_without_duplicates() {
+        let parent = reference(1, 4);
+        let other = reference(2, 3);
+        let file = reference(3, 8);
+        let source = Fake(vec![
+            None,
+            Some(Record {
+                reference: parent,
+                directory: true,
+                links: vec![],
+            }),
+            Some(Record {
+                reference: other,
+                directory: true,
+                links: vec![],
+            }),
+            Some(Record {
+                reference: file,
+                directory: false,
+                links: vec![
+                    link(parent, "a"),
+                    link(other, "elsewhere"),
+                    link(parent, "b"),
+                ],
+            }),
+        ]);
+        assert_eq!(
+            read_reference(&source, reference(3, 9)).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let mut cursor = Cursor::default();
+        let mut names = Vec::new();
+        loop {
+            let page =
+                children_page(&source, parent, cursor, 1, 1, || ControlFlow::Continue(())).unwrap();
+            names.extend(page.children.into_iter().map(|child| child.name));
+            match page.next {
+                Some(next) => cursor = next,
+                None => break,
+            }
+        }
+        assert_eq!(names, [OsString::from("a"), OsString::from("b")]);
+        assert_eq!(
+            children_page(&source, parent, Cursor::default(), 1, 1, || {
+                ControlFlow::Break(())
+            })
+            .err()
+            .unwrap()
+            .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn unreadable_allocated_slot_is_not_silently_omitted() {
+        struct Gap(Fake);
+        impl RecordSource for Gap {
+            fn count(&self) -> u64 {
+                self.0.count()
+            }
+            fn slot(&self, n: u64) -> io::Result<Slot> {
+                if n == 2 {
+                    Err(io::Error::other("gap"))
+                } else {
+                    self.0.slot(n)
+                }
+            }
+        }
+        let parent = reference(1, 1);
+        let source = Gap(Fake(vec![
+            None,
+            Some(Record {
+                reference: parent,
+                directory: true,
+                links: vec![],
+            }),
+            None,
+        ]));
+        assert!(
+            children_page(&source, parent, Cursor::default(), 3, 10, || {
+                ControlFlow::Continue(())
+            })
+            .is_err()
+        );
+    }
 }
