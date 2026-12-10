@@ -3352,7 +3352,7 @@ fn page_input_blocked<R: FrameSource>(
                 if key.modifiers.is_empty()
                     && matches!(key.code, KeyCode::Esc | KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End | KeyCode::Char('j' | 'k' | 'g' | 'G' | '?')));
         }
-        if map.panels.focus() == Pane::Types
+        if map.panels.focus() == super::panels::Pane::Types
             && map.type_recovery.unresolved_count() > 0
             && matches!(event, Event::Key(key)
                 if key.code == crossterm::event::KeyCode::Char('U')
