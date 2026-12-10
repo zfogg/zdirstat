@@ -166,6 +166,11 @@ impl Api {
         self.inner.shutdown.send_replace(true);
     }
 
+    #[cfg(test)]
+    pub(crate) fn diagnostic_routes(&self) -> Router {
+        self.routes(None)
+    }
+
     pub(super) fn routes(&self, token: Option<Token>) -> Router {
         let router = Router::new()
             .route("/v1/status", get(status))

@@ -758,14 +758,26 @@ async fn remote_candidates_retry_after_same_revision_failure() {
     .await
     .unwrap();
     let api = Api::new(db, Arc::new(Fresh(vec![root]))).unwrap();
-    let bound = ListenerConfig {
-        port,
-        ..ListenerConfig::default()
-    }
-    .bind(api)
-    .await
-    .unwrap();
-    let server = tokio::spawn(async move { bound.serve(std::future::pending()).await.unwrap() });
+    let arrivals = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let observed = Arc::clone(&arrivals);
+    let routes = api.diagnostic_routes().layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| {
+            let observed = Arc::clone(&observed);
+            async move {
+                {
+                    let mut arrivals = observed.lock().unwrap();
+                    if arrivals.len() < 64 {
+                        arrivals.push(request.uri().path().to_owned());
+                    }
+                }
+                next.run(request).await
+            }
+        },
+    ));
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
     let mut selection = crate::cleanup::CleanupSelection::default();
     assert_eq!(
         pane.event(&key(KeyCode::Enter, KeyModifiers::NONE), &mut selection)
@@ -787,7 +799,13 @@ async fn remote_candidates_retry_after_same_revision_failure() {
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|error| {
+        panic!(
+            "candidate retry timed out: {error}; pane {}; request arrivals {:?}",
+            pane.diagnostic_state(),
+            arrivals.lock().unwrap()
+        )
+    });
     assert_eq!(selection.filesystem().len(), 1);
     server.abort();
 }

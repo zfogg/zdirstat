@@ -214,6 +214,17 @@ impl RemoteCandidates {
     }
 
     #[cfg(test)]
+    pub(super) fn diagnostic_state(&self) -> String {
+        use super::candidates::CandidatePaneState;
+        match self.pane.state() {
+            CandidatePaneState::Idle => "idle".into(),
+            CandidatePaneState::Loading => "loading".into(),
+            CandidatePaneState::Ready(_) => "ready".into(),
+            CandidatePaneState::Unavailable(error) => format!("unavailable: {error:?}"),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn unavailable(&self) -> bool {
         matches!(
             self.pane.state(),
