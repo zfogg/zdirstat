@@ -181,27 +181,13 @@ pub(super) fn server(
         token_file: matches.get_one::<PathBuf>("token-file").cloned(),
     };
 
-    let _lease = WriterLease::acquire(&data_dir)
-        .map_err(|error| format!("open writer data directory {data_dir:?}: {error}"))?;
     let database = matches
         .get_one::<PathBuf>("index-file")
         .map(|path| crate::local_input::expand_home(path))
         .transpose()?
         .unwrap_or_else(|| data_dir.join("index.sqlite3"));
-    let parent = database
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let same_directory = match (fs::canonicalize(parent), fs::canonicalize(&data_dir)) {
-        (Ok(left), Ok(right)) => left == right,
-        _ => parent == data_dir,
-    };
-    let _database_lease = if same_directory {
-        None
-    } else {
-        Some(WriterLease::acquire(parent)?)
-    };
-    let index = Index::open(database)?;
+    let (_lease, database) = WriterLease::acquire_for_index(&data_dir, &database)?;
+    let index = Index::open(&database)?;
     let refresh = RefreshHandle::new_on_demand(roots.clone())?;
     let api = Api::new(
         index.clone(),
@@ -550,7 +536,7 @@ pub(super) fn open_local_refreshed(
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let _lease = WriterLease::acquire(parent)?;
+    let (_lease, database) = WriterLease::acquire_for_index(parent, &database)?;
     let index = Index::open(&database)?;
     let mut count = 0usize;
     eprintln!("zdirstat: refreshing local index for {}", root.display());
