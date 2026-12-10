@@ -42,8 +42,8 @@ fn send<T>(sender: &SyncSender<T>, cancelled: &AtomicBool, mut value: T) -> io::
 /// check the cancellation flag during long operations. An error or cancelled
 /// publication discards all outstanding work. Callers must reset provisional
 /// generations before falling back after any emitted observations.
-type Processor<'a, J, O> = dyn FnMut(J, &AtomicBool) -> io::Result<O> + 'a;
-type Drive<'a, J, O> = dyn FnMut(&mut Processor<'_, J, O>) -> io::Result<()> + 'a;
+pub(super) type Processor<'a, J, O> = dyn FnMut(J, &AtomicBool) -> io::Result<O> + 'a;
+pub(super) type Drive<'a, J, O> = dyn FnMut(&mut Processor<'_, J, O>) -> io::Result<()> + 'a;
 enum Message<O> {
     Discovered,
     Processed(usize, io::Result<O>),
@@ -214,7 +214,12 @@ where
         let discovered = producer
             .join()
             .map_err(|_| io::Error::other("scan discovery panicked"))?;
-        outcome.and(discovered)
+        let result = outcome.and(discovered);
+        if result.is_ok() && cancel.load(Ordering::Acquire) {
+            Err(interrupted())
+        } else {
+            result
+        }
     })
 }
 
