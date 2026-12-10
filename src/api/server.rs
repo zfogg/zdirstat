@@ -1862,6 +1862,13 @@ async fn reconcile(
     Ok(Json(reply))
 }
 
+fn matching_root(roots: &[PathBuf], requested: &std::path::Path) -> Option<PathBuf> {
+    roots
+        .iter()
+        .find(|root| *root == requested || dunce::simplified(root) == dunce::simplified(requested))
+        .cloned()
+}
+
 fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {
     let prior = api.inner.progress.borrow().get(&root).cloned();
     let reply = api.inner.refresh.request(&root);

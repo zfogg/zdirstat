@@ -1311,11 +1311,31 @@ impl PagedFeed {
         Self::start_with_canonical(client, request, None, interval)
     }
 
+    #[cfg(test)]
     pub fn start_with_canonical(
         client: Client,
         request: DirectoryRequest,
         canonical: Option<PathBuf>,
         interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, request, canonical, interval, true)
+    }
+
+    pub fn start_read_only(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, request, canonical, interval, false)
+    }
+
+    fn start_mode(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+        request_refresh: bool,
     ) -> io::Result<Self> {
         let (request, requests) = watch::channel(request);
         let (identity_ack, acknowledgements) = watch::channel(None);
@@ -1345,7 +1365,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval) => {}
+                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, request_refresh) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -1574,6 +1594,7 @@ pub(super) async fn follow(
     proof_gate: &Arc<super::paged_proof::PagedProofGate>,
     canonical: Option<PathBuf>,
     interval: Duration,
+    request_refresh: bool,
 ) {
     let mut view = PagedView::default();
     let mut next_load = time::Instant::now();
@@ -1807,7 +1828,7 @@ pub(super) async fn follow(
             }
         };
         tokio::pin!(refresh);
-        let mut admitted = admitted_root.as_ref() == Some(&refresh_root);
+        let mut admitted = !request_refresh || admitted_root.as_ref() == Some(&refresh_root);
         let mut dirty = view.frame.as_ref().is_none_or(|frame| {
             frame.request != *requests.borrow() || frame.page.watermark.0 < revision.0
         });
