@@ -135,6 +135,8 @@ struct Workspace {
     #[cfg(test)]
     review_attempts: usize,
     #[cfg(test)]
+    native_action_attempts: usize,
+    #[cfg(test)]
     selection_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     ranked_jobs_running: Arc<std::sync::atomic::AtomicUsize>,
@@ -267,6 +269,7 @@ struct LoopObservation {
     summary_source_admission_busy: bool,
     review_open: bool,
     review_attempts: usize,
+    native_action_attempts: usize,
     page_loading: bool,
     degraded: bool,
     help_open: bool,
@@ -4266,6 +4269,7 @@ where
 
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
+                native_action_attempts: workspace.native_action_attempts,
                 page_loading: workspace.page_loading,
                 degraded: workspace.degraded_source.is_some(),
                 help_open: app.as_ref().is_some_and(|map| map.help.is_open()),
@@ -6430,12 +6434,20 @@ where
             }
             Outcome::OpenNative => {
                 if let (Some(workspace), Some(map)) = (&mut workspace, &app) {
+                    #[cfg(test)]
+                    {
+                        workspace.native_action_attempts += 1;
+                    }
                     workspace.open_native(map)?;
                     dirty = true;
                 }
             }
             Outcome::EditSelectedFile => {
                 if let (Some(workspace), Some(map)) = (&mut workspace, &mut app) {
+                    #[cfg(test)]
+                    {
+                        workspace.native_action_attempts += 1;
+                    }
                     if !workspace.verified_native_root(&map.snapshot)
                         || workspace.file_target(map).is_none()
                     {

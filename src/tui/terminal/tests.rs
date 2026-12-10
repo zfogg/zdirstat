@@ -732,20 +732,25 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_root_stays_read_only_and_tracks_new_commits() {
-        objectless_root(None).await;
+        objectless_root(None, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_epoch_disarms_tree_focus() {
-        objectless_root(Some(KeyCode::F(2))).await;
+        objectless_root(Some(KeyCode::F(2)), false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn objectless_epoch_disarms_types_focus() {
-        objectless_root(Some(KeyCode::F(3))).await;
+        objectless_root(Some(KeyCode::F(3)), false).await;
     }
 
-    async fn objectless_root(prior_focus: Option<KeyCode>) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn objectless_root_replacement_cannot_restore_native_actions() {
+        objectless_root(None, true).await;
+    }
+
+    async fn objectless_root(prior_focus: Option<KeyCode>, replace_root: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::{Change, Index, Update};
         use crate::scan::Observation;
@@ -974,43 +979,116 @@ mod paged_host_races {
                 && !state.capture_open
                 && state.quarantined == 1
         });
-        for revision in 2..4 {
-            let path = root.join(format!("new-{revision}"));
-            fs::write(&path, b"new").unwrap();
-            let commit = db
-                .commit(&[Update::changes(
-                    root.clone(),
-                    Revision(revision),
-                    vec![Change::Put {
-                        observation: observation(path, EntryKind::File, 3),
-                        coverage: Coverage::Complete,
-                    }],
-                )])
-                .unwrap()
+        let inputs_before_actions = std::cell::Cell::new(0);
+        wait(&|state| {
+            inputs_before_actions.set(state.processed_inputs);
+            state.degraded
+        });
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+            .unwrap();
+        events
+            .send(key(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ))
+            .unwrap();
+        events
+            .send(key(KeyCode::Enter, KeyModifiers::SHIFT))
+            .unwrap();
+        wait(&|state| {
+            state.processed_inputs >= inputs_before_actions.get() + 3
+                && state.native_action_attempts == 0
+                && !state.review_open
+                && !state.capture_open
+                && state.marks == 1
+                && state.quarantined == 1
+                && state.directory.as_ref() == Some(&root)
+        });
+        if replace_root {
+            let old_root = temp.path().join("old-root");
+            fs::rename(&root, &old_root).unwrap();
+            fs::create_dir(&root).unwrap();
+            let replacement = root.join("replacement");
+            fs::write(&replacement, b"new root").unwrap();
+            let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
                 .unwrap();
-            api.publish(&[commit]).unwrap();
             wait(&|state| {
                 state.degraded
-                    && state.revision == Some(Revision(revision + 1))
-                    && state.marks == 1
+                    && state.revision == Some(Revision(3))
+                    && state.directory.as_ref() == Some(&root)
                     && state.quarantined == 1
             });
+            events
+                .send(key(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.active.as_ref() == Some(&replacement));
+            let before = std::cell::Cell::new(0);
+            wait(&|state| {
+                before.set(state.processed_inputs);
+                state.degraded
+            });
+            events
+                .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+                .unwrap();
+            events
+                .send(key(
+                    KeyCode::Enter,
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                ))
+                .unwrap();
+            events
+                .send(key(KeyCode::Delete, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| {
+                state.processed_inputs >= before.get() + 3
+                    && state.native_action_attempts == 0
+                    && !state.review_open
+                    && !state.capture_open
+                    && state.quarantined == 1
+            });
+            assert_eq!(fs::read(&replacement).unwrap(), b"new root");
+            assert_eq!(fs::read(old_root.join("marked")).unwrap(), b"old");
+        } else {
+            for revision in 2..4 {
+                let path = root.join(format!("new-{revision}"));
+                fs::write(&path, b"new").unwrap();
+                let commit = db
+                    .commit(&[Update::changes(
+                        root.clone(),
+                        Revision(revision),
+                        vec![Change::Put {
+                            observation: observation(path, EntryKind::File, 3),
+                            coverage: Coverage::Complete,
+                        }],
+                    )])
+                    .unwrap()
+                    .unwrap();
+                api.publish(&[commit]).unwrap();
+                wait(&|state| {
+                    state.degraded
+                        && state.revision == Some(Revision(revision + 1))
+                        && state.marks == 1
+                        && state.quarantined == 1
+                });
+            }
+            assert_eq!(fs::read(&marked).unwrap(), b"old");
+            events
+                .send(key(KeyCode::Right, KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.active.as_ref() == Some(&marked));
+            events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.marks == 0 && state.quarantined == 0);
+            let before = std::cell::Cell::new(0);
+            wait(&|state| {
+                before.set(state.processed_inputs);
+                state.marks == 0
+            });
+            events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+            wait(&|state| state.processed_inputs > before.get() && state.marks == 0);
+            assert_eq!(fs::read(&marked).unwrap(), b"old");
         }
-        assert_eq!(fs::read(&marked).unwrap(), b"old");
-        events
-            .send(key(KeyCode::Right, KeyModifiers::NONE))
-            .unwrap();
-        wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
-        wait(&|state| state.marks == 0 && state.quarantined == 0);
-        let before = std::cell::Cell::new(0);
-        wait(&|state| {
-            before.set(state.processed_inputs);
-            state.marks == 0
-        });
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
-        wait(&|state| state.processed_inputs > before.get() && state.marks == 0);
-        assert_eq!(fs::read(&marked).unwrap(), b"old");
         events
             .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
             .unwrap();
