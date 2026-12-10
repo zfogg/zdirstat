@@ -247,6 +247,8 @@ struct LoopObservation {
     history_forward: bool,
     capture_open: bool,
     capture_phase: Option<String>,
+    review_source_admission_busy: bool,
+    summary_source_admission_busy: bool,
     review_open: bool,
     review_attempts: usize,
     page_loading: bool,
@@ -3799,30 +3801,17 @@ where
                     .is_ok(),
                 capture_open: workspace.indexed_capture.is_some()
                     || workspace.multi_capture.is_some(),
-                capture_phase: workspace.multi_capture.as_ref().map(|capture| {
-                    format!(
-                        "source={}; type_proof={}; type_capture={}",
-                        if capture.proven_scopes.is_some() {
-                            "ready"
-                        } else {
-                            "pending"
-                        },
-                        if capture.type_proof.is_none() {
-                            "none"
-                        } else if capture.retained_type_scopes.is_some() {
-                            "ready"
-                        } else {
-                            "pending"
-                        },
-                        if capture.types_generation.is_none() {
-                            "none"
-                        } else if capture.types_scope.is_some() {
-                            "ready"
-                        } else {
-                            "pending"
-                        },
-                    )
-                }),
+
+                capture_phase: workspace.multi_capture.as_ref().map(|capture| format!(
+                    "source_pending={} source_phase={:?} current_type_pending={} retained_type_pending={}",
+                    capture.worker.is_some() && capture.proven_scopes.is_none(),
+                    capture.worker.as_ref().map(source_proofs::ProofWorker::test_phase),
+                    capture.types_generation.is_some() && capture.types_scope.is_none(),
+                    capture.type_proof.is_some() && capture.retained_type_scopes.is_none(),
+                )).or_else(|| workspace.indexed_capture.as_ref().map(|_| "single capture".to_owned())),
+                review_source_admission_busy: workspace.proof_admission.is_busy(),
+                summary_source_admission_busy: workspace.summary_source_admission.is_busy(),
+
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
                 page_loading: workspace.page_loading,
