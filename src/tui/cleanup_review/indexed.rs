@@ -24,7 +24,6 @@ use crate::{
     },
     index::{Revision, selection::InventoryEntry},
     map::{Glyphs, escape_label},
-    query::bytes,
     snapshot::{Bytes, EntryId},
 };
 
@@ -103,8 +102,11 @@ impl IndexedReviewRow {
             format!("{}; eligibility not established", mark.reason)
         };
         let detail = format!(
-            "Standalone estimate: {} B; {eligibility}",
-            bytes(mark.estimate)
+            "Standalone estimate: {}; {eligibility}",
+            crate::util::format::format_byte_measure(
+                mark.estimate,
+                crate::util::format::ByteUnits::Iec
+            )
         );
         Self {
             id: EntryId(mark.position),
@@ -1016,8 +1018,11 @@ impl IndexedCleanupReview {
             ));
         }
         summary.push(format!(
-            "Filesystem estimated reclaim {} B  |  {} targets",
-            bytes(self.estimate),
+            "Filesystem estimated reclaim {}  |  {} targets",
+            crate::util::format::format_byte_measure(
+                self.estimate,
+                crate::util::format::ByteUnits::Iec
+            ),
             self.target_count
         ));
         if self.mode == CleanupMode::Trash && inner.height >= 8 {
@@ -1407,8 +1412,8 @@ mod tests {
         let mut buffer = Buffer::empty(area);
         review.draw(area, &mut buffer, Style::default(), Glyphs::Utf8);
         let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
-        assert!(text.contains("Filesystem estimated reclaim 100+ B"));
-        assert!(text.contains("Standalone estimate: unknown B"));
+        assert!(text.contains("Filesystem estimated reclaim 100 B partial"));
+        assert!(text.contains("Standalone estimate: unavailable"));
     }
 
     #[test]

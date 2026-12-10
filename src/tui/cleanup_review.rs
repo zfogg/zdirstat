@@ -58,6 +58,9 @@ pub struct CleanupReview {
     limit: usize,
     page: usize,
     display: Option<ReviewLines>,
+    allocation_scan: Option<std::sync::mpsc::Receiver<(PathBuf, Option<crate::scan::Observation>)>>,
+    allocation_results: std::collections::BTreeMap<PathBuf, Option<crate::scan::Observation>>,
+    allocation_pending: std::collections::BTreeSet<PathBuf>,
 }
 
 struct ReviewLines {
@@ -70,8 +73,13 @@ struct ReviewLines {
 }
 
 impl CleanupReview {
-    pub fn new(plan: CleanupPlan) -> Self {
+    pub fn new(mut plan: CleanupPlan) -> Self {
+        plan.reuse_allocation_evidence();
         let mode = plan.mode();
+        let (allocation_scan, allocation_pending) = plan.retry_allocations().map_or_else(
+            || (None, Default::default()),
+            |(receiver, pending)| (Some(receiver), pending),
+        );
         let mut roots: Vec<_> = plan
             .rows()
             .iter()
@@ -92,7 +100,43 @@ impl CleanupReview {
             limit: 0,
             page: 1,
             display: None,
+            allocation_scan,
+            allocation_results: std::collections::BTreeMap::new(),
+            allocation_pending,
         }
+    }
+
+    pub(super) fn poll_allocations(&mut self) -> bool {
+        let Some(receiver) = &self.allocation_scan else {
+            return false;
+        };
+        let mut changed = false;
+        let mut finished = false;
+        loop {
+            match receiver.try_recv() {
+                Ok((path, observation)) => {
+                    self.allocation_pending.remove(&path);
+                    self.allocation_results.insert(path, observation);
+                    changed = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if changed && let Some(plan) = &mut self.plan {
+            plan.apply_allocation_retries(&self.allocation_results);
+        }
+        if finished {
+            self.allocation_scan = None;
+            self.allocation_pending.clear();
+        }
+        if changed || finished {
+            self.display = None;
+        }
+        changed || finished
     }
 
     pub(super) fn with_default_no(mut self) -> Self {
@@ -163,6 +207,8 @@ impl CleanupReview {
     }
 
     pub fn finish(&mut self, results: CleanupResults) {
+        self.allocation_scan = None;
+        self.allocation_pending.clear();
         self.plan = None;
         self.editor = None;
         self.choice = None;
@@ -505,10 +551,16 @@ impl CleanupReview {
             }
             summary.push(format!(
                 "Estimated reclaim  {}",
-                crate::util::format::format_byte_measure(
-                    plan.filesystem_estimate(),
-                    crate::util::format::ByteUnits::Iec
-                )
+                if !self.allocation_pending.is_empty()
+                    && !matches!(plan.filesystem_estimate(), crate::snapshot::Bytes::Known(_))
+                {
+                    format!("Scanning{}", crate::util::format::ellipsis(glyphs))
+                } else {
+                    crate::util::format::format_byte_measure(
+                        plan.filesystem_estimate(),
+                        crate::util::format::ByteUnits::Iec,
+                    )
+                }
             ));
             if self.choice.is_some() {
                 summary.push(match self.mode {
@@ -545,7 +597,14 @@ impl CleanupReview {
                 } else {
                     row.allocated
                 };
-                lines.push(size_path(size, &label));
+                let scanning = match &row.target {
+                    CleanupTarget::Filesystem(path) => self
+                        .allocation_pending
+                        .iter()
+                        .any(|pending| pending.starts_with(path)),
+                    _ => false,
+                };
+                lines.push(review_size_path(size, &label, scanning, glyphs));
                 if let Some(reason) = row.blocked {
                     lines.push(format!("  Blocked  {reason}"));
                 }
@@ -570,9 +629,13 @@ impl CleanupReview {
                         .iter()
                         .zip(&row.member_sizes)
                         .map(|(path, size)| {
-                            size_path(
+                            review_size_path(
                                 *size,
                                 &relative_path(path, row.source_root.as_deref(), glyphs),
+                                self.allocation_pending
+                                    .iter()
+                                    .any(|pending| pending.starts_with(path)),
+                                glyphs,
                             )
                         }),
                 );
@@ -585,6 +648,20 @@ impl CleanupReview {
         }
         (header, summary, lines)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn incomplete_sizes_show_scanning_then_partial_without_plus() {
+    use crate::snapshot::Bytes;
+    assert!(
+        review_size_path(Bytes::Partial(1024), "file", true, Glyphs::Utf8).contains("Scanning…")
+    );
+    assert!(review_size_path(Bytes::Unknown, "file", true, Glyphs::Ascii).contains("Scanning..."));
+    assert!(
+        review_size_path(Bytes::Partial(1024), "file", false, Glyphs::Utf8).contains("partial")
+    );
+    assert!(!review_size_path(Bytes::Partial(1024), "file", false, Glyphs::Utf8).contains('+'));
 }
 
 fn table_header(indexed: bool) -> String {
@@ -823,6 +900,9 @@ fn root_for_path<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
 }
 
 fn short_size(size: crate::snapshot::Bytes) -> String {
+    if !matches!(size, crate::snapshot::Bytes::Known(_)) {
+        return "?".into();
+    }
     let value =
         crate::util::format::format_compact_byte_measure(size, crate::util::format::ByteUnits::Iec)
             .replace(" KiB", "K")
@@ -840,8 +920,25 @@ fn short_size(size: crate::snapshot::Bytes) -> String {
 }
 
 fn size_path(size: crate::snapshot::Bytes, path: &str) -> String {
-    let size =
-        crate::util::format::format_compact_byte_measure(size, crate::util::format::ByteUnits::Iec);
+    review_size_path(size, path, false, Glyphs::Ascii)
+}
+
+fn review_size_path(
+    size: crate::snapshot::Bytes,
+    path: &str,
+    scanning: bool,
+    glyphs: Glyphs,
+) -> String {
+    use crate::snapshot::Bytes;
+    let size = match size {
+        Bytes::Known(_) => crate::util::format::format_compact_byte_measure(
+            size,
+            crate::util::format::ByteUnits::Iec,
+        ),
+        _ if scanning => format!("Scanning{}", crate::util::format::ellipsis(glyphs)),
+        Bytes::Partial(_) => "partial".to_owned(),
+        Bytes::Unknown => "unavailable".to_owned(),
+    };
     format!("{size:>12}  {path}")
 }
 
