@@ -30,12 +30,14 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     cleanup::{CleanupMode, CleanupPlan, CleanupResults, CleanupTarget, ConfirmedCleanup},
     map::{Glyphs, escape_label},
-    util::format::display_path,
+    snapshot::{ByteMetric, Bytes},
+    util::format::{ByteUnits, SizeColor, display_path, format_colored_bytes},
+    util::sort::SortOrder,
 };
 
 use super::{
     Direction,
-    input::{Action, Context, Input, LineEditor},
+    input::{Action, Context, Input, KeyboardShortcutTextColorized, LineEditor},
 };
 
 pub enum ReviewEvent {
@@ -58,6 +60,7 @@ pub struct CleanupReview {
     limit: usize,
     page: usize,
     display: Option<ReviewLines>,
+    sort: SortOrder,
     allocation_scan: Option<std::sync::mpsc::Receiver<(PathBuf, Option<crate::scan::Observation>)>>,
     allocation_results: std::collections::BTreeMap<PathBuf, Option<crate::scan::Observation>>,
     allocation_pending: std::collections::BTreeSet<PathBuf>,
@@ -68,8 +71,103 @@ struct ReviewLines {
     height: u16,
     glyphs: Glyphs,
     title: String,
-    summary: Vec<String>,
-    rows: Vec<String>,
+    summary: Vec<ReviewLine>,
+    rows: Vec<ReviewLine>,
+}
+
+#[derive(Clone, Default)]
+struct ReviewLine {
+    text: String,
+    sizes: Vec<(std::ops::Range<usize>, SizeColor)>,
+    units: Vec<std::ops::Range<usize>>,
+    path_prefix_len: Option<usize>,
+}
+
+impl From<String> for ReviewLine {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            sizes: Vec::new(),
+            units: Vec::new(),
+            path_prefix_len: None,
+        }
+    }
+}
+impl From<&str> for ReviewLine {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl ReviewLine {
+    fn path(prefix: &str, path: &str) -> Self {
+        let mut line = Self::from(format!("{prefix}{path}"));
+        line.path_prefix_len = Some(prefix.len());
+        line
+    }
+    fn push_size(&mut self, value: Bytes) {
+        let partial = matches!(value, Bytes::Partial(_));
+        match value {
+            Bytes::Known(value) | Bytes::Partial(value) => {
+                let (number, suffix, color) = format_colored_bytes(value.into(), ByteUnits::Iec);
+                let start = self.text.len();
+                self.text.push_str(&number);
+                self.sizes.push((start..self.text.len(), color));
+                let unit_start = self.text.len();
+                self.text.push_str(&suffix);
+                self.units.push(unit_start..self.text.len());
+                if partial {
+                    self.text.push_str(" partial");
+                }
+            }
+            Bytes::Unknown => self.text.push_str("unavailable"),
+        }
+    }
+
+    fn render(&self, area: Rect, buf: &mut Buffer, style: Style, palette_style: Style) {
+        Line::raw(self.text.as_str()).style(style).render(area, buf);
+        for (range, color) in &self.sizes {
+            let Some(number_style) = size_style(palette_style, *color) else {
+                continue;
+            };
+            let before = self.text[..range.start].width();
+            for offset in 0..range.len() {
+                let x = usize::from(area.x) + before + offset;
+                if x >= usize::from(area.right()) {
+                    break;
+                }
+                buf[(x as u16, area.y)].set_style(number_style);
+            }
+        }
+        if let Some(ink) = palette_style.fg {
+            for range in &self.units {
+                let before = self.text[..range.start].width();
+                for offset in 0..range.len() {
+                    let x = usize::from(area.x) + before + offset;
+                    if x >= usize::from(area.right()) {
+                        break;
+                    }
+                    buf[(x as u16, area.y)].set_fg(ink);
+                }
+            }
+        }
+    }
+}
+
+fn size_style(style: Style, color: SizeColor) -> Option<Style> {
+    use crate::palette::{ColorDepth, TerminalPalette, Theme};
+    let depth = match style.fg {
+        None | Some(Color::Reset) => return None,
+        Some(Color::Rgb(..)) => ColorDepth::TrueColor,
+        Some(Color::Indexed(_)) => ColorDepth::Ansi256,
+        _ => ColorDepth::Ansi16,
+    };
+    let theme = if review_is_light(style) {
+        Theme::Light
+    } else {
+        Theme::Dark
+    };
+    Some(TerminalPalette { theme, depth }.size_ratatui(color))
 }
 
 impl CleanupReview {
@@ -100,6 +198,7 @@ impl CleanupReview {
             limit: 0,
             page: 1,
             display: None,
+            sort: SortOrder::SelectedFirst,
             allocation_scan,
             allocation_results: std::collections::BTreeMap::new(),
             allocation_pending,
@@ -174,8 +273,7 @@ impl CleanupReview {
             plan.rows()
                 .iter()
                 .map(|row| {
-                    1 + row.members.len()
-                        + usize::from(row.coverage.is_some())
+                    row.review_items().len().max(1)
                         + usize::from(row.blocked.is_some())
                         + usize::from(row.unselected_links)
                 })
@@ -250,6 +348,10 @@ impl CleanupReview {
                 Some(Action::ChooseYes) => *yes = true,
                 Some(Action::ChooseNo) => *yes = false,
                 Some(Action::ToggleConfirmation) => *yes = !*yes,
+                Some(Action::SortPane) => {
+                    self.cycle_sort();
+                    return ReviewEvent::Redraw;
+                }
                 action => return self.scroll(action),
             }
             return ReviewEvent::Redraw;
@@ -309,6 +411,7 @@ impl CleanupReview {
             return ReviewEvent::Redraw;
         }
         match action {
+            Some(Action::SortPane) if self.plan().is_some() => self.cycle_sort(),
             Some(Action::Escape) if self.results.is_some() || self.plan().is_some() => {
                 input.clear();
                 return ReviewEvent::Close;
@@ -351,7 +454,14 @@ impl CleanupReview {
         ReviewEvent::Redraw
     }
 
+    fn cycle_sort(&mut self) {
+        self.sort = self.sort.next_review();
+        self.scroll = 0;
+        self.display = None;
+    }
+
     pub fn draw(&mut self, area: Rect, buf: &mut Buffer, style: Style, glyphs: Glyphs) {
+        let input = &Input::new(false);
         if area.is_empty() {
             return;
         }
@@ -378,7 +488,7 @@ impl CleanupReview {
                     glyphs,
                     title,
                     summary,
-                    rows: wrap_rows(rows, usize::from(width)),
+                    rows: wrap_rows(rows, usize::from(width), glyphs),
                 }
             });
         let accent = review_accent(style);
@@ -395,21 +505,21 @@ impl CleanupReview {
             if y >= footer_top.saturating_sub(1) {
                 break;
             }
-            let is_header = line == &table_header(false);
-            if is_header && y.saturating_add(2) < footer_top {
-                y += 1;
-            }
-            let line_style = if self.choice.is_some() && line.ends_with('?') {
+            let question = self.choice.is_some() && line.text.ends_with('?');
+            let line_style = if question {
                 question_style(style)
             } else {
                 accent
             };
-            if self.choice.is_some() && line.ends_with('?') {
+            if question {
                 buf.set_style(Rect::new(inner.x, y, inner.width, 1), line_style);
             }
-            Line::raw(line.as_str())
-                .style(line_style)
-                .render(Rect::new(inner.x, y, inner.width, 1), buf);
+            line.render(
+                Rect::new(inner.x, y, inner.width, 1),
+                buf,
+                line_style,
+                style,
+            );
             y += 1;
         }
         if y.saturating_add(1) < footer_top
@@ -417,16 +527,23 @@ impl CleanupReview {
             && !display
                 .summary
                 .iter()
-                .any(|line| line == &table_header(false))
+                .any(|line| line.text == table_header(false))
         {
             y += 1;
         }
         let body = Rect::new(inner.x, y, inner.width, footer_top.saturating_sub(y));
         if self.editor.is_some() {
-            Paragraph::new(display.rows.join("\n"))
-                .style(style)
-                .wrap(Wrap { trim: false })
-                .render(body, buf);
+            Paragraph::new(
+                display
+                    .rows
+                    .iter()
+                    .map(|row| row.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .style(style)
+            .wrap(Wrap { trim: false })
+            .render(body, buf);
         } else {
             self.page = usize::from(body.height).max(1);
             self.limit = display.rows.len().saturating_sub(usize::from(body.height));
@@ -436,10 +553,15 @@ impl CleanupReview {
                 .iter()
                 .skip(self.scroll)
                 .take(usize::from(body.height))
-                .map(|line| Line::raw(line.as_str()))
                 .collect::<Vec<_>>();
-            let list = Rect::new(body.x, body.y, body.width.saturating_sub(1), body.height);
-            render_rows(visible, list, buf, style);
+            for (offset, line) in visible.into_iter().enumerate() {
+                line.render(
+                    Rect::new(body.x, body.y + offset as u16, body.width, 1),
+                    buf,
+                    style,
+                    style,
+                );
+            }
             if self.limit > 0 && body.width > 0 {
                 draw_scrollbar(body, buf, self.scroll, self.limit, accent, glyphs);
             }
@@ -472,9 +594,11 @@ impl CleanupReview {
             "Enter  Confirm    p  Permanent    t  Trash    Esc  Cancel"
         };
         let control_line = if let Some(yes) = self.choice {
-            choice_line(yes, inner.width, style, accent)
+            choice_line(yes, inner.width, accent, input).style(style)
         } else {
-            shortcut_line(controls, style, accent)
+            controls
+                .colorize_shortcuts(input, self.context(), accent.add_modifier(Modifier::BOLD))
+                .style(style)
         };
         control_line.render(Rect::new(footer.x, footer.y, footer.width, 1), buf);
         if footer.height > 1 {
@@ -492,13 +616,20 @@ impl CleanupReview {
             } else {
                 "Review the selected paths before confirming".to_owned()
             };
-            shortcut_line(&scroll, style, accent)
+            let scroll = if self.editor.is_none() && self.plan().is_some() {
+                format!("s: {}  |  {scroll}", self.sort.label())
+            } else {
+                scroll
+            };
+            scroll
+                .colorize_shortcuts(input, self.context(), accent.add_modifier(Modifier::BOLD))
+                .style(style)
                 .render(Rect::new(footer.x, footer.y + 1, footer.width, 1), buf);
         }
         self.display = Some(display);
     }
 
-    fn content(&self, glyphs: Glyphs) -> (String, Vec<String>, Vec<String>) {
+    fn content(&self, glyphs: Glyphs) -> (String, Vec<ReviewLine>, Vec<ReviewLine>) {
         let title = match self.mode {
             CleanupMode::Trash if self.choice.is_some() && cfg!(windows) => "Recycle Bin",
             CleanupMode::Trash => "Trash",
@@ -509,34 +640,36 @@ impl CleanupReview {
         let mut summary = Vec::new();
         if let Some(editor) = &self.editor {
             header = format!("{title} | Confirm | Esc Back");
-            summary.push(format!("Type {} then Enter", self.mode.confirmation()));
+            summary.push(format!("Type {} then Enter", self.mode.confirmation()).into());
             let before = escape_label(editor.text()[..editor.caret()].as_ref(), glyphs);
             let after = escape_label(editor.text()[editor.caret()..].as_ref(), glyphs);
-            lines.push(format!("{:?}  {before}|{after}", editor.mode()));
+            lines.push(format!("{:?}  {before}|{after}", editor.mode()).into());
         } else if let Some(results) = &self.results {
             header = format!("{title} results | Esc Close");
             for item in &results.items {
                 let outcome = escape_label(format!("{:?}", item.outcome).as_ref(), glyphs);
-                lines.push(format!(
-                    "{outcome}  {}",
-                    target(&item.target, &self.roots, glyphs)
-                ));
+                lines.push(
+                    format!("{outcome}  {}", target(&item.target, &self.roots, glyphs)).into(),
+                );
             }
             for refresh in &results.refresh {
                 let path = display_path(&refresh.root, glyphs);
                 if let Some(error) = &refresh.error {
-                    lines.push(format!(
-                        "Refresh failed {path}  {}",
-                        escape_label(error.as_ref(), glyphs)
-                    ));
+                    lines.push(
+                        format!(
+                            "Refresh failed {path}  {}",
+                            escape_label(error.as_ref(), glyphs)
+                        )
+                        .into(),
+                    );
                 } else if let Some(pending) = &self.reconciliation {
                     if pending.contains(&refresh.root) {
-                        lines.push(format!("Index reconciliation still running {path}"));
+                        lines.push(format!("Index reconciliation still running {path}").into());
                     } else {
-                        lines.push(format!("Refreshed {path} | index reconciled"));
+                        lines.push(format!("Refreshed {path} | index reconciled").into());
                     }
                 } else {
-                    lines.push(format!("Refreshed {path}"));
+                    lines.push(format!("Refreshed {path}").into());
                 }
             }
         } else if let Some(plan) = self.plan() {
@@ -546,22 +679,18 @@ impl CleanupReview {
             if plan.is_read_only() {
                 summary.push("Read-only preview; execution unavailable".into());
             }
-            if self.roots.len() == 1 {
-                summary.push(format!("Root: {}", display_path(&self.roots[0], glyphs)));
+            let mut estimate = ReviewLine::from("Estimated reclaim  ".to_owned());
+            if !self.allocation_pending.is_empty()
+                && !matches!(plan.filesystem_estimate(), Bytes::Known(_))
+            {
+                estimate.text.push_str(&format!(
+                    "Scanning{}",
+                    crate::util::format::ellipsis(glyphs)
+                ));
+            } else {
+                estimate.push_size(plan.filesystem_estimate());
             }
-            summary.push(format!(
-                "Estimated reclaim  {}",
-                if !self.allocation_pending.is_empty()
-                    && !matches!(plan.filesystem_estimate(), crate::snapshot::Bytes::Known(_))
-                {
-                    format!("Scanning{}", crate::util::format::ellipsis(glyphs))
-                } else {
-                    crate::util::format::format_byte_measure(
-                        plan.filesystem_estimate(),
-                        crate::util::format::ByteUnits::Iec,
-                    )
-                }
-            ));
+            summary.push(estimate);
             if self.choice.is_some() {
                 summary.push(match self.mode {
                     CleanupMode::Permanent => "Permanently delete the selected paths?".into(),
@@ -574,71 +703,92 @@ impl CleanupReview {
             if plan.rows().is_empty() {
                 lines.push("No eligible marked or focused paths.".into());
             }
-            if !plan.rows().is_empty() {
-                summary.push(table_header(false));
+            let roots = plan
+                .rows()
+                .iter()
+                .filter_map(|row| row.source_root.as_ref())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if roots.len() > 1 {
+                for (index, root) in roots.iter().enumerate() {
+                    lines.push(ReviewLine::path(
+                        &format!("[{}] Root: ", index + 1),
+                        &display_path(root, glyphs),
+                    ));
+                }
             }
-            let mut current_root: Option<&Path> = None;
-            for row in plan.rows() {
-                if self.roots.len() > 1
-                    && let Some(root) = row.source_root.as_deref()
-                    && current_root != Some(root)
-                {
-                    lines.push(format!("Root: {}", display_path(root, glyphs)));
-                    current_root = Some(root);
-                }
-                let label = match &row.target {
-                    CleanupTarget::Filesystem(path) => {
-                        relative_path(path, row.source_root.as_deref(), glyphs)
-                    }
-                    _ => target(&row.target, &self.roots, glyphs),
-                };
-                let size = if matches!(row.target, CleanupTarget::Docker(_)) {
-                    row.estimate
+            let mut files = plan
+                .rows()
+                .iter()
+                .flat_map(|row| row.review_items().into_iter().map(move |item| (row, item)))
+                .collect::<Vec<_>>();
+            files.sort_by(|left, right| {
+                crate::util::sort::compare(&left.1, &right.1, self.sort, ByteMetric::Apparent)
+            });
+            for (row, item) in files {
+                let prefix = row
+                    .source_root
+                    .as_ref()
+                    .and_then(|root| roots.iter().position(|candidate| *candidate == root))
+                    .filter(|_| roots.len() > 1)
+                    .map_or_else(String::new, |index| format!("[{}] ", index + 1));
+                let path = row
+                    .source_root
+                    .as_ref()
+                    .and_then(|root| item.path.strip_prefix(root).ok())
+                    .unwrap_or(item.path);
+                let mut line = ReviewLine::default();
+                let size = item.allocated();
+                if !matches!(size, Bytes::Known(_)) && self.allocation_pending.contains(item.path) {
+                    line.text.push_str(&format!(
+                        "Scanning{}",
+                        crate::util::format::ellipsis(glyphs)
+                    ));
                 } else {
-                    row.allocated
-                };
-                let scanning = match &row.target {
-                    CleanupTarget::Filesystem(path) => self
-                        .allocation_pending
-                        .iter()
-                        .any(|pending| pending.starts_with(path)),
-                    _ => false,
-                };
-                lines.push(review_size_path(size, &label, scanning, glyphs));
+                    line.push_size(size);
+                }
+                line.text.push_str("  ");
+                line.text.push_str(&prefix);
+                line.path_prefix_len = Some(line.text.len());
+                line.text.push_str(&display_path(path, glyphs));
+                lines.push(line);
+            }
+            for row in plan.rows() {
+                if matches!(&row.target, CleanupTarget::Docker(_)) {
+                    lines.push(ReviewLine::path(
+                        "",
+                        &target(&row.target, &self.roots, glyphs),
+                    ));
+                }
                 if let Some(reason) = row.blocked {
-                    lines.push(format!("  Blocked  {reason}"));
+                    let path = match &row.target {
+                        CleanupTarget::Filesystem(path) => row
+                            .source_root
+                            .as_ref()
+                            .and_then(|root| path.strip_prefix(root).ok())
+                            .unwrap_or(path),
+                        CleanupTarget::Docker(_) => std::path::Path::new(""),
+                    };
+                    let name = if path.as_os_str().is_empty() {
+                        target(&row.target, &self.roots, glyphs)
+                    } else {
+                        display_path(path, glyphs)
+                    };
+                    let prefix = row
+                        .source_root
+                        .as_ref()
+                        .and_then(|root| roots.iter().position(|candidate| *candidate == root))
+                        .filter(|_| roots.len() > 1)
+                        .map_or_else(String::new, |index| format!("[{}] ", index + 1));
+                    lines.push(format!("{prefix}Blocked: {reason}  {name}").into());
                 }
-                if let Some(coverage) = row.coverage {
-                    if coverage.as_str() != "complete" {
-                        lines.push(format!(
-                            "  {} | reclaim {} | {} descendants",
-                            coverage.as_str(),
-                            crate::util::format::format_byte_measure(
-                                row.estimate,
-                                crate::util::format::ByteUnits::Iec
-                            ),
-                            row.members.len()
-                        ));
-                    }
-                    if row.unselected_links {
-                        lines.push("  Other hard links exist; this target alone cannot reclaim shared space.".into());
-                    }
+                if row.unselected_links {
+                    lines.push(
+                        "  Other hard links exist; this target alone cannot reclaim shared space."
+                            .into(),
+                    );
                 }
-                lines.extend(
-                    row.members
-                        .iter()
-                        .zip(&row.member_sizes)
-                        .map(|(path, size)| {
-                            review_size_path(
-                                *size,
-                                &relative_path(path, row.source_root.as_deref(), glyphs),
-                                self.allocation_pending
-                                    .iter()
-                                    .any(|pending| pending.starts_with(path)),
-                                glyphs,
-                            )
-                        }),
-                );
             }
         } else {
             header = format!("{title} | Applying reviewed plan");
@@ -650,108 +800,12 @@ impl CleanupReview {
     }
 }
 
-#[cfg(test)]
-#[test]
-fn incomplete_sizes_show_scanning_then_partial_without_plus() {
-    use crate::snapshot::Bytes;
-    assert!(
-        review_size_path(Bytes::Partial(1024), "file", true, Glyphs::Utf8).contains("Scanning…")
-    );
-    assert!(review_size_path(Bytes::Unknown, "file", true, Glyphs::Ascii).contains("Scanning..."));
-    assert!(
-        review_size_path(Bytes::Partial(1024), "file", false, Glyphs::Utf8).contains("partial")
-    );
-    assert!(!review_size_path(Bytes::Partial(1024), "file", false, Glyphs::Utf8).contains('+'));
-}
-
 fn table_header(indexed: bool) -> String {
     format!(
         "{}{:>12}  Item",
         if indexed { "  " } else { "" },
         "Allocated"
     )
-}
-
-fn question_style(style: Style) -> Style {
-    if matches!(style.fg, None | Some(Color::Reset)) {
-        style.add_modifier(Modifier::REVERSED)
-    } else {
-        style.fg(Color::Black).bg(Color::Rgb(255, 191, 64))
-    }
-}
-
-fn choice_line(yes: bool, width: u16, style: Style, accent: Style) -> Line<'static> {
-    let selected = if matches!(accent.fg, None | Some(Color::Reset)) {
-        accent.add_modifier(Modifier::REVERSED | Modifier::BOLD)
-    } else if review_is_light(accent) {
-        let color = match accent.bg {
-            Some(Color::Rgb(..)) => Color::Rgb(140, 42, 25),
-            Some(Color::Indexed(_)) => Color::Indexed(88),
-            _ => Color::Red,
-        };
-        accent.fg(color).add_modifier(Modifier::BOLD)
-    } else {
-        accent
-            .fg(if yes {
-                Color::LightRed
-            } else {
-                Color::LightYellow
-            })
-            .add_modifier(Modifier::BOLD)
-    };
-    let prompt = if width < 55 {
-        "  Tab  Enter  Esc"
-    } else {
-        "    Tab / y / n  Choose    Enter  Select    Esc  Cancel"
-    };
-    let mut spans = vec![
-        Span::styled(
-            if yes { "[Yes]" } else { " Yes " },
-            if yes { selected } else { accent },
-        ),
-        Span::raw("   "),
-        Span::styled(
-            if yes { " No " } else { "[No]" },
-            if yes { accent } else { selected },
-        ),
-    ];
-    spans.extend(shortcut_line(prompt, style, accent).spans);
-    Line::from(spans)
-}
-
-fn shortcut_line(text: &str, style: Style, accent: Style) -> Line<'static> {
-    let mut spans = Vec::new();
-    for part in text.split_inclusive(char::is_whitespace) {
-        let word = part.trim_end();
-        let key = matches!(
-            word,
-            "Esc"
-                | "Enter"
-                | "Tab"
-                | "y"
-                | "n"
-                | "p"
-                | "t"
-                | "i"
-                | "Up"
-                | "Down"
-                | "PgUp"
-                | "PgDn"
-                | "Up/Down"
-                | "PgUp/PgDn"
-        );
-        let trailing = &part[word.len()..];
-        if !word.is_empty() {
-            spans.push(Span::styled(
-                word.to_owned(),
-                if key { accent } else { style },
-            ));
-        }
-        if !trailing.is_empty() {
-            spans.push(Span::styled(trailing.to_owned(), style));
-        }
-    }
-    Line::from(spans)
 }
 
 fn draw_scrollbar(
@@ -790,6 +844,53 @@ fn draw_scrollbar(
     }
 }
 
+fn question_style(style: Style) -> Style {
+    if matches!(style.fg, None | Some(Color::Reset)) {
+        style.add_modifier(Modifier::REVERSED)
+    } else {
+        style.fg(Color::Black).bg(Color::Rgb(255, 191, 64))
+    }
+}
+
+fn choice_line(yes: bool, width: u16, accent: Style, input: &Input) -> Line<'static> {
+    let selected = if matches!(accent.fg, None | Some(Color::Reset)) {
+        accent.add_modifier(Modifier::REVERSED | Modifier::BOLD)
+    } else if review_is_light(accent) {
+        let color = super::colors::light_review_choice(accent.bg.unwrap_or(Color::Reset));
+        accent.fg(color).add_modifier(Modifier::BOLD)
+    } else {
+        accent
+            .fg(if yes {
+                Color::LightRed
+            } else {
+                Color::LightYellow
+            })
+            .add_modifier(Modifier::BOLD)
+    };
+    let prompt = if width < 55 {
+        "  Tab  Enter  Esc"
+    } else {
+        "    Tab / y / n  Choose    Enter  Select    Esc  Cancel"
+    };
+    let mut spans = vec![
+        Span::styled(
+            if yes { "[Yes]" } else { " Yes " },
+            if yes { selected } else { Style::default() },
+        ),
+        Span::raw("   "),
+        Span::styled(
+            if yes { " No " } else { "[No]" },
+            if yes { Style::default() } else { selected },
+        ),
+    ];
+    spans.extend(
+        prompt
+            .colorize_shortcuts(input, Context::CleanupConfirm, accent)
+            .spans,
+    );
+    Line::from(spans)
+}
+
 fn review_is_light(style: Style) -> bool {
     match style.bg {
         Some(Color::Rgb(r, g, b)) => u16::from(r) + u16::from(g) + u16::from(b) > 510,
@@ -803,11 +904,7 @@ fn review_accent(style: Style) -> Style {
     if matches!(style.fg, None | Some(Color::Reset)) {
         style.add_modifier(Modifier::BOLD)
     } else if review_is_light(style) {
-        let color = match style.bg {
-            Some(Color::Rgb(..)) => Color::Rgb(0, 82, 100),
-            Some(Color::Indexed(_)) => Color::Indexed(24),
-            _ => Color::Blue,
-        };
+        let color = super::colors::light_review_accent(style.bg.unwrap_or(Color::Reset));
         style.fg(color)
     } else {
         style.fg(Color::LightCyan)
@@ -861,21 +958,80 @@ fn render_rows(lines: Vec<Line<'_>>, area: Rect, buf: &mut Buffer, style: Style)
     Paragraph::new(lines).style(style).render(area, buf);
 }
 
-fn wrap_rows(lines: Vec<String>, width: usize) -> Vec<String> {
+fn wrap_rows(lines: Vec<ReviewLine>, width: usize, glyphs: Glyphs) -> Vec<ReviewLine> {
     let mut rows = Vec::new();
     for line in lines {
+        if let Some(prefix_len) = line.path_prefix_len {
+            let prefix = &line.text[..prefix_len];
+            let prefix_width = prefix.width();
+            if prefix_width > width.saturating_sub(12) {
+                let root_prefix = prefix.rfind('[').map_or("", |start| &prefix[start..]);
+                let root_prefix = if root_prefix.width() >= width {
+                    ""
+                } else {
+                    root_prefix
+                };
+                let clipped = crate::util::format::truncate_path_start(
+                    &line.text[prefix_len..],
+                    width.saturating_sub(root_prefix.width()),
+                    glyphs,
+                );
+                rows.push(ReviewLine::from(format!("{root_prefix}{clipped}")));
+                continue;
+            }
+            if prefix_width >= width {
+                rows.push(ReviewLine::from(crate::util::format::truncate_path_start(
+                    &line.text[prefix_len..],
+                    width,
+                    glyphs,
+                )));
+                continue;
+            }
+            let clipped = crate::util::format::truncate_path_start(
+                &line.text[prefix_len..],
+                width.saturating_sub(prefix_width),
+                glyphs,
+            );
+            let mut result = line.clone();
+            result.text = format!("{prefix}{clipped}");
+            result.path_prefix_len = None;
+            rows.push(result);
+            continue;
+        }
         let mut cells = 0;
         let mut start = 0;
-        for (offset, grapheme) in line.grapheme_indices(true) {
+        let slice = |start: usize, end: usize| ReviewLine {
+            text: line.text[start..end].to_owned(),
+            sizes: line
+                .sizes
+                .iter()
+                .filter_map(|(range, color)| {
+                    let left = range.start.max(start);
+                    let right = range.end.min(end);
+                    (left < right).then_some((left - start..right - start, *color))
+                })
+                .collect(),
+            units: line
+                .units
+                .iter()
+                .filter_map(|range| {
+                    let left = range.start.max(start);
+                    let right = range.end.min(end);
+                    (left < right).then_some(left - start..right - start)
+                })
+                .collect(),
+            path_prefix_len: None,
+        };
+        for (offset, grapheme) in line.text.grapheme_indices(true) {
             let next = grapheme.width();
             if cells + next > width && offset > start {
-                rows.push(line[start..offset].to_owned());
+                rows.push(slice(start, offset));
                 start = offset;
                 cells = 0;
             }
             cells += next;
         }
-        rows.push(line[start..].to_owned());
+        rows.push(slice(start, line.text.len()));
     }
     rows
 }
@@ -897,49 +1053,6 @@ fn root_for_path<'a>(path: &Path, roots: &'a [PathBuf]) -> Option<&'a Path> {
         .filter(|root| path.starts_with(root))
         .max_by_key(|root| root.components().count())
         .map(PathBuf::as_path)
-}
-
-fn short_size(size: crate::snapshot::Bytes) -> String {
-    if !matches!(size, crate::snapshot::Bytes::Known(_)) {
-        return "?".into();
-    }
-    let value =
-        crate::util::format::format_compact_byte_measure(size, crate::util::format::ByteUnits::Iec)
-            .replace(" KiB", "K")
-            .replace(" MiB", "M")
-            .replace(" GiB", "G")
-            .replace(" TiB", "T")
-            .replace(" B", "");
-    if value == "unknown" {
-        "?".into()
-    } else if value.len() > 3 {
-        "...".into()
-    } else {
-        value
-    }
-}
-
-fn size_path(size: crate::snapshot::Bytes, path: &str) -> String {
-    review_size_path(size, path, false, Glyphs::Ascii)
-}
-
-fn review_size_path(
-    size: crate::snapshot::Bytes,
-    path: &str,
-    scanning: bool,
-    glyphs: Glyphs,
-) -> String {
-    use crate::snapshot::Bytes;
-    let size = match size {
-        Bytes::Known(_) => crate::util::format::format_compact_byte_measure(
-            size,
-            crate::util::format::ByteUnits::Iec,
-        ),
-        _ if scanning => format!("Scanning{}", crate::util::format::ellipsis(glyphs)),
-        Bytes::Partial(_) => "partial".to_owned(),
-        Bytes::Unknown => "unavailable".to_owned(),
-    };
-    format!("{size:>12}  {path}")
 }
 
 fn target(target: &CleanupTarget, roots: &[PathBuf], glyphs: Glyphs) -> String {
@@ -972,75 +1085,226 @@ mod provider_preview_tests {
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
-    fn multiple_roots_stay_identifiable_and_paths_are_relative_with_sizes() {
+    fn tiny_review_paths_fit_even_with_a_root_prefix() {
+        let line = ReviewLine::path("[1] ", "directory/file.rs");
+        for width in 0..8 {
+            let rows = wrap_rows(vec![line.clone()], width, Glyphs::Utf8);
+            assert!(rows.iter().all(|row| row.text.width() <= width));
+        }
+    }
+
+    #[test]
+    fn directory_review_is_a_flat_list_of_root_relative_files() {
         use crate::{
             cleanup::FilesystemMark, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
         };
         let temp = tempfile::tempdir().unwrap();
-        let roots = [temp.path().join("first"), temp.path().join("second")];
+        let dir = temp.path().join("src");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        std::fs::write(dir.join("first.rs"), "a").unwrap();
+        std::fs::write(dir.join("nested/second.rs"), "b").unwrap();
+        let snapshot = NativeSnapshotProvider.open(temp.path()).unwrap();
+        let entry = snapshot
+            .entries()
+            .find(|entry| entry.path.ends_with("src"))
+            .unwrap();
         let mut selection = CleanupSelection::default();
-        let mut snapshots = Vec::new();
-        for root in &roots {
-            std::fs::create_dir(root).unwrap();
-            std::fs::write(root.join("same.txt"), vec![1; 4096]).unwrap();
-            let snapshot = NativeSnapshotProvider.open(root).unwrap();
+        selection
+            .flag_filesystem(FilesystemMark::from_snapshot(&snapshot, entry.id, vec![]).unwrap());
+        let review = CleanupReview::new(selection.plan(Some(&snapshot), CleanupMode::Permanent));
+        let (_, _, rows) = review.content(Glyphs::Utf8);
+        let names = rows
+            .iter()
+            .map(|row| row.text[row.path_prefix_len.unwrap_or(0)..].replace('\\', "/"))
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["src/empty", "src/first.rs", "src/nested/second.rs"]);
+        assert!(names.iter().all(|name| !name.starts_with(' ')));
+    }
+
+    #[test]
+    fn review_preserves_selection_order_and_reverses_it_with_s() {
+        use crate::{
+            cleanup::FilesystemMark, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(temp.path().join(name), name).unwrap();
+        }
+        let snapshot = NativeSnapshotProvider.open(temp.path()).unwrap();
+        let mut selection = CleanupSelection::default();
+        for name in ["c", "a", "b"] {
             let entry = snapshot
                 .entries()
-                .find(|entry| entry.path.ends_with("same.txt"))
+                .find(|entry| entry.path.ends_with(name))
                 .unwrap();
             selection.flag_filesystem(
                 FilesystemMark::from_snapshot(&snapshot, entry.id, vec![]).unwrap(),
             );
-            snapshots.push(snapshot);
         }
-        let review = CleanupReview::new(selection.plan(Some(&snapshots[0]), CleanupMode::Trash));
-        let (_, summary, lines) = review.content(Glyphs::Utf8);
-        assert!(
-            summary
-                .iter()
-                .any(|line| line.contains("Allocated") && line.contains("Item"))
+        let mut review =
+            CleanupReview::new(selection.plan(Some(&snapshot), CleanupMode::Permanent));
+        let names = |review: &CleanupReview| {
+            review
+                .content(Glyphs::Utf8)
+                .2
+                .into_iter()
+                .map(|row| row.text[row.path_prefix_len.unwrap_or(0)..].to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&review), ["c", "a", "b"]);
+        review.event(
+            &mut Input::new(false),
+            &Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
         );
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.contains("same.txt"))
-                .count(),
-            2
-        );
-        assert!(
-            lines
-                .iter()
-                .filter(|line| line.contains("same.txt"))
-                .all(|line| !line.contains("first") && !line.contains("second"))
-        );
-        for root in roots {
-            assert!(
-                lines
-                    .iter()
-                    .any(|line| line.contains(&display_path(&root, Glyphs::Utf8)))
-            );
-        }
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("KiB") && line.contains("same.txt"))
-        );
+        assert_eq!(names(&review), ["b", "a", "c"]);
     }
 
     #[test]
-    fn scrollbar_is_only_drawn_when_the_list_overflows() {
-        let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 5));
-        let area = Rect::new(0, 0, 10, 5);
-        draw_scrollbar(area, &mut buffer, 0, 0, Style::default(), Glyphs::Utf8);
-        assert!(
-            buffer
-                .content()
-                .iter()
-                .all(|cell| cell.symbol() != "│" && cell.symbol() != "█")
+    fn review_paths_are_root_relative_single_line_and_disambiguate_roots() {
+        use crate::{
+            cleanup::FilesystemMark, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let mut snapshots = Vec::new();
+        for root in ["first", "second"] {
+            let dir = temp.path().join(root);
+            std::fs::create_dir_all(dir.join("src/long-directory")).unwrap();
+            std::fs::write(dir.join("src/long-directory/file.rs"), b"fixture").unwrap();
+            snapshots.push(NativeSnapshotProvider.open(&dir).unwrap());
+        }
+        let mut selection = CleanupSelection::default();
+        let first_file = snapshots[0]
+            .entries()
+            .find(|entry| entry.path.ends_with("file.rs"))
+            .unwrap();
+        let mut single = CleanupSelection::default();
+        single.flag_filesystem(
+            FilesystemMark::from_snapshot(&snapshots[0], first_file.id, vec![]).unwrap(),
         );
-        draw_scrollbar(area, &mut buffer, 3, 10, Style::default(), Glyphs::Utf8);
-        assert!(buffer.content().iter().any(|cell| cell.symbol() == "│"));
-        assert!(buffer.content().iter().any(|cell| cell.symbol() == "█"));
+        let single_review =
+            CleanupReview::new(single.plan(Some(&snapshots[0]), CleanupMode::Permanent));
+        let (_, _, single_rows) = single_review.content(Glyphs::Utf8);
+        assert!(single_rows.iter().any(|row| {
+            row.text[row.path_prefix_len.unwrap_or(0)..].starts_with("src")
+                && row.text.ends_with("file.rs")
+        }));
+        assert!(
+            single_rows
+                .iter()
+                .all(|row| !row.text.contains(temp.path().to_string_lossy().as_ref()))
+        );
+        for snapshot in &snapshots {
+            let file = snapshot
+                .entries()
+                .find(|entry| entry.path.ends_with("file.rs"))
+                .unwrap();
+            selection
+                .flag_filesystem(FilesystemMark::from_snapshot(snapshot, file.id, vec![]).unwrap());
+        }
+        let review =
+            CleanupReview::new(selection.plan(Some(&snapshots[0]), CleanupMode::Permanent));
+        let (_, _, lines) = review.content(Glyphs::Utf8);
+        let rows = wrap_rows(lines, 24, Glyphs::Utf8);
+        let text = rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>();
+        assert!(text.iter().any(|line| line.starts_with("[1] Root: ")));
+        assert!(text.iter().any(|line| line.starts_with("[2] Root: ")));
+        assert!(
+            text.iter()
+                .any(|line| line.contains("[1] …") && line.ends_with("/file.rs")
+                    || line.contains("[1] …") && line.ends_with("\\file.rs"))
+        );
+        assert!(
+            text.iter()
+                .any(|line| line.contains("[2] …") && line.ends_with("file.rs"))
+        );
+        assert!(!text.iter().any(|line| line.contains("complete |")));
+        assert!(text.iter().all(|line| line.width() <= 24));
+        let ascii = wrap_rows(
+            vec![ReviewLine::path("", "very/long/example/file.rs")],
+            16,
+            Glyphs::Ascii,
+        );
+        assert!(ascii[0].text.starts_with("..."));
+        assert!(ascii[0].text.ends_with("/file.rs"));
+    }
+
+    #[test]
+    fn size_colors_survive_wrapping_without_coloring_units_or_paths() {
+        use crate::palette::{ColorDepth, TerminalPalette, Theme};
+        for theme in [Theme::Dark, Theme::Light] {
+            let palette = TerminalPalette {
+                theme,
+                depth: ColorDepth::TrueColor,
+            };
+            let style = palette.ratatui(crate::map::StyleRole::Panel);
+            let mut line = ReviewLine::from("path 4.0 MiB | reclaim ".to_owned());
+            line.push_size(Bytes::Known((4 << 20) + 1));
+            let lines = wrap_rows(vec![line], 26, Glyphs::Utf8);
+            let area = Rect::new(0, 0, 26, lines.len() as u16);
+            let mut buf = Buffer::empty(area);
+            for (y, line) in lines.iter().enumerate() {
+                line.render(
+                    Rect::new(0, y as u16, area.width, 1),
+                    &mut buf,
+                    style.fg(Color::Cyan),
+                    style,
+                );
+                for range in &line.units {
+                    let x = line.text[..range.start].width();
+                    for offset in 0..range.len() {
+                        assert_eq!(buf[((x + offset) as u16, y as u16)].fg, style.fg.unwrap());
+                    }
+                }
+            }
+            let green = palette.size_ratatui(SizeColor::Green).fg.unwrap();
+            let mut green_chars = String::new();
+            for cell in &buf.content {
+                if cell.fg == green {
+                    green_chars.push_str(cell.symbol());
+                    assert_eq!(cell.bg, palette.size_ratatui(SizeColor::Green).bg.unwrap());
+                }
+            }
+            assert_eq!(green_chars, "4.0");
+            assert_ne!(buf[(5, 0)].fg, green, "path text is not a size value");
+        }
+    }
+
+    #[test]
+    fn review_footer_colors_the_key_but_not_its_action() {
+        use crate::{
+            cleanup::FilesystemMark, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("file"), b"fixture").unwrap();
+        let snapshot = NativeSnapshotProvider.open(temp.path()).unwrap();
+        let entry = snapshot
+            .entries()
+            .find(|entry| entry.id != snapshot.root().id)
+            .unwrap();
+        let mut selection = CleanupSelection::default();
+        selection
+            .flag_filesystem(FilesystemMark::from_snapshot(&snapshot, entry.id, vec![]).unwrap());
+        let mut review =
+            CleanupReview::new(selection.plan(Some(&snapshot), CleanupMode::Permanent));
+        let area = Rect::new(0, 0, 100, 14);
+        let base = Style::default().fg(Color::White).bg(Color::Black);
+        let mut buf = Buffer::empty(area);
+        review.draw(area, &mut buf, base, Glyphs::Ascii);
+        let row = (0..area.height)
+            .find(|&y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("Esc  Cancel")
+            })
+            .unwrap();
+        let text = (0..area.width)
+            .map(|x| buf[(x, row)].symbol())
+            .collect::<String>();
+        let esc = text.find("Esc  Cancel").unwrap() as u16;
+        assert_ne!(buf[(esc, row)].fg, Color::White);
+        assert_eq!(buf[(esc + 5, row)].fg, Color::White);
     }
 
     #[test]

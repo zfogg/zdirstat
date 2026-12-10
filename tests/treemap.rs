@@ -51,6 +51,61 @@ fn ascii_render(snapshot: &Snapshot, clip: CellRect) -> String {
 }
 
 #[test]
+fn size_numbers_keep_units_plain_in_terminal_map_and_metadata() {
+    use zdirstat::{
+        palette::{ColorDepth, TerminalPalette, Theme},
+        util::format::SizeColor,
+    };
+    let snapshot = seed::snapshot(Path::new("fixture"));
+    let clip = clip(100, 30);
+    let metrics = TerminalMetrics::default();
+    let layout = terminal_map(&snapshot, clip.width(), clip.height(), metrics);
+    let frame = TerminalFrame::quantize(&layout, metrics, TerminalViewport::new(clip));
+    let painter = TerminalText {
+        glyphs: Glyphs::Ascii,
+    };
+    let rows = painter.paint(&snapshot, &layout, &frame, clip);
+    let mut digits = 0;
+    for row in &rows {
+        for cell in row {
+            if cell.size_color.is_some() {
+                assert!(cell.symbol.chars().all(|c| c.is_ascii_digit() || c == '.'));
+                digits += 1;
+            }
+            if cell.symbol == "B" || cell.symbol == "+" {
+                assert_eq!(cell.size_color, None);
+            }
+        }
+    }
+    assert!(digits > 0);
+    for theme in [Theme::Light, Theme::Dark] {
+        let palette = TerminalPalette {
+            theme,
+            depth: ColorDepth::TrueColor,
+        };
+        let output = painter.render_styled(
+            &snapshot,
+            &layout,
+            &frame,
+            clip,
+            ByteMetric::Allocated,
+            (
+                |role| palette.anstyle(role),
+                |color| palette.size_anstyle(color),
+            ),
+        );
+        let ink = palette.size_anstyle(SizeColor::Blue);
+        assert!(
+            output.contains(&format!("Allocated: {ink}80{ink:#}+ B")),
+            "{output:?}"
+        );
+    }
+    let plain = painter.render(&snapshot, &layout, &frame, clip, ByteMetric::Allocated);
+    assert!(!plain.contains('\x1b'));
+    assert!(plain.contains("Allocated: 80+ B"));
+}
+
+#[test]
 fn plain_output_reports_root_coverage_and_precise_reference_time() {
     let seed = seed::snapshot(Path::new("seed-界-\u{1b}\u{7}\n"));
     let mut times = seed.times();
@@ -719,9 +774,9 @@ fn grapheme_labels_fit_and_native_controls_are_escaped() {
     .unwrap();
     let metrics = TerminalMetrics::default();
     for (width, expected) in [
-        (4, "|e\u{301}~|"),
-        (5, "|e\u{301}~ |"),
-        (6, "|e\u{301}界~|"),
+        (4, "|e\u{301}…|"),
+        (5, "|e\u{301}… |"),
+        (6, "|e\u{301}界…|"),
         (16, "|e\u{301}界abcd       |"),
     ] {
         let layout = terminal_map(&snapshot, width, 3, metrics);

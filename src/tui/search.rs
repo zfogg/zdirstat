@@ -33,7 +33,7 @@ use crate::{
 
 use super::{
     Direction, FrameError, Options, Outcome,
-    input::{Action, Context, Input, LineEditor, ShortcutHelp},
+    input::{Action, Context, Input, KeyboardShortcutTextColorized, LineEditor, ShortcutHelp},
     terminal::run_query,
     widgets::path_header,
 };
@@ -778,14 +778,17 @@ impl Search {
                     key(Action::Activate)
                 )
             };
-            line(
-                frame,
+            frame.render_widget(
+                Paragraph::new(hint.colorize_shortcuts(
+                    &self.input,
+                    context,
+                    palette.shortcut_ratatui(),
+                ))
+                .style(style(StyleRole::Panel)),
                 row(area, area.height - 1),
-                &hint,
-                style(StyleRole::Panel),
             );
         }
-        self.help.set_key_style(style(StyleRole::Focus));
+        self.help.set_key_style(palette.shortcut_ratatui());
         self.help.draw(
             area,
             frame.buffer_mut(),

@@ -14,7 +14,7 @@ use std::{
 
 use crate::{
     docker::{DockerEngine, DockerObject, DockerObjectRef, DockerReclaim},
-    snapshot::{Bytes, Coverage, Snapshot},
+    snapshot::{ByteMetric, ByteSizes, Bytes, Coverage, EntryKind, Snapshot},
 };
 
 pub use filesystem::FilesystemMark;
@@ -22,12 +22,12 @@ pub use indexed_docker::{
     ConfirmedMixedReview, FrozenDockerMark, IndexedDockerMarks, MixedDockerResult,
     MixedDockerState, MixedIndexedResults, MixedIndexedReview,
 };
-pub(crate) use indexed_evidence::MAX_REASON_BYTES;
 pub use indexed_evidence::{
     ConfirmedIndexedReview, IndexedCleanupItem, IndexedCleanupName, IndexedCleanupResults,
     IndexedEvidence, IndexedEvidenceError, IndexedMarkWithReasons, IndexedMarks, IndexedNameState,
     IndexedReview, NativeCleanupRoot,
 };
+pub(crate) use indexed_evidence::{IndexedReviewEntry, MAX_REASON_BYTES};
 pub(crate) use indexed_scopes::normalize_indexed_scopes_for_summary;
 pub use indexed_scopes::{IndexedScopeMarks, normalize_indexed_scopes};
 pub use indexed_union::{
@@ -65,8 +65,18 @@ pub struct CleanupSelection {
 
 impl CleanupSelection {
     /// Keeps an existing mark when a type group or another view adds the path.
-    pub fn flag_filesystem(&mut self, mark: FilesystemMark) {
+    pub fn flag_filesystem(&mut self, mut mark: FilesystemMark) {
         if !self.filesystem.iter().any(|old| old.path() == mark.path()) {
+            static NEXT_SELECTION: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            let order = NEXT_SELECTION
+                .try_update(
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                    |value| value.checked_add(1),
+                )
+                .unwrap_or(usize::MAX);
+            mark.set_selection_order(order);
             self.filesystem.push(mark);
         }
     }
@@ -131,10 +141,11 @@ impl CleanupSelection {
             };
             let mut row = CleanupRow {
                 target: CleanupTarget::Docker(Box::new(object.object_ref.clone())),
+                source_root: None,
                 reasons: vec![format!("{:?}", object.disposition)],
                 members: Vec::new(),
+                review_metadata: Vec::new(),
                 member_sizes: Vec::new(),
-                source_root: None,
                 coverage: None,
                 estimate: Bytes::Unknown,
                 allocated: Bytes::Unknown,
@@ -158,13 +169,15 @@ impl CleanupSelection {
 #[derive(Debug)]
 pub struct CleanupRow {
     pub target: CleanupTarget,
+    /// The scan root that supplied this filesystem target.
+    pub source_root: Option<PathBuf>,
     pub reasons: Vec<String>,
     /// Exact reviewed descendants for a whole-directory operation.
     pub members: Vec<PathBuf>,
+    /// Native types from the frozen review, including the target itself.
+    review_metadata: Vec<ReviewMetadata>,
     /// Allocated sizes for the corresponding reviewed descendants.
     pub member_sizes: Vec<Bytes>,
-    /// Source root captured when this filesystem path was selected.
-    pub source_root: Option<PathBuf>,
     pub coverage: Option<Coverage>,
     /// Allocated filesystem bytes or a standalone Docker estimate.
     pub estimate: Bytes,
@@ -177,7 +190,69 @@ pub struct CleanupRow {
     docker_evidence: Option<(bool, Bytes)>,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ReviewMetadata {
+    kind: EntryKind,
+    sizes: ByteSizes,
+    modified: Option<std::time::SystemTime>,
+    created: Option<std::time::SystemTime>,
+    selected: usize,
+}
+
+pub(crate) struct ReviewItem<'a> {
+    pub path: &'a Path,
+    metadata: ReviewMetadata,
+}
+
+impl ReviewItem<'_> {
+    pub(crate) fn allocated(&self) -> Bytes {
+        self.metadata.sizes.allocated
+    }
+}
+
+impl crate::util::sort::SortableEntry for ReviewItem<'_> {
+    fn sort_path(&self) -> &Path {
+        self.path
+    }
+    fn sort_size(&self, metric: ByteMetric) -> Bytes {
+        self.metadata.sizes.get(metric)
+    }
+    fn sort_modified(&self) -> Option<std::time::SystemTime> {
+        self.metadata.modified
+    }
+    fn sort_created(&self) -> Option<std::time::SystemTime> {
+        self.metadata.created
+    }
+    fn sort_selected(&self) -> Option<usize> {
+        Some(self.metadata.selected)
+    }
+}
+
 impl CleanupRow {
+    /// Flatten the frozen manifest into files and empty directories, so each
+    /// affected name remains visible without repeating parent directories.
+    pub(crate) fn review_items(&self) -> Vec<ReviewItem<'_>> {
+        let CleanupTarget::Filesystem(target) = &self.target else {
+            return Vec::new();
+        };
+        let paths = std::iter::once(target.as_path())
+            .chain(self.members.iter().map(PathBuf::as_path))
+            .collect::<Vec<_>>();
+        paths
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| {
+                let metadata = self.review_metadata.get(index)?;
+                let has_descendant = paths
+                    .get(index + 1)
+                    .is_some_and(|next| next.starts_with(path));
+                (metadata.kind != EntryKind::Directory || !has_descendant).then_some(ReviewItem {
+                    path,
+                    metadata: *metadata,
+                })
+            })
+            .collect()
+    }
     fn apply_mode(&mut self, mode: CleanupMode) {
         if let Some((eligible, estimate)) = self.docker_evidence {
             self.blocked = if mode == CleanupMode::Trash {
