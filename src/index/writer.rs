@@ -147,6 +147,11 @@ pub(super) fn commit<'a>(
 ) -> CommitResult {
     measured("sqlite.commit", || {
         let mut connection = connect(database, true, false)?;
+        queries::batch(
+            &connection,
+            "CommitTempStore",
+            include_str!("../../sql/commit_temp_store.sql"),
+        )?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !telemetry::enabled() {
             return commit_transaction(tx, updates, isolate_rejections);
@@ -199,6 +204,11 @@ fn commit_transaction<'a>(
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
 ) -> CommitResult {
+    queries::batch(
+        &tx,
+        "CreateCommitBefore",
+        include_str!("../../sql/commit_before.sql"),
+    )?;
     let mut writers = BTreeMap::new();
     let mut rejected = Vec::new();
     for (ticket, update) in updates {
@@ -325,7 +335,6 @@ fn prepare_update<'a>(
 struct Writer<'a> {
     db: &'a Connection,
     root: NativePath,
-    before: BTreeMap<EntryId, Option<Record>>,
     dirty: HashSet<EntryId>,
     objects: HashSet<ObjectId>,
     refresh_objects: HashSet<ObjectId>,
@@ -340,7 +349,6 @@ impl<'a> Writer<'a> {
         Self {
             db,
             root,
-            before: BTreeMap::new(),
             dirty: HashSet::new(),
             objects: HashSet::new(),
             refresh_objects: HashSet::new(),
@@ -352,9 +360,6 @@ impl<'a> Writer<'a> {
     }
 
     fn absorb(&mut self, next: Self) {
-        for (id, prior) in next.before {
-            self.before.entry(id).or_insert(prior);
-        }
         self.dirty.extend(next.dirty);
         self.objects.extend(next.objects);
         self.refresh_objects.extend(next.refresh_objects);
@@ -619,7 +624,7 @@ impl<'a> Writer<'a> {
         for mut record in subtree(self.db, &self.root, source.id)? {
             let old_path = record.path.decode()?;
             self.stamp(&record.path, at)?;
-            self.remember(&record);
+            self.remember(&record)?;
             if record.data.metadata.kind == EntryKind::Directory {
                 self.forget_subtree_scan(record.id)?;
             }
@@ -726,7 +731,7 @@ impl<'a> Writer<'a> {
     ) -> Result<EntryId, Error> {
         if let Some(mut record) = previous {
             if record.data.metadata != metadata || record.parent != parent {
-                self.remember(&record);
+                self.remember(&record)?;
                 record.parent = parent;
                 record.data.metadata = metadata;
                 self.note_object(&record.data.metadata);
@@ -753,7 +758,7 @@ impl<'a> Writer<'a> {
             .build()
             .execute(self.db)?;
         let id = EntryId(self.db.last_insert_rowid() as u64);
-        self.before.insert(id, None);
+        self.remember_before(id, None)?;
         self.dirty.insert(id);
         Ok(id)
     }
@@ -762,16 +767,25 @@ impl<'a> Writer<'a> {
         self.objects.extend(file_object(metadata));
     }
 
-    fn remember(&mut self, record: &Record) {
-        self.before
-            .entry(record.id)
-            .or_insert_with(|| Some(record.clone()));
+    fn remember_before(&self, id: EntryId, prior: Option<&Record>) -> Result<(), Error> {
+        RememberCommitEntry::builder()
+            .root(&self.root.0)
+            .entry(id.0 as i64)
+            .prior(&bincode::serialize(&prior)?)
+            .build()
+            .execute(self.db)?;
+        Ok(())
+    }
+
+    fn remember(&mut self, record: &Record) -> Result<(), Error> {
+        self.remember_before(record.id, Some(record))?;
         self.dirty.extend(record.parent);
         self.note_object(&record.data.metadata);
+        Ok(())
     }
 
     fn delete(&mut self, record: Record) -> Result<(), Error> {
-        self.remember(&record);
+        self.remember(&record)?;
         DeleteEntry::builder()
             .id(record.id.0 as i64)
             .build()
@@ -833,9 +847,7 @@ impl<'a> Writer<'a> {
         for (_, mut record) in order {
             let rollup = fold(self.db, &self.root, &record, &owners)?;
             if record.data.rollup != rollup {
-                self.before
-                    .entry(record.id)
-                    .or_insert_with(|| Some(record.clone()));
+                self.remember_before(record.id, Some(&record))?;
                 record.data.rollup = rollup;
                 self.save(&record)?;
             }
@@ -868,9 +880,7 @@ impl<'a> Writer<'a> {
                 alias.data.metadata.created,
                 alias.data.metadata.links,
             ) {
-                self.before
-                    .entry(alias.id)
-                    .or_insert_with(|| Some(alias.clone()));
+                self.remember_before(alias.id, Some(alias))?;
                 alias.data.metadata = metadata;
                 self.save(alias)?;
             }
@@ -881,12 +891,30 @@ impl<'a> Writer<'a> {
     fn finish(&mut self) -> Result<Option<JournalRoot>, Error> {
         let mut upsert = Vec::new();
         let mut removed = Vec::new();
-        for (id, before) in std::mem::take(&mut self.before) {
-            let after = by_id(self.db, &self.root, id)?;
-            if before != after {
-                match after {
-                    Some(record) => upsert.push(record),
-                    None => removed.push(id),
+        let mut cursor = 0_i64;
+        loop {
+            let page = PageCommitEntries::builder()
+                .root(&self.root.0)
+                .after(cursor)
+                .limit(1024)
+                .build()
+                .map(self.db, Ok::<_, rusqlite::Error>)?;
+            if page.is_empty() {
+                break;
+            }
+            for item in page {
+                cursor = item.entry;
+                let id = EntryId(
+                    u64::try_from(item.entry)
+                        .map_err(|_| Error::Invalid("invalid commit entry ID"))?,
+                );
+                let before: Option<Record> = bincode::deserialize(&item.prior)?;
+                let after = by_id(self.db, &self.root, id)?;
+                if before != after {
+                    match after {
+                        Some(record) => upsert.push(record),
+                        None => removed.push(id),
+                    }
                 }
             }
         }

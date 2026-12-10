@@ -1,3 +1,12 @@
+-- name: RememberCommitEntry :exec
+INSERT OR IGNORE INTO commit_before(root, entry, prior)
+VALUES (:root, :entry, :prior);
+
+-- name: PageCommitEntries :many
+SELECT entry, prior FROM commit_before
+WHERE root = :root AND entry > :after
+ORDER BY entry LIMIT :limit;
+
 -- name: MigrationEntries :many
 SELECT
   id,

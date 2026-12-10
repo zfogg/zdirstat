@@ -15,6 +15,7 @@ sql:
       - sql/candidate_stage.sql
       - sql/candidate_estimate.sql
       - sql/commit_chunks.sql
+      - sql/commit_before.sql
     queries: sql/queries.sql
     engine: sqlite
     codegen:

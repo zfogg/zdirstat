@@ -879,6 +879,26 @@ fn pipeline_isolates_stale_and_invalid_producers_and_retries_io_without_publishi
 }
 
 #[test]
+fn same_root_updates_keep_the_first_preimage_across_a_batch() {
+    let f = Fixture::new();
+    let initial = f.commit(vec![f.directory(""), f.file("target", 7, 10, 11, 1)]);
+    let changed = f.update(vec![f.file("target", 7, 20, 11, 1)]);
+    let restored = f.update(vec![f.file("target", 7, 10, 11, 1)]);
+    assert!(f.index.commit(&[changed, restored]).unwrap().is_none());
+    let read = f.index.read().unwrap();
+    assert_eq!(read.watermark(), initial);
+    assert_eq!(
+        read.by_path(&f.root, &f.root.join("target"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_bytes
+            .apparent,
+        Bytes::Known(10)
+    );
+}
+
+#[test]
 fn interrupted_sqlite_writer_recovers_the_previous_revision() {
     const CHILD: &str = "ZDIRSTAT_TEST_INTERRUPTED_INDEX_PATH";
     if let Some(path) = std::env::var_os(CHILD) {

@@ -3,6 +3,160 @@
 //! sqlc-gen-rust version: v0.1.14
 
 use super::queries::{ReadQuery, TypedQuery, WriteQuery};
+pub struct RememberCommitEntry<'a> {
+    root: &'a [u8],
+    entry: i64,
+    prior: &'a [u8],
+}
+impl TypedQuery for RememberCommitEntry<'_> {
+    const NAME: &'static str = "RememberCommitEntry";
+    const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_before(root, entry, prior)
+VALUES (:root, :entry, :prior)"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":root", &self.root),
+            (":entry", &self.entry),
+            (":prior", &self.prior),
+        ];
+        params
+    }
+}
+impl WriteQuery for RememberCommitEntry<'_> {}
+impl<'a> RememberCommitEntry<'a> {
+    pub const fn builder() -> RememberCommitEntryBuilder<'a, ((), (), ())> {
+        RememberCommitEntryBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct RememberCommitEntryBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, Entry, Prior> RememberCommitEntryBuilder<'a, ((), Entry, Prior)> {
+    pub fn root(self, root: &'a [u8]) -> RememberCommitEntryBuilder<'a, (&'a [u8], Entry, Prior)> {
+        let ((), entry, prior) = self.fields;
+        let _phantom = self._phantom;
+        RememberCommitEntryBuilder {
+            fields: (root, entry, prior),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Prior> RememberCommitEntryBuilder<'a, (Root, (), Prior)> {
+    pub fn entry(self, entry: i64) -> RememberCommitEntryBuilder<'a, (Root, i64, Prior)> {
+        let (root, (), prior) = self.fields;
+        let _phantom = self._phantom;
+        RememberCommitEntryBuilder {
+            fields: (root, entry, prior),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Entry> RememberCommitEntryBuilder<'a, (Root, Entry, ())> {
+    pub fn prior(self, prior: &'a [u8]) -> RememberCommitEntryBuilder<'a, (Root, Entry, &'a [u8])> {
+        let (root, entry, ()) = self.fields;
+        let _phantom = self._phantom;
+        RememberCommitEntryBuilder {
+            fields: (root, entry, prior),
+            _phantom,
+        }
+    }
+}
+impl<'a> RememberCommitEntryBuilder<'a, (&'a [u8], i64, &'a [u8])> {
+    pub fn build(self) -> RememberCommitEntry<'a> {
+        let (root, entry, prior) = self.fields;
+        RememberCommitEntry { root, entry, prior }
+    }
+}
+pub struct PageCommitEntriesRow {
+    pub entry: i64,
+    pub prior: Vec<u8>,
+}
+impl PageCommitEntriesRow {
+    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            entry: row.get(0)?,
+            prior: row.get(1)?,
+        })
+    }
+}
+pub struct PageCommitEntries<'a> {
+    root: &'a [u8],
+    after: i64,
+    limit: i64,
+}
+impl TypedQuery for PageCommitEntries<'_> {
+    const NAME: &'static str = "PageCommitEntries";
+    const SQL: &'static str = r#"SELECT entry, prior FROM commit_before
+WHERE root = :root AND entry > :after
+ORDER BY entry LIMIT :limit"#;
+
+    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":root", &self.root),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
+        params
+    }
+}
+impl ReadQuery for PageCommitEntries<'_> {
+    type Row = PageCommitEntriesRow;
+
+    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
+        PageCommitEntriesRow::from_row;
+}
+impl<'a> PageCommitEntries<'a> {
+    pub const fn builder() -> PageCommitEntriesBuilder<'a, ((), (), ())> {
+        PageCommitEntriesBuilder {
+            fields: ((), (), ()),
+            _phantom: std::marker::PhantomData,
+        }
+    }
+}
+pub struct PageCommitEntriesBuilder<'a, Fields = ((), (), ())> {
+    fields: Fields,
+    _phantom: std::marker::PhantomData<&'a ()>,
+}
+impl<'a, After, Limit> PageCommitEntriesBuilder<'a, ((), After, Limit)> {
+    pub fn root(self, root: &'a [u8]) -> PageCommitEntriesBuilder<'a, (&'a [u8], After, Limit)> {
+        let ((), after, limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitEntriesBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, Limit> PageCommitEntriesBuilder<'a, (Root, (), Limit)> {
+    pub fn after(self, after: i64) -> PageCommitEntriesBuilder<'a, (Root, i64, Limit)> {
+        let (root, (), limit) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitEntriesBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a, Root, After> PageCommitEntriesBuilder<'a, (Root, After, ())> {
+    pub fn limit(self, limit: i64) -> PageCommitEntriesBuilder<'a, (Root, After, i64)> {
+        let (root, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitEntriesBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitEntriesBuilder<'a, (&'a [u8], i64, i64)> {
+    pub fn build(self) -> PageCommitEntries<'a> {
+        let (root, after, limit) = self.fields;
+        PageCommitEntries { root, after, limit }
+    }
+}
 pub struct MigrationEntriesRow {
     pub id: i64,
     pub path: Vec<u8>,
