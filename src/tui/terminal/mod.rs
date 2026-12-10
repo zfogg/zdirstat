@@ -262,6 +262,7 @@ struct LoopObservation {
     selection_counts: Option<String>,
     selection_apparent: Option<String>,
     summary_active: bool,
+    summary_phase: Option<&'static str>,
     types_ready: bool,
     type_mark_feed_ready: bool,
     type_pending: bool,
@@ -3862,6 +3863,7 @@ where
                 selection_counts: app.as_ref().and_then(MapApp::selection_test_counts),
                 selection_apparent: app.as_ref().and_then(MapApp::selection_test_apparent),
                 summary_active: workspace.summary_job.is_some(),
+                summary_phase: workspace.summary_job.as_ref().map(|job| job.proof.test_phase()),
                 types_ready: app.as_ref().is_some_and(|map| map.remote_types_ready),
                 type_mark_feed_ready: workspace
                     .displayed_page
