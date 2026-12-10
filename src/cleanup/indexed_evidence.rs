@@ -10,7 +10,8 @@ use crate::{
             SelectionResult,
         },
     },
-    snapshot::{Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId},
+    snapshot::{ByteMetric, Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId},
+    util::sort::{SortOrder, SortableEntry},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -66,6 +67,37 @@ const PAGE_LIMIT: usize = 512;
 const MAX_REASONS_PER_PATH: usize = 32;
 pub(crate) const MAX_REASON_BYTES: usize = 1024;
 
+/// One displayable filesystem name in the frozen indexed review.
+#[derive(Debug, Clone)]
+pub(crate) struct IndexedReviewEntry {
+    pub item: InventoryEntry,
+    pub selected: usize,
+}
+
+impl SortableEntry for IndexedReviewEntry {
+    fn sort_path(&self) -> &Path {
+        &self.item.indexed.entry.path
+    }
+    fn sort_size(&self, metric: ByteMetric) -> Bytes {
+        self.item.indexed.entry.observed_bytes.get(metric)
+    }
+    fn sort_modified(&self) -> Option<std::time::SystemTime> {
+        self.item.indexed.entry.modified_at
+    }
+    fn sort_created(&self) -> Option<std::time::SystemTime> {
+        self.item.indexed.entry.created_at
+    }
+    fn sort_selected(&self) -> Option<usize> {
+        Some(self.selected)
+    }
+}
+
+fn review_displayable(item: &InventoryEntry) -> bool {
+    let entry = &item.indexed.entry;
+    entry.kind != EntryKind::Directory
+        || (entry.descendants.files == 0 && entry.descendants.directories == 0)
+}
+
 /// One path and its original selection reasons for a bounded append.
 #[derive(Debug, Clone)]
 pub struct IndexedMarkWithReasons {
@@ -101,7 +133,7 @@ impl IndexedMarks {
             .into_temp_path();
         let connection = Connection::open(&file).map_err(database)?;
         connection.execute_batch(
-            "CREATE TABLE marks (position INTEGER PRIMARY KEY, path BLOB UNIQUE NOT NULL, data BLOB NOT NULL);
+            "CREATE TABLE marks (position INTEGER PRIMARY KEY, path BLOB UNIQUE NOT NULL, data BLOB NOT NULL, review_order INTEGER);
              CREATE TABLE type_entries (id BLOB PRIMARY KEY, path BLOB UNIQUE NOT NULL);
              CREATE TABLE mark_reasons (path BLOB NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(path, reason));",
         ).map_err(database)?;
@@ -247,6 +279,35 @@ impl IndexedMarks {
             .query_map([crate::index::native_path_key(path)], |row| row.get(0))
             .map_err(database)?;
         rows.map(|row| row.map_err(database)).collect()
+    }
+
+    /// Preserve the original user selection order when marks cross source scopes.
+    pub(crate) fn set_review_order(&mut self, path: &Path, order: usize) -> io::Result<()> {
+        let order = i64::try_from(order).map_err(|_| error("selection order overflow"))?;
+        let changed = self.connection.execute(
+            "UPDATE marks SET review_order = CASE WHEN review_order IS NULL OR review_order > ?2 THEN ?2 ELSE review_order END WHERE path = ?1",
+            params![crate::index::native_path_key(path), order],
+        ).map_err(database)?;
+        if changed != 1 {
+            return Err(error("selection mark is unavailable"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn review_order(&self, path: &Path) -> io::Result<Option<usize>> {
+        let order: Option<Option<i64>> = self
+            .connection
+            .query_row(
+                "SELECT review_order FROM marks WHERE path = ?1",
+                [crate::index::native_path_key(path)],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database)?;
+        order
+            .flatten()
+            .map(|value| usize::try_from(value).map_err(|_| error("invalid selection order")))
+            .transpose()
     }
 
     fn append_inner(
@@ -852,7 +913,7 @@ impl IndexedEvidence {
         let connection = Connection::open(&file).map_err(database)?;
         connection.execute_batch(
             "CREATE TABLE marks (position INTEGER PRIMARY KEY, id BLOB UNIQUE NOT NULL, data BLOB NOT NULL);
-             CREATE TABLE members (id BLOB PRIMARY KEY, owner BLOB NOT NULL, path BLOB UNIQUE NOT NULL, depth INTEGER NOT NULL, data BLOB NOT NULL);
+             CREATE TABLE members (id BLOB PRIMARY KEY, owner BLOB NOT NULL, path BLOB UNIQUE NOT NULL, depth INTEGER NOT NULL, data BLOB NOT NULL, review_visible INTEGER NOT NULL);
              CREATE INDEX members_owner ON members(owner, id);
              CREATE INDEX members_depth ON members(owner, depth DESC, id);
              CREATE TABLE results (id BLOB PRIMARY KEY, data BLOB NOT NULL, outcome BLOB);
@@ -1025,13 +1086,14 @@ impl IndexedEvidence {
             }
             transaction
                 .execute(
-                    "INSERT INTO members(id,owner,path,depth,data) VALUES (?1,?2,?3,?4,?5)",
+                    "INSERT INTO members(id,owner,path,depth,data,review_visible) VALUES (?1,?2,?3,?4,?5,?6)",
                     params![
                         key(item.indexed.entry.id).as_slice(),
                         key(item.owner).as_slice(),
                         crate::index::native_path_key(&entry.path),
                         entry.path.components().count() as i64,
-                        encode(item)?
+                        encode(item)?,
+                        review_displayable(item),
                     ],
                 )
                 .map_err(database)?;
@@ -1131,6 +1193,149 @@ impl IndexedEvidence {
             )
             .map_err(database)?;
         rows.map(|row| decode(&row.map_err(database)?)).collect()
+    }
+
+    fn review_item(
+        &self,
+        item: InventoryEntry,
+        marks: Option<&IndexedMarks>,
+    ) -> io::Result<IndexedReviewEntry> {
+        let selected = |entry: &Entry| -> io::Result<usize> {
+            let mut first = None;
+            let mut statement = self.connection.prepare(
+                "SELECT marks.position FROM marks JOIN members ON marks.id = members.id WHERE members.path = ?1",
+            ).map_err(database)?;
+            for path in entry.path.ancestors() {
+                let position: Option<i64> = statement
+                    .query_row([crate::index::native_path_key(path)], |row| row.get(0))
+                    .optional()
+                    .map_err(database)?;
+                if let Some(position) = position {
+                    let position = usize::try_from(position)
+                        .map_err(|_| error("invalid selection position"))?;
+                    let position = marks
+                        .map(|marks| marks.review_order(path))
+                        .transpose()?
+                        .flatten()
+                        .unwrap_or(position);
+                    first = Some(first.map_or(position, |first: usize| first.min(position)));
+                }
+            }
+            first.ok_or_else(|| error("review member has no selected ancestor"))
+        };
+        Ok(IndexedReviewEntry {
+            selected: selected(&item.indexed.entry)?,
+            item,
+        })
+    }
+
+    pub(crate) fn review_inventory_entry(
+        &self,
+        id: EntryId,
+        marks: Option<&IndexedMarks>,
+    ) -> io::Result<Option<IndexedReviewEntry>> {
+        let data: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT data FROM members WHERE id = ?1",
+                [key(id).as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(database)?;
+        data.map(|data| {
+            let item: InventoryEntry = decode(&data)?;
+            if !review_displayable(&item) {
+                return Err(error("review cursor is not a displayed name"));
+            }
+            self.review_item(item, marks)
+        })
+        .transpose()
+    }
+
+    pub(crate) fn review_inventory_count(&self) -> io::Result<u64> {
+        if !self.complete() {
+            return Err(error("review evidence is incomplete"));
+        }
+        let count: i64 = self
+            .connection
+            .query_row(
+                "SELECT count(*) FROM members WHERE review_visible = 1",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(database)?;
+        u64::try_from(count).map_err(|_| error("invalid review count"))
+    }
+
+    /// Return a bounded page from the full frozen inventory, without page-local sorting.
+    pub(crate) fn review_inventory_page(
+        &self,
+        order: SortOrder,
+        marks: Option<&IndexedMarks>,
+        anchor: Option<&IndexedReviewEntry>,
+        reverse: bool,
+        limit: u32,
+    ) -> io::Result<(Vec<IndexedReviewEntry>, u64)> {
+        if !self.complete() || limit == 0 || limit > 128 {
+            return Err(error("review evidence is incomplete or page is invalid"));
+        }
+        let compare = |a: &IndexedReviewEntry, b: &IndexedReviewEntry| {
+            crate::util::sort::compare(a, b, order, ByteMetric::Apparent)
+                .then_with(|| a.item.indexed.entry.id.cmp(&b.item.indexed.entry.id))
+        };
+        let mut retained = Vec::with_capacity(limit as usize + 1);
+        let mut total = 0u64;
+        let mut after = None;
+        loop {
+            let mut statement = self.connection.prepare(
+                "SELECT data FROM members WHERE review_visible = 1 AND (?1 IS NULL OR id > ?1) ORDER BY id LIMIT ?2",
+            ).map_err(database)?;
+            let key_after = after.map(key);
+            let page = statement
+                .query_map(
+                    params![
+                        key_after.as_ref().map(|value| value.as_slice()),
+                        PAGE_LIMIT as u32
+                    ],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .map_err(database)?
+                .map(|row| decode(&row.map_err(database)?))
+                .collect::<io::Result<Vec<InventoryEntry>>>()?;
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|item| item.indexed.entry.id);
+            for item in page.into_iter().filter(review_displayable) {
+                total = total
+                    .checked_add(1)
+                    .ok_or_else(|| error("too many review names"))?;
+                let item = self.review_item(item, marks)?;
+                if anchor.is_some_and(|anchor| {
+                    let ordering = compare(&item, anchor);
+                    if reverse {
+                        !ordering.is_lt()
+                    } else {
+                        !ordering.is_gt()
+                    }
+                }) {
+                    continue;
+                }
+                let position = retained
+                    .binary_search_by(|existing| compare(existing, &item))
+                    .unwrap_or_else(|index| index);
+                retained.insert(position, item);
+                if retained.len() > limit as usize {
+                    if reverse {
+                        retained.remove(0);
+                    } else {
+                        retained.pop();
+                    }
+                }
+            }
+        }
+        Ok((retained, total))
     }
 
     /// Page the outermost selected targets after overlapping marks are collapsed.
@@ -1968,6 +2173,105 @@ mod execution_tests {
         selection::{SelectionMark, SelectionStage},
     };
     use std::{fs, ops::ControlFlow};
+
+    #[test]
+    fn indexed_review_orders_flat_names_across_page_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("src/empty")).unwrap();
+        fs::write(root.join("src/a"), b"a").unwrap();
+        fs::write(root.join("src/b"), b"bbbb").unwrap();
+        fs::write(root.join("z"), b"zz").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index")).unwrap();
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap();
+        let read = index.read().unwrap();
+        let root_entry = read.by_path(&root, &root).unwrap().unwrap().entry;
+        let mut stage = SelectionStage::new(
+            temp.path(),
+            root.clone(),
+            root_entry.object,
+            read.watermark(),
+        )
+        .unwrap();
+        let marks = ["z", "src"].map(|name| {
+            let entry = read
+                .by_path(&root, &root.join(name))
+                .unwrap()
+                .unwrap()
+                .entry;
+            SelectionMark {
+                path: entry.path,
+                object: entry.object,
+                kind: entry.kind,
+                created: entry.created_at,
+            }
+        });
+        stage.append(0, &marks).unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        evidence
+            .append_inventory(None, &stage.inventory(&read, None, 512).unwrap())
+            .unwrap();
+        let (first, total) = evidence
+            .review_inventory_page(SortOrder::SelectedFirst, None, None, false, 2)
+            .unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(
+            first
+                .iter()
+                .map(|item| item
+                    .item
+                    .indexed
+                    .entry
+                    .path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_path_buf())
+                .collect::<Vec<_>>(),
+            [PathBuf::from("z"), PathBuf::from("src/a")]
+        );
+        let (second, _) = evidence
+            .review_inventory_page(SortOrder::SelectedFirst, None, Some(&first[1]), false, 2)
+            .unwrap();
+        assert_eq!(
+            second
+                .iter()
+                .map(|item| item
+                    .item
+                    .indexed
+                    .entry
+                    .path
+                    .strip_prefix(&root)
+                    .unwrap()
+                    .to_path_buf())
+                .collect::<Vec<_>>(),
+            [PathBuf::from("src/b"), PathBuf::from("src/empty")]
+        );
+        let (previous, _) = evidence
+            .review_inventory_page(SortOrder::SelectedFirst, None, Some(&second[0]), true, 2)
+            .unwrap();
+        assert_eq!(
+            previous
+                .iter()
+                .map(|item| item.item.indexed.entry.id)
+                .collect::<Vec<_>>(),
+            first
+                .iter()
+                .map(|item| item.item.indexed.entry.id)
+                .collect::<Vec<_>>()
+        );
+        let (largest, _) = evidence
+            .review_inventory_page(SortOrder::SizeLargest, None, None, false, 2)
+            .unwrap();
+        assert!(largest[0].item.indexed.entry.path.ends_with("src/b"));
+        assert!(largest[1].item.indexed.entry.path.ends_with("z"));
+    }
 
     #[test]
     fn captured_root_authority_does_not_rebind_to_a_replacement() {

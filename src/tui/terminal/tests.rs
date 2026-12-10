@@ -7045,6 +7045,7 @@ mod paged_host_races {
             title: "fixture",
             entries: Vec::new(),
             focus: 0,
+            sort: crate::tui::tree::TreeSort::Size,
         });
         assert!(page_input_blocked(
             Some(&workspace),

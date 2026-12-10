@@ -30,8 +30,9 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     cleanup::{CleanupMode, CleanupPlan, CleanupResults, CleanupTarget, ConfirmedCleanup},
     map::{Glyphs, escape_label},
-    snapshot::Bytes,
+    snapshot::{ByteMetric, Bytes},
     util::format::{ByteUnits, SizeColor, display_path, format_colored_bytes},
+    util::sort::SortOrder,
 };
 
 use super::{
@@ -58,6 +59,7 @@ pub struct CleanupReview {
     limit: usize,
     page: usize,
     display: Option<ReviewLines>,
+    sort: SortOrder,
 }
 
 struct ReviewLines {
@@ -179,6 +181,7 @@ impl CleanupReview {
             limit: 0,
             page: 1,
             display: None,
+            sort: SortOrder::SelectedFirst,
         }
     }
 
@@ -217,7 +220,7 @@ impl CleanupReview {
             plan.rows()
                 .iter()
                 .map(|row| {
-                    1 + row.members.len()
+                    row.review_items().len().max(1)
                         + usize::from(row.blocked.is_some())
                         + usize::from(row.unselected_links)
                 })
@@ -288,6 +291,10 @@ impl CleanupReview {
                 Some(Action::ChooseYes) => *yes = true,
                 Some(Action::ChooseNo) => *yes = false,
                 Some(Action::ToggleConfirmation) => *yes = !*yes,
+                Some(Action::SortPane) => {
+                    self.cycle_sort();
+                    return ReviewEvent::Redraw;
+                }
                 action => return self.scroll(action),
             }
             return ReviewEvent::Redraw;
@@ -347,6 +354,7 @@ impl CleanupReview {
             return ReviewEvent::Redraw;
         }
         match action {
+            Some(Action::SortPane) if self.plan().is_some() => self.cycle_sort(),
             Some(Action::Escape) if self.results.is_some() || self.plan().is_some() => {
                 input.clear();
                 return ReviewEvent::Close;
@@ -387,6 +395,12 @@ impl CleanupReview {
             _ => return ReviewEvent::Wait,
         }
         ReviewEvent::Redraw
+    }
+
+    fn cycle_sort(&mut self) {
+        self.sort = self.sort.next_review();
+        self.scroll = 0;
+        self.display = None;
     }
 
     pub fn draw(&mut self, area: Rect, buf: &mut Buffer, style: Style, glyphs: Glyphs) {
@@ -522,6 +536,11 @@ impl CleanupReview {
             } else {
                 "Review the selected paths before confirming".to_owned()
             };
+            let scroll = if self.editor.is_none() && self.plan().is_some() {
+                format!("s: {}  |  {scroll}", self.sort.label())
+            } else {
+                scroll
+            };
             Line::raw(scroll)
                 .style(accent)
                 .render(Rect::new(footer.x, footer.y + 1, footer.width, 1), buf);
@@ -607,22 +626,53 @@ impl CleanupReview {
                     ));
                 }
             }
-            for row in plan.rows() {
+            let mut files = plan
+                .rows()
+                .iter()
+                .flat_map(|row| row.review_items().into_iter().map(move |item| (row, item)))
+                .collect::<Vec<_>>();
+            files.sort_by(|left, right| {
+                crate::util::sort::compare(&left.1, &right.1, self.sort, ByteMetric::Apparent)
+            });
+            for (row, item) in files {
                 let prefix = row
                     .source_root
                     .as_ref()
                     .and_then(|root| roots.iter().position(|candidate| *candidate == root))
                     .filter(|_| roots.len() > 1)
                     .map_or_else(String::new, |index| format!("[{}] ", index + 1));
-                let label = match (&row.target, &row.source_root) {
-                    (CleanupTarget::Filesystem(path), Some(root)) => {
-                        display_path(path.strip_prefix(root).unwrap_or(path), glyphs)
-                    }
-                    _ => target(&row.target, glyphs),
-                };
-                lines.push(ReviewLine::path(&prefix, &label));
+                let path = row
+                    .source_root
+                    .as_ref()
+                    .and_then(|root| item.path.strip_prefix(root).ok())
+                    .unwrap_or(item.path);
+                lines.push(ReviewLine::path(&prefix, &display_path(path, glyphs)));
+            }
+            for row in plan.rows() {
+                if matches!(&row.target, CleanupTarget::Docker(_)) {
+                    lines.push(ReviewLine::path("", &target(&row.target, glyphs)));
+                }
                 if let Some(reason) = row.blocked {
-                    lines.push(format!("  Blocked  {reason}").into());
+                    let path = match &row.target {
+                        CleanupTarget::Filesystem(path) => row
+                            .source_root
+                            .as_ref()
+                            .and_then(|root| path.strip_prefix(root).ok())
+                            .unwrap_or(path),
+                        CleanupTarget::Docker(_) => std::path::Path::new(""),
+                    };
+                    let name = if path.as_os_str().is_empty() {
+                        target(&row.target, glyphs)
+                    } else {
+                        display_path(path, glyphs)
+                    };
+                    let prefix = row
+                        .source_root
+                        .as_ref()
+                        .and_then(|root| roots.iter().position(|candidate| *candidate == root))
+                        .filter(|_| roots.len() > 1)
+                        .map_or_else(String::new, |index| format!("[{}] ", index + 1));
+                    lines.push(format!("{prefix}Blocked: {reason}  {name}").into());
                 }
                 if row.unselected_links {
                     lines.push(
@@ -630,14 +680,6 @@ impl CleanupReview {
                             .into(),
                     );
                 }
-                lines.extend(row.members.iter().map(|path| {
-                    let path = row
-                        .source_root
-                        .as_ref()
-                        .and_then(|root| path.strip_prefix(root).ok())
-                        .unwrap_or(path);
-                    ReviewLine::path(&format!("  {prefix}"), &display_path(path, glyphs))
-                }));
             }
         } else {
             header = format!("{title} | Applying reviewed plan");
@@ -820,6 +862,73 @@ mod provider_preview_tests {
         docker::DockerObject,
     };
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn directory_review_is_a_flat_list_of_root_relative_files() {
+        use crate::{
+            cleanup::FilesystemMark, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("src");
+        std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        std::fs::write(dir.join("first.rs"), "a").unwrap();
+        std::fs::write(dir.join("nested/second.rs"), "b").unwrap();
+        let snapshot = NativeSnapshotProvider.open(temp.path()).unwrap();
+        let entry = snapshot
+            .entries()
+            .find(|entry| entry.path.ends_with("src"))
+            .unwrap();
+        let mut selection = CleanupSelection::default();
+        selection
+            .flag_filesystem(FilesystemMark::from_snapshot(&snapshot, entry.id, vec![]).unwrap());
+        let review = CleanupReview::new(selection.plan(Some(&snapshot), CleanupMode::Permanent));
+        let (_, _, rows) = review.content(Glyphs::Utf8);
+        let names = rows
+            .iter()
+            .map(|row| row.text.replace('\\', "/"))
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["src/empty", "src/first.rs", "src/nested/second.rs"]);
+        assert!(names.iter().all(|name| !name.starts_with(' ')));
+    }
+
+    #[test]
+    fn review_preserves_selection_order_and_reverses_it_with_s() {
+        use crate::{
+            cleanup::FilesystemMark, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(temp.path().join(name), name).unwrap();
+        }
+        let snapshot = NativeSnapshotProvider.open(temp.path()).unwrap();
+        let mut selection = CleanupSelection::default();
+        for name in ["c", "a", "b"] {
+            let entry = snapshot
+                .entries()
+                .find(|entry| entry.path.ends_with(name))
+                .unwrap();
+            selection.flag_filesystem(
+                FilesystemMark::from_snapshot(&snapshot, entry.id, vec![]).unwrap(),
+            );
+        }
+        let mut review =
+            CleanupReview::new(selection.plan(Some(&snapshot), CleanupMode::Permanent));
+        let names = |review: &CleanupReview| {
+            review
+                .content(Glyphs::Utf8)
+                .2
+                .into_iter()
+                .map(|row| row.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(&review), ["c", "a", "b"]);
+        review.event(
+            &mut Input::new(false),
+            &Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE)),
+        );
+        assert_eq!(names(&review), ["b", "a", "c"]);
+    }
 
     #[test]
     fn review_paths_are_root_relative_single_line_and_disambiguate_roots() {

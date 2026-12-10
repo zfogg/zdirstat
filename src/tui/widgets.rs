@@ -21,7 +21,7 @@ use super::{
     input::{Action, Context, Input, ShortcutHelp},
     panels::{Pane, Panels},
     selection::SelectionSummary,
-    tree::{TreeWidget, entry_detail_fields},
+    tree::{TreeSort, TreeWidget, entry_detail_fields},
     tree_host::TreeHost,
     types::{TypePaint, TypePanel},
 };
@@ -159,6 +159,25 @@ pub(super) struct EntryList {
     pub title: &'static str,
     pub entries: Vec<EntryId>,
     pub focus: usize,
+    pub sort: TreeSort,
+}
+
+pub(super) fn sort_entry_ids(
+    snapshot: &Snapshot,
+    entries: &mut [EntryId],
+    sort: TreeSort,
+    metric: ByteMetric,
+) {
+    entries.sort_unstable_by(|left, right| {
+        let left = snapshot.entry(*left).unwrap();
+        let right = snapshot.entry(*right).unwrap();
+        sort.order()
+            .map_or_else(
+                || left.path.cmp(&right.path),
+                |order| crate::util::sort::compare(left, right, order, metric),
+            )
+            .then_with(|| left.id.cmp(&right.id))
+    });
 }
 
 pub(super) enum Overlay {
@@ -316,6 +335,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         self.types_dirty = true;
         self.flags_dirty = true;
         self.reconcile_pointer(old_root != self.state.root());
+        let metric = self.area_metric();
         if let Some(list) = &mut self.list {
             if list.title == "Entries" {
                 list.entries = self.state.group().map_or_else(
@@ -327,8 +347,6 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                     },
                     |(_, members)| members.to_vec(),
                 );
-                list.entries
-                    .sort_unstable_by_key(|id| &self.snapshot.entry(*id).unwrap().path);
             } else {
                 let directory = &self.snapshot.entry(self.state.root()).unwrap().path;
                 list.entries.retain(|id| {
@@ -337,6 +355,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
                         .is_some_and(|entry| entry.path.starts_with(directory))
                 });
             }
+            sort_entry_ids(&self.snapshot, &mut list.entries, list.sort, metric);
             list.focus = list
                 .entries
                 .iter()
@@ -607,15 +626,16 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn show_entries(&mut self) {
-        let mut children: Vec<_> = match self.state.group() {
+        let children: Vec<_> = match self.state.group() {
             Some((_, entries)) => entries
                 .iter()
                 .filter_map(|id| self.snapshot.entry(*id))
                 .collect(),
             None => self.snapshot.children(self.state.root()).collect(),
         };
-        children.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        let entries: Vec<_> = children.into_iter().map(|entry| entry.id).collect();
+        let mut entries: Vec<_> = children.into_iter().map(|entry| entry.id).collect();
+        let sort = TreeSort::Name;
+        sort_entry_ids(&self.snapshot, &mut entries, sort, self.area_metric());
         let focus = entries
             .iter()
             .position(|id| Some(TileId::Entry(*id)) == self.state.selection())
@@ -624,6 +644,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             title: "Entries",
             entries,
             focus,
+            sort,
         });
         self.invalidate_pointer_targets();
     }
@@ -640,10 +661,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             self.cached_group = None;
             self.list = None;
         } else {
+            let sort = TreeSort::Name;
             self.list = Some(EntryList {
                 title: "Other items",
                 entries,
                 focus: 0,
+                sort,
             });
         }
     }
@@ -1583,7 +1606,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .and_then(|list| list.entries.get(list.focus).copied())
     }
 
-    fn area_metric(&self) -> ByteMetric {
+    pub(super) fn area_metric(&self) -> ByteMetric {
         self.cached
             .as_ref()
             .filter(|(request, _, _)| request.root == self.state.root())
@@ -1965,7 +1988,12 @@ fn draw_list(
     text(
         buf,
         row(area, 0),
-        format!("{} ({})", list.title, list.entries.len()),
+        format!(
+            "{} ({})  |  s: {}",
+            list.title,
+            list.entries.len(),
+            list.sort.label()
+        ),
         colors.panel,
     );
     let rows = usize::from(area.height.saturating_sub(1));

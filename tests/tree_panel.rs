@@ -134,6 +134,24 @@ fn apply(tree: &mut TreeState, snapshot: &Snapshot, action: TreeAction) -> Optio
 }
 
 #[test]
+fn tree_sort_cycle_uses_all_file_orders_without_selection_orders() {
+    use zdirstat::util::sort::SortOrder;
+    let mut sort = TreeSort::Size;
+    for expected in [
+        SortOrder::SizeLargest,
+        SortOrder::SizeSmallest,
+        SortOrder::ModifiedNewest,
+        SortOrder::ModifiedOldest,
+        SortOrder::CreatedNewest,
+        SortOrder::CreatedOldest,
+    ] {
+        assert_eq!(sort.order(), Some(expected));
+        sort = sort.next();
+    }
+    assert_eq!(sort, TreeSort::Size);
+}
+
+#[test]
 fn panel_layout_focus_and_space_reclamation() {
     for (width, height) in [(120, 40), (80, 24), (40, 12)] {
         let body = Rect::new(3, 2, width, height);
@@ -452,7 +470,10 @@ fn terminal_entry_point_draws_tree_and_captures_search_and_review_input() {
             "Trash"
         };
         let review = screen(&mut app, &mut terminal);
-        assert!(review.contains(&format!("{trash} | 1 targets")));
+        assert!(
+            review.contains(&format!("{trash}  |  1 target")),
+            "{review}"
+        );
         assert!(review.contains("[No]"));
         key(&mut app, KeyCode::Esc);
         assert!(screen(&mut app, &mut terminal).contains("> Tree"));

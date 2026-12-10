@@ -262,8 +262,9 @@ const PANELS: &[Binding] = &[
         ..binding!(FocusPane(Right), "Focus pane right", "" => [], "Ctrl+W l" => [])
     },
 ];
+const SORT: Binding = binding!(SortPane, "Cycle sort order", "s" => [key(Char('s'))]);
 const PANE_ACTIONS: &[Binding] = &[
-    binding!(SortPane, "Cycle sort column", "s" => [key(Char('s'))]),
+    SORT,
     binding!(Filter, "Edit pane search", "/" => [key(Char('/'))]),
     binding!(ClearQuery, "Clear pane search", "c" => [key(Char('c'))]),
     binding!(NextMatch, "Next search match", "n" => [key(Char('n'))]),
@@ -286,11 +287,13 @@ const TYPE_ACTIONS: &[Binding] = &[
     binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
 ];
 const CLEANUP_PREVIEW: &[Binding] = &[
+    SORT,
     binding!(Activate, "Continue to confirmation", "Enter" => [key(Enter)]),
     binding!(ChoosePermanent, "Choose permanent deletion", "p" => [key(Char('p'))]),
     binding!(ChooseTrash, "Choose Trash", "t" => [key(Char('t'))]),
 ];
 const INDEXED_REVIEW: &[Binding] = &[
+    SORT,
     binding!(FocusNext, "Switch filesystem / Docker", "Tab" => [key(Tab)]),
     binding!(Activate, "Continue to confirmation", "Enter" => [key(Enter)]),
     binding!(ChoosePermanent, "Choose permanent deletion", "p" => [key(Char('p'))]),
@@ -304,6 +307,7 @@ const INDEXED_RESULTS: &[Binding] = &[
     binding!(Parent, "Return to results", "Backspace" => [key(KeyCode::Backspace)]),
 ];
 const CLEANUP_CONFIRM: &[Binding] = &[
+    SORT,
     binding!(Activate, "Confirm selected choice", "Enter" => [key(Enter)]),
     binding!(ChooseYes, "Select Yes", "y / Left" => [key(Char('y')), key(KeyCode::Left)]),
     binding!(ChooseNo, "Select No", "n / Right" => [key(Char('n')), key(KeyCode::Right)]),
@@ -449,6 +453,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
             (Group::Navigation, &[MOVE_UP, MOVE_DOWN, ACTIVATE]),
             (Group::Navigation, SCROLL),
             (Group::Map, &[ENTRIES, DETAILS, REVIEW_PERMANENT]),
+            (Group::Map, &[SORT]),
             (Group::Map, &[CLOSE_LIST, EDIT_SELECTED, OPEN_NATIVE]),
             (
                 Group::Global,

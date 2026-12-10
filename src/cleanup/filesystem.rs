@@ -7,10 +7,10 @@ use std::{
 
 use crate::{
     scan::observe_file,
-    snapshot::{Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId, Snapshot},
+    snapshot::{ByteSizes, Bytes, Coverage, Entry, EntryId, EntryKind, ObjectId, Snapshot},
 };
 
-use super::{CleanupMode, CleanupOutcome, CleanupRow, CleanupTarget};
+use super::{CleanupMode, CleanupOutcome, CleanupRow, CleanupTarget, ReviewMetadata};
 
 #[cfg(unix)]
 #[path = "unlink_unix.rs"]
@@ -28,6 +28,7 @@ pub struct FilesystemMark {
     kind: EntryKind,
     created: Option<SystemTime>,
     reasons: Vec<String>,
+    selection_order: Option<usize>,
 }
 
 impl FilesystemMark {
@@ -56,7 +57,16 @@ impl FilesystemMark {
             kind: entry.kind,
             created: entry.created_at,
             reasons,
+            selection_order: None,
         })
+    }
+
+    pub(crate) fn selection_order(&self) -> Option<usize> {
+        self.selection_order
+    }
+
+    pub(super) fn set_selection_order(&mut self, order: usize) {
+        self.selection_order.get_or_insert(order);
     }
 
     pub fn from_snapshot(snapshot: &Snapshot, id: EntryId, reasons: Vec<String>) -> Option<Self> {
@@ -72,6 +82,7 @@ impl FilesystemMark {
             kind: entry.kind,
             created: entry.created_at,
             reasons,
+            selection_order: None,
         })
     }
 
@@ -591,6 +602,17 @@ pub(super) fn review(
         .flat_map(Snapshot::entries)
         .map(|entry| (entry.path.as_path(), entry))
         .collect();
+    let selected: BTreeMap<_, _> = marks
+        .iter()
+        .enumerate()
+        .map(|(index, mark)| (mark.path(), index))
+        .collect();
+    let selected_order = |path: &Path| {
+        path.ancestors()
+            .filter_map(|path| selected.get(path).copied())
+            .min()
+            .unwrap_or(usize::MAX)
+    };
     let mut marks: Vec<_> = marks.iter().collect();
     marks.sort_by_key(|mark| mark.path());
     let mut rows = Vec::<CleanupRow>::new();
@@ -603,6 +625,19 @@ pub(super) fn review(
             source_root: Some(mark.root.clone()),
             reasons: mark.reasons.clone(),
             members: Vec::new(),
+            review_metadata: vec![ReviewMetadata {
+                kind: mark.kind,
+                sizes: entry.map_or(
+                    ByteSizes {
+                        apparent: Bytes::Unknown,
+                        allocated: Bytes::Unknown,
+                    },
+                    |entry| entry.observed_bytes,
+                ),
+                modified: entry.and_then(|entry| entry.modified_at),
+                created: mark.created,
+                selected: selected_order(mark.path()),
+            }],
             coverage: entry.map(|entry| entry.coverage),
             estimate: Bytes::Unknown,
             allocated: Bytes::Unknown,
@@ -620,6 +655,20 @@ pub(super) fn review(
         };
         match checked {
             Ok(checked) => {
+                row.review_metadata = checked
+                    .members
+                    .iter()
+                    .map(|member| ReviewMetadata {
+                        kind: member.kind,
+                        sizes: ByteSizes {
+                            apparent: member.apparent,
+                            allocated: member.allocated,
+                        },
+                        modified: member.modified,
+                        created: member.created,
+                        selected: selected_order(&member.path),
+                    })
+                    .collect();
                 row.members = checked
                     .members
                     .iter()

@@ -19,12 +19,14 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::{
     cleanup::{
         CleanupMode, FrozenDockerMark, IndexedCleanupItem, IndexedCleanupName, IndexedNameState,
-        IndexedReview, IndexedReviewUnion, MixedDockerResult, MixedIndexedReview,
+        IndexedReview, IndexedReviewEntry, IndexedReviewUnion, MixedDockerResult,
+        MixedIndexedReview,
     },
     index::{Revision, selection::InventoryEntry},
     map::{Glyphs, escape_label},
     query::bytes,
-    snapshot::{Bytes, EntryId},
+    snapshot::{ByteMetric, Bytes, EntryId},
+    util::sort::SortOrder,
 };
 
 use super::super::{
@@ -49,6 +51,7 @@ pub enum IndexedPageDirection {
     Last,
     Before(EntryId),
     After(EntryId),
+    Sort(SortOrder),
 }
 
 /// One already-loaded display row. The worker supplies outcome and reason text.
@@ -58,9 +61,19 @@ pub struct IndexedReviewRow {
     detail: Option<String>,
     /// Required on target and result rows; includes the target name itself.
     member_count: Option<u64>,
+    sort_entry: Option<IndexedReviewEntry>,
 }
 
 impl IndexedReviewRow {
+    pub(super) fn review(entry: IndexedReviewEntry, detail: Option<String>) -> Self {
+        Self {
+            id: entry.item.indexed.entry.id,
+            label: entry.item.indexed.entry.path.clone().into_os_string(),
+            detail,
+            member_count: Some(1),
+            sort_entry: Some(entry),
+        }
+    }
     #[cfg(test)]
     pub(super) fn label_for_test(&self) -> &std::ffi::OsStr {
         &self.label
@@ -138,6 +151,7 @@ impl IndexedReviewRow {
             .into(),
             detail: Some(detail),
             member_count: None,
+            sort_entry: None,
         }
     }
 
@@ -174,6 +188,7 @@ impl IndexedReviewRow {
             label: entry.path.into_os_string(),
             detail: Some(reason),
             member_count: Some(count),
+            sort_entry: None,
         })
     }
 
@@ -185,6 +200,7 @@ impl IndexedReviewRow {
             label: entry.path.into_os_string(),
             detail: reason,
             member_count: None,
+            sort_entry: None,
         }
     }
 
@@ -268,6 +284,8 @@ pub struct IndexedCleanupReview {
     page: Option<IndexedPage>,
     expected: IndexedPageKind,
     target_count: u64,
+    review_count: u64,
+    sort: SortOrder,
     expected_total: u64,
     selected: usize,
     horizontal: usize,
@@ -302,6 +320,7 @@ impl IndexedCleanupReview {
                 label: "example".into(),
                 detail: Some("fixture".into()),
                 member_count: Some(1),
+                sort_entry: None,
             }],
             has_previous: false,
             has_next: false,
@@ -310,14 +329,17 @@ impl IndexedCleanupReview {
     /// Mixed Docker marks are explicitly shown and block this filesystem-only
     /// plan until the host can present and confirm the complete mixed scope.
     pub fn from_plan(plan: &IndexedReview, estimate: Bytes, docker_marks: u64) -> io::Result<Self> {
-        Self::new(
+        let mut review = Self::new(
             plan.evidence().watermark(),
             plan.mode(),
             estimate,
             plan.blocked_reason().map(str::to_owned),
             docker_marks,
             plan.evidence().target_count()?,
-        )
+        )?;
+        review.review_count = plan.evidence().review_inventory_count()?;
+        review.expected_total = review.review_count;
+        Ok(review)
     }
 
     /// Construct from the actual frozen composite, never from a count alone.
@@ -332,6 +354,8 @@ impl IndexedCleanupReview {
             filesystem.evidence().target_count()?,
         )?;
         review.mixed = !plan.docker().is_empty();
+        review.review_count = filesystem.evidence().review_inventory_count()?;
+        review.expected_total = review.review_count;
         Ok(review)
     }
 
@@ -350,6 +374,8 @@ impl IndexedCleanupReview {
             plan.target_count()?,
         )?;
         review.mixed = !plan.docker().is_empty();
+        review.review_count = plan.review_inventory_count()?;
+        review.expected_total = review.review_count;
         Ok(review)
     }
 
@@ -387,6 +413,8 @@ impl IndexedCleanupReview {
             page: None,
             expected: IndexedPageKind::Targets,
             target_count,
+            review_count: target_count,
+            sort: SortOrder::SelectedFirst,
             expected_total: target_count,
             selected: 0,
             horizontal: 0,
@@ -548,7 +576,15 @@ impl IndexedCleanupReview {
             || page
                 .rows
                 .windows(2)
-                .any(|rows| rows[0].id.0 >= rows[1].id.0)
+                .any(|rows| match (&rows[0].sort_entry, &rows[1].sort_entry) {
+                    (Some(left), Some(right)) if page.kind == IndexedPageKind::Targets => {
+                        crate::util::sort::compare(left, right, self.sort, ByteMetric::Apparent)
+                            .then_with(|| rows[0].id.cmp(&rows[1].id))
+                            .is_ge()
+                    }
+                    (None, None) => rows[0].id.0 >= rows[1].id.0,
+                    _ => true,
+                })
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -767,6 +803,18 @@ impl IndexedCleanupReview {
                 Some(Action::ChooseYes) => *yes = true,
                 Some(Action::ChooseNo) => *yes = false,
                 Some(Action::ToggleConfirmation) => *yes = !*yes,
+                Some(Action::SortPane)
+                    if self
+                        .page
+                        .as_ref()
+                        .is_some_and(|page| page.kind == IndexedPageKind::Targets) =>
+                {
+                    self.sort = self.sort.next_review();
+                    return self.request(
+                        IndexedPageKind::Targets,
+                        IndexedPageDirection::Sort(self.sort),
+                    );
+                }
                 Some(Action::Move(Direction::Up)) => {
                     self.selected = self.selected.saturating_sub(1)
                 }
@@ -856,6 +904,8 @@ impl IndexedCleanupReview {
                     IndexedPageKind::DockerTargets | IndexedPageKind::DockerResults
                 ) {
                     self.docker_marks
+                } else if kind == IndexedPageKind::Targets {
+                    self.review_count
                 } else {
                     self.target_count
                 };
@@ -870,7 +920,11 @@ impl IndexedCleanupReview {
                 };
                 input.clear();
                 if parent.is_some() {
-                    self.expected_total = self.target_count;
+                    self.expected_total = if parent == Some(IndexedPageKind::Targets) {
+                        self.review_count
+                    } else {
+                        self.target_count
+                    };
                 }
                 return parent.map_or(IndexedReviewEvent::Close, |kind| {
                     self.request(kind, IndexedPageDirection::First)
@@ -909,8 +963,18 @@ impl IndexedCleanupReview {
             }
             Some(Action::First) => return self.request(page.kind, IndexedPageDirection::First),
             Some(Action::Last) => return self.request(page.kind, IndexedPageDirection::Last),
+            Some(Action::SortPane) if page.kind == IndexedPageKind::Targets => {
+                self.sort = self.sort.next_review();
+                return self.request(
+                    IndexedPageKind::Targets,
+                    IndexedPageDirection::Sort(self.sort),
+                );
+            }
             Some(Action::Details) => {
                 if let Some(id) = selected {
+                    if page.rows[self.selected].sort_entry.is_some() {
+                        return IndexedReviewEvent::Wait;
+                    }
                     let member_count = page.rows[self.selected].member_count;
                     let kind = match page.kind {
                         IndexedPageKind::Targets => Some(IndexedPageKind::Members(id)),
@@ -1148,6 +1212,8 @@ impl IndexedCleanupReview {
                 }
             } else if self.editor.is_some() {
                 "Enter Confirm   Esc Back"
+            } else if self.expected == IndexedPageKind::Targets {
+                "Enter Confirm  s Sort  Esc"
             } else {
                 "Enter Confirm  i Inspect  Esc"
             }
@@ -1159,6 +1225,8 @@ impl IndexedCleanupReview {
             }
         } else if self.editor.is_some() {
             "Enter  Confirm    Esc  Back"
+        } else if self.expected == IndexedPageKind::Targets {
+            "Enter  Confirm    s  Sort    Esc  Close"
         } else {
             "Enter  Confirm    i  Inspect    Esc  Close"
         };
@@ -1172,7 +1240,9 @@ impl IndexedCleanupReview {
             let text = if let Some(page) = &self.page {
                 let end = page.offset.saturating_add(page.rows.len() as u64);
                 let start = if end == 0 { 0 } else { page.offset + 1 };
-                if inner.width >= 55 {
+                if inner.width >= 55 && page.kind == IndexedPageKind::Targets {
+                    format!("s: {}   {start}–{end} of {}", self.sort.label(), page.total)
+                } else if inner.width >= 55 {
                     format!(
                         "Up/Down Scroll   PgUp/PgDn Page   {start}–{end} of {}",
                         page.total
@@ -1212,6 +1282,7 @@ mod tests {
             label: root.join("src/example.rs").into_os_string(),
             detail: None,
             member_count: Some(1),
+            sort_entry: None,
         };
         assert!(row.make_relative(root, Some(2)));
         let rendered = row_label(IndexedPageKind::Targets, &row, Glyphs::Utf8);
@@ -1246,6 +1317,7 @@ mod tests {
                     label: format!("/disposable/{id}").into(),
                     detail: Some("reviewed".into()),
                     member_count: Some(2),
+                    sort_entry: None,
                 })
                 .collect(),
             has_previous: previous,
@@ -1959,6 +2031,7 @@ fn indexed_filesystem_paths_use_native_display_format() {
         label: r"\\?\UNC\server\share\folder\file.txt".into(),
         detail: None,
         member_count: None,
+        sort_entry: None,
     };
     assert_eq!(
         row_label(IndexedPageKind::Targets, &row, Glyphs::Utf8),
