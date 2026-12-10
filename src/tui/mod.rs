@@ -42,7 +42,18 @@ mod widgets;
 pub fn managed_paged_search(
     client: crate::api::Client,
 ) -> Result<Box<dyn crate::query::Backend>, crate::query::Error> {
-    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(client)?))
+    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(
+        client, false,
+    )?))
+}
+
+/// Search a managed index without requesting a refresh.
+pub fn managed_existing_paged_search(
+    client: crate::api::Client,
+) -> Result<Box<dyn crate::query::Backend>, crate::query::Error> {
+    Ok(Box::new(paged_live::GlobalPagedSearchBackend::new(
+        client, true,
+    )?))
 }
 
 pub use renderer::TerminalMapSource;

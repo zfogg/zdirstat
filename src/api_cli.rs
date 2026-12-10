@@ -486,7 +486,7 @@ pub(super) fn open_existing(
         .map_err(Into::into)
 }
 
-fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
+pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
     if let Some(path) = args.get_one::<PathBuf>("index-file") {
         return Ok(path.clone());
     }
@@ -514,7 +514,8 @@ pub(super) fn open_local_refreshed(
     let database = local_database(args)?;
     let parent = database
         .parent()
-        .ok_or("index database has no parent directory")?;
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let _lease = WriterLease::acquire(parent)?;
     let index = Index::open(&database)?;
     let mut count = 0usize;

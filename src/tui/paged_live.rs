@@ -286,8 +286,12 @@ pub(super) struct GlobalPagedSearchBackend {
 }
 
 impl GlobalPagedSearchBackend {
-    pub fn new(client: Client) -> Result<Self, crate::query::Error> {
-        let managed = crate::query::Managed::new(client.clone())?;
+    pub fn new(client: Client, existing: bool) -> Result<Self, crate::query::Error> {
+        let managed = if existing {
+            crate::query::Managed::existing(client.clone())?
+        } else {
+            crate::query::Managed::new(client.clone())?
+        };
         let runtime = Builder::new_current_thread()
             .enable_all()
             .build()

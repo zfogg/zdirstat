@@ -3095,3 +3095,46 @@ async fn explicit_server_refresh_waits_for_new_committed_data() {
     );
     assert!(client.status().await.unwrap().watermark > first.revision);
 }
+
+#[tokio::test]
+async fn explicit_server_indexed_search_does_not_request_catch_up() {
+    use axum::{Json, Router, routing::post};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let catch_up = Arc::new(AtomicBool::new(true));
+    let routes = Router::new().route(
+        "/v1/search",
+        post({
+            let catch_up = catch_up.clone();
+            move |Json(request): Json<zdirstat::api::SearchRequest>| {
+                let catch_up = catch_up.clone();
+                async move {
+                    catch_up.store(request.catch_up, Ordering::SeqCst);
+                    Json(zdirstat::query::Page {
+                        revision: Revision(1),
+                        reference_at: SystemTime::UNIX_EPOCH,
+                        hits: vec![],
+                        next: None,
+                    })
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        binary(&cwd)
+            .args(["--server", &endpoint, "--indexed", "--view", "list"])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!catch_up.load(Ordering::SeqCst));
+    server.abort();
+}

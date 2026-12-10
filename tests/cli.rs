@@ -970,3 +970,44 @@ fn read_only_requires_interactive_mode() {
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("--tui"), "{error}");
 }
+
+#[test]
+fn selected_index_file_without_indexed_creates_and_scans_locally() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"contents").unwrap();
+    let database = temp.path().join("chosen.sqlite3");
+    let output = zdirstat()
+        .args(["--index-file"])
+        .arg(&database)
+        .args(["--metric", "apparent"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(database.is_file());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 8 B"));
+}
+
+#[test]
+fn relative_index_file_is_created_in_the_launch_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let output = zdirstat()
+        .current_dir(temp.path())
+        .args([
+            "--index-file",
+            "relative.sqlite3",
+            "--metric",
+            "apparent",
+            "root",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(temp.path().join("relative.sqlite3").is_file());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 4 B"));
+}

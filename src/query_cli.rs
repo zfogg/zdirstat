@@ -112,7 +112,21 @@ pub fn run(
     };
     let limit = args.get_one::<u32>("limit").copied().unwrap_or(50);
     let interactive = args.get_flag("tui");
-    let database = args.get_one::<PathBuf>("index-file");
+    let explicit = args.get_one::<bool>("indexed").copied();
+    if explicit == Some(false) {
+        return Err("indexed search cannot run with --indexed=false".into());
+    }
+    let local_existing = explicit == Some(true)
+        && args.get_one::<String>("server").is_none()
+        && args.get_one::<String>("endpoint").is_none();
+    let default_database = if local_existing && args.get_one::<PathBuf>("index-file").is_none() {
+        Some(crate::api_cli::local_database(args)?)
+    } else {
+        None
+    };
+    let database = args
+        .get_one::<PathBuf>("index-file")
+        .or(default_database.as_ref());
     let config = (interactive || database.is_none())
         .then(|| config_cli::startup(args))
         .transpose()?;
@@ -123,11 +137,17 @@ pub fn run(
     let backend: Box<dyn Backend> = if let Some(database) = database {
         Box::new(query::Local(database.clone()))
     } else if interactive {
-        tui::managed_paged_search(client.clone().expect("managed client"))?
+        if explicit == Some(true) {
+            tui::managed_existing_paged_search(client.clone().expect("managed client"))?
+        } else {
+            tui::managed_paged_search(client.clone().expect("managed client"))?
+        }
     } else {
-        Box::new(query::Managed::new(
-            client.clone().expect("managed client"),
-        )?)
+        Box::new(if explicit == Some(true) {
+            query::Managed::existing(client.clone().expect("managed client"))?
+        } else {
+            query::Managed::new(client.clone().expect("managed client"))?
+        })
     };
     if interactive {
         let vim = config

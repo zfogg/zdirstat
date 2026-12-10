@@ -639,10 +639,11 @@ fn select_scan_mode(
     }
     match (explicit, server, local_database) {
         (Some(false), true, _) => Err("--indexed=false conflicts with --server"),
-        (Some(false), _, true) => Err("--indexed=false conflicts with --index-file"),
+        (Some(false), false, true) => Ok(ScanMode::LocalRefresh),
         (Some(false), false, false) => Ok(ScanMode::LocalScan),
         (Some(true), true, _) => Ok(ScanMode::ServerExisting),
-        (Some(true), false, _) | (None, false, true) => Ok(ScanMode::LocalExisting),
+        (Some(true), false, _) => Ok(ScanMode::LocalExisting),
+        (None, false, true) => Ok(ScanMode::LocalRefresh),
         (None, true, _) => Ok(ScanMode::ServerLive),
         (None, false, false) => Ok(if probe() {
             ScanMode::ServerLive
@@ -997,6 +998,13 @@ mod automatic_index_tests {
             );
         }
         assert_eq!(probes.get(), 0);
+        assert_eq!(
+            select_scan_mode(None, false, true, false, || panic!(
+                "explicit file must not probe"
+            ))
+            .unwrap(),
+            ScanMode::LocalRefresh
+        );
         assert_eq!(
             select_scan_mode(None, false, false, false, || true).unwrap(),
             ScanMode::ServerLive
