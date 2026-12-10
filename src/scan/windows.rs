@@ -375,7 +375,7 @@ pub(super) fn details(
     // handle metadata already contains that index, avoiding a second ID query.
     // ReFS and other filesystems continue to use the full 128-bit query.
     // https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-fscc/d4bc551b-7aaf-4b4f-ba0e-3a75e7c528f0
-    let ntfs_identity = if !include_allocation && metadata.is_file() && !details.reparse {
+    let ntfs_identity = if metadata.is_file() && !details.reparse {
         ntfs_volume.and_then(|volume| {
             let index = metadata.file_index()?;
             let serial = metadata.volume_serial_number()?;

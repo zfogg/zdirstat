@@ -165,11 +165,7 @@ fn dust_try_open(root: &Path, include_allocation: bool) -> io::Result<Option<Sna
         return Ok(None);
     };
     #[cfg(windows)]
-    let ntfs_volume = if include_allocation {
-        None
-    } else {
-        native::dust_ntfs_volume(&root, root_object)
-    };
+    let ntfs_volume = native::dust_ntfs_volume(&root, root_object);
     #[cfg(not(windows))]
     let ntfs_volume = None;
     // Dust's Windows handle API reports the 32-bit volume serial. Native
@@ -416,6 +412,16 @@ mod tests {
                 assert_eq!(fast.object, full.object);
                 assert_eq!(fast.links, full.links);
                 assert_eq!(fast.links, Some(2));
+                let (mut full_fast, full_fast_issues) = native::observe_owned_with_metadata(
+                    file_path.clone(),
+                    None,
+                    true,
+                    Some(volume),
+                )
+                .unwrap();
+                assert!(full_fast_issues.is_empty());
+                full_fast.observed_at = full.observed_at;
+                assert_eq!(full_fast, full);
                 let (fallback, fallback_issues) = native::observe_owned_with_metadata(
                     file_path.clone(),
                     None,
@@ -425,6 +431,17 @@ mod tests {
                 .unwrap();
                 assert!(fallback_issues.is_empty());
                 assert_eq!(fallback.object, full.object);
+                let (mut full_fallback, full_fallback_issues) =
+                    native::observe_owned_with_metadata(
+                        file_path.clone(),
+                        None,
+                        true,
+                        Some(volume.wrapping_add(1)),
+                    )
+                    .unwrap();
+                assert!(full_fallback_issues.is_empty());
+                full_fallback.observed_at = full.observed_at;
+                assert_eq!(full_fallback, full);
             } else {
                 eprintln!("NTFS identity path unavailable on this filesystem");
             }
