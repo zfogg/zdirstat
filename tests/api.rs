@@ -438,6 +438,11 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
     let root = fixture.path().join("source");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("initial"), b"one").unwrap();
+    // The scan must run long enough for a client to receive a live frame.
+    fs::create_dir(root.join("bulk")).unwrap();
+    for number in 0..700 {
+        fs::write(root.join("bulk").join(format!("fixture-{number:04}")), b"x").unwrap();
+    }
     let root = fs::canonicalize(root).unwrap();
     let stored_root = dunce::canonicalize(&root).unwrap();
     let data = fixture.path().join("state");
@@ -518,6 +523,92 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
         snapshot
             .entries()
             .any(|entry| entry.path == stored_root.join("new"))
+    );
+
+    // An independently started server must be able to ask the active writer
+    // for a new scan and forward that scan's provisional frames.
+    let watermark = client.snapshot(&root).await.unwrap().watermark;
+    let mut previews = client.subscribe_preview(watermark).await.unwrap();
+    let ticket = client.force_refresh(&root).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if let StreamEvent::Preview {
+                generation,
+                instance,
+                root: source,
+                snapshot: Some(_),
+                ..
+            } = previews.recv().await.unwrap()
+                && generation == ticket.generation
+                && instance == ticket.instance
+                && source == stored_root
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("standalone indexer did not publish the requested preview");
+}
+
+#[tokio::test]
+async fn standalone_fast_refresh_returns_the_committed_snapshot() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"one").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let database = fixture.path().join("index.sqlite3");
+    let _indexer = Server(
+        binary(fixture.path())
+            .args(["index", "--scan-method", "walk", "--root"])
+            .arg(&root)
+            .arg("--data-dir")
+            .arg(fixture.path().join("state"))
+            .arg("--index-file")
+            .arg(&database)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            if Index::read_existing(&database)
+                .ok()
+                .and_then(|read| read.snapshot(&root).ok().flatten())
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("standalone indexer did not commit");
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--index-file"])
+            .arg(&database),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let snapshot = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match zdirstat::api::stream_forced_refresh(&client, &root, |_| {}).await {
+                Ok(snapshot) => break snapshot,
+                Err(error) if error.contains("force_refresh_busy") => {
+                    tokio::time::sleep(Duration::from_millis(100)).await
+                }
+                Err(error) => panic!("forced refresh failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("fast refresh did not finish");
+    assert!(
+        snapshot
+            .entries()
+            .any(|entry| entry.path == root.join("file"))
     );
 }
 

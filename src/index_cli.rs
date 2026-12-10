@@ -1,5 +1,5 @@
 use clap_builder::{Arg, ArgMatches, Command, builder::PathBufValueParser};
-use std::{env, fs, path::PathBuf};
+use std::{env, fs, path::PathBuf, sync::Arc};
 use zdirstat::{
     api::WriterLease,
     daemon::{RefreshHandle, Runtime, Settings},
@@ -105,7 +105,8 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         .map(|path| crate::local_input::expand_home(path))
         .transpose()?
         .unwrap_or_else(|| data.join("index.sqlite3"));
-    let (_lease, database) = WriterLease::acquire_for_index(&data, &requested_database)?;
+    let (lease, database) = WriterLease::acquire_for_index(&data, &requested_database)?;
+    let lease = Arc::new(lease);
     let index = Index::open(&database)?;
     let roots = vec![root.clone()];
     let settings = Settings {
@@ -118,16 +119,52 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         ..Settings::default()
     };
     let handle = RefreshHandle::new(roots)?;
-    let runtime = Runtime::start(index, settings, handle, |_| Ok(()), |_| {})?;
-    eprintln!(
-        "zdirstat indexing {root:?}; database {}",
-        database.display()
-    );
     crate::api_cli::runtime()?.block_on(async {
+        let (previews, receiver) = zdirstat::api::bridge::PreviewPublisher::channel();
+        let (progress, progress_receiver) = tokio::sync::watch::channel(None);
+        let bridge = zdirstat::api::bridge::endpoint::listen_with_progress(
+            &database,
+            lease,
+            Arc::new(handle.clone()),
+            receiver,
+            Some(progress_receiver),
+        )?;
+        let indexer = Runtime::start_with_preview(
+            index,
+            settings,
+            handle,
+            |_| Ok(()),
+            move |status| {
+                let phase = if status.committing {
+                    zdirstat::api::RefreshPhase::Committing
+                } else if status.active {
+                    zdirstat::api::RefreshPhase::Scanning
+                } else if status.error.is_some() {
+                    zdirstat::api::RefreshPhase::Failed
+                } else {
+                    zdirstat::api::RefreshPhase::Complete
+                };
+                progress.send_replace(Some(zdirstat::api::Progress {
+                    root: status.root,
+                    phase,
+                    observed: status.observed,
+                    issues: status.issues,
+                    message: status.error,
+                }));
+            },
+            move |preview| {
+                previews.publish(preview);
+            },
+        )?;
+        eprintln!(
+            "zdirstat indexing {root:?}; database {}",
+            database.display()
+        );
         let mut interrupt = crate::api_cli::interrupt_signal()?;
         interrupt.wait().await;
+        drop(indexer);
+        drop(bridge);
         Ok::<(), std::io::Error>(())
     })?;
-    drop(runtime);
     Ok(())
 }

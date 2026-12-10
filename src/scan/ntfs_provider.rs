@@ -899,6 +899,7 @@ fn stage_scoped(
     staged.append_path(i64::try_from(number).map_err(io::Error::other)?, root, None)?;
     staged.visit_directory(reference)?;
     let mut count = 0_u64;
+    let mut extended_index = None;
     while let Some(parent) = staged.next_path()? {
         let parent_record = staged
             .record(parent.record)?
@@ -956,6 +957,21 @@ fn stage_scoped(
                         }) || (entry.namespace != ntfs_mft::FileNameNamespace::Dos
                             && entry.parent_reference.get() == parent_record.reference
                             && entry.file_name.as_utf16() == child.name);
+                        if !matched && extended_index.is_none() {
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            let source = &pinned_volume;
+                            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                            let source = &volume;
+                            let index = DirectoryIndex::new(super::ntfs_volume::open(source)?)?;
+                            #[cfg(windows)]
+                            index.verify_volume_serial(root_object.volume)?;
+                            extended_index = Some(index);
+                        }
+                        let matched = matched
+                            || extended_index
+                                .as_mut()
+                                .unwrap()
+                                .verify_extended_name(parent_record.reference, &child)?;
                         if !matched || child.directory != entry.is_directory {
                             return Err(io::Error::other(
                                 "NTFS index and MFT names changed or disagree",
