@@ -57,6 +57,19 @@ pub fn format_byte_measure(value: Bytes, units: ByteUnits) -> String {
     }
 }
 
+/// Format map labels while retaining their compact partial and unknown markers.
+pub fn format_compact_byte_measure(value: Bytes, units: ByteUnits) -> String {
+    match value {
+        Bytes::Known(value) => format_pretty_bytes(value.into(), units),
+        Bytes::Partial(value) => {
+            let formatted = format_pretty_bytes(value.into(), units);
+            let (number, unit) = formatted.rsplit_once(' ').unwrap();
+            format!("{number}+ {unit}")
+        }
+        Bytes::Unknown => "unknown".into(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalTimestamp {
     pub date_time: String,

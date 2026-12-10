@@ -257,11 +257,7 @@ fn shorten(label: &str, columns: usize) -> String {
 }
 
 fn bytes_label(bytes: Bytes) -> String {
-    match bytes {
-        Bytes::Known(value) => format!("{value} B"),
-        Bytes::Partial(value) => format!("{value}+ B"),
-        Bytes::Unknown => "unknown".into(),
-    }
+    crate::util::format::format_compact_byte_measure(bytes, crate::util::format::ByteUnits::Iec)
 }
 
 fn metric_name(metric: ByteMetric) -> &'static str {
@@ -406,7 +402,10 @@ impl TerminalText {
                 TileId::Group(_) => format!("Other items ({})", tile.members.len()),
             };
             let size = if readable_sizes {
-                crate::display::bytes(tile.weight)
+                crate::util::format::format_byte_measure(
+                    tile.weight,
+                    crate::util::format::ByteUnits::Iec,
+                )
             } else {
                 bytes_label(tile.weight)
             };

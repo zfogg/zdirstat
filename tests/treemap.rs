@@ -629,7 +629,7 @@ fn crowded_siblings_preserve_totals_and_contiguous_targets_at_three_sizes() {
             clip(1, 1),
             ByteMetric::Allocated
         )
-        .starts_with("crowded\nAllocated: 92072 B")
+        .starts_with("crowded\nAllocated: 89.9 KiB")
     );
     let empty = terminal_map(&snapshot, 0, 10, metrics);
     assert!(empty.tiles.is_empty());
@@ -933,5 +933,48 @@ fn dominant_remainders_keep_nested_directory_named_and_openable() {
             ByteMetric::Allocated,
         );
         assert!(rendered.contains("Other items ("), "{rendered}");
+    }
+}
+
+#[test]
+fn map_header_formats_iec_bytes_and_preserves_incomplete_values() {
+    let base = seed::snapshot(Path::new("units"));
+    for (allocated, apparent, expected_allocated, expected_apparent) in [
+        (
+            Bytes::Known(1024),
+            Bytes::Known(1_048_576),
+            "1.0 KiB",
+            "1.0 MiB",
+        ),
+        (
+            Bytes::Known(1_073_741_824),
+            Bytes::Partial(1_099_511_627_776),
+            "1.0 GiB",
+            "1.0+ TiB",
+        ),
+        (Bytes::Unknown, Bytes::Partial(0), "unknown", "0+ B"),
+    ] {
+        let mut root = base.root().clone();
+        root.subtree_bytes = ByteSizes {
+            allocated,
+            apparent,
+        };
+        let snapshot = Snapshot::new(
+            root.id,
+            [root],
+            base.times(),
+            base.attribution(),
+            Vec::new(),
+        )
+        .unwrap();
+        let rendered = ascii_render(&snapshot, clip(40, 12));
+        assert!(
+            rendered.contains(&format!("Allocated: {expected_allocated}\n")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("Apparent: {expected_apparent}\n")),
+            "{rendered}"
+        );
     }
 }

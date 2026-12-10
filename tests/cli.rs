@@ -65,7 +65,13 @@ fn check_text(
         escape_label(root.as_os_str(), glyphs)
     );
     for expected in [
-        format!("Apparent: {total} B"),
+        format!(
+            "Apparent: {}",
+            zdirstat::util::format::format_pretty_bytes(
+                total.into(),
+                zdirstat::util::format::ByteUnits::Iec
+            )
+        ),
         "Area: apparent bytes".into(),
         "Coverage: complete".into(),
         match glyphs {
@@ -393,7 +399,7 @@ fn birth_age_renders_through_stdout_plain_text_and_png() {
     let birth = output("birth");
     for text in [&modification, &birth] {
         assert_plain(text, true);
-        assert!(text.contains("Apparent: 4096 B"));
+        assert!(text.contains("Apparent: 4.0 KiB"));
     }
     assert!(modification.contains("Newest indexed file modification"));
     assert!(birth.contains("Earliest known descendant creation"));
