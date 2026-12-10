@@ -420,20 +420,25 @@ mod paged_host_races {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removed_open_directory_recovers_to_verified_parent_without_input() {
-        removed_open_directory(false, false).await;
+        removed_open_directory(false, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn removed_promoted_root_recovers_to_verified_parent_without_input() {
-        removed_open_directory(true, false).await;
+        removed_open_directory(true, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn replaced_open_directory_recovers_to_verified_parent_without_input() {
-        removed_open_directory(false, true).await;
+        removed_open_directory(false, true, false).await;
     }
 
-    async fn removed_open_directory(promote: bool, replace: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn second_revision_during_ancestor_fetch_does_not_restore_stale_state() {
+        removed_open_directory(false, false, true).await;
+    }
+
+    async fn removed_open_directory(promote: bool, replace: bool, second: bool) {
         use crate::api::{Api, ListenerConfig, Refresh, RefreshReply};
         use crate::index::Index;
         struct Fresh(PathBuf);
@@ -481,7 +486,18 @@ mod paged_host_races {
             limit: 256,
             watermark: None,
         };
+        let branch_id = client
+            .directory(&request)
+            .await
+            .unwrap()
+            .children
+            .into_iter()
+            .find(|entry| entry.entry.path == branch)
+            .unwrap()
+            .entry
+            .id;
         let feed = PagedFeed::start(client.clone(), request, Duration::from_millis(16)).unwrap();
+        let fetch_gate = Arc::clone(&feed.proof_gate);
         let (events, input) = std::sync::mpsc::channel();
         let (observations, output) = std::sync::mpsc::channel();
         let palette = TerminalPalette {
@@ -555,6 +571,11 @@ mod paged_host_races {
         wait(&|state| state.active.as_ref() == Some(&marked));
         events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.quarantined == 0);
+        let (fetch_entered, fetch_seen) = std::sync::mpsc::channel();
+        let (fetch_release, fetch_released) = tokio::sync::oneshot::channel();
+        if second {
+            fetch_gate.pause_fetch_for_test(branch_id, fetch_entered, fetch_released);
+        }
         if replace {
             // Rename first so the replacement cannot reuse the original inode.
             fs::rename(&child, branch.join("old-child")).unwrap();
@@ -566,9 +587,40 @@ mod paged_host_races {
         let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let change = db.commit(&[scan]).unwrap().unwrap();
         api.publish(&[change]).unwrap();
+        if second {
+            fetch_seen
+                .recv_timeout(Duration::from_secs(15))
+                .expect("recovery fetch entered");
+            let inputs_before = std::cell::Cell::new(0);
+            wait(&|state| {
+                if state.page_loading && state.quarantined == 1 {
+                    inputs_before.set(state.processed_inputs);
+                    true
+                } else {
+                    false
+                }
+            });
+            events
+                .send(key(KeyCode::Char('?'), KeyModifiers::NONE))
+                .unwrap();
+            wait(&|state| state.processed_inputs > inputs_before.get());
+            fs::write(branch.join("second"), b"new revision").unwrap();
+            let scan = db.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            api.publish(&[db.commit(&[scan]).unwrap().unwrap()])
+                .unwrap();
+            fetch_release.send(()).unwrap();
+            events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        }
         wait(&|state| {
+            if second {
+                assert_ne!(
+                    state.revision,
+                    Some(Revision(2)),
+                    "stale recovery page installed"
+                );
+            }
             state.directory.as_ref() == Some(if promote { &root } else { &branch })
-                && state.revision == Some(Revision(2))
+                && state.revision == Some(Revision(if second { 3 } else { 2 }))
                 && state.marks == 1
                 && state.quarantined == 1
         });
@@ -588,7 +640,7 @@ mod paged_host_races {
                 .unwrap();
             wait(&|state| {
                 state.directory.as_ref() == Some(&root)
-                    && state.revision == Some(Revision(2))
+                    && state.revision == Some(Revision(if second { 3 } else { 2 }))
                     && state.marks == 1
                     && state.quarantined == 1
             });
