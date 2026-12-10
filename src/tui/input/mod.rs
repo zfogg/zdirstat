@@ -71,6 +71,7 @@ pub enum Action {
     PreviousMatch,
     ClearQuery,
     ToggleMark,
+    ClearUnresolvedTypeMarks,
     ReviewCleanup,
     EditSelectedFile,
     OpenNative,
@@ -246,6 +247,7 @@ const REVIEW_PERMANENT: Binding = binding!(PermanentlyDeleteSelection, "Review p
 const PANELS: &[Binding] = &[
     binding!(ToggleTree, "Toggle filesystem tree", "F2" => [key(KeyCode::F(2))]),
     binding!(ToggleTypes, "Toggle file types", "F3" => [key(KeyCode::F(3))]),
+    binding!(FocusNext, "Focus next pane", "Tab" => [key(Tab)]),
     binding!(FocusPrevious, "Focus previous pane", "Shift+Tab" => [shift(BackTab), shift(Tab)]),
     Binding {
         sequence: Some([ctrl(Char('w')), key(Char('h'))]),
@@ -277,7 +279,7 @@ const PANE_ACTIONS: &[Binding] = &[
 ];
 const TREE: &[Binding] = &[
     PROMOTE_ROOT,
-    binding!(ToggleMark, "Toggle cleanup mark", "Tab" => [key(Tab)]),
+    binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
     binding!(Activate, "Expand or collapse directory", "Enter" => [key(Enter)]),
     binding!(Parent, "Select parent row", "Backspace" => [key(KeyCode::Backspace)]),
     binding!(ExpandTree, "Expand directory recursively", "*" => [key(Char('*'))]),
@@ -287,6 +289,7 @@ const TREE: &[Binding] = &[
 const TYPE_ACTIONS: &[Binding] = &[
     ACTIVATE,
     binding!(ToggleMark, "Toggle cleanup mark", "Space" => [key(Char(' '))]),
+    binding!(ClearUnresolvedTypeMarks, "Clear unresolved type marks", "U" => [key(Char('U'))]),
 ];
 const CLEANUP_PREVIEW: &[Binding] = &[
     SORT,
@@ -335,7 +338,7 @@ const MAP: &[Binding] = &[
     // Crossterm decodes the legacy Ctrl+] byte (GS) as Ctrl+5 on Unix.
     binding!(HistoryForward, "Next map page", "Ctrl+]" => [ctrl(Char(']')), ctrl(Char('5'))]),
     binding!(ToggleAge, "Switch modification / birth-time texture", "a" => [key(Char('a'))]),
-    binding!(ToggleMark, "Toggle mark on map tile", "Tab" => [key(Tab)]),
+    binding!(ToggleMark, "Toggle mark on map tile", "Space" => [key(Char(' '))]),
     REVIEW_MARKS,
     PROMOTE_ROOT,
     REVIEW_PERMANENT,
@@ -523,7 +526,7 @@ fn bindings(context: Context, vim: bool) -> impl Iterator<Item = (Group, &'stati
         .chain((context == ConfigReview).then_some((Group::Config, CONFIG_REVIEW)))
         .chain((context == Tree).then_some((Group::Map, TREE)))
         .chain((context == Types).then_some((Group::Map, TYPE_ACTIONS)))
-        .chain((vim && matches!(context, Editor(_))).then_some((Group::Editor, CHANGE_MODE)))
+        .chain((vim && context == Editor(Mode::Normal)).then_some((Group::Editor, CHANGE_MODE)))
         .flat_map(|(group, rows)| rows.iter().map(move |row| (group, row)))
 }
 
@@ -685,11 +688,15 @@ impl Input {
     }
 
     pub fn shortcuts(&self, context: Context) -> impl Iterator<Item = Shortcut> + '_ {
-        self.bindings(context).map(|(group, row)| Shortcut {
+        self.bindings(context).map(move |(group, row)| Shortcut {
             group,
             action: row.action,
             key: row.regular.label,
-            vim: if self.vim { row.vim.label } else { "" },
+            vim: if self.vim && !matches!(context, Editor(Mode::Insert | Mode::Modeless)) {
+                row.vim.label
+            } else {
+                ""
+            },
             label: row.label,
         })
     }
@@ -744,6 +751,7 @@ impl Input {
                         | PermanentlyDeleteSelection
                         | ToggleConfirmation
                         | ToggleMark
+                        | ClearUnresolvedTypeMarks
                         | ToggleTree
                         | ToggleTypes
                         | ManageUnavailableMarks
@@ -796,6 +804,57 @@ fn normalize(mut event: KeyEvent) -> Option<KeyEvent> {
 #[cfg(test)]
 mod file_action_tests {
     use super::*;
+
+    #[test]
+    fn clear_unresolved_type_marks_is_scoped_and_ignores_repeat() {
+        for vim in [false, true] {
+            let mut input = Input::new(vim);
+            let upper = KeyEvent::new(KeyCode::Char('U'), KeyModifiers::SHIFT);
+            assert_eq!(
+                input.resolve(upper, Context::Types),
+                Some(ClearUnresolvedTypeMarks)
+            );
+            assert!(input.shortcuts(Context::Types).any(|row| {
+                row.action == ClearUnresolvedTypeMarks
+                    && row.key == "U"
+                    && row.label == "Clear unresolved type marks"
+            }));
+            let mut repeat = upper;
+            repeat.kind = KeyEventKind::Repeat;
+            assert_eq!(input.resolve(repeat, Context::Types), None);
+            assert_ne!(
+                input.resolve(upper, Context::Tree),
+                Some(ClearUnresolvedTypeMarks)
+            );
+            assert_ne!(
+                input.resolve(upper, Context::Map),
+                Some(ClearUnresolvedTypeMarks)
+            );
+        }
+    }
+
+    #[test]
+    fn pane_cycle_and_marks_are_distinct_in_browse_contexts() {
+        for vim in [false, true] {
+            let mut input = Input::new(vim);
+            input.set_workspace_available(true, true);
+            input.set_types_available(true);
+            for context in [Context::Map, Context::Tree, Context::Types] {
+                assert_eq!(
+                    input.resolve(KeyEvent::new(Tab, KeyModifiers::NONE), context),
+                    Some(FocusNext)
+                );
+                assert_eq!(
+                    input.resolve(KeyEvent::new(BackTab, KeyModifiers::SHIFT), context),
+                    Some(FocusPrevious)
+                );
+                assert_eq!(
+                    input.resolve(KeyEvent::new(Char(' '), KeyModifiers::NONE), context),
+                    Some(ToggleMark)
+                );
+            }
+        }
+    }
 
     #[test]
     fn unavailable_mark_shortcut_is_workspace_only_and_keeps_f3_for_types() {

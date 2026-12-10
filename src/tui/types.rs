@@ -50,6 +50,7 @@ pub enum TypeIntent {
     /// The cohort's state changed. Read the current marks through `marked_keys`.
     ToggleMark(TypeKey),
     ReviewCleanup,
+    ClearUnresolvedTypeMarks,
     RankedWindow(RankedTypeNavigation),
 }
 
@@ -249,6 +250,21 @@ impl TypeRecovery {
 
     pub(super) fn unresolved_count(&self) -> usize {
         self.unresolved_count
+    }
+
+    /// Return retained native scope keys so the host can discard their ledger entries.
+    pub(super) fn unresolved_keys(&self) -> Vec<(PathBuf, PathBuf, TypeKey)> {
+        self.marked_scopes()
+            .map(|(source, browse, key)| (source.to_owned(), browse.to_owned(), key.clone()))
+            .collect()
+    }
+
+    pub(super) fn clear_unresolved(&mut self, panel: Option<&mut TypePanel>) {
+        self.unresolved.clear();
+        self.unresolved_count = 0;
+        if let Some(panel) = panel {
+            panel.unresolved_marks = 0;
+        }
     }
 }
 
@@ -535,6 +551,9 @@ impl TypePanel {
                     .map_or(TypeIntent::Unhandled, |id| TypeIntent::RevealEntry(*id));
             }
             Action::ToggleMark => return self.toggle_mark(),
+            Action::ClearUnresolvedTypeMarks if self.unresolved_marks > 0 => {
+                return TypeIntent::ClearUnresolvedTypeMarks;
+            }
             Action::ReviewCleanup if !self.index.scope().read_only => {
                 return TypeIntent::ReviewCleanup;
             }

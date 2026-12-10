@@ -88,7 +88,10 @@ pub(super) fn open(path: &Path) -> Result<Index, Error> {
         _ => return Err(Error::Invalid("unsupported index schema version")),
     }
     tx.commit()?;
-    Ok(Index { database })
+    Ok(Index {
+        database,
+        pinned: None,
+    })
 }
 
 fn migrate_v1(connection: &Connection) -> Result<(), Error> {

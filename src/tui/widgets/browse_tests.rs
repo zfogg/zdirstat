@@ -98,6 +98,11 @@ fn tree_enter_is_local_and_promotion_preserves_scope_history_marks_and_focus() {
     app.sync_selection(&marks);
 
     key(&mut app, KeyCode::F(2), KeyModifiers::NONE);
+    assert_eq!(app.panels.focus(), Pane::Tree);
+    key(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(app.panels.focus(), Pane::Map);
+    key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
+    assert_eq!(app.panels.focus(), Pane::Tree);
     app.prepare_tree(12)
         .reveal_entries(&source, [nested_id], 12);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
