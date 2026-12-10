@@ -842,7 +842,7 @@ fn selection_summary_survives_focus_changes_and_fits_the_narrow_details() {
 }
 
 #[test]
-fn multiple_roots_keep_relative_selection_and_independent_navigation() {
+fn multiple_roots_show_selected_path_and_keep_independent_navigation() {
     let roots = [
         snapshot::snapshot(Path::new("First")),
         snapshot::snapshot(Path::new("Second")),
@@ -855,7 +855,10 @@ fn multiple_roots_keep_relative_selection_and_independent_navigation() {
         draw(&mut app, &mut terminal);
         let buf = terminal.backend().buffer();
         assert_eq!(line(buf, 0).trim_end(), "Root [3 selected]");
-        assert_eq!(line(buf, 1).trim_end(), "> .");
+        assert_eq!(
+            line(buf, 1).trim_end(),
+            format!("> {}", root.root().path.display())
+        );
         assert_eq!(
             line(buf, 2).trim_end(),
             format!("{}/3 [ ]  {}", index + 1, root.root().path.display())
@@ -873,8 +876,10 @@ fn multiple_roots_keep_relative_selection_and_independent_navigation() {
         draw(&mut app, &mut terminal);
         let buf = terminal.backend().buffer();
         let recent = root.entry(snapshot::RECENT).unwrap();
-        let relative = recent.path.strip_prefix(&root.root().path).unwrap();
-        assert_eq!(line(buf, 1).trim_end(), format!("> {}", relative.display()));
+        assert_eq!(
+            line(buf, 1).trim_end(),
+            format!("> {}", recent.path.display())
+        );
         assert!(line(buf, 3).contains("docs"));
         app.event(key(KeyCode::Esc), area, 2.0).unwrap();
         app.event(key(KeyCode::Char(']')), area, 2.0).unwrap();
