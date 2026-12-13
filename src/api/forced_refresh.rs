@@ -34,6 +34,16 @@ fn admit_preview_page(last: &mut Option<(u64, Instant)>, epoch: u64, now: Instan
     true
 }
 
+fn navigation_due(
+    selected: PreviewBrowse,
+    requested: Option<PreviewBrowse>,
+    last: &mut Option<(u64, Instant)>,
+    epoch: u64,
+    now: Instant,
+) -> bool {
+    Some(selected) != requested && admit_preview_page(last, epoch, now)
+}
+
 #[cfg(test)]
 mod preview_throttle_tests {
     use super::*;
@@ -62,6 +72,48 @@ mod preview_throttle_tests {
             &mut last,
             2,
             start + Duration::from_millis(502)
+        ));
+    }
+
+    #[test]
+    fn navigation_and_failed_requests_resume_without_new_scan_events() {
+        let start = Instant::now();
+        let root = PreviewBrowse::default();
+        let child = PreviewBrowse {
+            directory: Some(crate::snapshot::EntryId(7)),
+            ..root
+        };
+        let mut last = None;
+        assert!(navigation_due(root, None, &mut last, 1, start));
+        assert!(!navigation_due(
+            child,
+            Some(root),
+            &mut last,
+            1,
+            start + Duration::from_millis(250)
+        ));
+        assert!(navigation_due(
+            child,
+            Some(root),
+            &mut last,
+            1,
+            start + Duration::from_millis(500)
+        ));
+        assert!(!navigation_due(
+            child,
+            Some(child),
+            &mut last,
+            1,
+            start + Duration::from_secs(1)
+        ));
+        // Clearing the last successful request after a failure permits a
+        // bounded retry even if no new scan event arrives.
+        assert!(navigation_due(
+            root,
+            None,
+            &mut last,
+            1,
+            start + Duration::from_secs(1)
         ));
     }
 
@@ -217,9 +269,9 @@ async fn stream_forced_refresh_inner(
                 // Navigation must not wait for another scan publication: a
                 // scan can pause while the user changes directory or page.
                 let browse = directory.as_ref().and_then(|selected| selected.lock().ok().map(|v| *v)).unwrap_or_default();
-                if allow_paged && Some(browse) != requested_directory
+                if allow_paged
                     && let (Some(paged), Some(root)) = (&latest_preview, &latest_root)
-                    && admit_preview_page(&mut last_preview_page, paged.epoch, Instant::now())
+                    && navigation_due(browse, requested_directory, &mut last_preview_page, paged.epoch, Instant::now())
                 {
                     page_tasks.abort_all();
                     requested_directory = Some(browse);
