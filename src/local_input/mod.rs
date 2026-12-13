@@ -7,8 +7,8 @@ use std::{
 
 use zdirstat::{
     archive::{ArchiveError, open_archive},
-    scan::{NativeSnapshotProvider, Observation, ScanEvent},
-    snapshot::{EntryKind, ScanIssue, Snapshot},
+    scan::{DustSnapshotProvider, NativeSnapshotProvider, Observation, ScanEvent},
+    snapshot::{EntryKind, LocalSnapshotProvider, ScanIssue, Snapshot},
     tui::FrameError,
 };
 
@@ -20,11 +20,7 @@ mod platform;
 mod platform;
 
 pub(super) fn open(requested: &Path) -> Result<Snapshot, FrameError> {
-    open_with_ntfs(requested, cfg!(windows))
-}
-
-pub(super) fn open_with_ntfs(requested: &Path, ntfs_mft: bool) -> Result<Snapshot, FrameError> {
-    open_with_ntfs_and_glyphs(requested, ntfs_mft, true)
+    open_with_ntfs_and_glyphs(requested, false, true)
 }
 
 pub(super) fn open_with_ntfs_and_glyphs(
@@ -32,7 +28,24 @@ pub(super) fn open_with_ntfs_and_glyphs(
     ntfs_mft: bool,
     unicode: bool,
 ) -> Result<Snapshot, FrameError> {
-    open_input(requested, open_supported_archive, |_| {}, ntfs_mft, unicode)
+    open_with_options(requested, ntfs_mft, unicode, false)
+}
+
+pub(super) fn open_with_options(
+    requested: &Path,
+    ntfs_mft: bool,
+    unicode: bool,
+    apparent_only: bool,
+) -> Result<Snapshot, FrameError> {
+    open_input(
+        requested,
+        open_supported_archive,
+        |_| {},
+        false,
+        ntfs_mft,
+        unicode,
+        apparent_only,
+    )
 }
 
 pub(super) fn open_observed(
@@ -45,8 +58,10 @@ pub(super) fn open_observed(
             Err(format!("open {path:?}: cleanup candidates require a filesystem directory").into())
         },
         observe,
+        true,
         cfg!(windows),
         true,
+        false,
     )
 }
 
@@ -64,8 +79,10 @@ fn open_input(
     requested: &Path,
     open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
     mut observe: impl FnMut(&Observation),
+    observed: bool,
     ntfs_mft: bool,
     unicode: bool,
+    apparent_only: bool,
 ) -> Result<Snapshot, FrameError> {
     let expanded =
         expand_home(requested).map_err(|error| format!("open {requested:?}: {error}"))?;
@@ -78,6 +95,22 @@ fn open_input(
         check_root_access(&path, volume_root, zdirstat::util::elevation::is_elevated)?;
         let mut progress = ScanProgress::new(io::stderr().is_terminal(), unicode);
         directory_scan(&path, cfg!(windows) && volume_root, |on_event| {
+            if !observed && !ntfs_mft {
+                let provider = DustSnapshotProvider;
+                let snapshot = if progress.enabled {
+                    provider.dust_open_with_progress(&path, apparent_only, || {})?
+                } else if apparent_only {
+                    provider.dust_open_apparent(&path)?
+                } else {
+                    provider.open(&path)?
+                };
+                for issue in snapshot.issues() {
+                    if on_event(ScanEvent::Issue(issue)).is_break() {
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped"));
+                    }
+                }
+                return Ok(snapshot);
+            }
             let mut visit = |event: ScanEvent<'_>| {
                 progress.observe(&event);
                 // The foreground reader owns permission failures and cancellation.
@@ -309,7 +342,7 @@ mod tests {
         requested: &Path,
         open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
     ) -> Result<Snapshot, FrameError> {
-        open_input(requested, open_archive, |_| {}, false, true)
+        open_input(requested, open_archive, |_| {}, false, false, true, false)
     }
 
     #[test]

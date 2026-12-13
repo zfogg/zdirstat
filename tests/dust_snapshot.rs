@@ -1,0 +1,155 @@
+use std::{collections::BTreeMap, fs, ops::ControlFlow};
+
+use zdirstat::{
+    scan::{DustSnapshotProvider, NativeSnapshotProvider},
+    snapshot::Entry,
+};
+
+#[test]
+fn cancellation_discards_the_dust_snapshot() {
+    let tree = tempfile::tempdir().unwrap();
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let error = DustSnapshotProvider
+        .dust_try_open_cancellable(tree.path(), &cancelled)
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+}
+
+fn comparable(entry: &Entry) -> Entry {
+    let mut entry = entry.clone();
+    entry.observed_at = None;
+    entry
+}
+
+#[test]
+fn dust_snapshot_matches_native_metadata_and_hard_link_accounting() {
+    let tree = tempfile::tempdir().unwrap();
+    let directory = tree.path().join("nested");
+    fs::create_dir(&directory).unwrap();
+    fs::create_dir(tree.path().join("empty")).unwrap();
+    fs::write(directory.join("wide-名-😀"), b"unicode").unwrap();
+    for index in 0..80 {
+        fs::write(
+            directory.join(format!("parallel-{index:03}")),
+            [index as u8],
+        )
+        .unwrap();
+    }
+    fs::File::create(directory.join("sparse"))
+        .unwrap()
+        .set_len(1024 * 1024)
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt};
+        fs::write(
+            directory.join(OsString::from_vec(vec![b'n', 0xff])),
+            b"native",
+        )
+        .unwrap();
+    }
+    let original = directory.join("original");
+    fs::write(&original, b"payload").unwrap();
+    match fs::hard_link(&original, tree.path().join("alias")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => return,
+        Err(error) => panic!("hard-link creation failed: {error}"),
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&original, tree.path().join("link")).unwrap();
+    let dust = DustSnapshotProvider
+        .dust_try_open(tree.path())
+        .unwrap()
+        .expect("Dust traversal should handle this fixture without fallback");
+    let native = NativeSnapshotProvider
+        .scan(tree.path(), None, |_| ControlFlow::Continue(()))
+        .unwrap();
+    let dust_entries: BTreeMap<_, _> = dust
+        .entries()
+        .map(|entry| (&entry.path, comparable(entry)))
+        .collect();
+    let native_entries: BTreeMap<_, _> = native
+        .entries()
+        .map(|entry| (&entry.path, comparable(entry)))
+        .collect();
+    assert_eq!(dust_entries, native_entries);
+    assert_eq!(dust.issues(), native.issues());
+}
+
+#[cfg(windows)]
+#[test]
+fn sparse_file_keeps_dust_walk_and_native_apparent_and_allocated_bytes() {
+    use std::{os::windows::fs::MetadataExt, process::Command};
+    use zdirstat::snapshot::Bytes;
+
+    let tree = tempfile::tempdir().unwrap();
+    let path = tree.path().join("sparse");
+    fs::File::create(&path).unwrap();
+    let sparse = Command::new("fsutil.exe")
+        .args(["sparse", "setflag"])
+        .arg(&path)
+        .output();
+    if !sparse.is_ok_and(|output| output.status.success()) {
+        return;
+    }
+    let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(1024 * 1024).unwrap();
+    if file.metadata().unwrap().file_attributes() & 0x200 == 0 {
+        return;
+    }
+    drop(file);
+    let alias = tree.path().join("sparse-alias");
+    let linked = match fs::hard_link(&path, &alias) {
+        Ok(()) => true,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            false
+        }
+        Err(error) => panic!("sparse hard-link creation failed: {error}"),
+    };
+
+    let native = NativeSnapshotProvider
+        .scan(tree.path(), None, |_| ControlFlow::Continue(()))
+        .unwrap();
+    let native_file = native.entries().find(|entry| entry.path == path).unwrap();
+    if native_file.observed_bytes.allocated == Bytes::Known(1024 * 1024) {
+        return;
+    }
+    let dust = DustSnapshotProvider
+        .dust_try_open(tree.path())
+        .unwrap()
+        .expect("sparse files should retain the Dust traversal");
+    eprintln!("verified Dust traversal on an NTFS sparse file");
+    let dust_file = dust.entries().find(|entry| entry.path == path).unwrap();
+    assert_eq!(comparable(dust_file), comparable(native_file));
+    assert_eq!(dust_file.observed_bytes.apparent, Bytes::Known(1024 * 1024));
+    assert_eq!(dust.root().subtree_bytes, native.root().subtree_bytes);
+    assert_eq!(
+        dust.root().subtree_bytes.apparent,
+        Bytes::Known(1024 * 1024)
+    );
+    if linked {
+        let alias = dust.entries().find(|entry| entry.path == alias).unwrap();
+        assert_eq!(alias.object, dust_file.object);
+        eprintln!("verified sparse hard-link attribution");
+    }
+    let apparent = DustSnapshotProvider
+        .dust_try_open_apparent(tree.path())
+        .unwrap()
+        .expect("apparent mode should retain the Dust traversal");
+    let apparent_file = apparent.entries().find(|entry| entry.path == path).unwrap();
+    assert_eq!(apparent_file.object, native_file.object);
+    assert_eq!(
+        apparent_file.observed_bytes.apparent,
+        Bytes::Known(1024 * 1024)
+    );
+    assert_eq!(apparent_file.observed_bytes.allocated, Bytes::Unknown);
+    assert_eq!(
+        apparent.root().subtree_bytes.apparent,
+        Bytes::Known(1024 * 1024)
+    );
+}

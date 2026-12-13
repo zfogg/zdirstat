@@ -271,6 +271,7 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
         );
     }
     let mut commands = BTreeMap::new();
+    let mut scans = Vec::new();
     for body in &captured["/v1/traces"] {
         for batch in ExportTraceServiceRequest::decode(&body[..])
             .unwrap()
@@ -278,6 +279,9 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
         {
             assert_service(&batch.resource);
             for span in batch.scope_spans.into_iter().flat_map(|scope| scope.spans) {
+                if span.name == "zdirstat.scan" {
+                    scans.push((span.trace_id.clone(), span.parent_span_id.clone()));
+                }
                 if span.name == "zdirstat.cli.command" {
                     let outcome = attribute(&span.attributes, "operation.outcome")
                         .unwrap()
@@ -290,6 +294,11 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
     assert_eq!(commands.len(), 2);
     assert!(commands.values().any(|(_, outcome)| outcome == "success"));
     assert!(commands.values().any(|(_, outcome)| outcome == "error"));
+    assert!(scans.iter().any(|(trace, parent)| {
+        commands
+            .get(trace)
+            .is_some_and(|(command, outcome)| command == parent && outcome == "success")
+    }));
 
     let mut correlated = 0;
     for body in &captured["/custom/logs"] {
@@ -318,6 +327,7 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
 
     let mut saw_duration = false;
     let mut saw_bytes = false;
+    let mut saw_scan_entries = false;
     for body in &captured["/v1/metrics"] {
         for batch in ExportMetricsServiceRequest::decode(&body[..])
             .unwrap()
@@ -346,10 +356,13 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
                     );
                     saw_bytes = true;
                 }
+                if metric.name == "zdirstat.scan.entries" {
+                    saw_scan_entries = true;
+                }
             }
         }
     }
-    assert!(saw_duration && saw_bytes);
+    assert!(saw_duration && saw_bytes && saw_scan_entries);
 }
 
 #[test]
