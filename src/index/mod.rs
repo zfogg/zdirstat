@@ -10,6 +10,8 @@ pub(crate) use replay::SemanticCursor;
 
 pub use replay::{SemanticEvent, SemanticSubtree};
 pub(crate) mod mft_staging;
+#[doc(hidden)]
+pub mod preview;
 pub mod selection;
 pub(crate) mod staging;
 mod storage;

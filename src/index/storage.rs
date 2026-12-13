@@ -755,6 +755,27 @@ impl Read {
             })
     }
 
+    /// Visit a bounded ID-ordered page without materializing all its entries.
+    pub(crate) fn visit_entries_after<E: From<Error>>(
+        &self,
+        root: &Path,
+        after: Option<EntryId>,
+        limit: u32,
+        visit: &mut dyn FnMut(IndexedEntry) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
+        check_page(limit)?;
+        let root = NativePath::new(&normalized(root)?);
+        let cursor = after.map_or(0, |id| i64::try_from(id.0).unwrap_or(i64::MAX));
+        PageEntries::builder()
+            .root(&root.0)
+            .after(cursor)
+            .limit(limit.into())
+            .build()
+            .visit(&self.connection, |row| {
+                visit(record(row.id, row.path, row.parent, &row.data)?.indexed()?)
+            })
+    }
+
     /// Page a directory's direct children in entry-ID order within this pinned read.
     /// The parent entry provides the recursive rollup without reading its children.
     pub fn children_after(

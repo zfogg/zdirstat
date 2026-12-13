@@ -6,6 +6,7 @@ mod client;
 pub(crate) mod codec;
 mod forced_refresh;
 mod foreground;
+mod freshness_session;
 mod listener;
 mod local_index;
 mod scoped_search;
@@ -38,7 +39,11 @@ pub use candidate_sessions::{
     CandidateSearchToken, CandidateSession, CandidateSessionRef, CandidateSessionStart,
 };
 pub use client::{Client, Error, Subscription};
-pub use forced_refresh::{ForcedRefreshUpdate, stream_forced_refresh};
+pub(crate) use forced_refresh::stream_forced_refresh_browsing;
+pub use forced_refresh::{
+    ForcedRefreshResult, ForcedRefreshUpdate, PreviewBrowse, stream_forced_refresh,
+    stream_forced_refresh_paged,
+};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
 pub use local_index::{LocalDirectory, LocalIndex};
@@ -74,6 +79,13 @@ pub struct ClientOverrides {
 pub trait Refresh: Send + Sync + 'static {
     fn roots(&self) -> Vec<PathBuf>;
     fn request(&self, root: &Path) -> RefreshReply;
+    /// Read a bounded provisional page from a separate indexer, if present.
+    fn preview_page(
+        &self,
+        _request: PreviewDirectoryRequest,
+    ) -> Result<PreviewDirectoryPage, String> {
+        Err("preview unavailable".into())
+    }
     /// Queue a new root scan after admission and return its unique preview generation.
     fn force(&self, _root: &Path, _completion: ReconcileCompletion) -> Option<u64> {
         None
@@ -326,6 +338,43 @@ pub struct DirectoryPage {
     pub previous: Option<EntryId>,
 }
 
+/// A bounded page from one provisional scan attempt, never a cleanup authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewDirectoryRequest {
+    pub instance: String,
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub generation: u64,
+    pub epoch: u64,
+    pub revision: Revision,
+    pub directory: Option<EntryId>,
+    pub after: Option<EntryId>,
+    pub before: Option<EntryId>,
+    pub limit: u32,
+}
+
+/// A provisional directory page and its same-revision ancestry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewDirectoryPage {
+    pub page: DirectoryPage,
+    pub ancestors: Vec<IndexedEntry>,
+}
+
+/// Identifies an ephemeral, paged scan view within a service instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewDescriptor {
+    pub epoch: u64,
+    pub revision: Revision,
+    /// Files observed and sized in this scan attempt.
+    #[serde(default)]
+    pub files_sized: u64,
+    /// Files found so far; this can grow until discovery completes.
+    #[serde(default)]
+    pub files_found: u64,
+    #[serde(default)]
+    pub discovery_complete: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitChunkRequest {
     pub revision: Revision,
@@ -392,6 +441,8 @@ pub enum StreamEvent {
         #[serde(with = "codec::path")]
         root: PathBuf,
         snapshot: Option<Box<SnapshotData>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paged: Option<PreviewDescriptor>,
         #[serde(default)]
         problem: Option<String>,
     },

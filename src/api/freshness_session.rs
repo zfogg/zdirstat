@@ -1,0 +1,388 @@
+//! Bounded freshness verification over one pinned index revision.
+//!
+//! Sessions bound the number and lifetime of pinned reads.
+
+use std::{
+    collections::HashMap,
+    io,
+    ops::ControlFlow,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use crate::{
+    index::{Read, Revision},
+    snapshot::{EntryId, EntryKind},
+};
+
+const BATCH: u32 = 4096;
+const MAX_SESSIONS: usize = 4;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+enum VerifyError {
+    Index(crate::index::Error),
+    Stale,
+    Invalid,
+    Overflow,
+    Cancelled,
+}
+
+impl From<crate::index::Error> for VerifyError {
+    fn from(error: crate::index::Error) -> Self {
+        Self::Index(error)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Start {
+    #[serde(with = "super::codec::path")]
+    pub root: PathBuf,
+    pub watermark: Revision,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Started {
+    pub session: String,
+    pub watermark: Revision,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Step {
+    pub session: String,
+    pub ordinal: u64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(super) struct Close {
+    pub session: String,
+}
+
+struct ManagedSession {
+    verifier: FreshnessSession,
+    touched: Instant,
+    next_ordinal: u64,
+    last: Option<FreshnessProgress>,
+}
+
+struct SessionEntry {
+    cancelled: AtomicBool,
+    state: Mutex<ManagedSession>,
+}
+
+type SessionMap = Mutex<HashMap<String, Arc<SessionEntry>>>;
+
+/// Holds a bounded number of short-lived pinned reads. Each session has a
+/// reaper so an abandoned client cannot retain a read transaction forever.
+#[derive(Clone, Default)]
+pub(super) struct FreshnessSessions(Arc<SessionMap>);
+
+impl FreshnessSessions {
+    pub fn insert(&self, verifier: FreshnessSession) -> io::Result<String> {
+        let mut sessions = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("freshness session registry unavailable"))?;
+        if sessions.len() >= MAX_SESSIONS {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "too many freshness sessions",
+            ));
+        }
+        let id = loop {
+            let mut bytes = [0u8; 16];
+            super::listener::tls_provider()
+                .secure_random
+                .fill(&mut bytes)
+                .map_err(|_| io::Error::other("cannot generate freshness session token"))?;
+            let id = hex::encode(bytes);
+            if !sessions.contains_key(&id) {
+                break id;
+            }
+        };
+        sessions.insert(
+            id.clone(),
+            Arc::new(SessionEntry {
+                cancelled: AtomicBool::new(false),
+                state: Mutex::new(ManagedSession {
+                    verifier,
+                    touched: Instant::now(),
+                    next_ordinal: 0,
+                    last: None,
+                }),
+            }),
+        );
+        drop(sessions);
+        let registry = Arc::downgrade(&self.0);
+        let token = id.clone();
+        tokio::spawn(async move { reap(registry, token).await });
+        Ok(id)
+    }
+
+    pub fn step(&self, id: &str, ordinal: u64) -> io::Result<FreshnessProgress> {
+        let session = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("freshness session registry unavailable"))?
+            .get(id)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "freshness session expired"))?;
+        let mut state = session
+            .state
+            .lock()
+            .map_err(|_| io::Error::other("freshness session unavailable"))?;
+        if session.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "freshness session closed",
+            ));
+        }
+        if state.touched.elapsed() >= IDLE_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "freshness session expired",
+            ));
+        }
+        state.touched = Instant::now();
+        if ordinal.checked_add(1) == Some(state.next_ordinal) {
+            return state
+                .last
+                .clone()
+                .ok_or_else(|| io::Error::other("freshness session has no prior result"));
+        }
+        if ordinal != state.next_ordinal {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unexpected freshness step",
+            ));
+        }
+        let next = ordinal
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("freshness step overflow"))?;
+        let progress = state.verifier.step(&session.cancelled)?;
+        // A slow but active batch is not idle; start the next idle window
+        // when its result is ready rather than when the disk read began.
+        state.touched = Instant::now();
+        state.next_ordinal = next;
+        state.last = Some(progress.clone());
+        Ok(progress)
+    }
+
+    pub fn remove(&self, id: &str) -> io::Result<()> {
+        let removed = self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("freshness session registry unavailable"))?
+            .remove(id);
+        if let Some(session) = removed {
+            session.cancelled.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+async fn reap(registry: Weak<SessionMap>, token: String) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(registry) = registry.upgrade() else {
+            break;
+        };
+        let Ok(mut sessions) = registry.lock() else {
+            break;
+        };
+        let Some(session) = sessions.get(&token).cloned() else {
+            break;
+        };
+        let expired = session
+            .state
+            .try_lock()
+            .is_ok_and(|state| state.touched.elapsed() >= IDLE_TIMEOUT);
+        if expired {
+            session.cancelled.store(true, Ordering::Release);
+            sessions.remove(&token);
+            break;
+        }
+    }
+}
+
+pub(super) struct FreshnessSession {
+    read: Option<Read>,
+    watermark: Revision,
+    root: PathBuf,
+    after: Option<EntryId>,
+    checked: u64,
+    saw_root: bool,
+    finished: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub(super) struct FreshnessProgress {
+    pub watermark: Revision,
+    pub checked: u64,
+    pub finished: bool,
+}
+
+impl FreshnessSession {
+    pub fn new(read: Read, root: PathBuf, expected: Revision) -> io::Result<Self> {
+        if read.watermark() != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "index revision changed",
+            ));
+        }
+        let entry = read
+            .by_path(&root, &root)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "indexed root is missing"))?;
+        if entry.entry.parent.is_some()
+            || entry.entry.kind != EntryKind::Directory
+            || entry.entry.path != root
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid indexed root",
+            ));
+        }
+        Ok(Self {
+            read: Some(read),
+            watermark: expected,
+            root,
+            after: None,
+            checked: 0,
+            saw_root: false,
+            finished: false,
+        })
+    }
+
+    pub fn step(&mut self, cancelled: &AtomicBool) -> io::Result<FreshnessProgress> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "freshness session closed",
+            ));
+        }
+        if self.finished {
+            return Ok(self.progress());
+        }
+        let mut after = self.after;
+        let mut checked = self.checked;
+        let mut saw_root = self.saw_root;
+        let mut visited = 0u32;
+        self.read
+            .as_ref()
+            .expect("unfinished verification has a pinned read")
+            .visit_entries_after(&self.root, self.after, BATCH, &mut |indexed| {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(VerifyError::Cancelled);
+                }
+                let entry = &indexed.entry;
+                if entry.stale {
+                    return Err(VerifyError::Stale);
+                }
+                if !entry.path.starts_with(&self.root) || after.is_some_and(|id| entry.id <= id) {
+                    return Err(VerifyError::Invalid);
+                }
+                after = Some(entry.id);
+                checked = checked.checked_add(1).ok_or(VerifyError::Overflow)?;
+                visited += 1;
+                if entry.parent.is_none() && entry.path == self.root {
+                    saw_root = true;
+                }
+                Ok(ControlFlow::Continue(()))
+            })
+            .map_err(|error| match error {
+                VerifyError::Index(error) => io::Error::other(error),
+                VerifyError::Stale => {
+                    io::Error::new(io::ErrorKind::InvalidData, "refresh retained stale entries")
+                }
+                VerifyError::Invalid => {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid refreshed index entry")
+                }
+                VerifyError::Overflow => io::Error::other("too many index entries"),
+                VerifyError::Cancelled => {
+                    io::Error::new(io::ErrorKind::Interrupted, "freshness session closed")
+                }
+            })?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "freshness session closed",
+            ));
+        }
+        if visited < BATCH {
+            if !saw_root {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "refreshed index has no root",
+                ));
+            }
+            self.finished = true;
+            self.read = None;
+        }
+        self.after = after;
+        self.checked = checked;
+        self.saw_root = saw_root;
+        Ok(self.progress())
+    }
+
+    fn progress(&self) -> FreshnessProgress {
+        FreshnessProgress {
+            watermark: self.watermark,
+            checked: self.checked,
+            finished: self.finished,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ops::ControlFlow;
+
+    #[tokio::test]
+    async fn pinned_session_retries_last_step_and_releases_on_close() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"test").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let revision = index.commit_revision(&[scan]).unwrap().unwrap();
+        let mut verifier =
+            FreshnessSession::new(index.read().unwrap(), root.clone(), revision).unwrap();
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            verifier.step(&cancelled).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+        let sessions = FreshnessSessions::default();
+        let id = sessions.insert(verifier).unwrap();
+        // A later commit cannot change the session's pinned observation.
+        let root_revision = index.read().unwrap().root_revision(&root).unwrap();
+        let update = crate::index::Update::changes(
+            root.clone(),
+            root_revision,
+            vec![crate::index::Change::MarkStale {
+                path: root.join("file"),
+                at: std::time::SystemTime::now(),
+            }],
+        );
+        assert!(index.commit_revision(&[update]).unwrap().unwrap() > revision);
+        let first = sessions.step(&id, 0).unwrap();
+        assert!(first.finished);
+        assert_eq!(first.watermark, revision);
+        assert_eq!(first.checked, 2);
+        let retry = sessions.step(&id, 0).unwrap();
+        assert_eq!(retry.checked, first.checked);
+        assert!(sessions.step(&id, 2).is_err());
+        sessions.remove(&id).unwrap();
+        assert_eq!(
+            sessions.step(&id, 1).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+}

@@ -280,6 +280,7 @@ async fn follow(
                     root: preview_root,
                     snapshot,
                     problem,
+                    ..
                 }) => {
                     replica.preview(
                         &mut state,

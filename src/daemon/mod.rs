@@ -132,6 +132,15 @@ pub struct Progress {
 /// A temporary scan view. It is never an index revision or cleanup authority.
 #[derive(Debug, Clone)]
 pub enum Preview {
+    /// An ephemeral disk-backed view; it does not advance the committed index.
+    Paged(crate::index::preview::PreviewHandle),
+    /// Metadata for a paged view owned by a separate authenticated indexer.
+    RemotePaged {
+        generation: u64,
+        base: crate::index::Revision,
+        root: PathBuf,
+        paged: crate::api::PreviewDescriptor,
+    },
     Snapshot {
         generation: u64,
         base: crate::index::Revision,
@@ -1333,6 +1342,7 @@ fn refresh(
     }
     let base = read.watermark();
     let preview_previous = if preview_enabled
+        && forced_generation.is_none()
         && subtree.is_none()
         && previous.as_ref().is_some_and(|entry| {
             entry
@@ -1359,6 +1369,8 @@ fn refresh(
     let new_builder = || {
         if !preview_enabled || subtree.is_some() {
             None
+        } else if forced_generation.is_some() {
+            Some(ProgressiveSnapshot::new(PREVIEW_ENTRY_LIMIT))
         } else if let Some(previous) = &preview_previous {
             Some(ProgressiveSnapshot::with_previous(
                 PREVIEW_ENTRY_LIMIT,
@@ -1369,10 +1381,29 @@ fn refresh(
         }
     };
     let mut builder = new_builder();
+    let new_paged = || {
+        if preview_enabled && subtree.is_none() {
+            match crate::index::preview::PreviewIndex::new_in(
+                root.clone(),
+                index.staging_directory(),
+            ) {
+                Ok(builder) => Some(builder),
+                Err(error) => {
+                    eprintln!("zdirstat paged scan preview unavailable for {root:?}: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    };
+    let mut paged_builder = new_paged();
+    let mut paged_published = false;
+    let mut next_paged = Instant::now();
     let mut next_preview = Instant::now();
     let mut preview_failed =
         preview_enabled && subtree.is_none() && !first_scan && builder.is_none();
-    if preview_failed {
+    if preview_failed && paged_builder.is_none() {
         preview(Preview::Failed {
             generation,
             base,
@@ -1412,17 +1443,22 @@ fn refresh(
         if matches!(event, ScanEvent::Fallback) {
             preview(Preview::Clear { generation });
             builder = new_builder();
-            preview_failed = false;
+            paged_builder = new_paged();
+            paged_published = false;
+            next_paged = Instant::now();
+            preview_failed = preview_enabled && subtree.is_none() && builder.is_none();
         }
         if let Some(current) = &mut builder {
             if let Err(error) = current.accept(event) {
                 eprintln!("zdirstat live scan preview stopped for {root:?}: {error}");
-                preview(Preview::Failed {
-                    generation,
-                    base,
-                    root: root.clone(),
-                    message: error.to_string(),
-                });
+                if paged_builder.is_none() {
+                    preview(Preview::Failed {
+                        generation,
+                        base,
+                        root: root.clone(),
+                        message: error.to_string(),
+                    });
+                }
                 preview_failed = true;
                 builder = None;
             } else if Instant::now() >= next_preview {
@@ -1439,14 +1475,50 @@ fn refresh(
                     Ok(None) => {}
                     Err(error) => {
                         eprintln!("zdirstat live scan preview stopped for {root:?}: {error}");
+                        if paged_builder.is_none() {
+                            preview(Preview::Failed {
+                                generation,
+                                base,
+                                root: root.clone(),
+                                message: error.to_string(),
+                            });
+                        }
+                        preview_failed = true;
+                        builder = None;
+                    }
+                }
+            }
+        }
+        if !matches!(event, ScanEvent::Fallback)
+            && let Some(current) = &mut paged_builder
+        {
+            if let Err(error) = current.accept(event) {
+                eprintln!("zdirstat paged scan preview stopped for {root:?}: {error}");
+                if preview_failed {
+                    preview(Preview::Failed {
+                        generation,
+                        base,
+                        root: root.clone(),
+                        message: error.to_string(),
+                    });
+                }
+                paged_builder = None;
+            } else if preview_failed && Instant::now() >= next_paged {
+                match current.publish(generation, base) {
+                    Ok(handle) => {
+                        preview(Preview::Paged(handle));
+                        paged_published = true;
+                        next_paged = Instant::now() + PREVIEW_INTERVAL;
+                    }
+                    Err(error) => {
+                        eprintln!("zdirstat paged scan preview stopped for {root:?}: {error}");
                         preview(Preview::Failed {
                             generation,
                             base,
                             root: root.clone(),
                             message: error.to_string(),
                         });
-                        preview_failed = true;
-                        builder = None;
+                        paged_builder = None;
                     }
                 }
             }
@@ -1461,7 +1533,7 @@ fn refresh(
         }
         ControlFlow::Continue(())
     });
-    if !preview_failed {
+    if !preview_failed || paged_published {
         preview(Preview::Clear { generation });
     }
     if changed || (!shared.stopping() && inspect(&root).ok() != Some(current)) {

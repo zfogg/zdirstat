@@ -4864,12 +4864,28 @@ where
         }
         requested |= dirty;
         let pane = surface(app.as_ref(), workspace.as_ref(), config_open);
+        if let (Some(map), Some(feed)) = (
+            app.as_ref(),
+            workspace
+                .as_ref()
+                .and_then(|workspace| workspace.local_scan.as_ref()),
+        ) {
+            let directory = map.state.browse_root();
+            feed.browse_remote_directory(
+                (directory != map.snapshot.root().id).then_some(directory),
+            );
+        }
         if let Some(workspace) = workspace.as_mut() {
             let mut closed = false;
             let mut paged_ready = None;
             if let Some(feed) = workspace.local_scan.as_mut() {
                 let (latest, is_closed) = feed.poll();
                 if let Some(latest) = latest {
+                    if !latest.active
+                        && workspace.file_message.as_deref() == Some("Loading provisional page...")
+                    {
+                        workspace.file_message = None;
+                    }
                     if !latest.active
                         && !latest.following
                         && let Some(problem) = &latest.problem
@@ -4896,6 +4912,17 @@ where
             }
             if closed {
                 workspace.local_scan.take();
+            }
+            if let (Some(feed), Some(map)) = (workspace.local_scan.as_ref(), app.as_mut())
+                && feed.is_remote_refresh()
+                && workspace.paged.is_none()
+            {
+                map.input.set_pages_available(feed.has_remote_pages());
+                if feed.has_remote_page()
+                    && workspace.file_message.as_deref() == Some("Loading provisional page...")
+                {
+                    workspace.file_message = None;
+                }
             }
             if let Some(ready) = paged_ready
                 && ready.preview.as_ref().is_none_or(|preview| {
@@ -5032,21 +5059,31 @@ where
             }) && let Some(root) = workspace.force_follow_root.take()
                 && let Some(client) = workspace.client.clone()
             {
-                workspace.paged = Some(PagedFeed::start_read_only(
-                    client,
-                    crate::api::DirectoryRequest {
-                        root: root.clone(),
-                        directory: None,
-                        after: None,
-                        before: None,
-                        limit: 256,
-                        watermark: None,
-                    },
-                    Some(root),
-                    interval,
-                )?);
+                let request = crate::api::DirectoryRequest {
+                    root: root.clone(),
+                    directory: None,
+                    after: None,
+                    before: None,
+                    limit: 256,
+                    watermark: None,
+                };
+                let revision = local_scan_state
+                    .as_ref()
+                    .and_then(|state| state.remote_revision);
+                let waiting_for_pinned_page = revision.is_some();
+                workspace.paged = Some(if let Some(revision) = revision {
+                    PagedFeed::start_read_only_pinned(
+                        client,
+                        request,
+                        Some(root),
+                        interval,
+                        revision,
+                    )?
+                } else {
+                    PagedFeed::start_read_only(client, request, Some(root), interval)?
+                });
                 workspace.initial_preview_feed = true;
-                if let Some(map) = app.as_mut() {
+                if !waiting_for_pinned_page && let Some(map) = app.as_mut() {
                     map.input.set_workspace_available(true, true);
                 }
             }
@@ -5159,7 +5196,15 @@ where
                         preview.acknowledge();
                     }
                 }
+                let pinned_page_ready = workspace.initial_preview_feed
+                    && next.frame.is_some()
+                    && local_scan_state
+                        .as_ref()
+                        .is_some_and(|state| state.remote_revision.is_some());
                 finish_initial_preview(workspace, &mut app, &mut live_state, &next);
+                if pinned_page_ready && let Some(map) = app.as_mut() {
+                    map.input.set_workspace_available(true, true);
+                }
                 if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)?
                 {
                     continue;
@@ -7019,6 +7064,19 @@ where
                 cancel_source_jump(workspace);
                 workspace.page_loading = false;
                 workspace.file_message = Some("Source switch cancelled".into());
+                dirty = true;
+                continue;
+            }
+            if plain_map
+                && let (Some(workspace), Some(map), Event::Key(key)) =
+                    (&mut workspace, &app, &event)
+                && let Some(feed) = workspace.local_scan.as_ref()
+                && feed.is_remote_refresh()
+                && let Some(action) = map.input.map_page_action(*key)
+                && matches!(action, Action::PageUp | Action::PageDown)
+                && feed.browse_remote_page(action == Action::PageDown)
+            {
+                workspace.file_message = Some("Loading provisional page...".into());
                 dirty = true;
                 continue;
             }

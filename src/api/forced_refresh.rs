@@ -1,12 +1,114 @@
 //! Generation-fenced provisional results for a requested full refresh.
-use std::{path::Path, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use super::{Client, ForceRefreshState, StreamEvent};
 use crate::{index::Revision, snapshot::Snapshot};
 
+const PREVIEW_PAGE_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreviewBrowse {
+    pub directory: Option<crate::snapshot::EntryId>,
+    pub after: Option<crate::snapshot::EntryId>,
+    pub before: Option<crate::snapshot::EntryId>,
+}
+
+fn matches_browse_request(
+    selected: Option<&Mutex<PreviewBrowse>>,
+    requested: PreviewBrowse,
+) -> bool {
+    selected.is_none_or(|selected| selected.lock().is_ok_and(|selected| *selected == requested))
+}
+
+fn admit_preview_page(last: &mut Option<(u64, Instant)>, epoch: u64, now: Instant) -> bool {
+    if last.is_some_and(|(previous_epoch, previous)| {
+        previous_epoch == epoch && now.saturating_duration_since(previous) < PREVIEW_PAGE_INTERVAL
+    }) {
+        return false;
+    }
+    *last = Some((epoch, now));
+    true
+}
+
+#[cfg(test)]
+mod preview_throttle_tests {
+    use super::*;
+
+    #[test]
+    fn page_reads_are_throttled_but_new_attempts_start_immediately() {
+        let start = Instant::now();
+        let mut last = None;
+        assert!(admit_preview_page(&mut last, 1, start));
+        assert!(!admit_preview_page(
+            &mut last,
+            1,
+            start + Duration::from_millis(499)
+        ));
+        assert!(admit_preview_page(
+            &mut last,
+            1,
+            start + Duration::from_millis(500)
+        ));
+        assert!(admit_preview_page(
+            &mut last,
+            2,
+            start + Duration::from_millis(501)
+        ));
+        assert!(!admit_preview_page(
+            &mut last,
+            2,
+            start + Duration::from_millis(502)
+        ));
+    }
+
+    #[test]
+    fn old_directory_response_is_not_selected_after_navigation() {
+        let selected = Mutex::new(PreviewBrowse::default());
+        let root = PreviewBrowse::default();
+        assert!(matches_browse_request(Some(&selected), root));
+        let child = PreviewBrowse {
+            directory: Some(crate::snapshot::EntryId(42)),
+            ..root
+        };
+        *selected.lock().unwrap() = child;
+        assert!(!matches_browse_request(Some(&selected), root));
+        assert!(matches_browse_request(Some(&selected), child));
+        selected.lock().unwrap().after = Some(crate::snapshot::EntryId(100));
+        assert!(!matches_browse_request(Some(&selected), child));
+    }
+}
+
+/// A completed refresh can be too large to materialize as one snapshot.
+pub enum ForcedRefreshResult {
+    Snapshot(Snapshot),
+    Paged {
+        root: std::path::PathBuf,
+        watermark: Revision,
+    },
+}
+
 /// Provisional frames are never committed evidence or cleanup authority.
 pub enum ForcedRefreshUpdate {
     Preview(Snapshot),
+    /// A bounded paged preview and its scan-local progress.
+    Paged {
+        instance: String,
+        root: std::path::PathBuf,
+        generation: u64,
+        descriptor: super::PreviewDescriptor,
+        /// The first bounded root page, if it was still available when read.
+        page: Option<super::PreviewDirectoryPage>,
+        /// The directory and cursor used to obtain the page.
+        page_request: Option<PreviewBrowse>,
+    },
+    /// Entries checked for retained stale data after a large refresh.
+    Verifying {
+        checked: u64,
+    },
     Clear,
     Problem(String),
 }
@@ -16,8 +118,40 @@ pub enum ForcedRefreshUpdate {
 pub async fn stream_forced_refresh(
     client: &Client,
     requested: &Path,
-    mut publish: impl FnMut(ForcedRefreshUpdate),
+    publish: impl FnMut(ForcedRefreshUpdate),
 ) -> Result<Snapshot, String> {
+    match stream_forced_refresh_inner(client, requested, publish, false, None).await? {
+        ForcedRefreshResult::Snapshot(snapshot) => Ok(snapshot),
+        ForcedRefreshResult::Paged { .. } => Err("refreshed index requires a paged view".into()),
+    }
+}
+
+/// Refresh and permit a bounded paged result after checking that no entries
+/// retained from an earlier scan are being presented as fresh.
+pub async fn stream_forced_refresh_paged(
+    client: &Client,
+    requested: &Path,
+    publish: impl FnMut(ForcedRefreshUpdate),
+) -> Result<ForcedRefreshResult, String> {
+    stream_forced_refresh_inner(client, requested, publish, true, None).await
+}
+
+pub(crate) async fn stream_forced_refresh_browsing(
+    client: &Client,
+    requested: &Path,
+    directory: Arc<Mutex<PreviewBrowse>>,
+    publish: impl FnMut(ForcedRefreshUpdate),
+) -> Result<ForcedRefreshResult, String> {
+    stream_forced_refresh_inner(client, requested, publish, true, Some(directory)).await
+}
+
+async fn stream_forced_refresh_inner(
+    client: &Client,
+    requested: &Path,
+    mut publish: impl FnMut(ForcedRefreshUpdate),
+    allow_paged: bool,
+    directory: Option<Arc<Mutex<PreviewBrowse>>>,
+) -> Result<ForcedRefreshResult, String> {
     let mut cursor = client
         .status()
         .await
@@ -33,8 +167,36 @@ pub async fn stream_forced_refresh(
         .map_err(|error| error.to_string())?;
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_preview_page = None;
+    let mut latest_preview: Option<super::PreviewDescriptor> = None;
+    let mut requested_directory = PreviewBrowse::default();
+    let mut page_tasks: tokio::task::JoinSet<(
+        super::PreviewDirectoryRequest,
+        Revision,
+        Option<super::PreviewDirectoryPage>,
+    )> = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            result = page_tasks.join_next(), if !page_tasks.is_empty() => {
+                if let Some(Ok((request, base, page))) = result
+                    && base == cursor
+                    && let Some(latest) = latest_preview.as_ref()
+                    && latest.epoch == request.epoch
+                    && matches_browse_request(directory.as_deref(), PreviewBrowse {
+                        directory: request.directory, after: request.after, before: request.before,
+                    })
+                    && let Some(page) = page
+                    && super::bridge::proxy::valid_preview_page(&request, &page)
+                {
+                    let mut descriptor = latest.clone();
+                    descriptor.revision = request.revision;
+                    publish(ForcedRefreshUpdate::Paged {
+                        instance: request.instance, root: request.root,
+                        generation: request.generation, descriptor, page: Some(page),
+                        page_request: Some(PreviewBrowse { directory: request.directory, after: request.after, before: request.before }),
+                    });
+                }
+            }
             _ = poll.tick() => {
                 let status = client.force_refresh_status(&ticket).await.map_err(|error| {
                     publish(ForcedRefreshUpdate::Clear);
@@ -52,7 +214,38 @@ pub async fn stream_forced_refresh(
                         return Err(format!("forced refresh failed: {message}"));
                     }
                     ForceRefreshState::Complete { watermark } => {
-                        let response = client.snapshot(&status.root).await.map_err(|error| error.to_string())?;
+                        if allow_paged {
+                            let page = match client.directory(&super::DirectoryRequest {
+                                root: status.root.clone(), directory: None, after: None,
+                                before: None, limit: 1, watermark: Some(watermark),
+                            }).await {
+                                Ok(page) => page,
+                                Err(error) => {
+                                    publish(ForcedRefreshUpdate::Clear);
+                                    return Err(format!("could not read the refreshed root: {error}"));
+                                }
+                            };
+                            let counts = page.directory.entry.descendants;
+                            let count = counts.files.saturating_add(counts.directories).saturating_add(1);
+                            if count > u64::from(crate::index::MAX_SNAPSHOT_ENTRIES) {
+                                if let Err(error) = verify_fresh_pages(client, &status.root, watermark, &mut publish).await {
+                                    publish(ForcedRefreshUpdate::Clear);
+                                    return Err(error);
+                                }
+                                return Ok(ForcedRefreshResult::Paged { root: status.root, watermark });
+                            }
+                        }
+                        let response = match client.snapshot(&status.root).await {
+                            Ok(response) => response,
+                            Err(super::Error::Response { ref code, .. }) if allow_paged && code == "index_limit" => {
+                                if let Err(error) = verify_fresh_pages(client, &status.root, watermark, &mut publish).await {
+                                    publish(ForcedRefreshUpdate::Clear);
+                                    return Err(error);
+                                }
+                                return Ok(ForcedRefreshResult::Paged { root: status.root, watermark });
+                            }
+                            Err(error) => return Err(error.to_string()),
+                        };
                         if response.watermark < watermark {
                             publish(ForcedRefreshUpdate::Clear);
                             return Err("server returned a snapshot older than the completed refresh".into());
@@ -63,7 +256,7 @@ pub async fn stream_forced_refresh(
                             publish(ForcedRefreshUpdate::Clear);
                             return Err("completed refresh returned a different root".into());
                         }
-                        return Ok(snapshot);
+                        return Ok(ForcedRefreshResult::Snapshot(snapshot));
                     }
                 }
             }
@@ -72,10 +265,40 @@ pub async fn stream_forced_refresh(
                     publish(ForcedRefreshUpdate::Clear);
                     format!("forced refresh stream disconnected: {error}")
                 })? {
-                    StreamEvent::Preview { generation, instance, base, root, snapshot, problem }
+                    StreamEvent::Preview { generation, instance, base, root, snapshot, problem, paged }
                         if generation == ticket.generation && instance == ticket.instance
                             && dunce::simplified(&root) == dunce::simplified(requested) && base == cursor => {
                         if let Some(problem) = problem { publish(ForcedRefreshUpdate::Problem(problem)); }
+                        if let Some(paged) = paged {
+                            let browse = directory.as_ref().and_then(|selected| selected.lock().ok().map(|v| *v)).unwrap_or_default();
+                            let request = super::PreviewDirectoryRequest {
+                                instance: instance.clone(), root: root.clone(), generation,
+                                epoch: paged.epoch, revision: paged.revision,
+                                directory: browse.directory,
+                                after: browse.after, before: browse.before, limit: super::MAX_QUERY_PAGE,
+                            };
+                            if latest_preview.as_ref().is_some_and(|old| old.epoch != paged.epoch) {
+                                page_tasks.abort_all();
+                            }
+                            if requested_directory != browse {
+                                page_tasks.abort_all();
+                                requested_directory = browse;
+                            }
+                            latest_preview = Some(paged.clone());
+                            if allow_paged && page_tasks.is_empty()
+                                && admit_preview_page(&mut last_preview_page, paged.epoch, Instant::now()) {
+                                let client = client.clone();
+                                page_tasks.spawn(async move {
+                                    let page = tokio::time::timeout(Duration::from_secs(5), client.preview_directory(&request))
+                                        .await.ok().and_then(Result::ok);
+                                    (request, base, page)
+                                });
+                            }
+                            publish(ForcedRefreshUpdate::Paged { instance, root, generation, descriptor: paged, page: None, page_request: None });
+                            continue;
+                        }
+                        latest_preview = None;
+                        page_tasks.abort_all();
                         match snapshot {
                             Some(snapshot) => {
                                 let snapshot = snapshot.into_snapshot().map_err(|error| error.to_string())?;
@@ -89,6 +312,8 @@ pub async fn stream_forced_refresh(
                         }
                     }
                     StreamEvent::Commit { commit } => {
+                        latest_preview = None;
+                        page_tasks.abort_all();
                         if commit.revision != Revision(cursor.0.saturating_add(1)) {
                             publish(ForcedRefreshUpdate::Clear);
                             return Err("forced refresh stream has a revision gap".into());
@@ -98,6 +323,8 @@ pub async fn stream_forced_refresh(
                         publish(ForcedRefreshUpdate::Clear);
                     }
                     StreamEvent::CommitPaged { revision } => {
+                        latest_preview = None;
+                        page_tasks.abort_all();
                         if revision != Revision(cursor.0.saturating_add(1)) {
                             publish(ForcedRefreshUpdate::Clear);
                             return Err("forced refresh stream has a revision gap".into());
@@ -116,5 +343,235 @@ pub async fn stream_forced_refresh(
                 }
             }
         }
+    }
+}
+
+async fn verify_fresh_pages(
+    client: &Client,
+    root: &Path,
+    watermark: Revision,
+    publish: &mut impl FnMut(ForcedRefreshUpdate),
+) -> Result<(), String> {
+    if verify_fresh_pinned(client, root, watermark, publish).await? {
+        return Ok(());
+    }
+    let root_page = client
+        .directory(&super::DirectoryRequest {
+            root: root.to_owned(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 1,
+            watermark: Some(watermark),
+        })
+        .await
+        .map_err(|error| format!("could not verify the refreshed root: {error}"))?;
+    let indexed_root = &root_page.directory.entry;
+    if root_page.watermark != watermark
+        || indexed_root.parent.is_some()
+        || indexed_root.kind != crate::snapshot::EntryKind::Directory
+        || dunce::simplified(&indexed_root.path) != dunce::simplified(root)
+    {
+        return Err("refreshed index returned a different root or revision".into());
+    }
+    let root = indexed_root.path.as_path();
+    let mut after = None;
+    let mut saw_root = false;
+    let mut checked = 0u64;
+    let mut last_report = std::time::Instant::now();
+    loop {
+        let page = client
+            .query(&super::QueryRequest {
+                root: root.to_owned(),
+                watermark: Some(watermark),
+                query: super::Query::Page {
+                    after,
+                    limit: super::MAX_QUERY_PAGE,
+                    filter: super::PageFilter::All,
+                },
+            })
+            .await
+            .map_err(|error| format!("could not verify the refreshed index: {error}"))?;
+        if page.watermark != watermark || page.entries.len() > super::MAX_QUERY_PAGE as usize {
+            return Err("refreshed index changed during verification".into());
+        }
+        if page
+            .entries
+            .windows(2)
+            .any(|pair| pair[0].entry.id >= pair[1].entry.id)
+            || page
+                .entries
+                .first()
+                .is_some_and(|entry| after.is_some_and(|id| entry.entry.id <= id))
+        {
+            return Err("refreshed index returned entries out of order".into());
+        }
+        for indexed in &page.entries {
+            let entry = &indexed.entry;
+            if entry.stale {
+                return Err(
+                    "refresh retained stale entries; a refreshed-only view is unavailable".into(),
+                );
+            }
+            if !entry.path.starts_with(root) {
+                return Err("refreshed index returned an entry outside the requested root".into());
+            }
+            if entry.parent.is_none() && dunce::simplified(&entry.path) == dunce::simplified(root) {
+                saw_root = true;
+            }
+        }
+        checked = checked.saturating_add(page.entries.len() as u64);
+        if last_report.elapsed() >= Duration::from_millis(500) {
+            publish(ForcedRefreshUpdate::Verifying { checked });
+            last_report = std::time::Instant::now();
+        }
+        let Some(next) = page.next else {
+            break;
+        };
+        if page
+            .entries
+            .last()
+            .is_none_or(|entry| entry.entry.id != next)
+            || after.is_some_and(|previous| next <= previous)
+        {
+            return Err("refreshed index returned an invalid page cursor".into());
+        }
+        after = Some(next);
+    }
+    if !saw_root {
+        return Err("completed refresh has no committed root".into());
+    }
+    Ok(())
+}
+
+/// A newer service can hold a bounded, expiring read session across steps.
+/// Return false only when the service does not implement this endpoint.
+async fn verify_fresh_pinned(
+    client: &Client,
+    root: &Path,
+    watermark: Revision,
+    publish: &mut impl FnMut(ForcedRefreshUpdate),
+) -> Result<bool, String> {
+    use super::freshness_session::{Close, Start, Step};
+    let started = match client
+        .freshness_start(&Start {
+            root: root.to_owned(),
+            watermark,
+        })
+        .await
+    {
+        Ok(started) => started,
+        Err(super::Error::Response {
+            status: 404,
+            ref code,
+            ..
+        }) if code == "http_error" => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "could not start refreshed index verification: {error}"
+            ));
+        }
+    };
+    if started.watermark != watermark
+        || started.session.len() != 32
+        || !started.session.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("server returned an invalid freshness session".into());
+    }
+    let result = async {
+        let mut ordinal = 0u64;
+        let mut checked = 0u64;
+        let mut last_report = Instant::now();
+        loop {
+            let progress = client
+                .freshness_step(&Step {
+                    session: started.session.clone(),
+                    ordinal,
+                })
+                .await
+                .map_err(|error| format!("could not verify the refreshed index: {error}"))?;
+            if progress.watermark != watermark
+                || progress.checked < checked
+                || progress.checked.saturating_sub(checked) > 4096
+                || (!progress.finished && progress.checked == checked)
+            {
+                return Err("server returned invalid freshness progress".to_owned());
+            }
+            checked = progress.checked;
+            if last_report.elapsed() >= Duration::from_millis(500) {
+                publish(ForcedRefreshUpdate::Verifying { checked });
+                last_report = Instant::now();
+            }
+            if progress.finished {
+                if checked == 0 {
+                    return Err("completed refresh has no committed root".to_owned());
+                }
+                break Ok(true);
+            }
+            ordinal = ordinal.checked_add(1).ok_or("too many freshness steps")?;
+        }
+    }
+    .await;
+    // If the caller cancels during a request, the service reaps the session.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.freshness_close(&Close {
+            session: started.session,
+        }),
+    )
+    .await;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{ops::ControlFlow, path::PathBuf, sync::Arc, time::SystemTime};
+    struct NoRefresh;
+    impl super::super::Refresh for NoRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn request(&self, _: &Path) -> super::super::RefreshReply {
+            super::super::RefreshReply::Busy
+        }
+    }
+
+    #[tokio::test]
+    async fn paged_freshness_rejects_stale_entries_and_changed_watermarks() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let first = index.commit_revision(&[scan]).unwrap().unwrap();
+        let client =
+            Client::in_process(super::super::Api::new(index.clone(), Arc::new(NoRefresh)).unwrap());
+        verify_fresh_pages(&client, &root, first, &mut |_| {})
+            .await
+            .unwrap();
+        let root_revision = index.read().unwrap().root_revision(&root).unwrap();
+        let stale = crate::index::Update::changes(
+            root.clone(),
+            root_revision,
+            vec![crate::index::Change::MarkStale {
+                path: root.join("file"),
+                at: SystemTime::now(),
+            }],
+        );
+        let second = index.commit_revision(&[stale]).unwrap().unwrap();
+        assert!(
+            verify_fresh_pages(&client, &root, first, &mut |_| {})
+                .await
+                .is_err()
+        );
+        assert!(
+            verify_fresh_pages(&client, &root, second, &mut |_| {})
+                .await
+                .unwrap_err()
+                .contains("stale")
+        );
     }
 }

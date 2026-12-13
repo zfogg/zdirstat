@@ -1328,7 +1328,7 @@ impl PagedFeed {
         canonical: Option<PathBuf>,
         interval: Duration,
     ) -> io::Result<Self> {
-        Self::start_mode(client, request, canonical, interval, true)
+        Self::start_mode(client, request, canonical, interval, true, None)
     }
 
     pub fn start_read_only(
@@ -1337,7 +1337,17 @@ impl PagedFeed {
         canonical: Option<PathBuf>,
         interval: Duration,
     ) -> io::Result<Self> {
-        Self::start_mode(client, request, canonical, interval, false)
+        Self::start_mode(client, request, canonical, interval, false, None)
+    }
+
+    pub fn start_read_only_pinned(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+        expected: Revision,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, request, canonical, interval, false, Some(expected))
     }
 
     fn start_mode(
@@ -1346,6 +1356,7 @@ impl PagedFeed {
         canonical: Option<PathBuf>,
         interval: Duration,
         request_refresh: bool,
+        expected_initial: Option<Revision>,
     ) -> io::Result<Self> {
         let (request, requests) = watch::channel(request);
         let fresh_root_generation = Arc::new(AtomicU64::new(0));
@@ -1379,7 +1390,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, request_refresh, worker_generation, worker_root_lock) => {}
+                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, request_refresh, worker_generation, worker_root_lock, expected_initial) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -1646,6 +1657,7 @@ pub(super) async fn follow(
     request_refresh: bool,
     fresh_root_generation: Arc<AtomicU64>,
     fresh_root_lock: Arc<Mutex<()>>,
+    mut expected_initial: Option<Revision>,
 ) {
     let mut view = PagedView::default();
     let mut next_load = time::Instant::now();
@@ -1721,6 +1733,14 @@ pub(super) async fn follow(
         let frame = match result {
             None => None,
             Some(Ok((frame, alias))) => {
+                if expected_initial.is_some_and(|expected| frame.page.watermark != expected) {
+                    view.problem = Some(
+                        "The index changed after the refresh; retry the refreshed view".into(),
+                    );
+                    mark_disconnected(&mut view);
+                    proof_gate.publish(&updates, view.clone());
+                    return;
+                }
                 if fresh_root_generation.load(Ordering::SeqCst) != generation
                     || requests.has_changed().unwrap_or(true)
                 {
@@ -1728,6 +1748,7 @@ pub(super) async fn follow(
                     baselines.clear();
                     continue 'reconnect;
                 }
+                expected_initial = None;
                 if alias.is_some() {
                     canonical_alias = alias;
                 }
@@ -1740,6 +1761,7 @@ pub(super) async fn follow(
                     matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "first_scan")
                 });
                 if first_scan
+                    && request_refresh
                     && admitted_root.as_ref() != Some(&admission_root)
                     && let Ok(
                         RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh,
@@ -2400,7 +2422,10 @@ async fn fetch_page(
     Err("indexed directory changed repeatedly while loading its page".into())
 }
 
-fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snapshot, FrameError> {
+pub(super) fn projection(
+    page: &DirectoryPage,
+    ancestors: Vec<IndexedEntry>,
+) -> Result<Snapshot, FrameError> {
     let root = ancestors
         .iter()
         .find(|entry| entry.entry.parent.is_none())

@@ -79,6 +79,7 @@ struct Shared {
     published: watch::Sender<Revision>,
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
     preview: watch::Sender<Option<Arc<PreviewFrame>>>,
+    preview_pages: crate::index::preview::PreviewRegistry,
     forced: Mutex<BTreeMap<u64, ForceRefreshStatus>>,
     force_instance: String,
     shutdown: watch::Sender<bool>,
@@ -90,6 +91,8 @@ struct Shared {
     type_sessions: super::type_sessions::Sessions,
     candidate_sessions: super::candidate_sessions::Sessions,
     candidate_starts: Arc<Semaphore>,
+    freshness_sessions: super::freshness_session::FreshnessSessions,
+    freshness_steps: Arc<Semaphore>,
     semantic_key: [u8; 32],
     #[cfg(test)]
     reconcile_wait: Duration,
@@ -103,6 +106,7 @@ struct PreviewFrame {
     root: PathBuf,
     json: String,
     failed: bool,
+    epoch: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -129,6 +133,7 @@ impl Api {
                 published: watch::channel(watermark).0,
                 progress: watch::channel(BTreeMap::new()).0,
                 preview: watch::channel(None).0,
+                preview_pages: crate::index::preview::PreviewRegistry::default(),
                 forced: Mutex::new(BTreeMap::new()),
                 force_instance: hex::encode(force_instance),
                 shutdown: watch::channel(false).0,
@@ -140,6 +145,8 @@ impl Api {
                 type_sessions: super::type_sessions::Sessions::default(),
                 candidate_sessions: super::candidate_sessions::Sessions::default(),
                 candidate_starts: Arc::new(Semaphore::new(2)),
+                freshness_sessions: super::freshness_session::FreshnessSessions::default(),
+                freshness_steps: Arc::new(Semaphore::new(4)),
                 semantic_key,
                 #[cfg(test)]
                 reconcile_wait: RECONCILE_WAIT,
@@ -206,12 +213,16 @@ impl Api {
                     return false;
                 };
                 let (generation, base) = (frame.generation, frame.base);
+                if let Some(epoch) = frame.epoch {
+                    let _ = self.inner.preview_pages.close(&root, generation, epoch);
+                }
                 let json = serde_json::to_string(&StreamEvent::Preview {
                     generation,
                     instance: self.inner.force_instance.clone(),
                     base,
                     root: root.clone(),
                     snapshot: None,
+                    paged: None,
                     problem: None,
                 })
                 .expect("preview reset encodes");
@@ -221,6 +232,7 @@ impl Api {
                     root,
                     json,
                     failed: false,
+                    epoch: None,
                 }));
                 true
             });
@@ -231,6 +243,70 @@ impl Api {
     pub fn preview(&self, preview: crate::daemon::Preview) {
         use crate::daemon::Preview;
         match preview {
+            Preview::Paged(handle) => {
+                let generation = handle.generation;
+                let base = handle.base;
+                let root = handle.root.clone();
+                let epoch = handle.epoch;
+                let revision = handle.revision;
+                let files_sized = handle.files_sized;
+                let files_found = handle.files_found;
+                let discovery_complete = handle.discovery_complete;
+                if let Err(error) = self.inner.preview_pages.publish(handle) {
+                    eprintln!("zdirstat could not publish scan preview: {error}");
+                    return;
+                }
+                let json = serde_json::to_string(&StreamEvent::Preview {
+                    generation,
+                    instance: self.inner.force_instance.clone(),
+                    base,
+                    root: root.clone(),
+                    snapshot: None,
+                    paged: Some(super::PreviewDescriptor {
+                        epoch,
+                        revision,
+                        files_sized,
+                        files_found,
+                        discovery_complete,
+                    }),
+                    problem: None,
+                })
+                .expect("paged preview encodes");
+                self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                    generation,
+                    base,
+                    root,
+                    json,
+                    failed: false,
+                    epoch: Some(epoch),
+                })));
+            }
+            Preview::RemotePaged {
+                generation,
+                base,
+                root,
+                paged,
+            } => {
+                let epoch = paged.epoch;
+                let json = serde_json::to_string(&StreamEvent::Preview {
+                    generation,
+                    instance: self.inner.force_instance.clone(),
+                    base,
+                    root: root.clone(),
+                    snapshot: None,
+                    paged: Some(paged),
+                    problem: None,
+                })
+                .expect("remote paged preview encodes");
+                self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                    generation,
+                    base,
+                    root,
+                    json,
+                    failed: false,
+                    epoch: Some(epoch),
+                })));
+            }
             Preview::Snapshot {
                 generation,
                 base,
@@ -247,6 +323,7 @@ impl Api {
                         None,
                         Vec::new(),
                     ))),
+                    paged: None,
                     problem: None,
                 };
                 let mut frame = CommitFrame(Vec::new());
@@ -259,6 +336,7 @@ impl Api {
                             root,
                             json,
                             failed: false,
+                            epoch: None,
                         })));
                     }
                     Err(error) => {
@@ -284,12 +362,16 @@ impl Api {
                     };
                     let root = frame.root.clone();
                     let base = frame.base;
+                    if let Some(epoch) = frame.epoch {
+                        let _ = self.inner.preview_pages.close(&root, generation, epoch);
+                    }
                     let json = serde_json::to_string(&StreamEvent::Preview {
                         generation,
                         instance: self.inner.force_instance.clone(),
                         base,
                         root: root.clone(),
                         snapshot: None,
+                        paged: None,
                         problem: None,
                     })
                     .expect("preview reset encodes");
@@ -299,6 +381,7 @@ impl Api {
                         root,
                         json,
                         failed: false,
+                        epoch: None,
                     }));
                     true
                 });
@@ -309,12 +392,20 @@ impl Api {
                 root,
                 message,
             } => {
+                if let Some(frame) = self.inner.preview.borrow().as_ref()
+                    && frame.generation == generation
+                    && frame.root == root
+                    && let Some(epoch) = frame.epoch
+                {
+                    let _ = self.inner.preview_pages.close(&root, generation, epoch);
+                }
                 let json = serde_json::to_string(&StreamEvent::Preview {
                     generation,
                     instance: self.inner.force_instance.clone(),
                     base,
                     root: root.clone(),
                     snapshot: None,
+                    paged: None,
                     problem: Some(message),
                 })
                 .expect("preview error encodes");
@@ -324,6 +415,7 @@ impl Api {
                     root,
                     json,
                     failed: true,
+                    epoch: None,
                 })));
             }
         }
@@ -346,6 +438,9 @@ impl Api {
             .route("/v1/status", get(status))
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/query", post(query))
+            .route("/v2/freshness/start", post(freshness_start))
+            .route("/v2/freshness/step", post(freshness_step))
+            .route("/v2/freshness/close", post(freshness_close))
             .route("/v1/directory", post(directory_page))
             .route("/v1/candidate-session/start", post(candidate_session_start))
             .route("/v1/candidate-session/build", post(candidate_session_build))
@@ -405,6 +500,7 @@ impl Api {
             .route("/v1/refresh", post(refresh))
             .route("/v1/refresh/force", post(force_refresh))
             .route("/v1/refresh/force-status", post(force_refresh_status))
+            .route("/v2/preview/directory", post(preview_directory))
             .route("/v1/reconcile", post(reconcile))
             .route("/v1/stream", get(upgrade))
             .with_state(self.clone())
@@ -508,6 +604,12 @@ pub(super) enum Failure {
     MissingForce,
     #[error("index watermark changed; restart the query")]
     Changed,
+    #[error("freshness session is unavailable")]
+    MissingFreshness,
+    #[error("too many freshness sessions")]
+    FreshnessLimit,
+    #[error("refresh retained stale or invalid entries")]
+    StaleFreshness,
     #[error("{0}")]
     SearchInput(&'static str),
     #[error("the first committed scan is pending; retry after the root is indexed")]
@@ -562,6 +664,9 @@ impl IntoResponse for Failure {
             Self::ForceBusy => (StatusCode::TOO_MANY_REQUESTS, "force_refresh_busy"),
             Self::MissingForce => (StatusCode::NOT_FOUND, "force_refresh_unknown"),
             Self::Changed => (StatusCode::CONFLICT, "watermark_changed"),
+            Self::MissingFreshness => (StatusCode::NOT_FOUND, "freshness_session_missing"),
+            Self::FreshnessLimit => (StatusCode::TOO_MANY_REQUESTS, "freshness_sessions_full"),
+            Self::StaleFreshness => (StatusCode::UNPROCESSABLE_ENTITY, "freshness_stale"),
             Self::SearchInput(_) => (StatusCode::BAD_REQUEST, "invalid_query"),
             Self::FirstScan => (StatusCode::SERVICE_UNAVAILABLE, "first_scan"),
             Self::IndexLimit(_) => (StatusCode::UNPROCESSABLE_ENTITY, "index_limit"),
@@ -1473,6 +1578,53 @@ async fn directory_page(
     Ok(Json(page))
 }
 
+async fn preview_directory(
+    State(api): State<Api>,
+    request: Result<Json<super::PreviewDirectoryRequest>, JsonRejection>,
+) -> Result<Json<super::PreviewDirectoryPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if request.instance != api.inner.force_instance
+        || !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || (request.after.is_some() && request.before.is_some())
+    {
+        return Err(Failure::BadRequest);
+    }
+    let permit = api
+        .inner
+        .readers
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Failure::Internal)?;
+    let registry = api.inner.preview_pages.clone();
+    let refresh = api.inner.refresh.clone();
+    let revision = request.revision;
+    let page = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        match registry.directory(&request) {
+            Ok(Some(page)) => Ok(super::PreviewDirectoryPage {
+                ancestors: page.ancestors,
+                page: super::DirectoryPage {
+                    watermark: revision,
+                    reference_at: page.reference_at,
+                    directory: page.directory,
+                    children: page.children,
+                    next: page.next,
+                    previous: page.previous,
+                },
+            }),
+            Ok(None) => Err(Failure::MissingDirectory),
+            Err(crate::index::preview::PreviewReadError::Changed) => {
+                refresh.preview_page(request).map_err(|_| Failure::Changed)
+            }
+            Err(crate::index::preview::PreviewReadError::Index(error)) => Err(error.into()),
+        }
+    })
+    .await
+    .map_err(|_| Failure::Internal)??;
+    Ok(Json(page))
+}
+
 async fn commit_chunk(
     State(api): State<Api>,
     request: Result<Json<super::CommitChunkRequest>, JsonRejection>,
@@ -1670,6 +1822,94 @@ async fn semantic_replay_version(
         events,
         next,
     }))
+}
+
+fn freshness_failure(error: io::Error) -> Failure {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::Interrupted => Failure::MissingFreshness,
+        io::ErrorKind::WouldBlock => Failure::FreshnessLimit,
+        io::ErrorKind::InvalidInput => Failure::BadRequest,
+        io::ErrorKind::InvalidData => Failure::StaleFreshness,
+        _ => Failure::Internal,
+    }
+}
+
+async fn freshness_start(
+    State(api): State<Api>,
+    request: Result<Json<super::freshness_session::Start>, JsonRejection>,
+) -> Result<Json<super::freshness_session::Started>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let watermark = request.watermark;
+    let verifier = api
+        .read(move |read| {
+            if read.watermark() != watermark {
+                return Err(Failure::Changed);
+            }
+            let root = indexed_root(&read, &request.root)?;
+            if read.root_revision(&root)? == Revision(0) {
+                return Err(Failure::MissingRoot);
+            }
+            super::freshness_session::FreshnessSession::new(read, root, watermark)
+                .map_err(freshness_failure)
+        })
+        .await?;
+    let session = api
+        .inner
+        .freshness_sessions
+        .insert(verifier)
+        .map_err(freshness_failure)?;
+    Ok(Json(super::freshness_session::Started {
+        session,
+        watermark,
+    }))
+}
+
+async fn freshness_step(
+    State(api): State<Api>,
+    request: Result<Json<super::freshness_session::Step>, JsonRejection>,
+) -> Result<Json<super::freshness_session::FreshnessProgress>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if request.session.len() != 32 || !request.session.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Failure::BadRequest);
+    }
+    let permit = api
+        .inner
+        .freshness_steps
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| Failure::FreshnessLimit)?;
+    let sessions = api.inner.freshness_sessions.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let result = sessions.step(&request.session, request.ordinal);
+        if result
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::InvalidData)
+        {
+            let _ = sessions.remove(&request.session);
+        }
+        result
+    })
+    .await
+    .map_err(|_| Failure::Internal)?;
+    Ok(Json(result.map_err(freshness_failure)?))
+}
+
+async fn freshness_close(
+    State(api): State<Api>,
+    request: Result<Json<super::freshness_session::Close>, JsonRejection>,
+) -> Result<Json<bool>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if request.session.len() != 32 || !request.session.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Failure::BadRequest);
+    }
+    api.inner
+        .freshness_sessions
+        .remove(&request.session)
+        .map_err(freshness_failure)?;
+    Ok(Json(true))
 }
 
 async fn query(
@@ -2387,6 +2627,54 @@ mod tests {
         fn request(&self, _: &Path) -> RefreshReply {
             unreachable!("no configured roots")
         }
+    }
+
+    #[tokio::test]
+    async fn paged_preview_api_is_fenced_by_instance_and_clear() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let index = Index::open(temp.path().join("committed.sqlite")).unwrap();
+        let api = Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        let mut builder = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        let observed = crate::scan::Observation {
+            path: root.clone(),
+            kind: crate::snapshot::EntryKind::Directory,
+            object: None,
+            links: None,
+            bytes: crate::snapshot::ByteSizes {
+                apparent: crate::snapshot::Bytes::Known(0),
+                allocated: crate::snapshot::Bytes::Known(0),
+            },
+            observed_at: std::time::SystemTime::now(),
+            modified_at: None,
+            created_at: None,
+        };
+        builder
+            .accept(crate::scan::ScanEvent::Observed(&observed))
+            .unwrap();
+        let handle = builder.publish(4, Revision(0)).unwrap();
+        let mut request = super::super::PreviewDirectoryRequest {
+            instance: api.inner.force_instance.clone(),
+            root: root.clone(),
+            generation: 4,
+            epoch: handle.epoch,
+            revision: handle.revision,
+            directory: None,
+            after: None,
+            before: None,
+            limit: 2,
+        };
+        api.preview(crate::daemon::Preview::Paged(handle));
+        let client = super::super::Client::in_process(api.clone());
+        let page = client.preview_directory(&request).await.unwrap();
+        assert_eq!(page.page.directory.entry.path, root);
+        assert_eq!(page.ancestors.len(), 1);
+        request.instance = "different".into();
+        assert!(client.preview_directory(&request).await.is_err());
+        request.instance = api.inner.force_instance.clone();
+        api.preview(crate::daemon::Preview::Clear { generation: 4 });
+        assert!(client.preview_directory(&request).await.is_err());
+        assert_eq!(index.read().unwrap().watermark(), Revision(0));
     }
 
     #[tokio::test]

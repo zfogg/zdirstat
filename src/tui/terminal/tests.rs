@@ -8954,6 +8954,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
     let initial = LocalScanView {
         snapshot: None,
         paged_ready: None,
+        remote_revision: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,
             completed: 0,
@@ -9111,6 +9112,7 @@ fn local_preview_renders_before_actions_are_enabled() {
     let initial = LocalScanView {
         snapshot: None,
         paged_ready: None,
+        remote_revision: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,
             completed: 0,

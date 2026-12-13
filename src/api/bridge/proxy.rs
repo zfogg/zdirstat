@@ -18,6 +18,10 @@ use super::{
 use crate::api::{ReconcileCompletion, Refresh, RefreshReply, RootRequest, StreamEvent};
 
 enum Command {
+    PreviewPage {
+        request: crate::api::PreviewDirectoryRequest,
+        reply: mpsc::SyncSender<Result<crate::api::PreviewDirectoryPage, String>>,
+    },
     Refresh {
         root: PathBuf,
         reply: mpsc::SyncSender<RefreshReply>,
@@ -30,6 +34,10 @@ enum Command {
 }
 
 enum Pending {
+    PreviewPage {
+        reply: mpsc::SyncSender<Result<crate::api::PreviewDirectoryPage, String>>,
+        request: crate::api::PreviewDirectoryRequest,
+    },
     Refresh(mpsc::SyncSender<RefreshReply>),
     Force {
         reply: Option<mpsc::SyncSender<Option<u64>>>,
@@ -45,6 +53,24 @@ pub struct Proxy {
 }
 
 impl Refresh for Proxy {
+    fn preview_page(
+        &self,
+        request: crate::api::PreviewDirectoryRequest,
+    ) -> Result<crate::api::PreviewDirectoryPage, String> {
+        if !(self.roots)().contains(&request.root)
+            || !(1..=crate::api::MAX_QUERY_PAGE).contains(&request.limit)
+            || (request.after.is_some() && request.before.is_some())
+        {
+            return Err("preview root unavailable".into());
+        }
+        let (reply, received) = mpsc::sync_channel(1);
+        self.commands
+            .try_send(Command::PreviewPage { request, reply })
+            .map_err(|_| "preview bridge busy".to_owned())?;
+        received
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| Err("preview bridge timed out".into()))
+    }
     fn roots(&self) -> Vec<PathBuf> {
         (self.roots)()
     }
@@ -141,6 +167,7 @@ pub async fn supervise(
                     tokio::select! {
                         _ = &mut retry => break,
                         command = commands.receiver.recv() => match command {
+                            Some(Command::PreviewPage { reply, .. }) => { let _ = reply.send(Err("indexer bridge disconnected".into())); }
                             Some(Command::Refresh { reply, .. }) => { let _ = reply.send(RefreshReply::Busy); }
                             Some(Command::Force { reply, completion, .. }) => {
                                 let _ = reply.send(None);
@@ -232,12 +259,22 @@ where
                 command = commands.receiver.recv(), if commands_open => {
                     let Some(command) = command else { commands_open = false; continue; };
                     if pending.len() >= MAX_PENDING {
-                        match command { Command::Refresh { reply, .. } => { let _ = reply.send(RefreshReply::Busy); }, Command::Force { reply, .. } => { let _ = reply.send(None); } }
+                        match command { Command::PreviewPage { reply, .. } => { let _ = reply.send(Err("preview bridge busy".into())); }, Command::Refresh { reply, .. } => { let _ = reply.send(RefreshReply::Busy); }, Command::Force { reply, .. } => { let _ = reply.send(None); } }
                         continue;
                     }
                     let id = next;
                     next = next.checked_add(1).ok_or_else(|| io::Error::other("bridge request IDs exhausted"))?;
                     let request = match command {
+                        Command::PreviewPage { mut request, reply } => {
+                            let Some(raw_generation) = request.generation.checked_sub(epoch) else {
+                                let _ = reply.send(Err("stale preview generation".into()));
+                                continue;
+                            };
+                            request.generation = raw_generation;
+                            request.instance = instance.clone();
+                            pending.insert(id, Pending::PreviewPage { reply, request: request.clone() });
+                            Request::PreviewPage { request }
+                        }
                         Command::Refresh { root, reply } => { pending.insert(id, Pending::Refresh(reply)); Request::Refresh { root: RootRequest { root } } }
                         Command::Force { root, reply, completion } => {
                             fence.begin(id)?;
@@ -267,6 +304,17 @@ where
                         Response::Refresh { reply } => match pending.remove(&response.id) {
                             Some(Pending::Refresh(sender)) => { let _ = sender.send(reply); }
                             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown bridge refresh reply")),
+                        },
+                        Response::PreviewPage { page, error } => match pending.remove(&response.id) {
+                            Some(Pending::PreviewPage { reply: sender, request }) => {
+                                let result = match (page, error) {
+                                    (Some(page), None) if valid_preview_page(&request, &page) => Ok(page),
+                                    (None, Some(error)) => Err(error),
+                                    _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid preview page reply")),
+                                };
+                                let _ = sender.send(result);
+                            }
+                            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown preview page reply")),
                         },
                         Response::Force { generation } => {
                             let Some(Pending::Force { reply, .. }) = pending.get_mut(&response.id) else {
@@ -302,6 +350,9 @@ where
     fence.disconnect();
     for (_, request) in pending {
         match request {
+            Pending::PreviewPage { reply, .. } => {
+                let _ = reply.send(Err("indexer bridge disconnected".into()));
+            }
             Pending::Refresh(reply) => {
                 let _ = reply.send(RefreshReply::Busy);
             }
@@ -316,11 +367,148 @@ where
     result
 }
 
+/// A bridge reply is provisional data, but it must still be scoped to the
+/// requested root and revision before it can reach a client.
+pub(crate) fn valid_preview_page(
+    request: &crate::api::PreviewDirectoryRequest,
+    result: &crate::api::PreviewDirectoryPage,
+) -> bool {
+    let page = &result.page;
+    let directory = &page.directory.entry;
+    if page.watermark != request.revision
+        || page.children.len() > request.limit as usize
+        || request.after.is_some() && request.before.is_some()
+        || request.directory.is_some_and(|id| id != directory.id)
+        || (request.directory.is_none()
+            && (directory.parent.is_some() || directory.path != request.root))
+        || directory.kind != crate::snapshot::EntryKind::Directory
+        || !directory.path.starts_with(&request.root)
+        || result
+            .ancestors
+            .first()
+            .is_none_or(|entry| entry != &page.directory)
+        || result
+            .ancestors
+            .last()
+            .is_none_or(|entry| entry.entry.parent.is_some() || entry.entry.path != request.root)
+        || page
+            .next
+            .is_some_and(|id| page.children.last().map(|entry| entry.entry.id) != Some(id))
+        || page
+            .previous
+            .is_some_and(|id| page.children.first().map(|entry| entry.entry.id) != Some(id))
+    {
+        return false;
+    }
+    if result
+        .ancestors
+        .iter()
+        .any(|entry| !entry.entry.path.starts_with(&request.root))
+        || result.ancestors.windows(2).any(|pair| {
+            pair[0].entry.parent != Some(pair[1].entry.id)
+                || pair[0].entry.path.parent() != Some(pair[1].entry.path.as_path())
+        })
+    {
+        return false;
+    }
+    let mut children = std::collections::BTreeSet::new();
+    page.children
+        .windows(2)
+        .all(|pair| pair[0].entry.id < pair[1].entry.id)
+        && page.children.iter().all(|child| {
+            child.entry.parent == Some(directory.id)
+                && child.entry.path.parent() == Some(directory.path.as_path())
+                && request.after.is_none_or(|id| child.entry.id > id)
+                && request.before.is_none_or(|id| child.entry.id < id)
+                && children.insert(child.entry.id)
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::bridge::{IndexerControl, serve_indexer};
     use std::sync::Mutex;
+
+    #[test]
+    fn preview_page_validation_rejects_wrong_revision_and_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let mut index = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        let observation = crate::scan::Observation {
+            path: root.clone(),
+            kind: crate::snapshot::EntryKind::Directory,
+            object: None,
+            links: None,
+            bytes: crate::snapshot::ByteSizes {
+                apparent: crate::snapshot::Bytes::Known(0),
+                allocated: crate::snapshot::Bytes::Known(0),
+            },
+            observed_at: std::time::SystemTime::now(),
+            modified_at: None,
+            created_at: None,
+        };
+        index
+            .accept(crate::scan::ScanEvent::Observed(&observation))
+            .unwrap();
+        let child = crate::scan::Observation {
+            path: root.join("child"),
+            kind: crate::snapshot::EntryKind::File,
+            ..observation.clone()
+        };
+        index
+            .accept(crate::scan::ScanEvent::Observed(&child))
+            .unwrap();
+        let handle = index.publish(7, crate::index::Revision(0)).unwrap();
+        let observed = handle.directory(None, None, None, 1).unwrap().unwrap();
+        let request = crate::api::PreviewDirectoryRequest {
+            instance: "test".into(),
+            root,
+            generation: 7,
+            epoch: handle.epoch,
+            revision: handle.revision,
+            directory: None,
+            after: None,
+            before: None,
+            limit: 1,
+        };
+        let mut result = crate::api::PreviewDirectoryPage {
+            ancestors: observed.ancestors,
+            page: crate::api::DirectoryPage {
+                watermark: handle.revision,
+                reference_at: observed.reference_at,
+                directory: observed.directory,
+                children: observed.children,
+                next: observed.next,
+                previous: observed.previous,
+            },
+        };
+        assert!(valid_preview_page(&request, &result));
+        let mut past_child = request.clone();
+        past_child.after = Some(result.page.children[0].entry.id);
+        assert!(!valid_preview_page(&past_child, &result));
+        // A root request must not accept a valid-looking descendant page.
+        let mut descendant = result.page.children[0].clone();
+        descendant.entry.kind = crate::snapshot::EntryKind::Directory;
+        let mut wrong_directory = result.clone();
+        wrong_directory.page.directory = descendant.clone();
+        wrong_directory.page.children.clear();
+        wrong_directory.page.next = None;
+        wrong_directory.page.previous = None;
+        wrong_directory.ancestors.insert(0, descendant);
+        assert!(!valid_preview_page(&request, &wrong_directory));
+        result.page.children.push(result.page.children[0].clone());
+        assert!(!valid_preview_page(&request, &result));
+        result.page.children.pop();
+        result.page.children[0].entry.path = request.root.join("outside").join("child");
+        assert!(!valid_preview_page(&request, &result));
+        result.page.children[0].entry.path = request.root.join("child");
+        result.page.watermark = crate::index::Revision(handle.revision.0 + 1);
+        assert!(!valid_preview_page(&request, &result));
+        result.page.watermark = handle.revision;
+        result.ancestors.clear();
+        assert!(!valid_preview_page(&request, &result));
+    }
 
     struct Fake(Mutex<Option<ReconcileCompletion>>);
     impl IndexerControl for Fake {
@@ -446,6 +634,7 @@ mod tests {
             base: crate::index::Revision(0),
             root: "/fixture".into(),
             snapshot: None,
+            paged: None,
             problem: None,
         };
         write_frame_async(

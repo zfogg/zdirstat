@@ -190,11 +190,40 @@ impl Client {
         self.post("/v1/query", query, false).await
     }
 
+    pub(super) async fn freshness_start(
+        &self,
+        request: &super::freshness_session::Start,
+    ) -> Result<super::freshness_session::Started, Error> {
+        self.post("/v2/freshness/start", request, false).await
+    }
+
+    pub(super) async fn freshness_step(
+        &self,
+        request: &super::freshness_session::Step,
+    ) -> Result<super::freshness_session::FreshnessProgress, Error> {
+        self.post("/v2/freshness/step", request, false).await
+    }
+
+    pub(super) async fn freshness_close(
+        &self,
+        request: &super::freshness_session::Close,
+    ) -> Result<bool, Error> {
+        self.post("/v2/freshness/close", request, false).await
+    }
+
     pub async fn directory(
         &self,
         request: &super::DirectoryRequest,
     ) -> Result<super::DirectoryPage, Error> {
         self.post("/v1/directory", request, false).await
+    }
+
+    /// Read one non-authoritative page from the current scan attempt.
+    pub async fn preview_directory(
+        &self,
+        request: &super::PreviewDirectoryRequest,
+    ) -> Result<super::PreviewDirectoryPage, Error> {
+        self.post("/v2/preview/directory", request, false).await
     }
 
     pub async fn commit_chunk(

@@ -245,10 +245,13 @@ pub(super) fn server(
                             use zdirstat::daemon::Preview;
                             match event {
                                 StreamEvent::Progress { roots } => for progress in roots { bridge_api.progress(progress); },
-                                StreamEvent::Preview { generation, base, root, snapshot, problem, .. } => {
+                                StreamEvent::Preview { generation, base, root, snapshot, problem, paged, .. } => {
                                     let current = bridge_index.read().map(|read| read.watermark());
                                     if current.ok() != Some(base) { return; }
-                                    if let Some(snapshot) = snapshot {
+                                    if let Some(paged) = paged {
+                                        *active.lock().expect("preview lock") = Some(generation);
+                                        bridge_api.preview(Preview::RemotePaged { generation, base, root, paged });
+                                    } else if let Some(snapshot) = snapshot {
                                         let Ok(snapshot) = snapshot.into_snapshot() else { return; };
                                         if snapshot.root().path != root { return; }
                                         *active.lock().expect("preview lock") = Some(generation);
@@ -682,6 +685,16 @@ pub(super) fn open_server_refreshed(
                     );
                 }
                 api::ForcedRefreshUpdate::Clear => tracker.reset(),
+                api::ForcedRefreshUpdate::Paged {
+                    descriptor: paged, ..
+                } => tracker.update(
+                    zdirstat::loading::LoadingKind::Files,
+                    paged.files_sized,
+                    Some(paged.files_found.max(paged.files_sized)),
+                ),
+                api::ForcedRefreshUpdate::Verifying { checked } => {
+                    tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, checked, None)
+                }
                 api::ForcedRefreshUpdate::Problem(_) => {}
             },
         ))

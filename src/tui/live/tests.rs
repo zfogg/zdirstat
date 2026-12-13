@@ -299,6 +299,106 @@ async fn paged_read_only_feed_does_not_request_a_refresh() {
     server.abort();
 }
 
+#[tokio::test]
+async fn paged_read_only_empty_index_does_not_request_a_refresh() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingRefresh {
+        root: PathBuf,
+        requests: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountingRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            RefreshReply::Queued
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let index = Index::open(temp.path().join("empty.sqlite")).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        index,
+        Arc::new(CountingRefresh {
+            root: root.clone(),
+            requests: requests.clone(),
+        }),
+    )
+    .unwrap();
+    let request = crate::api::DirectoryRequest {
+        root,
+        directory: None,
+        after: None,
+        before: None,
+        limit: 16,
+        watermark: None,
+    };
+    let mut feed = crate::tui::paged_live::PagedFeed::start_read_only(
+        Client::in_process(api),
+        request,
+        None,
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    time::timeout(WAIT, async {
+        loop {
+            if feed.view.borrow_and_update().problem.is_some() {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn paged_refresh_handoff_rejects_a_different_watermark() {
+    struct NoRefresh(PathBuf);
+    impl Refresh for NoRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            panic!("pinned handoff must be read-only")
+        }
+    }
+    let (_temp, root, index, _) = indexed_tree();
+    let current = index.read().unwrap().watermark();
+    let api = Api::new(index, Arc::new(NoRefresh(root.clone()))).unwrap();
+    let request = crate::api::DirectoryRequest {
+        root,
+        directory: None,
+        after: None,
+        before: None,
+        limit: 16,
+        watermark: None,
+    };
+    let mut feed = crate::tui::paged_live::PagedFeed::start_read_only_pinned(
+        Client::in_process(api),
+        request,
+        None,
+        Duration::from_millis(50),
+        Revision(current.0 + 1),
+    )
+    .unwrap();
+    let problem = time::timeout(WAIT, async {
+        loop {
+            if let Some(problem) = feed.view.borrow_and_update().problem.clone() {
+                break problem;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert!(problem.contains("index changed"));
+    assert!(feed.view.borrow().frame.is_none());
+}
+
 #[test]
 fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
     let root = PathBuf::from("root");

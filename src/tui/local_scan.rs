@@ -15,7 +15,7 @@ use std::{
     ops::ControlFlow,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -30,6 +30,7 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) struct LocalScanView {
     pub snapshot: Option<Arc<Snapshot>>,
     pub paged_ready: Option<PagedLocalReady>,
+    pub remote_revision: Option<crate::index::Revision>,
     pub progress: LoadingProgress,
     pub active: bool,
     pub following: bool,
@@ -47,6 +48,23 @@ pub(super) struct PagedLocalReady {
 enum FinishedLocalRefresh {
     Snapshot(Snapshot),
     Paged(PagedLocalReady),
+}
+
+fn provisional_page_snapshot(
+    mut page: crate::api::PreviewDirectoryPage,
+) -> Result<Snapshot, super::FrameError> {
+    // A page is only a subset of a scan, even when the scan is finishing.
+    for entry in page
+        .ancestors
+        .iter_mut()
+        .chain(std::iter::once(&mut page.page.directory))
+        .chain(page.page.children.iter_mut())
+    {
+        if entry.entry.kind == EntryKind::Directory {
+            entry.entry.coverage = Coverage::Partial;
+        }
+    }
+    super::paged_live::projection(&page.page, page.ancestors)
 }
 
 fn finish_local_refresh(
@@ -91,6 +109,35 @@ fn finish_local_refresh(
 }
 
 impl LocalScanView {
+    fn clear_remote_preview(&mut self, placeholder: &Arc<Snapshot>) {
+        self.snapshot = Some(placeholder.clone());
+        self.progress.kind = LoadingKind::RemoteIndex;
+        self.progress.completed = 0;
+        self.progress.total = None;
+    }
+
+    fn apply_remote_page(
+        &mut self,
+        placeholder: &Arc<Snapshot>,
+        epoch: &mut Option<u64>,
+        descriptor: crate::api::PreviewDescriptor,
+        page: Option<crate::api::PreviewDirectoryPage>,
+    ) {
+        if *epoch != Some(descriptor.epoch) {
+            self.clear_remote_preview(placeholder);
+            *epoch = Some(descriptor.epoch);
+        }
+        self.progress.kind = LoadingKind::Files;
+        self.progress.completed = descriptor.files_sized;
+        self.progress.total = Some(descriptor.files_found.max(descriptor.files_sized));
+        if let Some(page) = page
+            && let Ok(snapshot) = provisional_page_snapshot(page)
+        {
+            self.snapshot = Some(Arc::new(snapshot));
+        }
+        self.problem = None;
+    }
+
     fn fail_generation(&mut self, initial: Option<Arc<Snapshot>>, message: String) {
         self.snapshot = initial;
         self.problem = Some(message);
@@ -100,6 +147,8 @@ impl LocalScanView {
 pub(super) struct LocalScanFeed {
     pub view: watch::Receiver<LocalScanView>,
     stop: Arc<AtomicBool>,
+    remote_directory: Option<Arc<Mutex<crate::api::PreviewBrowse>>>,
+    remote_page: Option<Arc<Mutex<Option<crate::api::PreviewDirectoryPage>>>>,
 }
 
 impl LocalScanFeed {
@@ -110,6 +159,8 @@ impl LocalScanFeed {
             Self {
                 view,
                 stop: Arc::new(AtomicBool::new(false)),
+                remote_directory: None,
+                remote_page: None,
             },
             sender,
         )
@@ -126,12 +177,72 @@ impl LocalScanFeed {
         (latest, closed)
     }
 
+    pub fn browse_remote_directory(&self, directory: Option<EntryId>) {
+        if let Some(selected) = &self.remote_directory {
+            if let Ok(mut selected) = selected.lock()
+                && selected.directory != directory
+            {
+                *selected = crate::api::PreviewBrowse {
+                    directory,
+                    ..Default::default()
+                };
+                if let Some(page) = &self.remote_page
+                    && let Ok(mut page) = page.lock()
+                {
+                    *page = None;
+                }
+            }
+        }
+    }
+
+    pub fn browse_remote_page(&self, next: bool) -> bool {
+        let (Some(selected), Some(page)) = (&self.remote_directory, &self.remote_page) else {
+            return false;
+        };
+        let (Ok(mut selected), Ok(mut page)) = (selected.lock(), page.lock()) else {
+            return false;
+        };
+        let Some(current) = page.as_ref() else {
+            return false;
+        };
+        let cursor = if next {
+            current.page.next
+        } else {
+            current.page.previous
+        };
+        let Some(cursor) = cursor else { return false };
+        selected.after = next.then_some(cursor);
+        selected.before = (!next).then_some(cursor);
+        *page = None;
+        true
+    }
+
+    pub fn has_remote_pages(&self) -> bool {
+        self.remote_page.as_ref().is_some_and(|page| {
+            page.lock().is_ok_and(|page| {
+                page.as_ref()
+                    .is_some_and(|page| page.page.next.is_some() || page.page.previous.is_some())
+            })
+        })
+    }
+
+    pub fn has_remote_page(&self) -> bool {
+        self.remote_page
+            .as_ref()
+            .is_some_and(|page| page.lock().is_ok_and(|page| page.is_some()))
+    }
+
+    pub fn is_remote_refresh(&self) -> bool {
+        self.remote_directory.is_some()
+    }
+
     /// Show only the observations from one admitted remote refresh.
     pub fn start_remote_refresh(client: crate::api::Client, root: PathBuf) -> io::Result<Self> {
         let placeholder = Self::placeholder(&root)?;
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
             paged_ready: None,
+            remote_revision: None,
             progress: LoadingProgress {
                 kind: LoadingKind::RemoteIndex,
                 completed: 0,
@@ -144,6 +255,11 @@ impl LocalScanFeed {
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
+        let remote_directory = Arc::new(Mutex::new(crate::api::PreviewBrowse::default()));
+        let requested_directory = remote_directory.clone();
+        let selected_directory = remote_directory.clone();
+        let remote_page = Arc::new(Mutex::new(None));
+        let published_page = remote_page.clone();
         thread::Builder::new().name("zdirstat-remote-refresh".into()).spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime,
@@ -152,19 +268,54 @@ impl LocalScanFeed {
                     return;
                 }
             };
+            let mut preview_epoch = None;
             let result = runtime.block_on(async {
                 tokio::select! {
-                    result = crate::api::stream_forced_refresh(&client, &root, |update| {
+                    result = crate::api::stream_forced_refresh_browsing(&client, &root, requested_directory, |update| {
                         updates.send_modify(|state| match update {
                             crate::api::ForcedRefreshUpdate::Preview(snapshot) => {
+                                preview_epoch = None;
+                                if let Ok(mut page) = published_page.lock() { *page = None; }
                                 let files = snapshot.entries().filter(|entry| entry.kind == EntryKind::File).count();
+                                state.progress.kind = LoadingKind::Files;
                                 state.progress.completed = files as u64;
+                                state.progress.total = None;
                                 state.snapshot = Some(Arc::new(snapshot));
                                 state.problem = None;
                             }
                             crate::api::ForcedRefreshUpdate::Clear => {
-                                state.snapshot = Some(placeholder.clone());
-                                state.progress.completed = 0;
+                                preview_epoch = None;
+                                if let Ok(mut page) = published_page.lock() { *page = None; }
+                                state.clear_remote_preview(&placeholder);
+                            }
+                            crate::api::ForcedRefreshUpdate::Paged { descriptor: paged, mut page, page_request, .. } => {
+                                if page_request.is_none() {
+                                    page = None;
+                                }
+                                if let Some(request) = page_request {
+                                    if let Ok(mut selected) = selected_directory.lock() {
+                                        if *selected != request {
+                                            page = None;
+                                        } else if page.as_ref().is_some_and(|page| page.page.children.is_empty())
+                                            && (request.after.is_some() || request.before.is_some()) {
+                                            selected.after = None;
+                                            selected.before = None;
+                                            page = None;
+                                        }
+                                    } else {
+                                        page = None;
+                                    }
+                                }
+                                if let Ok(mut current) = published_page.lock() {
+                                    if preview_epoch != Some(paged.epoch) { *current = None; }
+                                    if let Some(page) = &page { *current = Some(page.clone()); }
+                                }
+                                state.apply_remote_page(&placeholder, &mut preview_epoch, paged, page);
+                            }
+                            crate::api::ForcedRefreshUpdate::Verifying { checked } => {
+                                state.progress.kind = LoadingKind::RemoteIndex;
+                                state.progress.completed = checked;
+                                state.progress.total = None;
                             }
                             crate::api::ForcedRefreshUpdate::Problem(problem) => state.problem = Some(problem),
                         });
@@ -178,13 +329,23 @@ impl LocalScanFeed {
                 updates.send_modify(|state| {
                     state.active = false;
                     match result {
-                        Ok(snapshot) if !snapshot.entries().any(|entry| entry.stale) => {
+                        Ok(crate::api::ForcedRefreshResult::Snapshot(snapshot)) if !snapshot.entries().any(|entry| entry.stale) => {
                             state.snapshot = Some(Arc::new(snapshot));
                             state.problem = None;
                         }
-                        Ok(_) => {
+                        Ok(crate::api::ForcedRefreshResult::Snapshot(_)) => {
                             state.snapshot = Some(placeholder.clone());
                             state.problem = Some("refresh retained stale entries; a refreshed-only view is unavailable".into());
+                        }
+                        Ok(crate::api::ForcedRefreshResult::Paged { root: finished_root, watermark })
+                            if dunce::simplified(&finished_root) == dunce::simplified(&root) => {
+                            state.snapshot = Some(placeholder.clone());
+                            state.remote_revision = Some(watermark);
+                            state.problem = None;
+                        }
+                        Ok(crate::api::ForcedRefreshResult::Paged { .. }) => {
+                            state.snapshot = Some(placeholder.clone());
+                            state.problem = Some("completed refresh returned a different root".into());
                         }
                         Err(error) => {
                             state.snapshot = Some(placeholder.clone());
@@ -194,7 +355,12 @@ impl LocalScanFeed {
                 });
             }
         })?;
-        Ok(Self { view, stop })
+        Ok(Self {
+            view,
+            stop,
+            remote_directory: Some(remote_directory),
+            remote_page: Some(remote_page),
+        })
     }
 
     pub fn placeholder(root: &std::path::Path) -> io::Result<Arc<Snapshot>> {
@@ -238,6 +404,7 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: None,
             paged_ready: None,
+            remote_revision: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
                 completed: 0,
@@ -430,7 +597,12 @@ impl LocalScanFeed {
                     }
                 }
             })?;
-        Ok(Self { view, stop })
+        Ok(Self {
+            view,
+            stop,
+            remote_directory: None,
+            remote_page: None,
+        })
     }
 
     /// Refresh a local index while publishing only observations from this scan.
@@ -452,6 +624,7 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
             paged_ready: None,
+            remote_revision: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
                 completed: 0,
@@ -640,7 +813,12 @@ impl LocalScanFeed {
                     }
                 }
             })?;
-        Ok(Self { view, stop })
+        Ok(Self {
+            view,
+            stop,
+            remote_directory: None,
+            remote_page: None,
+        })
     }
 
     /// Load and follow a locally readable committed index without the API.
@@ -650,6 +828,7 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: None,
             paged_ready: None,
+            remote_revision: None,
             progress: tracker.progress(),
             active: true,
             following: true,
@@ -719,7 +898,12 @@ impl LocalScanFeed {
                     thread::sleep(PREVIEW_INTERVAL);
                 }
             })?;
-        Ok(Self { view, stop })
+        Ok(Self {
+            view,
+            stop,
+            remote_directory: None,
+            remote_page: None,
+        })
     }
 }
 impl Drop for LocalScanFeed {
@@ -733,6 +917,140 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replacement_preview_without_page_clears_previous_attempt() {
+        let root = tempfile::tempdir().unwrap();
+        let placeholder = LocalScanFeed::placeholder(root.path()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let old_snapshot = LocalScanFeed::placeholder(other.path()).unwrap();
+        let mut view = LocalScanView {
+            snapshot: Some(old_snapshot.clone()),
+            paged_ready: None,
+            remote_revision: None,
+            progress: LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 4,
+                total: Some(9),
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let mut epoch = Some(7);
+        let descriptor = crate::api::PreviewDescriptor {
+            epoch: 8,
+            revision: crate::index::Revision(1),
+            files_sized: 2,
+            files_found: 3,
+            discovery_complete: false,
+        };
+        view.apply_remote_page(&placeholder, &mut epoch, descriptor, None);
+        assert!(Arc::ptr_eq(view.snapshot.as_ref().unwrap(), &placeholder));
+        assert_eq!(epoch, Some(8));
+        assert_eq!(view.progress.completed, 2);
+        assert_eq!(view.progress.total, Some(3));
+    }
+
+    #[test]
+    fn remote_page_projection_keeps_observations_and_marks_directories_partial() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let mut index = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        let observation = crate::scan::Observation {
+            path: root.clone(),
+            kind: EntryKind::Directory,
+            object: None,
+            links: None,
+            bytes: ByteSizes {
+                apparent: Bytes::Known(0),
+                allocated: Bytes::Known(0),
+            },
+            observed_at: SystemTime::now(),
+            modified_at: None,
+            created_at: None,
+        };
+        index.accept(ScanEvent::Observed(&observation)).unwrap();
+        let child = crate::scan::Observation {
+            path: root.join("child"),
+            kind: EntryKind::File,
+            ..observation.clone()
+        };
+        index.accept(ScanEvent::Observed(&child)).unwrap();
+        let second = crate::scan::Observation {
+            path: root.join("second"),
+            ..child.clone()
+        };
+        index.accept(ScanEvent::Observed(&second)).unwrap();
+        let handle = index.publish(1, crate::index::Revision(0)).unwrap();
+        let observed = handle.directory(None, None, None, 1).unwrap().unwrap();
+        let page = crate::api::PreviewDirectoryPage {
+            ancestors: observed.ancestors,
+            page: crate::api::DirectoryPage {
+                watermark: handle.revision,
+                reference_at: observed.reference_at,
+                directory: observed.directory,
+                children: observed.children,
+                next: observed.next,
+                previous: observed.previous,
+            },
+        };
+        let snapshot = provisional_page_snapshot(page.clone()).unwrap();
+        assert_eq!(snapshot.root().coverage, Coverage::Partial);
+        assert_eq!(snapshot.entries().count(), 2);
+        let cursor = page.page.next.unwrap();
+        let (sender, view) = watch::channel(LocalScanView {
+            snapshot: Some(Arc::new(snapshot)),
+            paged_ready: None,
+            remote_revision: None,
+            progress: LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 1,
+                total: Some(2),
+            },
+            active: true,
+            following: false,
+            problem: None,
+        });
+        let selected = Arc::new(Mutex::new(crate::api::PreviewBrowse::default()));
+        let feed = LocalScanFeed {
+            view,
+            stop: Arc::new(AtomicBool::new(false)),
+            remote_directory: Some(selected.clone()),
+            remote_page: Some(Arc::new(Mutex::new(Some(page)))),
+        };
+        assert!(feed.has_remote_pages());
+        assert!(feed.browse_remote_page(true));
+        assert_eq!(selected.lock().unwrap().after, Some(cursor));
+        assert!(!feed.has_remote_pages());
+        feed.browse_remote_directory(Some(EntryId(7)));
+        assert_eq!(selected.lock().unwrap().after, None);
+        drop(sender);
+    }
+
+    #[test]
+    fn clearing_remote_preview_discards_previous_generation_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let placeholder = LocalScanFeed::placeholder(root.path()).unwrap();
+        let mut view = LocalScanView {
+            snapshot: None,
+            paged_ready: None,
+            remote_revision: None,
+            progress: LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 12,
+                total: Some(20),
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        view.clear_remote_preview(&placeholder);
+        assert!(Arc::ptr_eq(view.snapshot.as_ref().unwrap(), &placeholder));
+        assert!(matches!(view.progress.kind, LoadingKind::RemoteIndex));
+        assert_eq!(view.progress.completed, 0);
+        assert_eq!(view.progress.total, None);
+    }
+
+    #[test]
     fn failed_generation_discards_provisional_snapshot() {
         let root = tempfile::tempdir().unwrap();
         let initial = LocalScanFeed::placeholder(root.path()).unwrap();
@@ -741,6 +1059,7 @@ mod tests {
         let mut view = LocalScanView {
             snapshot: Some(provisional),
             paged_ready: None,
+            remote_revision: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
                 completed: 1,
@@ -761,6 +1080,7 @@ mod tests {
         let initial = LocalScanView {
             snapshot: None,
             paged_ready: None,
+            remote_revision: None,
             progress: tracker.progress(),
             active: true,
             following: false,
@@ -770,6 +1090,8 @@ mod tests {
         let mut feed = LocalScanFeed {
             view,
             stop: Arc::new(AtomicBool::new(false)),
+            remote_directory: None,
+            remote_page: None,
         };
         let mut finished = initial;
         finished.active = false;
