@@ -32,6 +32,8 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) struct LocalScanView {
     pub snapshot: Option<Arc<Snapshot>>,
     pub paged_ready: Option<PagedLocalReady>,
+    pub remote_preview: Option<crate::api::ScanPreviewDescriptor>,
+    pub remote_complete: Option<crate::index::Revision>,
     pub authority: Option<LocalScanAuthority>,
     pub progress: LoadingProgress,
     pub active: bool,
@@ -162,6 +164,8 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
             paged_ready: None,
+            remote_preview: None,
+            remote_complete: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::RemoteIndex,
@@ -185,17 +189,23 @@ impl LocalScanFeed {
             };
             let result = runtime.block_on(async {
                 tokio::select! {
-                    result = crate::api::stream_forced_refresh(&client, &root, |update| {
+                    result = crate::api::stream_forced_refresh_indexed(&client, &root, |update| {
                         updates.send_modify(|state| match update {
                             crate::api::ForcedRefreshUpdate::Preview(snapshot) => {
+                                state.remote_preview = None;
                                 let files = snapshot.entries().filter(|entry| entry.kind == EntryKind::File).count();
                                 state.progress.completed = files as u64;
                                 state.snapshot = Some(Arc::new(snapshot));
                                 state.problem = None;
                             }
                             crate::api::ForcedRefreshUpdate::Clear => {
+                                state.remote_preview = None;
                                 state.snapshot = Some(placeholder.clone());
                                 state.progress.completed = 0;
+                            }
+                            crate::api::ForcedRefreshUpdate::Paged(descriptor) => {
+                                state.remote_preview = Some(descriptor);
+                                state.problem = None;
                             }
                             crate::api::ForcedRefreshUpdate::Problem(problem) => state.problem = Some(problem),
                         });
@@ -209,16 +219,15 @@ impl LocalScanFeed {
                 updates.send_modify(|state| {
                     state.active = false;
                     match result {
-                        Ok(snapshot) if !snapshot.entries().any(|entry| entry.stale) => {
-                            state.snapshot = Some(Arc::new(snapshot));
-                            state.problem = None;
-                        }
-                        Ok(_) => {
+                        Ok((_root, watermark)) => {
                             state.snapshot = Some(placeholder.clone());
-                            state.problem = Some("refresh retained stale entries; a refreshed-only view is unavailable".into());
+                            state.remote_preview = None;
+                            state.remote_complete = Some(watermark);
+                            state.problem = None;
                         }
                         Err(error) => {
                             state.snapshot = Some(placeholder.clone());
+                            state.remote_preview = None;
                             state.problem = Some(error);
                         }
                     }
@@ -270,6 +279,8 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: None,
             paged_ready: None,
+            remote_preview: None,
+            remote_complete: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
@@ -501,6 +512,8 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
             paged_ready: None,
+            remote_preview: None,
+            remote_complete: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
@@ -718,6 +731,8 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: None,
             paged_ready: None,
+            remote_preview: None,
+            remote_complete: None,
             authority: None,
             progress: tracker.progress(),
             active: true,
@@ -810,6 +825,8 @@ mod tests {
         let mut view = LocalScanView {
             snapshot: Some(provisional),
             paged_ready: None,
+            remote_preview: None,
+            remote_complete: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
@@ -831,6 +848,8 @@ mod tests {
         let initial = LocalScanView {
             snapshot: None,
             paged_ready: None,
+            remote_preview: None,
+            remote_complete: None,
             authority: None,
             progress: tracker.progress(),
             active: true,

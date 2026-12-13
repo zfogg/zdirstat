@@ -1,5 +1,8 @@
 //! Generation-fenced provisional results for a requested full refresh.
-use std::{path::Path, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use super::{Client, ForceRefreshState, StreamEvent};
 use crate::{index::Revision, snapshot::Snapshot};
@@ -7,6 +10,7 @@ use crate::{index::Revision, snapshot::Snapshot};
 /// Provisional frames are never committed evidence or cleanup authority.
 pub enum ForcedRefreshUpdate {
     Preview(Snapshot),
+    Paged(super::ScanPreviewDescriptor),
     Clear,
     Problem(String),
 }
@@ -18,6 +22,34 @@ pub async fn stream_forced_refresh(
     requested: &Path,
     mut publish: impl FnMut(ForcedRefreshUpdate),
 ) -> Result<Snapshot, String> {
+    let (root, watermark) = stream_forced_refresh_indexed(client, requested, &mut publish).await?;
+    let response = client
+        .snapshot(&root)
+        .await
+        .map_err(|error| error.to_string())?;
+    if response.watermark < watermark {
+        publish(ForcedRefreshUpdate::Clear);
+        return Err("server returned a snapshot older than the completed refresh".into());
+    }
+    let snapshot = response
+        .snapshot
+        .ok_or_else(|| "completed refresh has no committed snapshot".to_owned())?
+        .into_snapshot()
+        .map_err(|error| error.to_string())?;
+    if dunce::simplified(&snapshot.root().path) != dunce::simplified(&root) {
+        publish(ForcedRefreshUpdate::Clear);
+        return Err("completed refresh returned a different root".into());
+    }
+    Ok(snapshot)
+}
+
+/// Wait for a ticketed refresh without materializing the committed index.
+/// The caller must open the resulting root at or after the returned watermark.
+pub async fn stream_forced_refresh_indexed(
+    client: &Client,
+    requested: &Path,
+    mut publish: impl FnMut(ForcedRefreshUpdate),
+) -> Result<(PathBuf, Revision), String> {
     let mut cursor = client
         .status()
         .await
@@ -52,18 +84,8 @@ pub async fn stream_forced_refresh(
                         return Err(format!("forced refresh failed: {message}"));
                     }
                     ForceRefreshState::Complete { watermark } => {
-                        let response = client.snapshot(&status.root).await.map_err(|error| error.to_string())?;
-                        if response.watermark < watermark {
-                            publish(ForcedRefreshUpdate::Clear);
-                            return Err("server returned a snapshot older than the completed refresh".into());
-                        }
-                        let snapshot = response.snapshot.ok_or_else(|| "completed refresh has no committed snapshot".to_owned())?
-                            .into_snapshot().map_err(|error| error.to_string())?;
-                        if dunce::simplified(&snapshot.root().path) != dunce::simplified(&status.root) {
-                            publish(ForcedRefreshUpdate::Clear);
-                            return Err("completed refresh returned a different root".into());
-                        }
-                        return Ok(snapshot);
+                        publish(ForcedRefreshUpdate::Clear);
+                        return Ok((status.root, watermark));
                     }
                 }
             }
@@ -72,9 +94,18 @@ pub async fn stream_forced_refresh(
                     publish(ForcedRefreshUpdate::Clear);
                     format!("forced refresh stream disconnected: {error}")
                 })? {
-                    StreamEvent::Preview { generation, instance, base, root, snapshot, problem }
+                    StreamEvent::Preview { generation, instance, base, root, snapshot, paged, problem }
                         if generation == ticket.generation && instance == ticket.instance
                             && dunce::simplified(&root) == dunce::simplified(requested) && base == cursor => {
+                        if let Some(descriptor) = paged {
+                            if snapshot.is_some() || problem.is_some() || descriptor.instance != instance
+                                || descriptor.generation != generation || descriptor.base != base || descriptor.root != root {
+                                publish(ForcedRefreshUpdate::Clear);
+                                return Err("forced refresh returned an inconsistent preview descriptor".into());
+                            }
+                            publish(ForcedRefreshUpdate::Paged(descriptor));
+                            continue;
+                        }
                         if let Some(problem) = problem { publish(ForcedRefreshUpdate::Problem(problem)); }
                         match snapshot {
                             Some(snapshot) => {

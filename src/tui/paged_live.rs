@@ -988,6 +988,107 @@ pub(super) struct PagedSnapshot {
     pub effective_request: DirectoryRequest,
 }
 
+/// Read-only pages from a provisional scan. The terminal must compare both
+/// the descriptor and request before installing a returned frame.
+#[derive(Clone, Default)]
+pub(super) struct PreviewPageView {
+    pub descriptor: Option<crate::api::ScanPreviewDescriptor>,
+    pub request: Option<DirectoryRequest>,
+    pub frame: Option<Arc<PagedSnapshot>>,
+    pub problem: Option<String>,
+}
+
+pub(super) struct PreviewPageFeed {
+    pub view: watch::Receiver<PreviewPageView>,
+    descriptor: watch::Sender<Option<crate::api::ScanPreviewDescriptor>>,
+    request: watch::Sender<DirectoryRequest>,
+    stop: Option<watch::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl PreviewPageFeed {
+    pub fn start(client: Client, request: DirectoryRequest) -> io::Result<Self> {
+        let (descriptor, mut descriptors) =
+            watch::channel(None::<crate::api::ScanPreviewDescriptor>);
+        let (request, mut requests) = watch::channel(request);
+        let (updates, view) = watch::channel(PreviewPageView::default());
+        let (stop, mut stopped) = watch::channel(());
+        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let worker = thread::Builder::new().name("zdirstat-preview-pages".into()).spawn(move || {
+            runtime.block_on(async move {
+                loop {
+                    let selected = descriptors.borrow_and_update().clone();
+                    let page_request = requests.borrow_and_update().clone();
+                    updates.send_replace(PreviewPageView {
+                        descriptor: selected.clone(), request: Some(page_request.clone()),
+                        frame: None, problem: None,
+                    });
+                    if let Some(selected) = selected {
+                        let result = tokio::select! {
+                            _ = stopped.changed() => break,
+                            changed = descriptors.changed() => { if changed.is_err() { break; } else { continue; } },
+                            changed = requests.changed() => { if changed.is_err() { break; } else { continue; } },
+                            result = fetch_preview(&client, &selected, page_request.clone()) => result,
+                        };
+                        // The host repeats this check before installation: a
+                        // navigation can race even this final publication.
+                        if descriptors.has_changed().unwrap_or(true) || requests.has_changed().unwrap_or(true)
+                            || descriptors.borrow().as_ref() != Some(&selected)
+                            || *requests.borrow() != page_request
+                        { continue; }
+                        let (frame, problem) = match result {
+                            Ok(frame) => (Some(Arc::new(frame)), None),
+                            Err(error) => (None, Some(error.to_string())),
+                        };
+                        updates.send_replace(PreviewPageView {
+                            descriptor: Some(selected), request: Some(page_request), frame, problem,
+                        });
+                    }
+                    tokio::select! {
+                        _ = stopped.changed() => break,
+                        changed = descriptors.changed() => if changed.is_err() { break; },
+                        changed = requests.changed() => if changed.is_err() { break; },
+                    }
+                }
+            });
+            // A cancelled in-process API request may still own a blocking
+            // SQLite read; don't make terminal shutdown wait for that read.
+            runtime.shutdown_background();
+        })?;
+        Ok(Self {
+            view,
+            descriptor,
+            request,
+            stop: Some(stop),
+            worker: Some(worker),
+        })
+    }
+
+    pub fn set_descriptor(&self, descriptor: Option<crate::api::ScanPreviewDescriptor>) {
+        self.descriptor.send_replace(descriptor);
+    }
+
+    pub fn navigate(&self, request: DirectoryRequest) {
+        self.request.send_replace(request);
+    }
+
+    pub fn current(&self, view: &PreviewPageView) -> bool {
+        view.descriptor == *self.descriptor.borrow()
+            && view.request.as_ref() == Some(&*self.request.borrow())
+    }
+}
+
+impl Drop for PreviewPageFeed {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct PagedView {
     pub frame: Option<Arc<PagedSnapshot>>,
@@ -2325,6 +2426,57 @@ pub(super) async fn fetch(
     result
 }
 
+/// Build one read-only frame from a single provisional page and its ancestry.
+/// The descriptor pins the temporary scan index; it is never a committed
+/// index watermark or evidence for filesystem actions.
+pub(super) async fn fetch_preview(
+    client: &Client,
+    descriptor: &crate::api::ScanPreviewDescriptor,
+    mut request: DirectoryRequest,
+) -> Result<PagedSnapshot, FrameError> {
+    if request.root != descriptor.root
+        || request
+            .watermark
+            .is_some_and(|revision| revision != descriptor.revision)
+    {
+        return Err("preview request does not match its scan generation".into());
+    }
+    let response = client
+        .scan_preview_page(&crate::api::ScanPreviewPageRequest {
+            preview: descriptor.clone(),
+            directory: request.directory,
+            after: request.after,
+            before: request.before,
+            limit: request.limit,
+        })
+        .await?;
+    if response.preview != *descriptor
+        || response.page.watermark != descriptor.revision
+        || request
+            .directory
+            .is_some_and(|id| id != response.page.directory.entry.id)
+        || response.page.children.len() > request.limit as usize
+        || response.page.children.iter().any(|child| {
+            child.entry.parent != Some(response.page.directory.entry.id)
+                || child.entry.path.parent() != Some(response.page.directory.entry.path.as_path())
+        })
+    {
+        return Err("scan preview changed while loading its page".into());
+    }
+    let snapshot = projection(&response.page, response.ancestors.clone())?;
+    if snapshot.root().path != descriptor.root {
+        return Err("scan preview returned a different root".into());
+    }
+    request.watermark = None;
+    Ok(PagedSnapshot {
+        snapshot,
+        page: response.page,
+        ancestors: response.ancestors,
+        request: request.clone(),
+        effective_request: request,
+    })
+}
+
 async fn fetch_page(
     client: &Client,
     mut request: DirectoryRequest,
@@ -2446,6 +2598,80 @@ fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snap
 #[cfg(test)]
 mod semantic_fragment_tests {
     use super::{IssueFragment, valid_fragment_length};
+
+    #[tokio::test]
+    async fn preview_feed_loads_pages_and_clears_retired_descriptors() {
+        struct NoRoots;
+        impl crate::api::Refresh for NoRoots {
+            fn roots(&self) -> Vec<std::path::PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &std::path::Path) -> crate::api::RefreshReply {
+                crate::api::RefreshReply::Busy
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = crate::api::Api::new(index, std::sync::Arc::new(NoRoots)).unwrap();
+        let mut scan = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        for path in [&root, &root.join("file")] {
+            let (observation, _) = crate::scan::observe_file(path).unwrap();
+            scan.accept(crate::scan::ScanEvent::Observed(&observation))
+                .unwrap();
+        }
+        let producer = api.begin_preview_producer().unwrap();
+        let descriptor = api
+            .register_paged_preview(
+                producer,
+                scan.publish(7, 0, crate::index::Revision(0))
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+        let request = crate::api::DirectoryRequest {
+            root: root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 1,
+            watermark: None,
+        };
+        let mut feed =
+            super::PreviewPageFeed::start(crate::api::Client::in_process(api), request.clone())
+                .unwrap();
+        feed.set_descriptor(Some(descriptor));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let view = feed.view.borrow_and_update().clone();
+                if let Some(frame) = view.frame.as_ref() {
+                    assert!(feed.current(&view));
+                    assert_eq!(frame.page.children[0].entry.path, root.join("file"));
+                    break;
+                }
+                feed.view.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        feed.set_descriptor(None);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let view = feed.view.borrow_and_update().clone();
+                if view.descriptor.is_none() && feed.current(&view) {
+                    assert!(view.frame.is_none());
+                    break;
+                }
+                feed.view.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        feed.navigate(request);
+    }
 
     #[test]
     fn received_revision_invalidates_before_view_publication() {

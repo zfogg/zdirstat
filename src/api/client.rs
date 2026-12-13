@@ -197,6 +197,14 @@ impl Client {
         self.post("/v1/directory", request, false).await
     }
 
+    /// Read one revision-fenced, non-authoritative scan preview page.
+    pub async fn scan_preview_page(
+        &self,
+        request: &super::ScanPreviewPageRequest,
+    ) -> Result<super::ScanPreviewPage, Error> {
+        self.post("/v1/scan-preview/page", request, false).await
+    }
+
     pub async fn commit_chunk(
         &self,
         request: super::CommitChunkRequest,

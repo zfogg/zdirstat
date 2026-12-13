@@ -32,6 +32,7 @@ const MIN_MATERIALIZE_INTERVAL: Duration = Duration::from_millis(16);
 pub(super) struct LiveView {
     pub snapshot: Option<Arc<Snapshot>>,
     pub(super) preview: Option<(u64, Arc<Snapshot>)>,
+    pub(super) paged_preview: Option<crate::api::ScanPreviewDescriptor>,
     pub snapshot_limit: bool,
     pub revision: Option<Revision>,
     pub progress: Option<Progress>,
@@ -271,24 +272,61 @@ async fn follow(
                     {
                         state.refresh_problem = None;
                         state.preview = None;
+                        state.paged_preview = None;
                     }
                 }
                 Ok(StreamEvent::Preview {
                     generation,
-                    instance: _,
+                    instance,
                     base,
                     root: preview_root,
                     snapshot,
+                    paged,
                     problem,
                 }) => {
-                    replica.preview(
-                        &mut state,
-                        &root,
-                        &preview_root,
-                        generation,
-                        base,
-                        snapshot.map(|data| *data),
-                    );
+                    if let Some(descriptor) = paged {
+                        if initial_only
+                            && preview_root == root
+                            && replica.revision == base
+                            && !replica.dirty
+                            && descriptor.instance == instance
+                            && descriptor.root == root
+                            && descriptor.base == base
+                            && descriptor.generation == generation
+                            && snapshot.is_none()
+                            && problem.is_none()
+                            && state.paged_preview.as_ref().is_none_or(|current| {
+                                current.instance != descriptor.instance
+                                    || (current.generation, current.epoch, current.revision)
+                                        <= (
+                                            descriptor.generation,
+                                            descriptor.epoch,
+                                            descriptor.revision,
+                                        )
+                            })
+                        {
+                            state.preview = None;
+                            state.paged_preview = Some(descriptor);
+                            state.refresh_problem = None;
+                        }
+                    } else {
+                        if state.paged_preview.as_ref().is_some_and(|current| {
+                            current.instance == instance
+                                && current.root == preview_root
+                                && (current.generation == generation
+                                    || (snapshot.is_some() && current.generation < generation))
+                        }) {
+                            state.paged_preview = None;
+                        }
+                        replica.preview(
+                            &mut state,
+                            &root,
+                            &preview_root,
+                            generation,
+                            base,
+                            snapshot.map(|data| *data),
+                        );
+                    }
                     if preview_root == root
                         && replica.revision == base
                         && !replica.dirty
@@ -308,13 +346,16 @@ async fn follow(
                     if initial_only && commit.roots.iter().any(|delta| delta.root == root) {
                         state.snapshot = None;
                         state.preview = None;
+                        state.paged_preview = None;
                         state.revision = None;
                         updates.send_replace(state);
                         return std::future::pending().await;
                     }
                     // A preview is based on the global watermark, so any commit
                     // invalidates it, including one for another configured root.
-                    if state.preview.take().is_some() {
+                    let had_preview =
+                        state.preview.take().is_some() | state.paged_preview.take().is_some();
+                    if had_preview {
                         state.snapshot = None;
                         state.revision = None;
                     }
@@ -353,6 +394,7 @@ async fn follow(
                     if initial_only {
                         state.snapshot = None;
                         state.preview = None;
+                        state.paged_preview = None;
                         state.revision = None;
                         updates.send_replace(state);
                         return std::future::pending().await;
@@ -424,7 +466,8 @@ fn disconnected(
     disconnected_at.get_or_insert_with(time::Instant::now);
     metrics::recovery(reason, transition);
     state.connected = false;
-    if state.preview.take().is_some() {
+    let had_preview = state.preview.take().is_some() | state.paged_preview.take().is_some();
+    if had_preview {
         state.snapshot = None;
         state.revision = None;
     }
@@ -460,7 +503,7 @@ impl LiveView {
                     return format!("{} | {detail}", caption("Refresh failed"));
                 }
                 RefreshPhase::Queued | RefreshPhase::Scanning | RefreshPhase::Committing => {
-                    let stage = if self.preview.is_some() {
+                    let stage = if self.preview.is_some() || self.paged_preview.is_some() {
                         "Scanning · provisional"
                     } else if self.snapshot.is_some() {
                         "Refreshing"
@@ -477,7 +520,7 @@ impl LiveView {
                 RefreshPhase::Complete => {}
             }
         }
-        if self.preview.is_some() {
+        if self.preview.is_some() || self.paged_preview.is_some() {
             return caption("Scanning · provisional");
         }
         if let Some(snapshot) = &self.snapshot {
@@ -784,7 +827,10 @@ impl Replica {
 
     fn publish(&self, state: &mut LiveView, updates: &watch::Sender<LiveView>) {
         if !self.dirty {
-            if let Some((_, snapshot)) = &state.preview {
+            if state.paged_preview.is_some() {
+                state.snapshot = None;
+                state.revision = None;
+            } else if let Some((_, snapshot)) = &state.preview {
                 state.snapshot = Some(Arc::clone(snapshot));
                 state.revision = None;
             } else if let Some(snapshot) = &self.snapshot {
@@ -808,6 +854,7 @@ impl Replica {
                 && view.progress == state.progress
                 && view.problem == state.problem
                 && view.refresh_problem == state.refresh_problem
+                && view.paged_preview == state.paged_preview
             {
                 return false;
             }

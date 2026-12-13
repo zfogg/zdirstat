@@ -114,6 +114,12 @@ struct Workspace {
     retired_paged: Option<RetiredPaged>,
     // The temporary database must outlive both its feed and any retiring feed.
     local_preview: Option<Arc<crate::index::preview::PreviewDirectory>>,
+    remote_preview: Option<paged_live::PreviewPageFeed>,
+    remote_preview_active: bool,
+    remote_preview_frame: Option<Arc<paged_live::PagedSnapshot>>,
+    remote_preview_previous: Option<Arc<paged_live::PagedSnapshot>>,
+    remote_preview_descriptor: Option<crate::api::ScanPreviewDescriptor>,
+    initial_remote_min_revision: Option<Revision>,
     paged_view: PagedView,
     displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
     page_loading: bool,
@@ -1266,6 +1272,8 @@ impl Workspace {
 
     fn verified_native_root(&self, snapshot: &Snapshot) -> bool {
         self.local_preview.is_none()
+            && !self.remote_preview_active
+            && !self.initial_preview_feed
             && (self.local
                 || self.local_file_root.as_deref().is_some_and(|root| {
                     dunce::simplified(root) == dunce::simplified(&snapshot.root().path)
@@ -1370,7 +1378,7 @@ impl Workspace {
         mode: Option<CleanupMode>,
         read_only: bool,
     ) -> Result<(), FrameError> {
-        if self.local_preview.is_some() {
+        if self.local_preview.is_some() || self.remote_preview_active || self.initial_preview_feed {
             self.file_message = Some("Cleanup is unavailable for an unfinished scan".into());
             return Ok(());
         }
@@ -1417,7 +1425,7 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
-        if self.local_preview.is_some() {
+        if self.local_preview.is_some() || self.remote_preview_active || self.initial_preview_feed {
             self.file_message = Some("Cleanup is unavailable for an unfinished scan".into());
             return Ok(());
         }
@@ -2270,6 +2278,7 @@ pub fn run_remote_refresh(
                 client: Some(client),
                 local_scan: Some(feed),
                 force_follow_root: Some(root),
+                remote_preview_active: true,
                 local_file_root,
                 trusted_cleanup_roots,
                 ..Workspace::default()
@@ -3304,7 +3313,36 @@ fn finish_initial_preview<R: FrameSource>(
     if !workspace.initial_preview_feed || next.frame.is_none() {
         return;
     }
+    if workspace.remote_preview_active
+        && (next.problem.is_some()
+            || !next.connected
+            || next.refreshing
+            || next.transition_revision.is_some()
+            || !next.identity_changes.is_empty()
+            || next
+                .frame
+                .as_ref()
+                .is_none_or(|frame| next.observed != Some(frame.page.watermark)))
+    {
+        return;
+    }
+    if workspace
+        .initial_remote_min_revision
+        .is_some_and(|minimum| {
+            next.frame
+                .as_ref()
+                .is_none_or(|frame| frame.page.watermark < minimum)
+        })
+    {
+        return;
+    }
     workspace.initial_preview_feed = false;
+    workspace.remote_preview.take();
+    workspace.remote_preview_active = false;
+    workspace.remote_preview_frame = None;
+    workspace.remote_preview_previous = None;
+    workspace.remote_preview_descriptor = None;
+    workspace.initial_remote_min_revision = None;
     drop(workspace.feed.take());
     if let (Some(map), Some(frame)) = (app, &next.frame)
         && map.revision.is_none()
@@ -5093,6 +5131,11 @@ where
             }) && let Some(root) = workspace.force_follow_root.take()
                 && let Some(client) = workspace.client.clone()
             {
+                let minimum = local_scan_state
+                    .as_ref()
+                    .and_then(|state| state.remote_complete)
+                    .ok_or("completed refresh did not provide an index watermark")?;
+                workspace.initial_remote_min_revision = Some(minimum);
                 workspace.paged = Some(PagedFeed::start_read_only(
                     client,
                     crate::api::DirectoryRequest {
@@ -5101,7 +5144,7 @@ where
                         after: None,
                         before: None,
                         limit: 256,
-                        watermark: None,
+                        watermark: Some(minimum),
                     },
                     Some(root),
                     interval,
@@ -5129,6 +5172,153 @@ where
         {
             live_state = feed.view.borrow_and_update().clone();
             metrics::invalidate(&mut dirty, pane);
+        }
+        if let Some(workspace) = &mut workspace
+            && (workspace.initial_preview_feed || workspace.force_follow_root.is_some())
+        {
+            let descriptor = if workspace.force_follow_root.is_some() {
+                local_scan_state
+                    .as_ref()
+                    .and_then(|state| state.remote_preview.clone())
+            } else {
+                live_state.paged_preview.clone()
+            };
+            if descriptor != workspace.remote_preview_descriptor {
+                let same_epoch = workspace
+                    .remote_preview_descriptor
+                    .as_ref()
+                    .zip(descriptor.as_ref())
+                    .is_some_and(|(old, new)| {
+                        old.instance == new.instance
+                            && old.producer == new.producer
+                            && old.generation == new.generation
+                            && old.epoch == new.epoch
+                            && old.root == new.root
+                    });
+                workspace.remote_preview_previous = if same_epoch {
+                    workspace.remote_preview_frame.take()
+                } else {
+                    None
+                };
+                if let Some(descriptor) = &descriptor {
+                    if workspace.remote_preview.is_none() {
+                        let client = workspace
+                            .client
+                            .clone()
+                            .ok_or("preview client unavailable")?;
+                        let request = crate::api::DirectoryRequest {
+                            root: descriptor.root.clone(),
+                            directory: None,
+                            after: None,
+                            before: None,
+                            limit: 256,
+                            watermark: None,
+                        };
+                        workspace.remote_preview =
+                            Some(paged_live::PreviewPageFeed::start(client, request)?);
+                    }
+                    workspace.remote_preview_active = true;
+                }
+                if let Some(feed) = &workspace.remote_preview {
+                    if !same_epoch && let Some(descriptor) = &descriptor {
+                        feed.navigate(crate::api::DirectoryRequest {
+                            root: descriptor.root.clone(),
+                            directory: None,
+                            after: None,
+                            before: None,
+                            limit: 256,
+                            watermark: None,
+                        });
+                    }
+                    feed.set_descriptor(descriptor.clone());
+                }
+                workspace.remote_preview_descriptor = descriptor;
+                workspace.remote_preview_frame = None;
+                dirty = true;
+            }
+            if let Some(feed) = &mut workspace.remote_preview
+                && feed.view.has_changed().unwrap_or(false)
+            {
+                let view = feed.view.borrow_and_update().clone();
+                if feed.current(&view) && view.descriptor == workspace.remote_preview_descriptor {
+                    if let Some(problem) = &view.problem {
+                        workspace.file_message =
+                            Some(format!("Scan preview unavailable: {problem}"));
+                        if view.request.as_ref().is_some_and(|request| {
+                            request.directory.is_some()
+                                || request.after.is_some()
+                                || request.before.is_some()
+                        }) && let Some(descriptor) = &workspace.remote_preview_descriptor
+                        {
+                            workspace.remote_preview_previous = None;
+                            feed.navigate(crate::api::DirectoryRequest {
+                                root: descriptor.root.clone(),
+                                directory: None,
+                                after: None,
+                                before: None,
+                                limit: 256,
+                                watermark: None,
+                            });
+                            continue;
+                        }
+                    }
+                    if let Some(frame) = view.frame {
+                        let previous = workspace.remote_preview_previous.take();
+                        let same_directory = previous.as_ref().is_some_and(|old| {
+                            let before = &old.page.directory.entry;
+                            let after = &frame.page.directory.entry;
+                            before.id == after.id
+                                && before.path == after.path
+                                && before.kind == after.kind
+                                && before.object == after.object
+                                && before.created_at == after.created_at
+                        });
+                        if previous.is_some() && !same_directory {
+                            if let Some(descriptor) = &workspace.remote_preview_descriptor {
+                                feed.navigate(crate::api::DirectoryRequest {
+                                    root: descriptor.root.clone(),
+                                    directory: None,
+                                    after: None,
+                                    before: None,
+                                    limit: 256,
+                                    watermark: None,
+                                });
+                            }
+                            workspace.file_message =
+                                Some("Scan preview directory changed; returning to root".into());
+                            continue;
+                        }
+                        let snapshot = Arc::new(frame.snapshot.clone());
+                        if app.is_none()
+                            && let Some(renderer) = live_renderer.take()
+                        {
+                            let mut map = MapApp::shared(Arc::clone(&snapshot), options, renderer);
+                            map.set_vim(vim);
+                            map.set_config_available(configuration.is_some());
+                            app = Some(map);
+                        }
+                        if let Some(map) = &mut app {
+                            if same_directory {
+                                map.replace_snapshot(snapshot);
+                            } else {
+                                map.state = super::MapState::new(&snapshot);
+                                map.replace_paged_snapshot(snapshot);
+                                if frame.page.directory.entry.id != map.state.root() {
+                                    map.state
+                                        .promote(&map.snapshot, frame.page.directory.entry.id);
+                                }
+                            }
+                            map.revision = None;
+                            workspace.remote_preview_frame = Some(frame);
+                            if workspace.file_message.as_deref() == Some("Loading scan preview…")
+                            {
+                                workspace.file_message = None;
+                            }
+                            dirty = true;
+                        }
+                    }
+                }
+            }
         }
         if live_state.snapshot_limit
             && let Some(workspace) = &mut workspace
@@ -5173,6 +5363,16 @@ where
             && feed.view.has_changed().map_err(io::Error::other)?
         {
             let mut next = feed.view.borrow_and_update().clone();
+            if workspace
+                .initial_remote_min_revision
+                .is_some_and(|minimum| {
+                    next.frame
+                        .as_ref()
+                        .is_some_and(|frame| frame.page.watermark < minimum)
+                })
+            {
+                next.frame = None;
+            }
             if workspace.initial_local_directory.is_some()
                 && next.frame.is_none()
                 && let Some(problem) = &next.problem
@@ -5244,7 +5444,7 @@ where
         {
             let observation = LoopObservation {
                 local_enabled: workspace.local,
-                local_preview: workspace.local_preview.is_some(),
+                local_preview: workspace.local_preview.is_some() || workspace.remote_preview_active,
                 local_scan_problem: local_scan_state.as_ref().and_then(|state| state.problem.clone()),
                 processed_inputs,
                 source_root_count: workspace.source_roots.len(),
@@ -7013,6 +7213,108 @@ where
             });
             dirty = true;
             continue;
+        }
+        if workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.remote_preview_active)
+        {
+            use crossterm::event::{KeyCode, KeyModifiers};
+            let plain_map = !config_open
+                && app.as_ref().is_some_and(|map| {
+                    map.context() == Context::Map
+                        && map.panels.focus() == super::panels::Pane::Map
+                        && !map.help.is_open()
+                        && map.overlay.is_none()
+                        && map.list.is_none()
+                });
+            if plain_map
+                && let (Some(workspace), Some(map), Event::Key(key)) =
+                    (&mut workspace, &app, &event)
+                && let (Some(feed), Some(frame), Some(descriptor)) = (
+                    &workspace.remote_preview,
+                    &workspace.remote_preview_frame,
+                    &workspace.remote_preview_descriptor,
+                )
+            {
+                let page_action = map.input.map_page_action(*key);
+                let group_action = key.modifiers.is_empty()
+                    && ((key.code == KeyCode::Enter
+                        && matches!(map.state.selection(), Some(crate::map::TileId::Group(_))))
+                        || (map.state.group().is_some()
+                            && matches!(
+                                map.input.map_history_action(*key),
+                                Some(Action::Parent | Action::HistoryBack)
+                            )));
+                let target = if let Some(action) = page_action {
+                    let (after, before) = match action {
+                        Action::PageDown => (frame.page.next, None),
+                        Action::PageUp => (None, frame.page.previous),
+                        _ => (None, None),
+                    };
+                    (after.is_some() || before.is_some()).then_some((
+                        Some(frame.page.directory.entry.id),
+                        after,
+                        before,
+                    ))
+                } else if !group_action && key.modifiers.is_empty() && key.code == KeyCode::Enter {
+                    map.active_entry()
+                        .filter(|entry| entry.kind == crate::snapshot::EntryKind::Directory)
+                        .map(|entry| (Some(entry.id), None, None))
+                } else if !group_action
+                    && matches!(
+                        map.input.map_history_action(*key),
+                        Some(Action::Parent | Action::HistoryBack)
+                    )
+                {
+                    map.snapshot
+                        .entry(map.state.root())
+                        .and_then(|entry| entry.parent)
+                        .map(|id| (Some(id), None, None))
+                } else {
+                    None
+                };
+                if let Some((directory, after, before)) = target {
+                    feed.navigate(crate::api::DirectoryRequest {
+                        root: descriptor.root.clone(),
+                        directory,
+                        after,
+                        before,
+                        limit: 256,
+                        watermark: None,
+                    });
+                    workspace.remote_preview_frame = None;
+                    workspace.file_message = Some("Loading scan preview…".into());
+                    dirty = true;
+                    continue;
+                }
+            }
+            if plain_map
+                && let Event::Mouse(mouse) = event
+                && let Some(map) = &mut app
+            {
+                if matches!(map.read_only_mouse(mouse, body), Outcome::Redraw) {
+                    dirty = true;
+                }
+                continue;
+            }
+            let group_action = plain_map && app.as_ref().is_some_and(|map| matches!(event, Event::Key(key) if key.modifiers.is_empty()
+                && ((key.code == KeyCode::Enter && matches!(map.state.selection(), Some(crate::map::TileId::Group(_))))
+                    || (map.state.group().is_some() && matches!(map.input.map_history_action(key), Some(Action::Parent | Action::HistoryBack))))));
+            let safe = group_action
+                || matches!(
+                    event,
+                    Event::Resize(..) | Event::FocusGained | Event::FocusLost
+                )
+                || matches!(event, Event::Key(key) if key.modifiers == KeyModifiers::CONTROL && key.code == KeyCode::Char('c'))
+                || matches!(event, Event::Key(key) if key.modifiers.is_empty() && (
+                    matches!(key.code, KeyCode::Esc | KeyCode::Char('?' | 'q') | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down)
+                        || (app.as_ref().is_some_and(|map| map.input.vim()) && matches!(key.code, KeyCode::Char('h' | 'j' | 'k' | 'l')))))
+                || matches!(event, Event::Key(key) if plain_map && (
+                    (!key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) && matches!(key.code, KeyCode::Char('+' | '-' | '=')))
+                        || (key.modifiers == KeyModifiers::SHIFT && matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down))));
+            if !safe {
+                continue;
+            }
         }
         if workspace
             .as_ref()

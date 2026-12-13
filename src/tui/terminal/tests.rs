@@ -285,6 +285,37 @@ mod paged_host_races {
         assert!(live.snapshot.is_none());
     }
 
+    #[test]
+    fn remote_preview_keeps_action_gate_until_committed_page_is_caught_up() {
+        let provisional = snapshot(true);
+        let committed = snapshot(true);
+        let mut map = app(provisional.clone());
+        map.revision = None;
+        let mut app = Some(map);
+        let mut workspace = Workspace {
+            initial_preview_feed: true,
+            remote_preview_active: true,
+            ..Workspace::default()
+        };
+        let mut live = LiveView::default();
+        let mut next = view(frame(&committed, EntryId(1), 7));
+        finish_initial_preview(&mut workspace, &mut app, &mut live, &next);
+        assert!(workspace.remote_preview_active);
+        assert_eq!(app.as_ref().unwrap().revision, None);
+        next.connected = true;
+        next.observed = Some(Revision(8));
+        finish_initial_preview(&mut workspace, &mut app, &mut live, &next);
+        assert!(workspace.remote_preview_active);
+        next.observed = Some(Revision(7));
+        next.refreshing = true;
+        finish_initial_preview(&mut workspace, &mut app, &mut live, &next);
+        assert!(workspace.remote_preview_active);
+        next.refreshing = false;
+        finish_initial_preview(&mut workspace, &mut app, &mut live, &next);
+        assert!(!workspace.remote_preview_active);
+        assert_eq!(app.unwrap().revision, Some(Revision(7)));
+    }
+
     fn wait_until(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !condition() {
@@ -9055,6 +9086,8 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
     let initial = LocalScanView {
         snapshot: None,
         paged_ready: None,
+        remote_preview: None,
+        remote_complete: None,
         authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,
@@ -9255,6 +9288,424 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
 }
 
 #[test]
+fn remote_preview_keeps_directory_across_same_epoch_updates() {
+    struct NoRefresh(PathBuf);
+    impl crate::api::Refresh for NoRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn request(&self, _: &std::path::Path) -> crate::api::RefreshReply {
+            crate::api::RefreshReply::Busy
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tree");
+    let branch = root.join("branch");
+    std::fs::create_dir_all(&branch).unwrap();
+    std::fs::write(branch.join("first"), vec![1; 1024]).unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let branch = root.join("branch");
+    let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+    let api = crate::api::Api::new(index, Arc::new(NoRefresh(root.clone()))).unwrap();
+    let client = crate::api::Client::in_process(api.clone());
+    let live = LiveFeed::start_initial(
+        client.clone(),
+        root.clone(),
+        root.clone(),
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let (paged, _requests, _updates) = PagedFeed::fixture(request);
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui_root = root.clone();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&ui_root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            client: Some(client),
+            feed: Some(live),
+            paged: Some(paged),
+            initial_preview_feed: true,
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let mut scan = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    for path in [&root, &branch, &branch.join("first")] {
+        let (observation, _) = crate::scan::observe_file(path).unwrap();
+        scan.accept(crate::scan::ScanEvent::Observed(&observation))
+            .unwrap();
+    }
+    api.preview(crate::daemon::Preview::Paged(
+        scan.publish(44, 0, Revision(0)).unwrap().unwrap(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let wait = |phase: &str, predicate: &dyn Fn(&LoopObservation) -> bool| {
+        let mut last = None;
+        loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| panic!("{phase}: {error}; last={last:?}"));
+            if predicate(&state) {
+                break state;
+            }
+            last = Some(state);
+        }
+    };
+    wait("render branch", &|state| {
+        state.local_preview && state.snapshot_children.contains("branch")
+    });
+    events
+        .send(key(KeyCode::Right, KeyModifiers::NONE))
+        .unwrap();
+    wait("select branch", &|state| {
+        state.local_preview && state.active.as_deref() == Some(branch.as_path())
+    });
+    events
+        .send(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    wait("open branch", &|state| {
+        state.directory.as_deref() == Some(branch.as_path())
+            && state.snapshot_children.contains("first")
+    });
+    std::fs::write(branch.join("second"), vec![2; 2048]).unwrap();
+    let (observation, _) = crate::scan::observe_file(&branch.join("second")).unwrap();
+    scan.accept(crate::scan::ScanEvent::Observed(&observation))
+        .unwrap();
+    api.preview(crate::daemon::Preview::Paged(
+        scan.publish(44, 0, Revision(0)).unwrap().unwrap(),
+    ));
+    wait("observe update", &|state| {
+        state.directory.as_deref() == Some(branch.as_path())
+            && state.snapshot_children.contains("second")
+    });
+    std::fs::rename(&branch, root.join("old-branch")).unwrap();
+    std::fs::create_dir(&branch).unwrap();
+    std::fs::write(branch.join("replacement"), b"new").unwrap();
+    for path in [&branch, &branch.join("replacement")] {
+        let (observation, _) = crate::scan::observe_file(path).unwrap();
+        scan.accept(crate::scan::ScanEvent::Observed(&observation))
+            .unwrap();
+    }
+    api.preview(crate::daemon::Preview::Paged(
+        scan.publish(44, 0, Revision(0)).unwrap().unwrap(),
+    ));
+    wait("reject replaced branch", &|state| {
+        state.directory.as_deref() == Some(root.as_path())
+            && state.snapshot_children.contains("branch")
+    });
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        result
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .is_ok()
+    );
+    ui.join().unwrap();
+}
+
+#[test]
+fn forced_remote_refresh_shows_only_new_pages_until_committed_handoff() {
+    struct HeldRefresh {
+        root: PathBuf,
+        completion: std::sync::Mutex<Option<crate::api::ReconcileCompletion>>,
+    }
+    impl crate::api::Refresh for HeldRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &std::path::Path) -> crate::api::RefreshReply {
+            crate::api::RefreshReply::Busy
+        }
+        fn force(
+            &self,
+            _: &std::path::Path,
+            completion: crate::api::ReconcileCompletion,
+        ) -> Option<u64> {
+            *self.completion.lock().unwrap() = Some(completion);
+            Some(44)
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tree");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("old-file"), b"old").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let old_revision = index.commit_revision(&[update]).unwrap().unwrap();
+    std::fs::remove_file(root.join("old-file")).unwrap();
+    std::fs::write(root.join("fresh-file"), b"fresh").unwrap();
+    let refresh = Arc::new(HeldRefresh {
+        root: root.clone(),
+        completion: std::sync::Mutex::new(None),
+    });
+    let api = crate::api::Api::new(index.clone(), refresh.clone()).unwrap();
+    let client = crate::api::Client::in_process(api.clone());
+    let local_scan = LocalScanFeed::start_remote_refresh(client.clone(), root.clone()).unwrap();
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui_root = root.clone();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&ui_root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            client: Some(client),
+            local_scan: Some(local_scan),
+            force_follow_root: Some(ui_root.clone()),
+            remote_preview_active: true,
+            local_file_root: Some(ui_root),
+            native_dry_run: true,
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while refresh.completion.lock().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "refresh was not admitted");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut scan = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    for path in [&root, &root.join("fresh-file")] {
+        let (observation, _) = crate::scan::observe_file(path).unwrap();
+        scan.accept(crate::scan::ScanEvent::Observed(&observation))
+            .unwrap();
+    }
+    api.preview(crate::daemon::Preview::Paged(
+        scan.publish(44, 0, old_revision).unwrap().unwrap(),
+    ));
+    let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| loop {
+        let state = output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("TUI observation timed out");
+        if predicate(&state) {
+            break state;
+        }
+    };
+    let shown =
+        wait(&|state| state.local_preview && state.snapshot_children.contains("fresh-file"));
+    assert!(!shown.snapshot_children.contains("old-file"));
+    events
+        .send(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    let blocked = wait(&|state| state.processed_inputs > shown.processed_inputs);
+    assert_eq!(blocked.review_attempts, 0);
+    api.preview(crate::daemon::Preview::Finished {
+        generation: 44,
+        root: root.clone(),
+    });
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let revision = index.commit_revision(&[update]).unwrap().unwrap();
+    api.publish_revisions(&[revision]).unwrap();
+    refresh
+        .completion
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .send(Ok(()))
+        .unwrap();
+    let committed =
+        wait(&|state| !state.local_preview && state.revision.is_some_and(|seen| seen >= revision));
+    assert!(committed.snapshot_children.contains("fresh-file"));
+    assert!(!committed.snapshot_children.contains("old-file"));
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        result
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .is_ok()
+    );
+    ui.join().unwrap();
+}
+
+#[test]
+fn remote_paged_preview_renders_and_blocks_filesystem_actions() {
+    struct NoRefresh(PathBuf);
+    impl crate::api::Refresh for NoRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn request(&self, _: &std::path::Path) -> crate::api::RefreshReply {
+            crate::api::RefreshReply::Busy
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tree");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("fresh-file"), b"fresh").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+    let api = crate::api::Api::new(index, Arc::new(NoRefresh(root.clone()))).unwrap();
+    let client = crate::api::Client::in_process(api.clone());
+    let live = LiveFeed::start_initial(
+        client.clone(),
+        root.clone(),
+        root.clone(),
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let (paged, _requests, _updates) = PagedFeed::fixture(request);
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui_root = root.clone();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&ui_root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            client: Some(client),
+            feed: Some(live),
+            paged: Some(paged),
+            initial_preview_feed: true,
+            local_file_root: Some(ui_root),
+            native_dry_run: true,
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let mut scan = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    for path in [&root, &root.join("fresh-file")] {
+        let (observation, _) = crate::scan::observe_file(path).unwrap();
+        scan.accept(crate::scan::ScanEvent::Observed(&observation))
+            .unwrap();
+    }
+    api.preview(crate::daemon::Preview::Paged(
+        scan.publish(44, 0, Revision(0)).unwrap().unwrap(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| loop {
+        let state = output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("TUI observation timed out");
+        if predicate(&state) {
+            break state;
+        }
+    };
+    let shown =
+        wait(&|state| state.local_preview && state.snapshot_children.contains("fresh-file"));
+    events
+        .send(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    events
+        .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
+        .unwrap();
+    let after = wait(&|state| state.processed_inputs >= shown.processed_inputs + 2);
+    assert_eq!(after.review_attempts, 0);
+    assert_eq!(after.native_action_attempts, 0);
+    assert_eq!(std::fs::read(root.join("fresh-file")).unwrap(), b"fresh");
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        result
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .is_ok()
+    );
+    ui.join().unwrap();
+}
+
+#[test]
 fn local_preview_renders_before_actions_are_enabled() {
     use crate::{
         loading::{LoadingKind, LoadingProgress},
@@ -9267,6 +9718,8 @@ fn local_preview_renders_before_actions_are_enabled() {
     let initial = LocalScanView {
         snapshot: None,
         paged_ready: None,
+        remote_preview: None,
+        remote_complete: None,
         authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,

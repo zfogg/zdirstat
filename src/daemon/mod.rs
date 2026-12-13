@@ -28,10 +28,7 @@ use crate::{
         Update,
     },
     operation_metrics::{Count, Distribution, InFlight, Level, measured},
-    scan::{
-        ScanEvent, check_directory, observe_file,
-        preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
-    },
+    scan::{ScanEvent, check_directory, observe_file},
     snapshot::{Coverage, EntryKind, ObjectId, Snapshot},
     telemetry::{self, Context, KeyValue, Operation, Outcome},
 };
@@ -46,7 +43,6 @@ const WATCH_CHECK: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRTY_BRANCHES: usize = 64;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
-const PREVIEW_ENTRY_LIMIT: usize = 20_000;
 static PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(1);
 static QUEUE_DEPTH: Level = Level::new("zdirstat.daemon.queue.depth", "{job}");
 pub(crate) static QUEUE_WAIT: Distribution = Distribution::seconds("zdirstat.refresh.queue.wait");
@@ -129,6 +125,8 @@ pub struct Progress {
     pub error: Option<String>,
 }
 
+pub use crate::index::preview::PublishedPreview;
+
 /// A temporary scan view. It is never an index revision or cleanup authority.
 #[derive(Debug, Clone)]
 pub enum Preview {
@@ -137,6 +135,19 @@ pub enum Preview {
         base: crate::index::Revision,
         root: PathBuf,
         snapshot: Snapshot,
+    },
+    /// One bounded, disk-backed scan generation.
+    Paged(PublishedPreview),
+    /// A provider fallback invalidates pages from the preceding epoch.
+    ResetEpoch {
+        generation: u64,
+        epoch: u64,
+        root: PathBuf,
+    },
+    /// No later page from this scan generation may be installed.
+    Finished {
+        generation: u64,
+        root: PathBuf,
     },
     Clear {
         generation: u64,
@@ -1280,7 +1291,6 @@ fn refresh(
     let (inspect, ntfs_mft, preview_enabled, forced_generation) = options;
     let read = index.read()?;
     let previous = read.by_path(&status.root, &status.root)?;
-    let first_scan = previous.is_none();
     let previous_object = previous.as_ref().and_then(|entry| entry.entry.object);
     let current = inspect(&status.root).and_then(|current| {
         if let Some(expected) = previous_object
@@ -1332,23 +1342,6 @@ fn refresh(
         }
     }
     let base = read.watermark();
-    let preview_previous = if preview_enabled
-        && subtree.is_none()
-        && previous.as_ref().is_some_and(|entry| {
-            entry
-                .entry
-                .descendants
-                .files
-                .saturating_add(entry.entry.descendants.directories)
-                < PREVIEW_ENTRY_LIMIT as u64
-        }) {
-        read.snapshot(&status.root)
-            .ok()
-            .flatten()
-            .filter(|snapshot| snapshot.entries().len() <= PREVIEW_ENTRY_LIMIT)
-    } else {
-        None
-    };
     drop(read);
     status.path = scanned_path;
     let mut last_report = Instant::now();
@@ -1356,32 +1349,26 @@ fn refresh(
     let mut changed = false;
     let generation =
         forced_generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
-    let new_builder = || {
-        if !preview_enabled || subtree.is_some() {
-            None
-        } else if let Some(previous) = &preview_previous {
-            Some(ProgressiveSnapshot::with_previous(
-                PREVIEW_ENTRY_LIMIT,
-                previous.clone(),
-            ))
-        } else {
-            first_scan.then(|| ProgressiveSnapshot::new(PREVIEW_ENTRY_LIMIT))
+    let mut preview_epoch = 0_u64;
+    let mut preview_failed = false;
+    let mut builder = if preview_enabled && subtree.is_none() {
+        match crate::index::preview::PreviewIndex::new(root.clone()) {
+            Ok(builder) => Some(builder),
+            Err(error) => {
+                preview_failed = true;
+                preview(Preview::Failed {
+                    generation,
+                    base,
+                    root: root.clone(),
+                    message: error.to_string(),
+                });
+                None
+            }
         }
+    } else {
+        None
     };
-    let mut builder = new_builder();
     let mut next_preview = Instant::now();
-    let mut preview_failed =
-        preview_enabled && subtree.is_none() && !first_scan && builder.is_none();
-    if preview_failed {
-        preview(Preview::Failed {
-            generation,
-            base,
-            root: root.clone(),
-            message:
-                "Live preview unavailable: the committed map exceeds its limit or could not be read"
-                    .into(),
-        });
-    }
     let update = index.prepare_scan_mode(&root, subtree, 1, ntfs_mft, |event| {
         if shared.stopping() {
             return ControlFlow::Break(());
@@ -1409,12 +1396,48 @@ fn refresh(
                 }
             }
         }
-        if matches!(event, ScanEvent::Fallback) {
-            preview(Preview::Clear { generation });
-            builder = new_builder();
-            preview_failed = false;
+        if matches!(event, ScanEvent::Fallback) && builder.is_some() {
+            preview(Preview::ResetEpoch {
+                generation,
+                epoch: preview_epoch,
+                root: root.clone(),
+            });
+            builder = match preview_epoch
+                .checked_add(1)
+                .filter(|epoch| *epoch != u64::MAX)
+            {
+                Some(epoch) => {
+                    preview_epoch = epoch;
+                    match crate::index::preview::PreviewIndex::new(root.clone()) {
+                        Ok(builder) => Some(builder),
+                        Err(error) => {
+                            preview_failed = true;
+                            preview(Preview::Failed {
+                                generation,
+                                base,
+                                root: root.clone(),
+                                message: error.to_string(),
+                            });
+                            None
+                        }
+                    }
+                }
+                None => {
+                    preview_failed = true;
+                    preview(Preview::Failed {
+                        generation,
+                        base,
+                        root: root.clone(),
+                        message: "scan preview epochs exhausted".into(),
+                    });
+                    None
+                }
+            };
+            next_preview = Instant::now();
         }
-        if let Some(current) = &mut builder {
+        if !matches!(event, ScanEvent::Fallback)
+            && let Some(current) = &mut builder
+        {
             if let Err(error) = current.accept(event) {
                 eprintln!("zdirstat live scan preview stopped for {root:?}: {error}");
                 preview(Preview::Failed {
@@ -1426,14 +1449,9 @@ fn refresh(
                 preview_failed = true;
                 builder = None;
             } else if Instant::now() >= next_preview {
-                match current.snapshot() {
-                    Ok(Some(snapshot)) => {
-                        preview(Preview::Snapshot {
-                            generation,
-                            base,
-                            root: root.clone(),
-                            snapshot,
-                        });
+                match current.publish(generation, preview_epoch, base) {
+                    Ok(Some(handle)) => {
+                        preview(Preview::Paged(handle));
                         next_preview = Instant::now() + PREVIEW_INTERVAL;
                     }
                     Ok(None) => {}
@@ -1461,8 +1479,11 @@ fn refresh(
         }
         ControlFlow::Continue(())
     });
-    if !preview_failed {
-        preview(Preview::Clear { generation });
+    if !preview_failed && builder.is_some() {
+        preview(Preview::Finished {
+            generation,
+            root: root.clone(),
+        });
     }
     if changed || (!shared.stopping() && inspect(&root).ok() != Some(current)) {
         return Err(io::Error::other(
@@ -1664,7 +1685,7 @@ mod tests {
         let mut retries = BTreeSet::new();
         let events = std::sync::Mutex::new(Vec::new());
         let preview = |event: Preview| {
-            if matches!(event, Preview::Snapshot { .. }) {
+            if matches!(event, Preview::Paged(_)) {
                 handle.0.stop.store(true, Ordering::Release);
             }
             events.lock().unwrap().push(event);
@@ -1684,11 +1705,11 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, Preview::Snapshot { generation: 43, .. }))
+                .any(|event| matches!(event, Preview::Paged(page) if page.generation == 43))
         );
         assert!(matches!(
             events.last(),
-            Some(Preview::Clear { generation: 43 })
+            Some(Preview::Finished { generation: 43, .. })
         ));
         let read = index.read().unwrap();
         assert_eq!(read.watermark(), before);
@@ -1718,7 +1739,7 @@ mod tests {
         let mut retries = BTreeSet::new();
         let events = std::sync::Mutex::new(Vec::new());
         let preview = |event: Preview| {
-            if matches!(event, Preview::Snapshot { .. }) {
+            if matches!(event, Preview::Paged(_)) {
                 handle.0.stop.store(true, Ordering::Release);
             }
             events.lock().unwrap().push(event);
@@ -1738,11 +1759,11 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, Preview::Snapshot { generation: 42, .. }))
+                .any(|event| matches!(event, Preview::Paged(page) if page.generation == 42))
         );
         assert!(matches!(
             events.last(),
-            Some(Preview::Clear { generation: 42 })
+            Some(Preview::Finished { generation: 42, .. })
         ));
         assert_eq!(index.read().unwrap().watermark(), before);
         assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());

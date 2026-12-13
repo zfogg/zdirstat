@@ -39,7 +39,9 @@ pub use candidate_sessions::{
     CandidateSearchToken, CandidateSession, CandidateSessionRef, CandidateSessionStart,
 };
 pub use client::{Client, Error, Subscription};
-pub use forced_refresh::{ForcedRefreshUpdate, stream_forced_refresh};
+pub use forced_refresh::{
+    ForcedRefreshUpdate, stream_forced_refresh, stream_forced_refresh_indexed,
+};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
 pub use local_index::{LocalDirectory, LocalIndex};
@@ -78,6 +80,15 @@ pub trait Refresh: Send + Sync + 'static {
     /// Queue a new root scan after admission and return its unique preview generation.
     fn force(&self, _root: &Path, _completion: ReconcileCompletion) -> Option<u64> {
         None
+    }
+    /// Request a page from a remote indexer's provisional scan. The reply is
+    /// asynchronous so the HTTP runtime never blocks on the bridge actor.
+    fn preview_page(
+        &self,
+        _request: ScanPreviewPageRequest,
+        _reply: tokio::sync::oneshot::Sender<Result<ScanPreviewPage, String>>,
+    ) -> bool {
+        false
     }
     fn reconcile_path(&self, _root: &Path, _path: &Path, _completion: ReconcileCompletion) -> bool {
         false
@@ -327,6 +338,40 @@ pub struct DirectoryPage {
     pub previous: Option<EntryId>,
 }
 
+/// Identifies one non-authoritative page generation produced by a scan.
+/// The server instance and producer token fence restarts and reconnections;
+/// `base` is the committed watermark, while `revision` belongs only to the
+/// temporary preview index.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanPreviewDescriptor {
+    pub instance: String,
+    pub producer: u64,
+    pub generation: u64,
+    pub epoch: u64,
+    pub base: Revision,
+    pub revision: Revision,
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanPreviewPageRequest {
+    pub preview: ScanPreviewDescriptor,
+    pub directory: Option<EntryId>,
+    pub after: Option<EntryId>,
+    pub before: Option<EntryId>,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanPreviewPage {
+    pub preview: ScanPreviewDescriptor,
+    pub page: DirectoryPage,
+    pub ancestors: Vec<IndexedEntry>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitChunkRequest {
     pub revision: Revision,
@@ -393,6 +438,8 @@ pub enum StreamEvent {
         #[serde(with = "codec::path")]
         root: PathBuf,
         snapshot: Option<Box<SnapshotData>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paged: Option<ScanPreviewDescriptor>,
         #[serde(default)]
         problem: Option<String>,
     },

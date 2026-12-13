@@ -27,6 +27,10 @@ enum Command {
         reply: mpsc::SyncSender<Option<u64>>,
         completion: ReconcileCompletion,
     },
+    PreviewPage {
+        request: crate::api::ScanPreviewPageRequest,
+        reply: tokio::sync::oneshot::Sender<Result<crate::api::ScanPreviewPage, String>>,
+    },
 }
 
 enum Pending {
@@ -34,6 +38,11 @@ enum Pending {
     Force {
         reply: Option<mpsc::SyncSender<Option<u64>>>,
         completion: ReconcileCompletion,
+    },
+    PreviewPage {
+        expected: crate::api::ScanPreviewDescriptor,
+        remote: crate::api::ScanPreviewDescriptor,
+        reply: tokio::sync::oneshot::Sender<Result<crate::api::ScanPreviewPage, String>>,
     },
 }
 
@@ -67,6 +76,19 @@ impl Refresh for Proxy {
         received
             .recv_timeout(Duration::from_secs(2))
             .unwrap_or(RefreshReply::Busy)
+    }
+
+    fn preview_page(
+        &self,
+        request: crate::api::ScanPreviewPageRequest,
+        reply: tokio::sync::oneshot::Sender<Result<crate::api::ScanPreviewPage, String>>,
+    ) -> bool {
+        if !(self.roots)().contains(&request.preview.root) {
+            return false;
+        }
+        self.commands
+            .try_send(Command::PreviewPage { request, reply })
+            .is_ok()
     }
 
     fn force(&self, root: &Path, completion: ReconcileCompletion) -> Option<u64> {
@@ -145,6 +167,9 @@ pub async fn supervise(
                             Some(Command::Force { reply, completion, .. }) => {
                                 let _ = reply.send(None);
                                 let _ = completion.send(Err("indexer bridge disconnected".into()));
+                            }
+                            Some(Command::PreviewPage { reply, .. }) => {
+                                let _ = reply.send(Err("indexer bridge disconnected".into()));
                             }
                             None => return,
                         }
@@ -232,7 +257,11 @@ where
                 command = commands.receiver.recv(), if commands_open => {
                     let Some(command) = command else { commands_open = false; continue; };
                     if pending.len() >= MAX_PENDING {
-                        match command { Command::Refresh { reply, .. } => { let _ = reply.send(RefreshReply::Busy); }, Command::Force { reply, .. } => { let _ = reply.send(None); } }
+                        match command {
+                            Command::Refresh { reply, .. } => { let _ = reply.send(RefreshReply::Busy); }
+                            Command::Force { reply, completion, .. } => { let _ = reply.send(None); let _ = completion.send(Err("indexer bridge busy".into())); }
+                            Command::PreviewPage { reply, .. } => { let _ = reply.send(Err("indexer bridge busy".into())); }
+                        }
                         continue;
                     }
                     let id = next;
@@ -243,6 +272,18 @@ where
                             fence.begin(id)?;
                             pending.insert(id, Pending::Force { reply: Some(reply), completion });
                             Request::Force { root: RootRequest { root } }
+                        }
+                        Command::PreviewPage { mut request, reply } => {
+                            let expected = request.preview.clone();
+                            let Some(generation) = request.preview.generation.checked_sub(epoch) else {
+                                let _ = reply.send(Err("preview belongs to an earlier indexer connection".into()));
+                                continue;
+                            };
+                            request.preview.generation = generation;
+                            request.preview.instance = instance.clone();
+                            let remote = request.preview.clone();
+                            pending.insert(id, Pending::PreviewPage { expected, remote, reply });
+                            Request::PreviewPage { request }
                         }
                     };
                     tokio::time::timeout(Duration::from_secs(5), write_frame_async(&mut writer, id, request)).await
@@ -258,8 +299,19 @@ where
                                 StreamEvent::Progress { roots } if roots.iter().all(|progress| (commands.roots)().contains(&progress.root)) => {}
                                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected or stale bridge event")),
                             }
-                            if let StreamEvent::Preview { generation, .. } = event.as_mut() {
+                            if let StreamEvent::Preview { generation, instance: event_instance, base, root, paged, .. } = event.as_mut() {
+                                if let Some(descriptor) = paged.as_ref()
+                                    && (descriptor.instance != *event_instance
+                                        || descriptor.generation != *generation
+                                        || descriptor.base != *base
+                                        || descriptor.root != *root)
+                                {
+                                    return Err(io::Error::new(io::ErrorKind::InvalidData, "inconsistent bridge preview descriptor"));
+                                }
                                 *generation = epoch.checked_add(*generation).ok_or_else(|| io::Error::other("bridge generations exhausted"))?;
+                                if let Some(descriptor) = paged.as_mut() {
+                                    descriptor.generation = *generation;
+                                }
                                 commands.next_epoch = commands.next_epoch.max(generation.checked_add(1).ok_or_else(|| io::Error::other("bridge generations exhausted"))?);
                             }
                             on_event(*event);
@@ -268,6 +320,20 @@ where
                             Some(Pending::Refresh(sender)) => { let _ = sender.send(reply); }
                             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown bridge refresh reply")),
                         },
+                        Response::PreviewPage { page, error } => {
+                            let Some(Pending::PreviewPage { expected, remote, reply }) = pending.remove(&response.id) else {
+                                return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown bridge preview page reply"));
+                            };
+                            let result = match (page, error) {
+                                (Some(mut page), None) if page.preview == remote => {
+                                    page.preview = expected;
+                                    Ok(*page)
+                                }
+                                (None, Some(error)) => Err(error),
+                                _ => Err("invalid bridge preview page reply".into()),
+                            };
+                            let _ = reply.send(result);
+                        }
                         Response::Force { generation } => {
                             let Some(Pending::Force { reply, .. }) = pending.get_mut(&response.id) else {
                                 return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown bridge force reply"));
@@ -310,6 +376,9 @@ where
                     let _ = reply.send(None);
                 }
                 let _ = completion.send(Err("indexer bridge disconnected".into()));
+            }
+            Pending::PreviewPage { reply, .. } => {
+                let _ = reply.send(Err("indexer bridge disconnected".into()));
             }
         }
     }
@@ -446,6 +515,56 @@ mod tests {
             base: crate::index::Revision(0),
             root: "/fixture".into(),
             snapshot: None,
+            paged: None,
+            problem: None,
+        };
+        write_frame_async(
+            &mut server,
+            0,
+            Response::Event {
+                event: Box::new(event),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(actor.await.unwrap().is_err());
+        assert!(!delivered.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn proxy_rejects_inconsistent_paged_preview_descriptor() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (_proxy, commands) = channel(vec!["/fixture".into()]);
+        let delivered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed = delivered.clone();
+        let actor = tokio::spawn(run(client, commands, move |_| {
+            observed.store(true, std::sync::atomic::Ordering::SeqCst);
+        }));
+        let instance = "a".repeat(32);
+        write_frame_async(
+            &mut server,
+            0,
+            Response::Hello {
+                instance: instance.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let event = StreamEvent::Preview {
+            generation: 1,
+            instance: instance.clone(),
+            base: crate::index::Revision(0),
+            root: "/fixture".into(),
+            snapshot: None,
+            paged: Some(crate::api::ScanPreviewDescriptor {
+                instance,
+                producer: 1,
+                generation: 2,
+                epoch: 0,
+                base: crate::index::Revision(0),
+                revision: crate::index::Revision(1),
+                root: "/fixture".into(),
+            }),
             problem: None,
         };
         write_frame_async(

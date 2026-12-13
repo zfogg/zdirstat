@@ -202,8 +202,15 @@ pub struct Envelope<T> {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Roots,
-    Refresh { root: RootRequest },
-    Force { root: RootRequest },
+    Refresh {
+        root: RootRequest,
+    },
+    Force {
+        root: RootRequest,
+    },
+    PreviewPage {
+        request: super::ScanPreviewPageRequest,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -218,6 +225,10 @@ pub enum Response {
     },
     Refresh {
         reply: RefreshReply,
+    },
+    PreviewPage {
+        page: Option<Box<super::ScanPreviewPage>>,
+        error: Option<String>,
     },
     /// A generation is assigned only after the indexer accepts the request.
     Force {
@@ -368,7 +379,15 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     use futures_util::{StreamExt, stream::FuturesUnordered};
-    use std::{collections::BTreeSet, time::Duration};
+    use std::{
+        collections::BTreeSet,
+        sync::{Arc, OnceLock},
+        time::Duration,
+    };
+
+    // A disconnected client cannot cause an unbounded number of detached
+    // blocking SQLite reads by repeatedly reconnecting.
+    static PAGE_READERS: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
 
     let mut validity = SessionFence::default();
     validity.attach(instance.clone())?;
@@ -410,6 +429,7 @@ where
         if let Some(receiver) = &mut progress { receiver.mark_changed(); }
         let mut active = BTreeSet::new();
         let mut completions = FuturesUnordered::new();
+        let mut pages = FuturesUnordered::new();
         let mut last_preview = BTreeMap::<u64, (crate::index::Revision, std::path::PathBuf)>::new();
         let mut last_sequence = None;
         loop {
@@ -441,7 +461,65 @@ where
                                 completions.push(async move { (request.id, generation, completed.await) });
                             }
                         }
+                        Request::PreviewPage { request: page_request } => {
+                            let current = previews.borrow().clone();
+                            let selected = current.and_then(|update| match update.preview {
+                                crate::daemon::Preview::Paged(preview)
+                                    if page_request.preview.instance == instance
+                                        && page_request.preview.producer == 1
+                                        && page_request.preview.root == preview.root
+                                        && page_request.preview.generation == preview.generation
+                                        && page_request.preview.epoch == preview.epoch
+                                        && page_request.preview.base == preview.base
+                                        && page_request.preview.revision == preview.revision
+                                        && control.roots().contains(&preview.root) => Some((update.sequence, preview)),
+                                _ => None,
+                            });
+                            let permit = PAGE_READERS.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(2)))
+                                .clone().try_acquire_owned();
+                            if active.len() >= MAX_PENDING || selected.is_none() || permit.is_err() {
+                                send(&mut writer, request.id, Response::PreviewPage { page: None, error: Some("preview unavailable or changed".into()) }).await?;
+                                continue;
+                            }
+                            let (sequence, preview) = selected.expect("checked above");
+                            let permit = permit.expect("checked above");
+                            active.insert(request.id);
+                            pages.push(async move {
+                                let result = tokio::task::spawn_blocking(move || {
+                                    let _permit = permit;
+                                    let query = crate::index::preview::PreviewPageRequest {
+                                        producer: page_request.preview.producer,
+                                        root: page_request.preview.root.clone(),
+                                        generation: page_request.preview.generation,
+                                        epoch: page_request.preview.epoch,
+                                        base: page_request.preview.base,
+                                        revision: page_request.preview.revision,
+                                        directory: page_request.directory,
+                                        after: page_request.after,
+                                        before: page_request.before,
+                                        limit: page_request.limit,
+                                    };
+                                    preview.page(&query).map(|page| super::ScanPreviewPage {
+                                        preview: page_request.preview,
+                                        page: page.page,
+                                        ancestors: page.ancestors,
+                                    })
+                                }).await;
+                                (request.id, sequence, result)
+                            });
+                        }
                     }
+                }
+                Some((id, sequence, result)) = pages.next(), if !pages.is_empty() => {
+                    active.remove(&id);
+                    let unchanged = previews.borrow().as_ref().is_some_and(|update| update.sequence == sequence);
+                    let result = if unchanged { result.map_err(io::Error::other).and_then(|result| result) }
+                        else { Err(io::Error::other("preview changed while reading")) };
+                    let (page, error) = match result {
+                        Ok(page) => (Some(Box::new(page)), None),
+                        Err(error) => (None, Some(error.to_string())),
+                    };
+                    send(&mut writer, id, Response::PreviewPage { page, error }).await?;
                 }
                 Some((id, generation, completed)) = completions.next(), if !completions.is_empty() => {
                     active.remove(&id);
@@ -469,7 +547,7 @@ where
                     if let Some(update) = &update {
                         if last_sequence.is_some_and(|last: u64| last.checked_add(1) != Some(update.sequence)) {
                             for (generation, (base, root)) in std::mem::take(&mut last_preview) {
-                                let event = StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, problem: None };
+                                let event = StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, paged: None, problem: None };
                                 send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?;
                             }
                         }
@@ -479,26 +557,37 @@ where
                     let new_generation = match &preview {
                         Some(crate::daemon::Preview::Snapshot { generation, .. })
                         | Some(crate::daemon::Preview::Failed { generation, .. }) => Some(*generation),
+                        Some(crate::daemon::Preview::Paged(page)) => Some(page.generation),
                         _ => None,
                     };
                     if last_preview.len() == MAX_PENDING
                         && new_generation.is_some_and(|generation| !last_preview.contains_key(&generation))
                         && let Some((generation, (base, root))) = last_preview.pop_first()
                     {
-                        let event = StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, problem: None };
+                        let event = StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, paged: None, problem: None };
                         send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?;
                     }
                     let event = match preview {
                         Some(crate::daemon::Preview::Snapshot { generation, base, root, snapshot }) => {
                             last_preview.insert(generation, (base, root.clone()));
-                            Some(StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: Some(Box::new(super::SnapshotData::from_snapshot(snapshot, None, Vec::new()))), problem: None })
+                            Some(StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: Some(Box::new(super::SnapshotData::from_snapshot(snapshot, None, Vec::new()))), paged: None, problem: None })
+                        }
+                        Some(crate::daemon::Preview::Paged(page)) => {
+                            let descriptor = super::ScanPreviewDescriptor {
+                                instance: instance.clone(), producer: 1, generation: page.generation,
+                                epoch: page.epoch, base: page.base, revision: page.revision, root: page.root.clone(),
+                            };
+                            last_preview.insert(page.generation, (page.base, page.root.clone()));
+                            Some(StreamEvent::Preview { generation: page.generation, instance: instance.clone(), base: page.base, root: page.root, snapshot: None, paged: Some(descriptor), problem: None })
                         }
                         Some(crate::daemon::Preview::Failed { generation, base, root, message }) => {
                             last_preview.insert(generation, (base, root.clone()));
-                            Some(StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, problem: Some(message) })
+                            Some(StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, paged: None, problem: Some(message) })
                         }
-                        Some(crate::daemon::Preview::Clear { generation }) => {
-                            last_preview.remove(&generation).map(|(base, root)| StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, problem: None })
+                        Some(crate::daemon::Preview::Clear { generation })
+                        | Some(crate::daemon::Preview::Finished { generation, .. })
+                        | Some(crate::daemon::Preview::ResetEpoch { generation, .. }) => {
+                            last_preview.remove(&generation).map(|(base, root)| StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, paged: None, problem: None })
                         }
                         None => None,
                     };
@@ -530,6 +619,125 @@ mod tests {
             *self.0.lock().unwrap() = Some(completion);
             Some(9)
         }
+    }
+
+    #[tokio::test]
+    async fn paged_preview_is_served_and_retired_over_bridge() {
+        struct Root(std::path::PathBuf);
+        impl IndexerControl for Root {
+            fn roots(&self) -> Vec<std::path::PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn refresh(&self, _: &std::path::Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn force(
+                &self,
+                _: &std::path::Path,
+                _: super::super::ReconcileCompletion,
+            ) -> Option<u64> {
+                None
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let mut scan = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        for path in [&root, &root.join("file")] {
+            let (observation, _) = crate::scan::observe_file(path).unwrap();
+            scan.accept(crate::scan::ScanEvent::Observed(&observation))
+                .unwrap();
+        }
+        let (publisher, receiver) = PreviewPublisher::channel();
+        let (mut client, server) = tokio::io::duplex(65536);
+        let worker = tokio::spawn(serve_indexer(
+            server,
+            std::sync::Arc::new(Root(root.clone())),
+            "a".repeat(32),
+            receiver,
+        ));
+        assert!(matches!(
+            read_frame_async::<Response>(&mut client)
+                .await
+                .unwrap()
+                .message,
+            Response::Hello { .. }
+        ));
+        publisher.publish(crate::daemon::Preview::Paged(
+            scan.publish(7, 0, crate::index::Revision(0))
+                .unwrap()
+                .unwrap(),
+        ));
+        let Response::Event { event } = read_frame_async::<Response>(&mut client)
+            .await
+            .unwrap()
+            .message
+        else {
+            panic!("expected preview event")
+        };
+        let StreamEvent::Preview {
+            paged: Some(descriptor),
+            ..
+        } = *event
+        else {
+            panic!("expected paged preview")
+        };
+        let request = super::super::ScanPreviewPageRequest {
+            preview: descriptor,
+            directory: None,
+            after: None,
+            before: None,
+            limit: 1,
+        };
+        write_frame_async(
+            &mut client,
+            1,
+            Request::PreviewPage {
+                request: request.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let response = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert_eq!(response.id, 1);
+        let Response::PreviewPage {
+            page: Some(page),
+            error: None,
+        } = response.message
+        else {
+            panic!("expected page")
+        };
+        assert_eq!(page.page.children[0].entry.path, root.join("file"));
+        publisher.publish(crate::daemon::Preview::Finished {
+            generation: 7,
+            root,
+        });
+        assert!(matches!(
+            read_frame_async::<Response>(&mut client)
+                .await
+                .unwrap()
+                .message,
+            Response::Event { .. }
+        ));
+        write_frame_async(&mut client, 2, Request::PreviewPage { request })
+            .await
+            .unwrap();
+        let response = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert_eq!(response.id, 2);
+        assert!(matches!(
+            response.message,
+            Response::PreviewPage {
+                page: None,
+                error: Some(_)
+            }
+        ));
+        drop(client);
+        assert_eq!(
+            worker.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[tokio::test]

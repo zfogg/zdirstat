@@ -88,6 +88,9 @@ struct Shared {
     published: watch::Sender<Revision>,
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
     preview: watch::Sender<Option<Arc<PreviewFrame>>>,
+    preview_pages: crate::index::preview::PreviewRegistry,
+    preview_gate: Mutex<()>,
+    preview_producer: u64,
     forced: Mutex<BTreeMap<u64, ForceRefreshStatus>>,
     force_instance: String,
     shutdown: watch::Sender<bool>,
@@ -112,6 +115,7 @@ struct PreviewFrame {
     root: PathBuf,
     json: String,
     failed: bool,
+    paged: Option<super::ScanPreviewDescriptor>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -119,12 +123,277 @@ struct PreviewFrame {
 pub struct PublishError;
 
 impl Api {
+    /// Publish a provisional page source received over an authenticated local
+    /// indexer bridge. No path to its temporary database crosses the bridge.
+    pub fn remote_paged_preview(
+        &self,
+        mut descriptor: super::ScanPreviewDescriptor,
+    ) -> io::Result<()> {
+        if !self.inner.refresh.roots().contains(&descriptor.root)
+            || self.published_revision() != descriptor.base
+            || self
+                .inner
+                .index
+                .read()
+                .map_err(io::Error::other)?
+                .watermark()
+                != descriptor.base
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "preview source or committed index changed",
+            ));
+        }
+        descriptor.instance = self.inner.force_instance.clone();
+        let json = serde_json::to_string(&StreamEvent::Preview {
+            generation: descriptor.generation,
+            instance: descriptor.instance.clone(),
+            base: descriptor.base,
+            root: descriptor.root.clone(),
+            snapshot: None,
+            paged: Some(descriptor.clone()),
+            problem: None,
+        })
+        .map_err(io::Error::other)?;
+        let _gate = self
+            .inner
+            .preview_gate
+            .lock()
+            .map_err(|_| io::Error::other("preview publication unavailable"))?;
+        if self.published_revision() != descriptor.base {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "committed index changed",
+            ));
+        }
+        if self.inner.preview.borrow().as_ref().is_some_and(|current| {
+            current.generation > descriptor.generation
+                || current.paged.as_ref().is_some_and(|old| {
+                    old.generation == descriptor.generation
+                        && old.root == descriptor.root
+                        && (old.epoch > descriptor.epoch
+                            || (old.epoch == descriptor.epoch
+                                && old.revision > descriptor.revision))
+                })
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "preview is stale",
+            ));
+        }
+        self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+            generation: descriptor.generation,
+            base: descriptor.base,
+            root: descriptor.root.clone(),
+            json,
+            failed: false,
+            paged: Some(descriptor),
+        })));
+        Ok(())
+    }
+
     pub(super) fn downgrade(&self) -> WeakApi {
         WeakApi(Arc::downgrade(&self.inner))
     }
 
+    #[cfg(test)]
+    pub(crate) fn begin_preview_producer(&self) -> io::Result<u64> {
+        let _gate = self
+            .inner
+            .preview_gate
+            .lock()
+            .map_err(|_| io::Error::other("preview publication unavailable"))?;
+        let producer = self.inner.preview_pages.begin_producer()?;
+        self.inner.preview.send_if_modified(|current| {
+            let Some(frame) = current.as_ref().filter(|frame| frame.paged.is_some()) else {
+                return false;
+            };
+            let json = serde_json::to_string(&StreamEvent::Preview {
+                generation: frame.generation,
+                instance: self.inner.force_instance.clone(),
+                base: frame.base,
+                root: frame.root.clone(),
+                snapshot: None,
+                paged: None,
+                problem: None,
+            })
+            .expect("preview reset encodes");
+            *current = Some(Arc::new(PreviewFrame {
+                generation: frame.generation,
+                base: frame.base,
+                root: frame.root.clone(),
+                json,
+                failed: false,
+                paged: None,
+            }));
+            true
+        });
+        Ok(producer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn register_paged_preview(
+        &self,
+        producer: u64,
+        preview: crate::index::preview::PublishedPreview,
+    ) -> io::Result<super::ScanPreviewDescriptor> {
+        if self.published_revision() != preview.base
+            || self
+                .inner
+                .index
+                .read()
+                .map_err(io::Error::other)?
+                .watermark()
+                != preview.base
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "committed index changed",
+            ));
+        }
+        let descriptor = super::ScanPreviewDescriptor {
+            instance: self.inner.force_instance.clone(),
+            producer,
+            generation: preview.generation,
+            epoch: preview.epoch,
+            base: preview.base,
+            revision: preview.revision,
+            root: preview.root.clone(),
+        };
+        let _gate = self
+            .inner
+            .preview_gate
+            .lock()
+            .map_err(|_| io::Error::other("preview publication unavailable"))?;
+        if self.published_revision() != preview.base {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "committed index changed",
+            ));
+        }
+        self.inner.preview_pages.publish(producer, preview)?;
+        Ok(descriptor)
+    }
+
+    fn emit_paged_preview(
+        &self,
+        producer: u64,
+        preview: crate::index::preview::PublishedPreview,
+    ) -> io::Result<()> {
+        if self.published_revision() != preview.base
+            || self
+                .inner
+                .index
+                .read()
+                .map_err(io::Error::other)?
+                .watermark()
+                != preview.base
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "committed index changed",
+            ));
+        }
+        let descriptor = super::ScanPreviewDescriptor {
+            instance: self.inner.force_instance.clone(),
+            producer,
+            generation: preview.generation,
+            epoch: preview.epoch,
+            base: preview.base,
+            revision: preview.revision,
+            root: preview.root.clone(),
+        };
+        let json = serde_json::to_string(&StreamEvent::Preview {
+            generation: descriptor.generation,
+            instance: descriptor.instance.clone(),
+            base: descriptor.base,
+            root: descriptor.root.clone(),
+            snapshot: None,
+            paged: Some(descriptor.clone()),
+            problem: None,
+        })
+        .map_err(io::Error::other)?;
+        let _gate = self
+            .inner
+            .preview_gate
+            .lock()
+            .map_err(|_| io::Error::other("preview publication unavailable"))?;
+        if self.published_revision() != descriptor.base {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "committed index changed",
+            ));
+        }
+        self.inner.preview_pages.publish(producer, preview)?;
+        self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+            generation: descriptor.generation,
+            base: descriptor.base,
+            root: descriptor.root.clone(),
+            json,
+            failed: false,
+            paged: Some(descriptor),
+        })));
+        Ok(())
+    }
+
+    fn retire_paged_preview(
+        &self,
+        producer: u64,
+        root: &std::path::Path,
+        generation: u64,
+        epoch: Option<u64>,
+    ) -> io::Result<()> {
+        let _gate = self
+            .inner
+            .preview_gate
+            .lock()
+            .map_err(|_| io::Error::other("preview publication unavailable"))?;
+        if let Some(epoch) = epoch {
+            self.inner
+                .preview_pages
+                .close_epoch(producer, root, generation, epoch)?;
+        } else {
+            self.inner
+                .preview_pages
+                .close_generation(producer, root, generation)?;
+        }
+        self.inner.preview.send_if_modified(|current| {
+            let Some(frame) = current.as_ref().filter(|frame| {
+                frame.generation == generation
+                    && frame.root == root
+                    && frame.paged.as_ref().is_some_and(|paged| {
+                        paged.producer == producer && epoch.is_none_or(|epoch| paged.epoch <= epoch)
+                    })
+            }) else {
+                return false;
+            };
+            let json = serde_json::to_string(&StreamEvent::Preview {
+                generation,
+                instance: self.inner.force_instance.clone(),
+                base: frame.base,
+                root: frame.root.clone(),
+                snapshot: None,
+                paged: None,
+                problem: None,
+            })
+            .expect("preview reset encodes");
+            *current = Some(Arc::new(PreviewFrame {
+                generation,
+                base: frame.base,
+                root: frame.root.clone(),
+                json,
+                failed: false,
+                paged: None,
+            }));
+            true
+        });
+        Ok(())
+    }
+
     pub fn new(index: Index, refresh: Arc<dyn Refresh>) -> Result<Self, index::Error> {
         let watermark = index.read()?.watermark();
+        let preview_pages = crate::index::preview::PreviewRegistry::default();
+        let preview_producer = preview_pages.begin_producer().map_err(index::Error::Scan)?;
         let mut semantic_key = [0; 32];
         super::listener::tls_provider()
             .secure_random
@@ -142,6 +411,9 @@ impl Api {
                 published: watch::channel(watermark).0,
                 progress: watch::channel(BTreeMap::new()).0,
                 preview: watch::channel(None).0,
+                preview_pages,
+                preview_gate: Mutex::new(()),
+                preview_producer,
                 forced: Mutex::new(BTreeMap::new()),
                 force_instance: hex::encode(force_instance),
                 shutdown: watch::channel(false).0,
@@ -214,8 +486,16 @@ impl Api {
             roots.insert(progress.root.clone(), Arc::new(progress));
         });
         if let Some(root) = finished_root {
+            let Ok(_gate) = self.inner.preview_gate.lock() else {
+                return;
+            };
             self.inner.preview.send_if_modified(|current| {
-                let Some(frame) = current.as_ref().filter(|frame| frame.root == root) else {
+                // Paged generations have their own ordered Finished event;
+                // progress reports do not identify which generation ended.
+                let Some(frame) = current
+                    .as_ref()
+                    .filter(|frame| frame.root == root && frame.paged.is_none())
+                else {
                     return false;
                 };
                 let (generation, base) = (frame.generation, frame.base);
@@ -225,6 +505,7 @@ impl Api {
                     base,
                     root: root.clone(),
                     snapshot: None,
+                    paged: None,
                     problem: None,
                 })
                 .expect("preview reset encodes");
@@ -234,6 +515,7 @@ impl Api {
                     root,
                     json,
                     failed: false,
+                    paged: None,
                 }));
                 true
             });
@@ -244,6 +526,86 @@ impl Api {
     pub fn preview(&self, preview: crate::daemon::Preview) {
         use crate::daemon::Preview;
         match preview {
+            Preview::Paged(preview) => {
+                if let Err(error) =
+                    self.emit_paged_preview(self.inner.preview_producer, preview.clone())
+                {
+                    eprintln!("zdirstat could not publish scan preview: {error}");
+                    // Retire only a frame from the same epoch that is no newer
+                    // than the rejected update. A delayed failure must not
+                    // invalidate a later scan or a later fallback epoch.
+                    let Ok(_gate) = self.inner.preview_gate.lock() else {
+                        return;
+                    };
+                    let current = self
+                        .inner
+                        .preview
+                        .borrow()
+                        .as_ref()
+                        .and_then(|frame| frame.paged.clone());
+                    if current.as_ref().is_some_and(|frame| {
+                        frame.producer == self.inner.preview_producer
+                            && frame.root == preview.root
+                            && frame.generation == preview.generation
+                            && frame.epoch == preview.epoch
+                            && frame.base == preview.base
+                            && frame.revision <= preview.revision
+                    }) {
+                        if self
+                            .inner
+                            .preview_pages
+                            .close_epoch(
+                                self.inner.preview_producer,
+                                &preview.root,
+                                preview.generation,
+                                preview.epoch,
+                            )
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let json = serde_json::to_string(&StreamEvent::Preview {
+                            generation: preview.generation,
+                            instance: self.inner.force_instance.clone(),
+                            base: preview.base,
+                            root: preview.root.clone(),
+                            snapshot: None,
+                            paged: None,
+                            problem: Some("Live scan preview is unavailable".into()),
+                        })
+                        .expect("preview error encodes");
+                        self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                            generation: preview.generation,
+                            base: preview.base,
+                            root: preview.root,
+                            json,
+                            failed: true,
+                            paged: None,
+                        })));
+                    }
+                }
+            }
+            Preview::ResetEpoch {
+                generation,
+                epoch,
+                root,
+            } => {
+                if let Err(error) = self.retire_paged_preview(
+                    self.inner.preview_producer,
+                    &root,
+                    generation,
+                    Some(epoch),
+                ) {
+                    eprintln!("zdirstat could not reset scan preview: {error}");
+                }
+            }
+            Preview::Finished { generation, root } => {
+                if let Err(error) =
+                    self.retire_paged_preview(self.inner.preview_producer, &root, generation, None)
+                {
+                    eprintln!("zdirstat could not close scan preview: {error}");
+                }
+            }
             Preview::Snapshot {
                 generation,
                 base,
@@ -260,18 +622,32 @@ impl Api {
                         None,
                         Vec::new(),
                     ))),
+                    paged: None,
                     problem: None,
                 };
                 let mut frame = CommitFrame(Vec::new());
                 match serde_json::to_writer(&mut frame, &event) {
                     Ok(()) => {
                         let json = String::from_utf8(frame.0).expect("JSON is UTF-8");
+                        let Ok(_gate) = self.inner.preview_gate.lock() else {
+                            return;
+                        };
+                        if self
+                            .inner
+                            .preview
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|current| current.generation > generation)
+                        {
+                            return;
+                        }
                         self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
                             generation,
                             base,
                             root,
                             json,
                             failed: false,
+                            paged: None,
                         })));
                     }
                     Err(error) => {
@@ -288,6 +664,23 @@ impl Api {
                 }
             }
             Preview::Clear { generation } => {
+                let Ok(_gate) = self.inner.preview_gate.lock() else {
+                    return;
+                };
+                let paged = self
+                    .inner
+                    .preview
+                    .borrow()
+                    .as_ref()
+                    .filter(|frame| frame.generation == generation)
+                    .and_then(|frame| frame.paged.clone());
+                if let Some(paged) = paged {
+                    let _ = self.inner.preview_pages.close_generation(
+                        paged.producer,
+                        &paged.root,
+                        generation,
+                    );
+                }
                 self.inner.preview.send_if_modified(|current| {
                     let Some(frame) = current
                         .as_ref()
@@ -303,6 +696,7 @@ impl Api {
                         base,
                         root: root.clone(),
                         snapshot: None,
+                        paged: None,
                         problem: None,
                     })
                     .expect("preview reset encodes");
@@ -312,6 +706,7 @@ impl Api {
                         root,
                         json,
                         failed: false,
+                        paged: None,
                     }));
                     true
                 });
@@ -322,12 +717,33 @@ impl Api {
                 root,
                 message,
             } => {
+                let Ok(_gate) = self.inner.preview_gate.lock() else {
+                    return;
+                };
+                if self
+                    .inner
+                    .preview
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|current| current.generation > generation)
+                {
+                    return;
+                }
+                if self
+                    .inner
+                    .preview_pages
+                    .close_generation(self.inner.preview_producer, &root, generation)
+                    .is_err()
+                {
+                    return;
+                }
                 let json = serde_json::to_string(&StreamEvent::Preview {
                     generation,
                     instance: self.inner.force_instance.clone(),
                     base,
                     root: root.clone(),
                     snapshot: None,
+                    paged: None,
                     problem: Some(message),
                 })
                 .expect("preview error encodes");
@@ -337,6 +753,7 @@ impl Api {
                     root,
                     json,
                     failed: true,
+                    paged: None,
                 })));
             }
         }
@@ -360,6 +777,7 @@ impl Api {
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/query", post(query))
             .route("/v1/directory", post(directory_page))
+            .route("/v1/scan-preview/page", post(scan_preview_page))
             .route("/v1/candidate-session/start", post(candidate_session_start))
             .route("/v1/candidate-session/build", post(candidate_session_build))
             .route(
@@ -1421,6 +1839,155 @@ async fn type_members(
     ))
 }
 
+async fn scan_preview_page(
+    State(api): State<Api>,
+    request: Result<Json<super::ScanPreviewPageRequest>, JsonRejection>,
+) -> Result<Json<super::ScanPreviewPage>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let descriptor = request.preview;
+    if descriptor.instance != api.inner.force_instance {
+        return Err(Failure::Changed);
+    }
+    if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
+        || (request.after.is_some() && request.before.is_some())
+    {
+        return Err(Failure::BadRequest);
+    }
+    let local = api
+        .inner
+        .preview_pages
+        .get(
+            descriptor.producer,
+            &descriptor.root,
+            descriptor.generation,
+            descriptor.epoch,
+            descriptor.base,
+            descriptor.revision,
+        )
+        .is_some();
+    if !local {
+        let is_current = || {
+            api.inner
+                .preview
+                .borrow()
+                .as_ref()
+                .and_then(|frame| frame.paged.as_ref())
+                == Some(&descriptor)
+        };
+        if !is_current()
+            || api.published_revision() != descriptor.base
+            || api.read(|read| Ok(read.watermark())).await? != descriptor.base
+        {
+            return Err(Failure::Changed);
+        }
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let forwarded = super::ScanPreviewPageRequest {
+            preview: descriptor.clone(),
+            directory: request.directory,
+            after: request.after,
+            before: request.before,
+            limit: request.limit,
+        };
+        if !api.inner.refresh.preview_page(forwarded, sender) {
+            return Err(Failure::Changed);
+        }
+        let page = tokio::time::timeout(Duration::from_secs(10), receiver)
+            .await
+            .map_err(|_| Failure::Changed)?
+            .map_err(|_| Failure::Changed)?
+            .map_err(|_| Failure::Changed)?;
+        if page.preview != descriptor
+            || page.page.watermark != descriptor.revision
+            || !is_current()
+            || api.published_revision() != descriptor.base
+            || api.read(|read| Ok(read.watermark())).await? != descriptor.base
+        {
+            return Err(Failure::Changed);
+        }
+        return Ok(Json(page));
+    }
+    let query = crate::index::preview::PreviewPageRequest {
+        producer: descriptor.producer,
+        root: descriptor.root.clone(),
+        generation: descriptor.generation,
+        epoch: descriptor.epoch,
+        base: descriptor.base,
+        revision: descriptor.revision,
+        directory: request.directory,
+        after: request.after,
+        before: request.before,
+        limit: request.limit,
+    };
+    let registry = api.inner.preview_pages.clone();
+    let worker_registry = registry.clone();
+    let committed_index = api.inner.index.clone();
+    let base = descriptor.base;
+    if api.published_revision() != base {
+        return Err(Failure::Changed);
+    }
+    let permit = api
+        .inner
+        .readers
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| Failure::Internal)?;
+    let page = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if committed_index
+            .read()
+            .map_err(io::Error::other)?
+            .watermark()
+            != base
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "committed index changed",
+            ));
+        }
+        let page = worker_registry.page(&query)?;
+        if committed_index
+            .read()
+            .map_err(io::Error::other)?
+            .watermark()
+            != base
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "committed index changed",
+            ));
+        }
+        Ok(page)
+    })
+    .await
+    .map_err(|_| Failure::Internal)?
+    .map_err(|error| match error.kind() {
+        io::ErrorKind::WouldBlock => Failure::Changed,
+        io::ErrorKind::InvalidInput => Failure::BadRequest,
+        io::ErrorKind::NotFound => Failure::MissingDirectory,
+        _ => Failure::Internal,
+    })?;
+    if api.published_revision() != base
+        || registry
+            .get(
+                descriptor.producer,
+                &descriptor.root,
+                descriptor.generation,
+                descriptor.epoch,
+                descriptor.base,
+                descriptor.revision,
+            )
+            .is_none()
+    {
+        return Err(Failure::Changed);
+    }
+    Ok(Json(super::ScanPreviewPage {
+        preview: descriptor,
+        page: page.page,
+        ancestors: page.ancestors,
+    }))
+}
+
 async fn directory_page(
     State(api): State<Api>,
     request: Result<Json<super::DirectoryRequest>, JsonRejection>,
@@ -2400,6 +2967,215 @@ mod tests {
         fn request(&self, _: &Path) -> RefreshReply {
             unreachable!("no configured roots")
         }
+    }
+
+    #[tokio::test]
+    async fn paged_scan_preview_serves_bounded_fenced_pages() {
+        use crate::scan::ScanEvent;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        let mut scan = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        for path in [&root, &root.join("file")] {
+            let (observation, _) = crate::scan::observe_file(path).unwrap();
+            scan.accept(ScanEvent::Observed(&observation)).unwrap();
+        }
+        let producer = api.begin_preview_producer().unwrap();
+        let descriptor = api
+            .register_paged_preview(producer, scan.publish(1, 0, Revision(0)).unwrap().unwrap())
+            .unwrap();
+        let request = super::super::ScanPreviewPageRequest {
+            preview: descriptor.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 1,
+        };
+        let local = crate::api::Client::in_process(api.clone());
+        let page = local.scan_preview_page(&request).await.unwrap();
+        assert_eq!(page.preview, descriptor);
+        assert_eq!(page.page.children.len(), 1);
+        assert_eq!(page.page.children[0].entry.path, root.join("file"));
+        assert_eq!(page.ancestors.len(), 1);
+
+        let listener = crate::api::ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let remote = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let (shutdown, stop) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(listener.serve(async {
+            let _ = stop.await;
+        }));
+        assert_eq!(
+            remote
+                .scan_preview_page(&request)
+                .await
+                .unwrap()
+                .page
+                .children
+                .len(),
+            1
+        );
+        let mut stale_instance = request.clone();
+        stale_instance.preview.instance.push('0');
+        assert!(
+            remote
+                .scan_preview_page(&stale_instance)
+                .await
+                .unwrap_err()
+                .watermark_changed()
+        );
+
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap();
+        // The database has advanced, even though the stream publication has not.
+        assert!(
+            remote
+                .scan_preview_page(&request)
+                .await
+                .unwrap_err()
+                .watermark_changed()
+        );
+        let _ = shutdown.send(());
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn remote_preview_page_is_fenced_by_bridge_and_committed_revision() {
+        struct Root(std::path::PathBuf);
+        impl crate::api::bridge::IndexerControl for Root {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn refresh(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn force(&self, _: &Path, _: super::super::ReconcileCompletion) -> Option<u64> {
+                None
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let (proxy, commands) = crate::api::bridge::proxy::channel(vec![root.clone()]);
+        let api = Api::new(index.clone(), proxy).unwrap();
+        let (publisher, receiver) = crate::api::bridge::PreviewPublisher::channel();
+        let (client_stream, indexer_stream) = tokio::io::duplex(65536);
+        let indexer = tokio::spawn(crate::api::bridge::serve_indexer(
+            indexer_stream,
+            Arc::new(Root(root.clone())),
+            "a".repeat(32),
+            receiver,
+        ));
+        let receiver_api = api.clone();
+        let actor = tokio::spawn(crate::api::bridge::proxy::run(
+            client_stream,
+            commands,
+            move |event| {
+                if let StreamEvent::Preview {
+                    paged: Some(descriptor),
+                    ..
+                } = event
+                {
+                    receiver_api.remote_paged_preview(descriptor).unwrap();
+                }
+            },
+        ));
+        let mut scan = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        for path in [&root, &root.join("file")] {
+            let (observation, _) = crate::scan::observe_file(path).unwrap();
+            scan.accept(crate::scan::ScanEvent::Observed(&observation))
+                .unwrap();
+        }
+        publisher.publish(crate::daemon::Preview::Paged(
+            scan.publish(7, 0, Revision(0)).unwrap().unwrap(),
+        ));
+        let descriptor = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(descriptor) = api
+                    .inner
+                    .preview
+                    .borrow()
+                    .as_ref()
+                    .and_then(|frame| frame.paged.clone())
+                {
+                    break descriptor;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let request = super::super::ScanPreviewPageRequest {
+            preview: descriptor,
+            directory: None,
+            after: None,
+            before: None,
+            limit: 1,
+        };
+        let client = crate::api::Client::in_process(api.clone());
+        let page = client.scan_preview_page(&request).await.unwrap();
+        assert_eq!(page.page.children[0].entry.path, root.join("file"));
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap();
+        assert!(
+            client
+                .scan_preview_page(&request)
+                .await
+                .unwrap_err()
+                .watermark_changed()
+        );
+        actor.abort();
+        indexer.abort();
+        let _ = actor.await;
+        let _ = indexer.await;
+    }
+
+    #[tokio::test]
+    async fn rejected_paged_update_retires_current_epoch() {
+        use crate::scan::ScanEvent;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        let mut scan = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        let (observation, _) = crate::scan::observe_file(&root).unwrap();
+        scan.accept(ScanEvent::Observed(&observation)).unwrap();
+        let first = scan.publish(1, 0, Revision(0)).unwrap().unwrap();
+        api.preview(crate::daemon::Preview::Paged(first.clone()));
+        assert!(api.inner.preview.borrow().as_ref().unwrap().paged.is_some());
+
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap();
+        api.preview(crate::daemon::Preview::Paged(first));
+        let frame = api.inner.preview.borrow().clone().unwrap();
+        assert!(frame.failed);
+        assert!(frame.paged.is_none());
+        assert!(frame.json.contains("Live scan preview is unavailable"));
     }
 
     #[tokio::test]

@@ -245,10 +245,18 @@ pub(super) fn server(
                             use zdirstat::daemon::Preview;
                             match event {
                                 StreamEvent::Progress { roots } => for progress in roots { bridge_api.progress(progress); },
-                                StreamEvent::Preview { generation, base, root, snapshot, problem, .. } => {
+                                StreamEvent::Preview { generation, base, root, snapshot, paged, problem, .. } => {
                                     let current = bridge_index.read().map(|read| read.watermark());
                                     if current.ok() != Some(base) { return; }
-                                    if let Some(snapshot) = snapshot {
+                                    if let Some(descriptor) = paged {
+                                        if bridge_api.remote_paged_preview(descriptor).is_ok() {
+                                            *active.lock().expect("preview lock") = Some(generation);
+                                        } else {
+                                            bridge_api.preview(Preview::Clear { generation });
+                                            let mut current = active.lock().expect("preview lock");
+                                            if *current == Some(generation) { *current = None; }
+                                        }
+                                    } else if let Some(snapshot) = snapshot {
                                         let Ok(snapshot) = snapshot.into_snapshot() else { return; };
                                         if snapshot.root().path != root { return; }
                                         *active.lock().expect("preview lock") = Some(generation);
@@ -665,12 +673,15 @@ pub(super) fn open_server_refreshed(
         .get_one::<String>("glyphs")
         .is_none_or(|glyphs| glyphs != "ascii");
     let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
+    let current_preview = Arc::new(std::sync::Mutex::new(None::<api::ScanPreviewDescriptor>));
+    let preview_reader = Arc::new(tokio::sync::Semaphore::new(1));
     let snapshot = runtime()?
         .block_on(api::stream_forced_refresh(
             &client,
             &canonical,
             |update| match update {
                 api::ForcedRefreshUpdate::Preview(snapshot) => {
+                    *current_preview.lock().expect("preview progress lock") = None;
                     let files = snapshot
                         .entries()
                         .filter(|entry| entry.kind == zdirstat::snapshot::EntryKind::File)
@@ -681,8 +692,45 @@ pub(super) fn open_server_refreshed(
                         None,
                     );
                 }
-                api::ForcedRefreshUpdate::Clear => tracker.reset(),
-                api::ForcedRefreshUpdate::Problem(_) => {}
+                api::ForcedRefreshUpdate::Clear => {
+                    *current_preview.lock().expect("preview progress lock") = None;
+                    tracker.reset();
+                }
+                api::ForcedRefreshUpdate::Paged(descriptor) => {
+                    *current_preview.lock().expect("preview progress lock") =
+                        Some(descriptor.clone());
+                    if let Ok(permit) = preview_reader.clone().try_acquire_owned() {
+                        let client = client.clone();
+                        let tracker = tracker.clone();
+                        let current = current_preview.clone();
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let request = api::ScanPreviewPageRequest {
+                                preview: descriptor.clone(),
+                                directory: None,
+                                after: None,
+                                before: None,
+                                limit: 1,
+                            };
+                            if let Ok(page) = client.scan_preview_page(&request).await {
+                                let current = current.lock().expect("preview progress lock");
+                                if current.as_ref() == Some(&descriptor)
+                                    && page.preview == descriptor
+                                {
+                                    tracker.update(
+                                        zdirstat::loading::LoadingKind::RemoteIndex,
+                                        page.page.directory.entry.descendants.files,
+                                        None,
+                                    );
+                                }
+                            }
+                        });
+                    }
+                }
+                api::ForcedRefreshUpdate::Problem(_) => {
+                    *current_preview.lock().expect("preview progress lock") = None;
+                    tracker.reset();
+                }
             },
         ))
         .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;

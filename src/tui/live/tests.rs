@@ -134,6 +134,90 @@ fn provisional_snapshot_changes_the_rendered_map() {
 }
 
 #[tokio::test]
+async fn initial_feed_tracks_and_retires_paged_scan_preview() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("fresh"), b"fresh observation").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    struct NoRefresh(PathBuf);
+    impl Refresh for NoRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            panic!("initial preview must not request refresh")
+        }
+    }
+    let api = Api::new(index, Arc::new(NoRefresh(root.clone()))).unwrap();
+    let listener = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = listener
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(listener.serve(std::future::pending()));
+    let mut feed = LiveFeed::start_initial(
+        client,
+        root.clone(),
+        root.clone(),
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    let mut scan = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    for path in [&root, &root.join("fresh")] {
+        let (observation, _) = crate::scan::observe_file(path).unwrap();
+        scan.accept(crate::scan::ScanEvent::Observed(&observation))
+            .unwrap();
+    }
+    api.preview(crate::daemon::Preview::Paged(
+        scan.publish(44, 0, Revision(0)).unwrap().unwrap(),
+    ));
+    time::timeout(WAIT, async {
+        loop {
+            let state = feed.view.borrow_and_update().clone();
+            if state
+                .paged_preview
+                .as_ref()
+                .is_some_and(|preview| preview.generation == 44)
+            {
+                assert!(state.snapshot.is_none());
+                assert!(state.status(None).contains("provisional"));
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    api.preview(crate::daemon::Preview::Finished {
+        generation: 44,
+        root,
+    });
+    time::timeout(WAIT, async {
+        loop {
+            if feed.view.borrow_and_update().paged_preview.is_none() {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    drop(feed);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn initial_feed_displays_preview_without_requesting_a_refresh() {
     use crate::snapshot::LocalSnapshotProvider;
     use std::sync::atomic::{AtomicUsize, Ordering};
