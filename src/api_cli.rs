@@ -683,6 +683,9 @@ pub(super) fn open_server_refreshed(
         .snapshot
         .ok_or("completed refresh has no committed snapshot")?
         .into_snapshot()?;
+    if dunce::simplified(&snapshot.root().path) != dunce::simplified(&root) {
+        return Err("completed refresh returned a different root".into());
+    }
     require_refreshed_entries(snapshot)
 }
 
