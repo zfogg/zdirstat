@@ -69,6 +69,7 @@ where
 {
     let workers = workers.clamp(1, 16);
     let cancelled = AtomicBool::new(false);
+    let token = super::native::worker_token()?;
     std::thread::scope(|scope| {
         let (messages, received) = mpsc::sync_channel::<Message>(workers * 16);
         let mut senders = Vec::with_capacity(workers);
@@ -77,8 +78,10 @@ where
             senders.push(sender);
             let messages = messages.clone();
             let cancelled = &cancelled;
+            let token = token.clone();
             scope.spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    super::native::apply_worker_token(&token)?;
                     worker(id, tasks, &messages, cancelled, volume_id, open_verified)
                 }));
                 let error = match result {

@@ -136,7 +136,6 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     before_records: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     drop(index);
-    let mft = volume.raw_mft().map_err(io::Error::other)?;
     let jobs = super::ntfs_parallel_discovery::discover(
         root,
         root_reference,
@@ -167,78 +166,83 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     }
     let references = ordered_slots(&mut ordered)?;
     let mut processed = 0usize;
-    let mut next_position = 0usize;
     let mut extended_index = None;
-    super::ntfs_bulk::visit_selected(volume, &mft, volume_id, &references, |reference, record| {
-        let first = next_position;
-        while next_position < ordered.len() && ordered[next_position].0 == reference {
-            next_position += 1;
-        }
-        if first == next_position {
-            return Err(io::Error::other(
-                "NTFS record order changed during verification",
-            ));
-        }
-        let group = &ordered[first..next_position];
-        processed += 1;
-        if processed % 256 == 0 && publish(Event::Processed(ScanOutput::Progress)).is_break() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
-        }
-        let record = match record {
-            Ok(record) => record,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                for &(_, position) in group {
-                    let job = &jobs[position];
-                    observations[position] = Some(ScanOutput::Vanished(
-                        job.path.clone(),
-                        io::Error::new(error.kind(), error.to_string()),
-                    ));
-                }
-                return Ok(());
+    super::ntfs_parallel_records::visit(
+        &references,
+        volume_id,
+        workers,
+        open_verified,
+        |reference, record| {
+            const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
+            let slot = reference & RECORD_MASK;
+            let first = ordered.partition_point(|item| item.0 & RECORD_MASK < slot);
+            let end = ordered.partition_point(|item| item.0 & RECORD_MASK <= slot);
+            if first == end || ordered[first].0 != reference {
+                return Err(io::Error::other(
+                    "NTFS record order changed during verification",
+                ));
             }
-            Err(error) => return Err(error),
-        };
-        let entry = &record.entry;
-        let evidence = super::ntfs::MftEvidence {
-            metadata: Some(record.metadata),
-            changed_or_unreadable: false,
-            physical_allocation: None,
-        };
-        for &(_, position) in group {
-            let job = &jobs[position];
-            let matched = entry.links.iter().any(|link| {
-                link.namespace != FileNameNamespace::Dos
-                    && link.parent_reference.get() == job.parent_reference
-                    && link.file_name.as_utf16() == job.child.name
-            }) || (entry.namespace != FileNameNamespace::Dos
-                && entry.parent_reference.get() == job.parent_reference
-                && entry.file_name.as_utf16() == job.child.name);
-            let extended_match = if matched {
-                true
-            } else {
-                if extended_index.is_none() {
-                    let candidate = DirectoryIndex::new(super::ntfs_volume::open(volume)?)?;
-                    #[cfg(windows)]
-                    candidate.verify_volume_serial(volume_id)?;
-                    extended_index = Some(candidate);
+            let group = &ordered[first..end];
+            processed += 1;
+            if processed % 256 == 0 && publish(Event::Processed(ScanOutput::Progress)).is_break() {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+            }
+            let record = match record {
+                Ok(record) => record,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    for &(_, position) in group {
+                        let job = &jobs[position];
+                        observations[position] = Some(ScanOutput::Vanished(
+                            job.path.clone(),
+                            io::Error::new(error.kind(), error.to_string()),
+                        ));
+                    }
+                    return Ok(());
                 }
-                extended_index
-                    .as_mut()
-                    .unwrap()
-                    .verify_extended_name(job.parent_reference, &job.child)?
+                Err(error) => return Err(error),
             };
-            if entry.is_directory != job.child.directory || !extended_match {
-                let error = io::Error::other("NTFS index and MFT names changed or disagree");
-                observations[position] = Some(ScanOutput::Vanished(job.path.clone(), error));
-                continue;
+            let entry = &record.entry;
+            let evidence = super::ntfs::MftEvidence {
+                metadata: Some(record.metadata),
+                changed_or_unreadable: false,
+                physical_allocation: None,
+            };
+            for &(_, position) in group {
+                let job = &jobs[position];
+                let matched = entry.links.iter().any(|link| {
+                    link.namespace != FileNameNamespace::Dos
+                        && link.parent_reference.get() == job.parent_reference
+                        && link.file_name.as_utf16() == job.child.name
+                }) || (entry.namespace != FileNameNamespace::Dos
+                    && entry.parent_reference.get() == job.parent_reference
+                    && entry.file_name.as_utf16() == job.child.name);
+                let extended_match = if matched {
+                    true
+                } else {
+                    if extended_index.is_none() {
+                        let candidate = DirectoryIndex::new(super::ntfs_volume::open(volume)?)?;
+                        #[cfg(windows)]
+                        candidate.verify_volume_serial(volume_id)?;
+                        extended_index = Some(candidate);
+                    }
+                    extended_index
+                        .as_mut()
+                        .unwrap()
+                        .verify_extended_name(job.parent_reference, &job.child)?
+                };
+                if entry.is_directory != job.child.directory || !extended_match {
+                    let error = io::Error::other("NTFS index and MFT names changed or disagree");
+                    observations[position] = Some(ScanOutput::Vanished(job.path.clone(), error));
+                    continue;
+                }
+                observations[position] = Some(ScanOutput::Observation(ntfs_provider::observation(
+                    &job.path, entry, &evidence, volume_id,
+                )));
             }
-            observations[position] = Some(ScanOutput::Observation(ntfs_provider::observation(
-                &job.path, entry, &evidence, volume_id,
-            )));
-        }
-        Ok(())
-    })?;
-    if next_position != ordered.len() {
+            Ok(())
+        },
+    )?;
+    if processed != references.len() {
         return Err(io::Error::other("missing NTFS record verification"));
     }
     // Discovery can race with deletion or replacement of a directory. Its
@@ -652,6 +656,117 @@ mod tests {
     use super::*;
     use crate::snapshot::EntryKind;
     use std::{ops::ControlFlow, os::unix::fs::MetadataExt};
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_image_preserves_hard_links() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let first = root.path().join("first");
+        std::fs::write(&first, b"contents").unwrap();
+        let second = root.path().join("second");
+        std::fs::hard_link(&first, &second).unwrap();
+        for index in 0..32 {
+            std::fs::write(root.path().join(format!("file-{index:02}")), b"x").unwrap();
+        }
+        assert!(
+            std::process::Command::new("sync")
+                .arg("-f")
+                .arg(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut found = Vec::new();
+        run_scoped_batched(
+            index,
+            root.path(),
+            reference,
+            &volume,
+            0,
+            4,
+            &|| Volume::from_device_path(&image).map_err(io::Error::other),
+            |event| {
+                if let Event::Processed(ScanOutput::Observation(observation)) = event {
+                    found.push((observation.path, observation.object));
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(found.len(), 34);
+        let first_object = found.iter().find(|item| item.0 == first).unwrap().1;
+        let second_object = found.iter().find(|item| item.0 == second).unwrap().1;
+        assert_eq!(first_object, second_object);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_image_matches_single_worker() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        for index in 0..8192 {
+            std::fs::write(root.path().join(format!("file-{index:04}")), b"x").unwrap();
+        }
+        assert!(
+            std::process::Command::new("sync")
+                .arg("-f")
+                .arg(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let scan = |workers| {
+            let index =
+                DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+            let mut found = Vec::new();
+            let start = std::time::Instant::now();
+            run_scoped_batched(
+                index,
+                root.path(),
+                reference,
+                &volume,
+                0,
+                workers,
+                &|| Volume::from_device_path(&image).map_err(io::Error::other),
+                |event| {
+                    if let Event::Processed(ScanOutput::Observation(observation)) = event {
+                        found.push((observation.path, observation.object, observation.bytes));
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            (found, elapsed)
+        };
+        let (single, single_time) = scan(1);
+        let (parallel, parallel_time) = scan(8);
+        assert_eq!(single.len(), 8192);
+        assert_eq!(single, parallel);
+        eprintln!("8192 image files: one worker {single_time:?}, eight workers {parallel_time:?}");
+    }
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
