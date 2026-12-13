@@ -2828,6 +2828,46 @@ mod tests {
     }
 
     #[test]
+    fn full_child_stream_queue_unblocks_when_consumer_drops() {
+        let (mut stream, worker) = child_stream_channel();
+        assert!(matches!(
+            stream.poll(MAX_CHILDREN + 1).unwrap(),
+            ChildStreamPoll::Pending
+        ));
+        let (blocked_tx, blocked_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            for number in 0..=MAX_CHILDREN {
+                worker.wait_for_credit().unwrap();
+                if number == MAX_CHILDREN {
+                    blocked_tx.send(()).unwrap();
+                }
+                let result = worker.report(ChildStreamItem::Skipped);
+                if number == MAX_CHILDREN {
+                    done_tx.send(result.map_err(|error| error.kind())).unwrap();
+                    return;
+                }
+                result.unwrap();
+            }
+        });
+        blocked_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert!(matches!(
+            done_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        drop(stream);
+        assert!(matches!(
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap(),
+            Err(io::ErrorKind::Interrupted)
+        ));
+        thread.join().unwrap();
+    }
+
+    #[test]
     fn streamed_directory_pages_are_bounded_single_use_and_cancellable() {
         struct Factory(std::sync::Arc<std::sync::atomic::AtomicUsize>);
         struct Stream {
