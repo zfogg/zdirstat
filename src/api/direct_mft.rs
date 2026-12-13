@@ -2868,6 +2868,67 @@ mod tests {
     }
 
     #[test]
+    fn channel_stream_pages_all_children_and_rejects_replayed_cursors() {
+        struct Factory;
+        impl ChildStreamFactory for Factory {
+            type Stream = ChannelChildStream;
+            fn open(&self, parent: u64) -> io::Result<Self::Stream> {
+                let (stream, worker) = child_stream_channel();
+                std::thread::spawn(move || {
+                    for number in 0..100 {
+                        if worker.wait_for_credit().is_err() {
+                            return;
+                        }
+                        if worker
+                            .report(ChildStreamItem::Child(Child {
+                                reference: parent + number,
+                                directory: false,
+                                name: format!("file-{number}").into(),
+                            }))
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    if worker.wait_for_credit().is_ok() {
+                        let _ = worker.report(ChildStreamItem::End);
+                    }
+                });
+                Ok(stream)
+            }
+        }
+        let source = StreamDirectorySource::new(Factory, 1).unwrap();
+        let mut position = None;
+        let mut prior = None;
+        let mut seen = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stream did not finish"
+            );
+            let page = source
+                .page(10, position.as_ref(), 32, 10, &mut || {
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            if let Some(old) = prior.take() {
+                assert!(
+                    matches!(source.page(10, Some(&old), 32, 10, &mut || ControlFlow::Continue(())), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                );
+            }
+            seen.extend(page.children.into_iter().map(|child| child.reference));
+            prior = position;
+            position = page.next;
+            if position.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(seen, (10..110).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn streamed_directory_pages_are_bounded_single_use_and_cancellable() {
         struct Factory(std::sync::Arc<std::sync::atomic::AtomicUsize>);
         struct Stream {
