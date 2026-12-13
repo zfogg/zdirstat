@@ -115,6 +115,7 @@ pub struct DirectDirectoryPager {
     cursor: Option<String>,
     limit: u32,
     done: bool,
+    next_poll: Option<tokio::time::Instant>,
 }
 
 /// A directory identity is valid only for the reported service instance.
@@ -151,6 +152,7 @@ impl DirectDirectoryPager {
             cursor: None,
             limit,
             done: false,
+            next_poll: None,
         })
     }
 
@@ -164,6 +166,10 @@ impl DirectDirectoryPager {
     ) -> Result<Option<super::direct_mft::QueryPage>, Error> {
         if self.done {
             return Ok(None);
+        }
+        if let Some(deadline) = self.next_poll {
+            tokio::time::sleep_until(deadline).await;
+            self.next_poll = None;
         }
         let response = client
             .direct_mft_directory(&super::direct_mft::DirectDirectoryRequest {
@@ -196,6 +202,10 @@ impl DirectDirectoryPager {
         self.instance = Some(response.instance);
         self.cursor = response.page.next.clone();
         self.done = self.cursor.is_none();
+        if !self.done && response.page.entries.is_empty() {
+            self.next_poll =
+                Some(tokio::time::Instant::now() + std::time::Duration::from_millis(50));
+        }
         Ok(Some(response.page))
     }
 }

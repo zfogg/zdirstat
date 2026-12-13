@@ -2852,6 +2852,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_pager_throttles_empty_continuations() {
+        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use std::ops::ControlFlow;
+        struct Pending;
+        impl DirectQuery for Pending {
+            fn page(
+                &mut self,
+                _: u64,
+                cursor: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                Ok(QueryPage {
+                    entries: Vec::new(),
+                    next: cursor.is_none().then(|| "a".repeat(48)),
+                })
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
+            direct_mft::serve_direct_requests(&mut Pending, requests);
+            Ok(())
+        })
+        .unwrap();
+        api.attach_direct(root.clone(), sender).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let mut pager =
+            crate::api::DirectDirectoryPager::new(root.clone(), None, None, 10).unwrap();
+        assert!(
+            pager
+                .next_page(&client)
+                .await
+                .unwrap()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        let start = std::time::Instant::now();
+        assert!(
+            pager
+                .next_page(&client)
+                .await
+                .unwrap()
+                .unwrap()
+                .entries
+                .is_empty()
+        );
+        assert!(start.elapsed() >= std::time::Duration::from_millis(45));
+        assert!(pager.next_page(&client).await.unwrap().is_none());
+        assert!(api.detach_direct(&root).unwrap());
+        worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn direct_directory_requires_the_current_instance_and_configured_root() {
         use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::ops::ControlFlow;
