@@ -9,6 +9,7 @@ mod foreground;
 mod freshness_session;
 mod listener;
 mod local_index;
+mod local_refresh;
 mod scoped_search;
 mod selection;
 mod server;

@@ -1,19 +1,44 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "the bounded worker pipeline is used on non-Windows hosts"
+    )
+)]
 mod bounded_pipeline;
 pub mod direct_mft;
 pub mod dust;
+mod dust_adapter;
 pub(crate) mod internal_paths;
 mod native;
 pub mod ntfs;
 mod ntfs_alloc;
+mod ntfs_bulk;
+#[cfg(any(windows, test))]
+mod ntfs_compact;
+#[cfg(windows)]
+mod ntfs_extents;
 pub mod ntfs_index;
+#[cfg(any(windows, test))]
+mod ntfs_parallel_discovery;
 mod ntfs_pipeline;
+#[allow(
+    unused_imports,
+    reason = "direct-MFT service integration consumes this seam"
+)]
+pub(crate) use ntfs_pipeline::verified_mft_link_observation;
 mod ntfs_provider;
 pub mod ntfs_volume;
 mod parallel;
+pub use dust_adapter::DustSnapshotProvider;
 pub mod preview;
 pub mod progressive;
+#[cfg(windows)]
+mod windows_dirinfo;
+#[cfg(windows)]
+mod windows_dirscan;
 #[cfg(windows)]
 pub(crate) use native::file_identity;
 pub(crate) use native::observe as observe_file;
@@ -26,7 +51,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Mutex, mpsc},
     thread,
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::accounting::{incomplete, sum};
@@ -44,6 +69,55 @@ static ISSUES: Count = Count::new("zdirstat.scan.issues", "{issue}");
 static PARTIAL: Count = Count::new("zdirstat.scan.partial", "{scan}");
 static THROUGHPUT: Distribution = Distribution::new("zdirstat.scan.throughput", "{entry}/s");
 
+fn record_scan_metrics(
+    operation: &telemetry::Operation,
+    scope: &'static str,
+    counts: [u64; 4],
+    mut issue_count: u64,
+    elapsed: Duration,
+    snapshot: Option<&Snapshot>,
+) {
+    let scope = KeyValue::new("scan.scope", scope);
+    for (kind, count) in ["file", "directory", "symlink", "other"]
+        .into_iter()
+        .zip(counts)
+    {
+        ENTRIES.add(count, &[scope.clone(), KeyValue::new("entry.kind", kind)]);
+    }
+    if elapsed.as_secs_f64() > 0.0 {
+        THROUGHPUT.record(
+            counts.iter().sum::<u64>() as f64 / elapsed.as_secs_f64(),
+            std::slice::from_ref(&scope),
+        );
+    }
+    if let Some(snapshot) = snapshot {
+        issue_count = snapshot.issues().len() as u64;
+        let root = snapshot.root();
+        for (metric, bytes) in [
+            ("apparent", root.subtree_bytes.apparent),
+            ("allocated", root.subtree_bytes.allocated),
+        ] {
+            if let Bytes::Known(value) | Bytes::Partial(value) = bytes {
+                BYTES.record(
+                    value,
+                    &[scope.clone(), KeyValue::new("byte.metric", metric)],
+                );
+            }
+        }
+        if root.coverage != Coverage::Complete {
+            PARTIAL.add(1, std::slice::from_ref(&scope));
+            operation.event(
+                Severity::Warn,
+                "scan incomplete",
+                &[
+                    scope.clone(),
+                    KeyValue::new("scan.coverage", root.coverage.as_str()),
+                ],
+            );
+        }
+    }
+    ISSUES.add(issue_count, &[scope]);
+}
 pub(crate) const UNFENCED_NTFS_ISSUE: &str =
     "NTFS scan is provisional: journal continuity was not verified";
 
@@ -101,6 +175,10 @@ pub enum ScanEvent<'a> {
 
 pub(crate) struct ScanTree {
     pub snapshot: Snapshot,
+    #[allow(
+        dead_code,
+        reason = "retained for index consumers that need direct scan metadata"
+    )]
     pub observations: HashMap<EntryId, (Coverage, Option<u64>)>,
 }
 
@@ -357,6 +435,35 @@ impl NativeSnapshotProvider {
                         "filesystem scan cancelled",
                     ));
                 }
+                #[cfg(windows)]
+                {
+                    let mut published = false;
+                    let fast = windows_dirscan::scan(root, previous, |event| {
+                        published |= !matches!(
+                            event,
+                            ScanEvent::Started(_)
+                                | ScanEvent::Discovering
+                                | ScanEvent::FileFound
+                                | ScanEvent::MftProgress { .. }
+                        );
+                        on_event(event)
+                    });
+                    match fast {
+                        Ok(tree) => {
+                            if on_event(ScanEvent::Provider("windows-directory")).is_break() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "filesystem scan cancelled",
+                                ));
+                            }
+                            return Ok(tree.snapshot);
+                        }
+                        Err(error) if published || error.kind() == io::ErrorKind::Interrupted => {
+                            return Err(error);
+                        }
+                        Err(_) => {}
+                    }
+                }
                 self.scan(root, previous, on_event)
             }
             Ok(tree) => {
@@ -443,48 +550,14 @@ impl NativeSnapshotProvider {
                 flow
             },
         );
-        let scope = KeyValue::new("scan.scope", scope);
-        let elapsed = started.elapsed().as_secs_f64();
-        for (kind, count) in ["file", "directory", "symlink", "other"]
-            .into_iter()
-            .zip(counts)
-        {
-            ENTRIES.add(count, &[scope.clone(), KeyValue::new("entry.kind", kind)]);
-        }
-        if elapsed > 0.0 {
-            THROUGHPUT.record(
-                counts.iter().sum::<u64>() as f64 / elapsed,
-                std::slice::from_ref(&scope),
-            );
-        }
-        if let Ok(tree) = &result {
-            let snapshot = &tree.snapshot;
-            issue_count = snapshot.issues().len() as u64;
-            let root = snapshot.root();
-            for (metric, bytes) in [
-                ("apparent", root.subtree_bytes.apparent),
-                ("allocated", root.subtree_bytes.allocated),
-            ] {
-                if let Bytes::Known(value) | Bytes::Partial(value) = bytes {
-                    BYTES.record(
-                        value,
-                        &[scope.clone(), KeyValue::new("byte.metric", metric)],
-                    );
-                }
-            }
-            if root.coverage != Coverage::Complete {
-                PARTIAL.add(1, std::slice::from_ref(&scope));
-                operation.event(
-                    Severity::Warn,
-                    "scan incomplete",
-                    &[
-                        scope.clone(),
-                        KeyValue::new("scan.coverage", root.coverage.as_str()),
-                    ],
-                );
-            }
-        }
-        ISSUES.add(issue_count, &[scope]);
+        record_scan_metrics(
+            &operation,
+            scope,
+            counts,
+            issue_count,
+            started.elapsed(),
+            result.as_ref().ok().map(|tree| &tree.snapshot),
+        );
         drop(attached);
         operation.finish(if cancelled {
             Outcome::Cancelled
@@ -969,10 +1042,23 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         }
     }
 
-    fn finish(
+    fn finish(self, previous: Option<&Snapshot>, started_at: SystemTime) -> io::Result<ScanTree> {
+        self.finish_inner(previous, started_at, false)
+    }
+
+    fn finish_with_observations(
+        self,
+        previous: Option<&Snapshot>,
+        started_at: SystemTime,
+    ) -> io::Result<ScanTree> {
+        self.finish_inner(previous, started_at, true)
+    }
+
+    fn finish_inner(
         mut self,
         previous: Option<&Snapshot>,
         started_at: SystemTime,
+        include_observations: bool,
     ) -> io::Result<ScanTree> {
         let staged = self.stage.is_some();
         if let Some(stage) = self.stage.take() {
@@ -982,7 +1068,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             self.retain(previous);
         }
         assign_ids(&mut self.nodes, previous)?;
-        let observations = if staged {
+        let observations = if staged || include_observations {
             self.nodes
                 .iter()
                 .filter(|node| !node.entry.stale)
@@ -1248,6 +1334,32 @@ mod tests {
             modified_at: None,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn finish_can_preserve_direct_coverage_and_link_counts() {
+        let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut on_event);
+        scan.add(
+            None,
+            observation(PathBuf::from("root"), EntryKind::Directory, None),
+            vec![],
+        );
+        scan.nodes[0].entry.coverage = Coverage::Partial;
+        let mut child = observation(PathBuf::from("root/file"), EntryKind::File, None);
+        child.links = Some(2);
+        scan.add(Some(0), child, vec![]);
+        let tree = scan
+            .finish_with_observations(None, SystemTime::now())
+            .unwrap();
+        let root = tree.snapshot.root();
+        let file = tree
+            .snapshot
+            .entries()
+            .find(|entry| entry.kind == EntryKind::File)
+            .unwrap();
+        assert_eq!(tree.observations[&root.id], (Coverage::Partial, None));
+        assert_eq!(tree.observations[&file.id], (Coverage::Complete, Some(2)));
     }
 
     #[test]

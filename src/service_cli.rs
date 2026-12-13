@@ -48,6 +48,38 @@ pub fn command() -> Command {
     for verb in ["start", "stop", "restart", "uninstall"] {
         command = command.subcommand(scope(Command::new(verb)));
     }
+    command = command.subcommand(
+        Command::new("__validate-install-config")
+            .hide(true)
+            .arg(
+                Arg::new("existing")
+                    .long("existing")
+                    .required(true)
+                    .value_parser(PathBufValueParser::new()),
+            )
+            .arg(
+                Arg::new("candidate")
+                    .long("candidate")
+                    .required(true)
+                    .value_parser(PathBufValueParser::new()),
+            )
+            .arg(
+                Arg::new("scope")
+                    .long("scope")
+                    .required(true)
+                    .value_parser(["user", "system"]),
+            )
+            .arg(
+                Arg::new("check-root")
+                    .long("check-root")
+                    .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("check-method")
+                    .long("check-method")
+                    .action(ArgAction::SetTrue),
+            ),
+    );
     command
 }
 
@@ -61,10 +93,76 @@ fn scope(matches: &ArgMatches) -> &'static str {
     }
 }
 
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct InstallConfig {
+    daemon: InstallDaemon,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct InstallDaemon {
+    roots: Vec<PathBuf>,
+    ntfs_mft: Option<bool>,
+}
+
+fn validate_install_config(options: &ArgMatches) -> RunResult {
+    fn load(path: &std::path::Path) -> Result<InstallConfig, RunError> {
+        let text = std::fs::read_to_string(path)?;
+        toml_edit::de::from_str(&text)
+            .map_err(|_| format!("invalid managed config at {path:?}").into())
+    }
+    let existing_path = options.get_one::<PathBuf>("existing").unwrap();
+    crate::daemon_cli::validate_managed_config(existing_path)?;
+    let existing = load(existing_path)?;
+    let candidate = load(options.get_one::<PathBuf>("candidate").unwrap())?;
+    let user = options
+        .get_one::<String>("scope")
+        .is_some_and(|scope| scope == "user");
+    let mut roots = Vec::with_capacity(existing.daemon.roots.len());
+    for root in &existing.daemon.roots {
+        let root = crate::local_input::resolve_directory(root)?;
+        if user && crate::local_input::is_filesystem_root(&root)? {
+            return Err(
+                "A user service cannot index a filesystem root; use an elevated system service."
+                    .into(),
+            );
+        }
+        std::fs::read_dir(&root)
+            .map_err(|error| format!("cannot read existing service root {root:?}: {error}"))?;
+        std::fs::metadata(root.join("."))
+            .map_err(|error| format!("cannot traverse existing service root {root:?}: {error}"))?;
+        roots.push(root);
+    }
+    if options.get_flag("check-root") {
+        let requested = candidate
+            .daemon
+            .roots
+            .first()
+            .ok_or("requested root is missing")?;
+        if roots.len() != 1 || roots[0] != crate::local_input::resolve_directory(requested)? {
+            return Err("Existing service roots differ from the explicitly requested root; update the configuration before reinstalling.".into());
+        }
+    }
+    if options.get_flag("check-method") {
+        let requested = candidate
+            .daemon
+            .ntfs_mft
+            .ok_or("requested scan method is missing")?;
+        if existing.daemon.ntfs_mft.unwrap_or(cfg!(windows)) != requested {
+            return Err("Existing service scan method differs from the explicitly requested method; update the configuration before reinstalling.".into());
+        }
+    }
+    Ok(())
+}
+
 pub fn run(matches: &ArgMatches) -> RunResult {
     let Some((verb, options)) = matches.subcommand() else {
         return crate::daemon_cli::run(matches);
     };
+    if verb == "__validate-install-config" {
+        return validate_install_config(options);
+    }
     if !matches!(verb, "install" | "start" | "stop" | "restart" | "uninstall") {
         return crate::daemon_cli::run(matches);
     }
@@ -167,7 +265,14 @@ pub fn run(matches: &ArgMatches) -> RunResult {
                 .arg("-Binary")
                 .arg(std::env::current_exe()?)
                 .arg("-Config")
-                .arg(&**config.as_ref().unwrap());
+                .arg(&**config.as_ref().unwrap())
+                .arg("-ValidateConfig");
+            if options.get_one::<PathBuf>("root").is_some() {
+                child.arg("-CheckRoot");
+            }
+            if options.get_one::<String>("scan-method").is_some() {
+                child.arg("-CheckMethod");
+            }
             if let Some(directory) = options.get_one::<PathBuf>("system-install-dir") {
                 child.arg("-InstallDir").arg(directory);
             }
@@ -192,7 +297,14 @@ pub fn run(matches: &ArgMatches) -> RunResult {
             child
                 .arg(format!("--install={scope}"))
                 .arg(format!("--binary={}", std::env::current_exe()?.display()))
-                .arg(format!("--config={}", config.as_ref().unwrap().display()));
+                .arg(format!("--config={}", config.as_ref().unwrap().display()))
+                .arg("--validate-config");
+            if options.get_one::<PathBuf>("root").is_some() {
+                child.arg("--check-root");
+            }
+            if options.get_one::<String>("scan-method").is_some() {
+                child.arg("--check-method");
+            }
             if scope == "system" {
                 child.arg("--run-as=root");
             }

@@ -23,7 +23,6 @@ pub mod paged_refresh;
 pub mod panels;
 #[path = "../tui-widgets/popup_box.rs"]
 mod popup_box;
-pub(crate) use crate::index::preview as preview_index;
 mod protected_paths;
 mod renderer;
 mod search;

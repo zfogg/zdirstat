@@ -39,7 +39,7 @@ use super::{
     file_target::FileTarget,
     input::{Action, Context, Input, KeyboardShortcutTextColorized, ShortcutHelp},
     live::{LiveFeed, LiveView},
-    local_scan::{LocalScanFeed, LocalScanView},
+    local_scan::{LocalScanAuthority, LocalScanFeed, LocalScanView},
     native_open,
     paged_live::{self, PagedFeed, PagedView},
     search::SearchPane,
@@ -109,10 +109,11 @@ struct Workspace {
     local_scan: Option<LocalScanFeed>,
     force_follow_root: Option<PathBuf>,
     local_after_scan: bool,
+    local_scan_authority: Option<LocalScanAuthority>,
     paged: Option<PagedFeed>,
     retired_paged: Option<RetiredPaged>,
     // The temporary database must outlive both its feed and any retiring feed.
-    local_preview: Option<Arc<super::preview_index::PreviewDirectory>>,
+    local_preview: Option<Arc<crate::index::preview::PreviewDirectory>>,
     paged_view: PagedView,
     displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
     page_loading: bool,
@@ -596,6 +597,7 @@ type TestMultiHandoff = (
 struct LoopObservation {
     local_enabled: bool,
     local_preview: bool,
+    local_scan_problem: Option<String>,
     processed_inputs: u64,
     source_root_count: usize,
     retired_paged_busy: bool,
@@ -1263,10 +1265,11 @@ impl Workspace {
     }
 
     fn verified_native_root(&self, snapshot: &Snapshot) -> bool {
-        self.local
-            || self.local_file_root.as_deref().is_some_and(|root| {
-                dunce::simplified(root) == dunce::simplified(&snapshot.root().path)
-            })
+        self.local_preview.is_none()
+            && (self.local
+                || self.local_file_root.as_deref().is_some_and(|root| {
+                    dunce::simplified(root) == dunce::simplified(&snapshot.root().path)
+                }))
     }
 
     fn edit<R: FrameSource>(
@@ -1367,6 +1370,10 @@ impl Workspace {
         mode: Option<CleanupMode>,
         read_only: bool,
     ) -> Result<(), FrameError> {
+        if self.local_preview.is_some() {
+            self.file_message = Some("Cleanup is unavailable for an unfinished scan".into());
+            return Ok(());
+        }
         if read_only {
             self.popup = Some(super::popup_box::PopupBox {
                 title: "Deletion disabled",
@@ -1410,6 +1417,10 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
+        if self.local_preview.is_some() {
+            self.file_message = Some("Cleanup is unavailable for an unfinished scan".into());
+            return Ok(());
+        }
         if self.paged.is_some() {
             if let Some(map) = app {
                 self.start_indexed_capture(map, vim, mode)?;
@@ -2181,7 +2192,7 @@ pub fn run_local_scanning(
                     LocalScanFeed::start_local_refresh(root, database, ntfs_mft)?
                 }
                 (Some(database), false) => LocalScanFeed::start_index(root, database)?,
-                (None, _) => LocalScanFeed::start(root, ntfs_mft)?,
+                (None, _) => LocalScanFeed::start_ephemeral(root, ntfs_mft)?,
             };
             let workspace = Workspace {
                 local: false,
@@ -2899,6 +2910,7 @@ fn begin_untrusted_reset<R: FrameSource>(
     if workspace.gap_barrier != Some(token) {
         // Nothing saved before an irrecoverable gap proves continuity.
         workspace.trusted_cleanup_roots.clear();
+        workspace.local_scan_authority = None;
         workspace.local_file_root = None;
         workspace.local = false;
         if let Some(feed) = &workspace.paged {
@@ -4881,6 +4893,12 @@ where
             if let Some(feed) = workspace.local_scan.as_mut() {
                 let (latest, is_closed) = feed.poll();
                 if let Some(latest) = latest {
+                    if workspace.local_preview.is_none()
+                        && workspace.local_scan_authority.is_none()
+                        && let Some(authority) = &latest.authority
+                    {
+                        workspace.local_scan_authority = Some(authority.clone());
+                    }
                     if !latest.active
                         && workspace.file_message.as_deref() == Some("Loading provisional page...")
                     {
@@ -4889,6 +4907,10 @@ where
                     if !latest.active
                         && !latest.following
                         && let Some(problem) = &latest.problem
+                        && latest
+                            .paged_ready
+                            .as_ref()
+                            .is_none_or(|ready| ready.preview.is_none())
                     {
                         return Err(io::Error::other(problem.clone()).into());
                     }
@@ -4935,8 +4957,9 @@ where
                 let owner = ready
                     .preview
                     .clone()
-                    .map(|owner| owner as Arc<dyn Send + Sync>);
-                let local = crate::api::LocalIndex::open_with_owner(&ready.database, owner)?;
+                    .map(|owner| owner as Arc<dyn Send + Sync>)
+                    .or_else(|| ready.database_owner.clone());
+                let mut local = crate::api::LocalIndex::open_with_owner(&ready.database, owner)?;
                 let mut initial = local.resolve_directory(&ready.root)?;
                 if initial.revision < ready.revision
                     || (ready.preview.is_none() && initial.revision != ready.revision)
@@ -4944,6 +4967,32 @@ where
                     return Err(
                         "local index changed while opening the refreshed scan; retry".into(),
                     );
+                }
+                let requested_local_authority =
+                    ready.preview.is_none() && workspace.local_after_scan;
+                let authority = if requested_local_authority {
+                    workspace
+                        .local_scan_authority
+                        .take()
+                        .filter(|authority| authority.root.matches_indexed(&initial.source))
+                } else {
+                    None
+                };
+                if let Some(authority) = &authority {
+                    drop(local);
+                    local = crate::api::LocalIndex::open_refreshable(
+                        &ready.database,
+                        initial.source.clone(),
+                        &authority.root,
+                        authority.ntfs_mft,
+                        ready.database_owner.clone(),
+                    )?;
+                    initial = local.resolve_directory(&ready.root)?;
+                    if initial.revision != ready.revision
+                        || !authority.root.matches_indexed(&initial.source)
+                    {
+                        return Err("local index changed while enabling cleanup; retry".into());
+                    }
                 }
                 initial.require_exact_revision = ready.preview.is_none();
                 let client = local.client();
@@ -4966,6 +5015,18 @@ where
                     workspace.local_after_scan = false;
                 }
                 workspace.local = false;
+                workspace.local_file_root = None;
+                workspace.trusted_cleanup_roots.clear();
+                if requested_local_authority && authority.is_none() {
+                    workspace.file_message = Some("The scan root could not be verified; local cleanup and file actions are unavailable".into());
+                }
+                if let Some(authority) = authority {
+                    workspace.local_file_root = Some(initial.source.path.clone());
+                    workspace.trusted_cleanup_roots.push(authority.root);
+                }
+                if workspace.pending_review.take().is_some() {
+                    workspace.popup = None;
+                }
                 if let Some(map) = &mut app {
                     let preview_marks = map.tree.take_selection();
                     for mark in preview_marks.filesystem() {
@@ -5229,6 +5290,7 @@ where
             let observation = LoopObservation {
                 local_enabled: workspace.local,
                 local_preview: workspace.local_preview.is_some(),
+                local_scan_problem: local_scan_state.as_ref().and_then(|state| state.problem.clone()),
                 processed_inputs,
                 source_root_count: workspace.source_roots.len(),
                 retired_paged_busy: workspace.retired_paged.as_ref().is_some_and(|worker| {
@@ -6538,6 +6600,7 @@ where
             }
             if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
                 && workspace.paged.is_some()
+                && workspace.initial_local_directory.is_none()
                 && let (Some(revision), Some(browse)) = (
                     map.revision,
                     map.snapshot.entry(map.state.browse_root()).cloned(),

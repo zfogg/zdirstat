@@ -556,13 +556,11 @@ fn unfenced_mft_scan_retains_missing_prior_entries() {
                 .arg(&self.mount)
                 .status()
                 .is_ok_and(|status| status.success());
-            if !unmounted {
-                if let Some(directory) = self.directory.take() {
-                    eprintln!(
-                        "could not unmount NTFS test fixture; retained {:?}",
-                        directory.keep()
-                    );
-                }
+            if !unmounted && let Some(directory) = self.directory.take() {
+                eprintln!(
+                    "could not unmount NTFS test fixture; retained {:?}",
+                    directory.keep()
+                );
             }
         }
     }
@@ -652,6 +650,56 @@ fn unfenced_mft_scan_retains_missing_prior_entries() {
     assert!(
         indexed.entry.stale,
         "unfenced refresh deleted the prior index entry"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and access to its backing device"]
+fn staged_mft_retains_a_file_removed_during_discovery() {
+    use std::ops::ControlFlow;
+    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    let root = tempfile::tempdir_in(mount).unwrap();
+    for number in 0..300 {
+        std::fs::write(root.path().join(format!("item-{number:03}")), b"data").unwrap();
+    }
+    let target = root.path().join("item-255");
+    let db = tempfile::tempdir().unwrap();
+    let index = zdirstat::index::Index::open(db.path().join("index.sqlite3")).unwrap();
+    let first = index
+        .scan_with_method(root.path(), true, |_| ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[first]).unwrap();
+    let mut deleted = false;
+    let second = index
+        .scan_with_method(root.path(), true, |event| {
+            if matches!(
+                event,
+                zdirstat::scan::ScanEvent::MftProgress {
+                    processed: 256,
+                    verifying: false,
+                    ..
+                }
+            ) && !deleted
+            {
+                std::fs::remove_file(&target).unwrap();
+                deleted = true;
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(deleted);
+    index.commit(&[second]).unwrap();
+    let reader = index.read().unwrap();
+    assert!(reader.by_path(root.path(), &target).unwrap().is_some());
+    assert_eq!(
+        reader
+            .by_path(root.path(), root.path())
+            .unwrap()
+            .unwrap()
+            .entry
+            .coverage,
+        zdirstat::snapshot::Coverage::Partial
     );
 }
 

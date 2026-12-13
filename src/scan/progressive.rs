@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-use super::{NativeSnapshotProvider, Observation, ScanEvent};
+use super::{DustSnapshotProvider, NativeSnapshotProvider, Observation, ScanEvent};
 use crate::snapshot::{Coverage, ScanIssue, Snapshot};
 
 #[derive(Debug)]
@@ -150,7 +150,66 @@ impl LoadingScan {
             let result = if ntfs_mft {
                 NativeSnapshotProvider.scan_with_ntfs(&root, None, &mut visit)
             } else {
-                NativeSnapshotProvider.scan(&root, None, &mut visit)
+                let _ = send(
+                    &sender,
+                    &worker_cancelled,
+                    LoadingEvent::Started {
+                        generation: 0,
+                        root: root.clone(),
+                    },
+                );
+                let _ = send(
+                    &sender,
+                    &worker_cancelled,
+                    LoadingEvent::Provider {
+                        generation: 0,
+                        name: "dust",
+                    },
+                );
+                let progress = |observation: &Observation| {
+                    if observation.kind == crate::snapshot::EntryKind::File
+                        && !send(
+                            &sender,
+                            &worker_cancelled,
+                            LoadingEvent::FileFound { generation: 0 },
+                        )
+                    {
+                        worker_cancelled.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    if !send(
+                        &sender,
+                        &worker_cancelled,
+                        LoadingEvent::Observation {
+                            generation: 0,
+                            observation: observation.clone(),
+                        },
+                    ) {
+                        worker_cancelled.store(true, Ordering::Relaxed);
+                    }
+                };
+                match DustSnapshotProvider.dust_try_open_progressive(
+                    &root,
+                    &worker_cancelled,
+                    &progress,
+                ) {
+                    Ok(Some(snapshot)) => {
+                        let _ = send(
+                            &sender,
+                            &worker_cancelled,
+                            LoadingEvent::DiscoveryFinished { generation: 0 },
+                        );
+                        Ok(snapshot)
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => Err(error),
+                    Ok(None) | Err(_) => {
+                        if visit(ScanEvent::Fallback).is_break() {
+                            Err(io::Error::new(io::ErrorKind::Interrupted, "scan stopped"))
+                        } else {
+                            NativeSnapshotProvider.scan(&root, None, &mut visit)
+                        }
+                    }
+                }
             };
             let _ = send(
                 &sender,
@@ -188,24 +247,32 @@ mod tests {
     use crate::snapshot::EntryKind;
 
     #[test]
-    fn bounded_native_stream_reports_files_and_completion() {
+    fn bounded_dust_stream_reports_parent_first_preview_and_completion() {
+        use crate::scan::preview::{IncrementalSnapshotSource, ProgressiveSnapshot};
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("a"), b"abc").unwrap();
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("a"), b"abc").unwrap();
         let scan = LoadingScan::start(dir.path().to_owned(), false, 1);
         let mut found = 0;
         let mut sized = 0;
         let mut discovery = false;
+        let mut dust = false;
+        let mut preview = ProgressiveSnapshot::new(100);
         loop {
             let event = scan.receiver.recv_timeout(Duration::from_secs(20)).unwrap();
             match event {
                 LoadingEvent::FileFound { .. } => found += 1,
-                LoadingEvent::Observation { observation, .. }
-                    if observation.kind == EntryKind::File =>
-                {
-                    sized += 1
+                LoadingEvent::Provider { name: "dust", .. } => dust = true,
+                LoadingEvent::Observation { observation, .. } => {
+                    preview.accept(ScanEvent::Observed(&observation)).unwrap();
+                    if observation.kind == EntryKind::File {
+                        sized += 1;
+                    }
                 }
                 LoadingEvent::DiscoveryFinished { .. } => discovery = true,
-                LoadingEvent::Finished { result, .. } => {
+                LoadingEvent::Finished { generation, result } => {
+                    assert_eq!(generation, 0, "Dust unexpectedly fell back");
                     result.unwrap();
                     break;
                 }
@@ -213,6 +280,13 @@ mod tests {
             }
         }
         assert_eq!((found, sized, discovery), (1, 1, true));
+        assert!(dust);
+        let preview = preview.snapshot().unwrap().unwrap();
+        assert_eq!(preview.root().descendants.files, 1);
+        assert!(matches!(
+            preview.root().subtree_bytes.apparent,
+            crate::snapshot::Bytes::Partial(3)
+        ));
     }
 
     #[test]

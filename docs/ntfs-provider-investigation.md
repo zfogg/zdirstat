@@ -1,5 +1,24 @@
 # Windows NTFS provider investigation
 
+## WinDirStat scanning design
+
+The WinDirStat source at `b1a96a146fee17c9f8ec6101bd716c2f04a85c08`
+uses 4 MiB reads of the MFT's allocated runs, parses records while the data is
+in memory, and combines extension-record names into a parent-to-child map.
+Its accelerated path is selected for local NTFS volume roots; a selected
+folder uses batched Windows directory queries instead. See
+[`FinderNtfs.cpp`](https://github.com/windirstat/windirstat/blob/b1a96a146fee17c9f8ec6101bd716c2f04a85c08/windirstat/FinderNtfs.cpp)
+and [`FinderBasic.cpp`](https://github.com/windirstat/windirstat/blob/b1a96a146fee17c9f8ec6101bd716c2f04a85c08/windirstat/FinderBasic.cpp).
+
+The implementation here uses the existing MIT-licensed `ntfs-mft` parser and
+Windows retrieval pointers to apply the sequential-read and parent-reference
+design to an explicitly chosen Windows MFT scan, including a selected subtree.
+Its current reader orders runs by physical position and reads synchronously;
+WinDirStat also reads runs in parallel on devices without a seek penalty.
+WinDirStat's source is
+GPL-3.0-or-later; no WinDirStat source is incorporated. A live MFT pass is not
+a snapshot: unverified continuity and incomplete metadata remain partial.
+
 Issue [#68](https://github.com/zfogg/zdirstat/issues/68) proposes a fast
 whole-volume scanner. This document records the integration constraints; it
 does not describe an implemented NTFS provider.
@@ -50,6 +69,14 @@ buffers and overlapped I/O, parsing records as they arrive; see its
 [scanner implementation](https://github.com/windirstat/windirstat/blob/master/windirstat/FinderNtfs.cpp).
 Different evidence and accounting make published timings insufficient for a
 library speed ranking; compare equivalent outputs and report discrepancies.
+
+The experimental Windows subtree path now discovers names from directory
+indexes, sorts distinct full MFT references by slot, and reads them through a
+bounded 4 MiB buffer. Each link is checked against its sequence-bearing record
+before publication; extended names use the validated volume index. This path
+has not yet been benchmarked on the requested large Windows tree. The separate
+whole-volume bulk collector still retains volume-wide records and can exceed
+its 1 GiB retained-data limit. Neither path has journal-fenced coverage.
 
 The published metadata declares `ntfs-mft` MIT and `ntfs-reader` MIT OR
 Apache-2.0. Those declarations do not resolve zdirstat's own unspecified

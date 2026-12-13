@@ -3,6 +3,7 @@
 pub mod candidate_stage;
 #[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
 mod generated;
+pub(crate) mod preview;
 mod queries;
 mod replay;
 pub mod source;
@@ -665,12 +666,14 @@ impl Index {
     /// complete journal delta. The durable journal remains available to paged
     /// replay consumers after the transaction commits.
     pub fn commit_revision(&self, updates: &[Update]) -> Result<Option<Revision>, Error> {
-        writer::commit_revision(
+        self.check_pinned()?;
+        let (revision, _) = writer::commit_revision(
             &self.database,
             updates.iter().map(|update| (0, update)),
             false,
-        )
-        .map(|(revision, _)| revision)
+        )?;
+        self.check_pinned()?;
+        Ok(revision)
     }
 }
 
@@ -700,6 +703,10 @@ mod staged_scan_tests {
         std::fs::rename(&database, temp.path().join("old.sqlite")).unwrap();
         drop(super::Index::open(&database).unwrap());
         assert!(matches!(pinned.read(), Err(super::Error::Stale(_))));
+        assert!(matches!(
+            pinned.commit_revision(&[]),
+            Err(super::Error::Stale(_))
+        ));
     }
     use super::*;
     use std::{fs, ops::ControlFlow};

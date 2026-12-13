@@ -52,8 +52,48 @@ impl LocalIndex {
         database: &Path,
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Self, index::Error> {
-        let index = Index::open_existing_pinned_with_owner(database, owner)?;
-        let api = Api::new(index.clone(), Arc::new(ReadOnly))?;
+        Self::open_inner(database, owner, None)
+    }
+
+    pub(crate) fn open_refreshable(
+        database: &Path,
+        source: crate::snapshot::Entry,
+        authority: &crate::cleanup::NativeCleanupRoot,
+        ntfs_mft: bool,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<Self, index::Error> {
+        if !authority.matches_indexed(&source) {
+            return Err(index::Error::Invalid(
+                "local cleanup root no longer matches the indexed source",
+            ));
+        }
+        super::local_refresh::verify_root(&source)?;
+        Self::open_inner(database, owner, Some((source, ntfs_mft)))
+    }
+
+    fn open_inner(
+        database: &Path,
+        owner: Option<Arc<dyn Send + Sync>>,
+        local_refresh: Option<(crate::snapshot::Entry, bool)>,
+    ) -> Result<Self, index::Error> {
+        let database = dunce::canonicalize(database).map_err(index::Error::Scan)?;
+        let index = Index::open_existing_pinned_with_owner(&database, owner)?;
+        let refresh = local_refresh.map(|(source, ntfs_mft)| {
+            super::local_refresh::LocalRefresh::new(
+                index.clone(),
+                database.clone(),
+                source,
+                ntfs_mft,
+            )
+        });
+        let provider: Arc<dyn Refresh> = match &refresh {
+            Some(refresh) => Arc::new(refresh.clone()),
+            None => Arc::new(ReadOnly),
+        };
+        let api = Api::new(index.clone(), provider)?;
+        if let Some(refresh) = &refresh {
+            refresh.bind(&api);
+        }
         let mut cursor = api.published_revision();
         let worker_index = index.clone();
         let worker_api = api.clone();
@@ -149,6 +189,58 @@ impl Drop for LocalIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_cleanup_reconciliation_refreshes_index_and_refuses_replaced_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("selected"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let source = index
+            .read()
+            .unwrap()
+            .by_path(&root, &root)
+            .unwrap()
+            .unwrap()
+            .entry;
+        let authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+        let local =
+            LocalIndex::open_refreshable(&database, source, &authority, false, None).unwrap();
+        let client = local.client();
+        std::fs::remove_file(root.join("selected")).unwrap();
+        client.reconcile_after_mutation(&root).await.unwrap();
+        assert!(
+            local
+                .index()
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("selected"))
+                .unwrap()
+                .is_none()
+        );
+        let retired = temp.path().join("old-root");
+        std::fs::rename(&root, &retired).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("replacement"), b"keep").unwrap();
+        assert!(client.reconcile_after_mutation(&root).await.is_err());
+        assert_eq!(std::fs::read(root.join("replacement")).unwrap(), b"keep");
+        assert!(
+            local
+                .index()
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("replacement"))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn local_stream_follows_committed_revisions() {

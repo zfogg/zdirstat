@@ -39,6 +39,34 @@ pub enum Visit {
     Stopped,
 }
 
+#[derive(Debug)]
+struct DirectoryWalkError {
+    reference: u64,
+    source: io::Error,
+}
+
+impl std::fmt::Display for DirectoryWalkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NTFS directory {:#x}: {}", self.reference, self.source)
+    }
+}
+
+impl std::error::Error for DirectoryWalkError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+pub(super) fn directory_context(reference: u64, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        DirectoryWalkError {
+            reference,
+            source: error,
+        },
+    )
+}
+
 /// Reads a whole NTFS partition or image through `Read + Seek` on any host.
 ///
 /// The reader must start at the partition's boot sector. The library may retain
@@ -125,6 +153,17 @@ impl<R: Read + Seek> DirectoryIndex<R> {
         visit: impl FnMut(Child) -> ControlFlow<()>,
     ) -> io::Result<Visit> {
         self.visit_children_impl(parent, true, cancelled, visit)
+    }
+
+    // The staged scanner verifies each target against its MFT record before
+    // accepting it; it must also report vanished targets as incomplete.
+    pub(crate) fn visit_children_for_mft_verification(
+        &mut self,
+        parent: u64,
+        cancelled: impl FnMut() -> bool,
+        visit: impl FnMut(Child) -> ControlFlow<()>,
+    ) -> io::Result<Visit> {
+        self.visit_children_impl(parent, false, cancelled, visit)
     }
 
     fn visit_children_impl(
@@ -287,6 +326,10 @@ impl<R: Read + Seek> DirectoryIndex<R> {
                         ControlFlow::Break(())
                     }
                     Ok(Some(next)) => {
+                        if let Err(error) = pending.try_reserve(1) {
+                            failure = Some(io::Error::other(error));
+                            return ControlFlow::Break(());
+                        }
                         pending.push_back((reference, next));
                         ControlFlow::Continue(())
                     }
@@ -296,7 +339,8 @@ impl<R: Read + Seek> DirectoryIndex<R> {
                         ControlFlow::Break(())
                     }
                 }
-            })?;
+            })
+            .map_err(|error| directory_context(parent, error))?;
             if let Some(error) = failure {
                 return Err(error);
             }

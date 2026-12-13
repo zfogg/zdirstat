@@ -1,8 +1,8 @@
-//! Dust v1.2.8 scanner, extracted from commit
-//! 09f8f43d21d5706baa62375c966fbe33c29a38f1.
+//! Dust v1.2.8 scanner, extracted from
+//! <https://github.com/bootandy/dust/tree/09f8f43d21d5706baa62375c966fbe33c29a38f1>.
 //! Copyright 2023 Andrew Boot, Apache-2.0; see third-party/dust/LICENSE.
-//! Modified only by extracting scanner definitions and prefixing their names
-//! with `dust_` and `Dust` for use in zdirstat.
+//! Extracted scanner definitions use `dust_` and `Dust` prefixes. The walker
+//! additionally accepts an optional observation hook for zdirstat metadata.
 //!
 //! In a warm-cache Windows NTFS run over the 20,000-file fixture described in
 //! `docs/scan-performance.md`, five interleaved samples of the extracted
@@ -16,8 +16,22 @@
 //! zdirstat CLI. The probe was 47% faster than that CLI median, but does less
 //! work: it does not build a zdirstat snapshot or render a map, and Dust's
 //! Windows fast path does not collect all metadata required by zdirstat.
-//! The extracted walker is exercised by `examples/dust_probe.rs`; it is not
-//! yet the default snapshot provider.
+//! The extracted walker is exercised by `examples/dust_probe.rs` and used by
+//! the local CLI through `DustSnapshotProvider`. The adapter additionally
+//! collects and validates the metadata needed for accurate snapshots, and
+//! falls back to the native scanner when it cannot reconcile the walk.
+//! With the metadata hook and Windows directory-entry reuse, seven warm-cache
+//! runs of the full local CLI had a 1.124 s median versus 1.511 s before the
+//! hook, with telemetry disabled. Dust's own CLI had a 1.408 s median versus
+//! 0.948 s for the updated CLI in a separate run. The workloads count directory
+//! bytes differently, and host load varied; see `docs/scan-performance.md`.
+//! With the local telemetry collector active, the updated CLI's median was
+//! 3.378 s versus Dust's 2.069 s, so the normal command is still slower there.
+//! A later loaded-host comparison after progressive-scan integration measured
+//! 13.471 s versus Dust's 2.776 s; normal telemetry also made `--help` slow.
+//! After fixing the default telemetry probe, three normal-parallelism samples
+//! had medians of 0.660 s for zdirstat and 0.597 s for Dust, about 11% slower.
+//! See the performance document for the conditions and limitations.
 
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
@@ -34,7 +48,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock, RwLock,
-        atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering as AtomicOrdering},
     },
 };
 const DUST_ORDERING: AtomicOrdering = AtomicOrdering::Relaxed;
@@ -394,7 +408,20 @@ pub struct DustNode {
     pub children: Vec<DustNode>,
     pub inode_device: Option<(u64, u64)>,
     pub depth: usize,
+    pub observation: Option<Box<DustObservation>>,
 }
+
+/// Additional metadata obtained by a caller while Dust visits a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DustObservation {
+    pub observation: super::Observation,
+    pub sparse: bool,
+}
+
+/// Optional native observation performed alongside Dust's file traversal.
+pub type DustObserve<'a> = dyn Fn(&DirEntry) -> Option<DustObservation> + Send + Sync + 'a;
+/// Optional notification before a discovered directory is traversed.
+pub type DustObserveDirectory<'a> = dyn Fn(&DirEntry) -> bool + Send + Sync + 'a;
 
 #[derive(Debug, PartialEq)]
 pub enum DustFileTime {
@@ -476,6 +503,7 @@ fn dust_node_from_tuple(
         children,
         inode_device,
         depth,
+        observation: None,
     }
 }
 
@@ -508,6 +536,10 @@ pub enum DustOperator {
 }
 
 pub struct DustWalkData<'a> {
+    pub observe: Option<&'a DustObserve<'a>>,
+    pub observe_directory: Option<&'a DustObserveDirectory<'a>>,
+    /// When set, stop scheduling work; the caller must discard a cancelled walk.
+    pub cancelled: Option<&'a AtomicBool>,
     pub ignore_directories: HashSet<PathBuf>,
     pub filter_regex: &'a [Regex],
     pub invert_filter_regex: &'a [Regex],
@@ -659,6 +691,7 @@ fn dust_clean_inodes(
         children: new_children,
         inode_device: x.inode_device,
         depth: x.depth,
+        observation: x.observation,
     })
 }
 
@@ -804,6 +837,13 @@ fn dust_walk_dir<'scope>(
     pending: Arc<DustPendingDir>,
     walk_data: &'scope DustWalkData<'scope>,
 ) {
+    if walk_data
+        .cancelled
+        .is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+    {
+        dust_finalize_chain(pending, walk_data);
+        return;
+    }
     let md_result = if pending.is_symlink {
         fs::metadata(&pending.dir)
     } else {
@@ -906,6 +946,12 @@ fn dust_process_entry<'scope>(
     entry: &DirEntry,
     walk_data: &'scope DustWalkData<'scope>,
 ) -> Option<DustNode> {
+    if walk_data
+        .cancelled
+        .is_some_and(|flag| flag.load(AtomicOrdering::Relaxed))
+    {
+        return None;
+    }
     // Compute path + file_type once per entry and thread them through.
     // `entry.path()` allocates a PathBuf; `entry.file_type()` can require a
     // stat on filesystems without d_type support. Previously each was called
@@ -930,7 +976,21 @@ fn dust_process_entry<'scope>(
     if walk_data.has_any_filter {
         if dust_filter_needs_metadata(walk_data) {
             let follow_links = walk_data.follow_links && file_type.is_symlink();
-            prefetched = dust_get_metadata(&path, walk_data.use_apparent_size, follow_links);
+            // Windows directory enumeration already provides ordinary entry
+            // metadata. Reuse it when the caller will independently verify
+            // the opened file; unusual entries retain Dust's existing path.
+            #[cfg(windows)]
+            let cached = if walk_data.observe.is_some() && !follow_links {
+                entry.metadata().ok().and_then(|metadata| {
+                    dust_tuple_from_metadata(&metadata, walk_data.use_apparent_size)
+                })
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let cached = None;
+            prefetched = cached
+                .or_else(|| dust_get_metadata(&path, walk_data.use_apparent_size, follow_links));
         }
         if dust_ignore_file(entry, &path, file_type, prefetched.as_ref(), walk_data) {
             return None;
@@ -943,6 +1003,11 @@ fn dust_process_entry<'scope>(
 
     // If the entry is a directory we'll spawn off a new task to walk it.
     if data.is_dir() || (walk_data.follow_links && is_symlink) {
+        if let Some(observe) = walk_data.observe_directory
+            && !observe(entry)
+        {
+            return None;
+        }
         // Increment must happen before scope.spawn so a fast child's decrement
         // can never observe pending = 0 before this dust_walk_dir's dust_finalize_chain
         // runs. It can be Relaxed ordering because rayon's scope spawn does
@@ -1011,7 +1076,7 @@ fn dust_process_entry<'scope>(
         prefetched = Some((0, Some((entry.ino(), parent_dev)), (0, 0, 0)));
     }
 
-    let node = dust_build_node(
+    let mut node = dust_build_node(
         entry.path(),
         vec![],
         prefetched,
@@ -1020,6 +1085,11 @@ fn dust_process_entry<'scope>(
         pending.depth,
         walk_data,
     );
+    if let (Some(node), Some(observe)) = (&mut node, walk_data.observe)
+        && data.is_file()
+    {
+        node.observation = observe(entry).map(Box::new);
+    }
 
     let prog_data = &walk_data.progress_data;
     prog_data.num_files.fetch_add(1, DUST_ORDERING);
