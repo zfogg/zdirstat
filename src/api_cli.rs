@@ -752,6 +752,69 @@ fn require_refreshed_entries(snapshot: Snapshot) -> Result<Snapshot, FrameError>
     Ok(snapshot)
 }
 
+/// Resolve a committed server directory without requesting a refresh or a snapshot.
+pub(super) fn resolve_remote_directory(
+    client: &Client,
+    requested: &Path,
+) -> Result<api::LocalDirectory, FrameError> {
+    let requested = std::path::absolute(crate::local_input::expand_home(requested)?)?;
+    let canonical = fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+    let runtime = runtime()?;
+    runtime.block_on(async {
+        let status = client.status().await?;
+        let mut roots = status.roots;
+        roots.sort_by_key(|root| std::cmp::Reverse(root.root.components().count()));
+        for root in roots {
+            if root.revision == Revision(0) {
+                continue;
+            }
+            for path in [&requested, &canonical] {
+                let query = |path: &Path| api::QueryRequest {
+                    root: root.root.clone(),
+                    watermark: Some(status.watermark),
+                    query: api::Query::ByPath {
+                        path: path.to_owned(),
+                    },
+                };
+                let response = client.query(&query(path)).await?;
+                if response.watermark != status.watermark || response.entries.len() > 1 {
+                    return Err("indexed directory lookup returned an inconsistent result".into());
+                }
+                if let Some(directory) = response.entries.into_iter().next() {
+                    if directory.entry.kind != zdirstat::snapshot::EntryKind::Directory {
+                        return Err("indexed path is not a directory".into());
+                    }
+                    let actual = dunce::simplified(&directory.entry.path);
+                    if !actual.starts_with(dunce::simplified(&root.root))
+                        || (actual != dunce::simplified(&requested)
+                            && actual != dunce::simplified(&canonical))
+                    {
+                        return Err("indexed directory lookup returned a different path".into());
+                    }
+                    let source = client.query(&query(&root.root)).await?;
+                    if source.watermark != status.watermark || source.entries.len() != 1 {
+                        return Err("indexed source root is missing or changed".into());
+                    }
+                    let source = source.entries.into_iter().next().expect("one source").entry;
+                    if source.path != root.root || source.parent.is_some() {
+                        return Err("indexed source root is inconsistent".into());
+                    }
+                    return Ok(api::LocalDirectory {
+                        source,
+                        directory: directory.entry,
+                        revision: status.watermark,
+                        require_exact_revision: false,
+                    });
+                }
+                if requested == canonical {
+                    break;
+                }
+            }
+        }
+        Err("path is not present in the server index".into())
+    })
+}
+
 /// Scan and commit under the same writer lease used by the local service.
 pub(super) fn open_local_refreshed(
     args: &ArgMatches,
@@ -1128,6 +1191,27 @@ mod automatic_service_tests {
         io::{Read, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn remote_existing_directory_resolves_without_refreshing() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("tree");
+        std::fs::create_dir_all(root.join("branch")).unwrap();
+        std::fs::write(root.join("branch/file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let database = fixture.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let local = api::LocalIndex::open(&database).unwrap();
+        let selected = resolve_remote_directory(&local.client(), &root.join("branch")).unwrap();
+        assert_eq!(selected.source.path, root);
+        assert_eq!(selected.directory.path, root.join("branch"));
+        assert_eq!(selected.revision, revision);
+        assert_eq!(index.read().unwrap().watermark(), revision);
+    }
 
     #[test]
     fn local_existing_snapshot_does_not_scan_and_refresh_replaces_it() {

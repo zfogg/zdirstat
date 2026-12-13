@@ -2716,7 +2716,7 @@ fn run_indexed_inner(
         .collect::<io::Result<Vec<_>>>()?;
     let vim = config.open(scope.clone())?.vim_bindings()?;
     let name = if initial_directory.is_some() {
-        "local indexed view".to_owned()
+        "indexed view".to_owned()
     } else {
         format!(
             "indexed view at {} (start the installed zdirstat daemon or zdirstat server)",
@@ -5378,7 +5378,7 @@ where
                 && let Some(problem) = &next.problem
             {
                 return Err(format!(
-                    "the requested local indexed directory changed or is unavailable: {problem}"
+                    "the requested indexed directory changed or is unavailable: {problem}"
                 )
                 .into());
             }
@@ -5398,8 +5398,7 @@ where
                     && !local_initial_page_matches(initial, frame)
                 {
                     return Err(
-                        "the requested local indexed directory changed during startup; retry"
-                            .into(),
+                        "the requested indexed directory changed during startup; retry".into(),
                     );
                 }
                 if let (Some(initial), Some(frame), Some(map)) =
