@@ -517,13 +517,139 @@ pub(super) fn open(
     Ok((snapshot, None))
 }
 
+/// Resolve a live server root and wait for its first committed revision without
+/// materializing its entries. Existing roots keep the usual background refresh.
+pub(super) fn open_live_paged(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<(Client, Option<PathBuf>), FrameError> {
+    let (tracker, _animation) = loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
+    let client = client(config, args)?;
+    let requested = std::path::absolute(crate::local_input::expand_home(requested)?)?;
+    let canonical = fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+    let runtime = runtime()?;
+    let status = runtime
+        .block_on(client.status())
+        .map_err(|error| connect_error(&client, error))?;
+    let source = status
+        .roots
+        .iter()
+        .filter(|item| {
+            [requested.as_path(), canonical.as_path()]
+                .into_iter()
+                .any(|path| dunce::simplified(path).starts_with(dunce::simplified(&item.root)))
+        })
+        .max_by_key(|item| item.root.components().count())
+        .ok_or("requested path is outside the server's indexed roots")?;
+    let root = source.root.clone();
+    if source.revision != Revision(0) {
+        // The caller starts catch-up after staging the pinned revision, so a
+        // refresh cannot invalidate its own page stream while it is loading.
+        return Ok((client, Some(root)));
+    }
+    runtime.block_on(async {
+        match client
+            .refresh(&root)
+            .await
+            .map_err(|error| connect_error(&client, error))?
+        {
+            RefreshReply::Busy => {
+                return Err(format!(
+                    "indexed refresh queue is full for {root:?}; retry later"
+                ));
+            }
+            RefreshReply::Fresh | RefreshReply::Queued | RefreshReply::AlreadyPending => {}
+        }
+        first_indexed_revision(&client, &root, status.watermark, FIRST_SCAN_IDLE, &tracker).await
+    })?;
+    Ok((client, None))
+}
+
+async fn first_indexed_revision(
+    client: &Client,
+    root: &Path,
+    mut after: Revision,
+    idle_timeout: Duration,
+    tracker: &zdirstat::loading::LoadingTracker,
+) -> Result<(), String> {
+    use tokio::time::{Instant, sleep_until, timeout_at};
+    let expired = || format!("timed out waiting for the first committed scan of {root:?}");
+    let mut deadline = Instant::now() + idle_timeout;
+    let mut last_progress = None;
+    loop {
+        let status = timeout_at(deadline, client.status())
+            .await
+            .map_err(|_| expired())?
+            .map_err(|error| connect_error(client, error))?;
+        if status
+            .roots
+            .iter()
+            .any(|item| item.root == root && item.revision != Revision(0))
+        {
+            return Ok(());
+        }
+        after = after.max(status.watermark);
+        match timeout_at(deadline, client.subscribe(after))
+            .await
+            .map_err(|_| expired())?
+        {
+            Ok(mut stream) => loop {
+                match timeout_at(deadline, stream.recv())
+                    .await
+                    .map_err(|_| expired())?
+                {
+                    Ok(StreamEvent::Progress { roots }) => {
+                        if let Some(progress) = roots.into_iter().find(|item| item.root == root) {
+                            if progress.phase == RefreshPhase::Failed {
+                                return Err(format!(
+                                    "indexed refresh failed for {root:?}: {}",
+                                    progress.message.as_deref().unwrap_or("see daemon logs")
+                                ));
+                            }
+                            if matches!(
+                                progress.phase,
+                                RefreshPhase::Scanning | RefreshPhase::Committing
+                            ) && last_progress.as_ref() != Some(&progress)
+                            {
+                                deadline = Instant::now() + idle_timeout;
+                                tracker.update(
+                                    zdirstat::loading::LoadingKind::RemoteIndex,
+                                    progress.observed,
+                                    None,
+                                );
+                                last_progress = Some(progress);
+                            }
+                        }
+                    }
+                    Ok(StreamEvent::Commit { commit })
+                        if commit.roots.iter().any(|delta| delta.root == root) =>
+                    {
+                        break;
+                    }
+                    Ok(StreamEvent::Resnapshot { .. }) => break,
+                    Ok(_) => {}
+                    Err(error) if retryable(&error) => break,
+                    Err(error) => return Err(connect_error(client, error)),
+                }
+            },
+            Err(error) if retryable(&error) => {}
+            Err(error) => return Err(connect_error(client, error)),
+        }
+        sleep_until((Instant::now() + Duration::from_millis(100)).min(deadline)).await;
+        if Instant::now() >= deadline {
+            return Err(expired());
+        }
+    }
+}
+
 pub(super) struct CatchUp {
     worker: thread::JoinHandle<Result<RefreshReply, String>>,
     root: PathBuf,
 }
 
 impl CatchUp {
-    fn start(client: Client, root: PathBuf) -> io::Result<Self> {
+    pub(super) fn start(client: Client, root: PathBuf) -> io::Result<Self> {
         let requested = root.clone();
         let worker = thread::Builder::new()
             .name("zdirstat-catch-up".into())

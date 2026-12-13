@@ -1084,6 +1084,7 @@ fn dispatch(
             mode,
             ScanMode::LocalExisting
                 | ScanMode::ServerExisting
+                | ScanMode::ServerLive
                 | ScanMode::LocalRefresh
                 | ScanMode::ServerRefresh
         )
@@ -1116,9 +1117,20 @@ fn dispatch(
             } else {
                 None
             };
+            let live = if mode == ScanMode::ServerLive {
+                Some(api_cli::open_live_paged(
+                    config.as_ref().expect("indexed config"),
+                    options,
+                    root,
+                )?)
+            } else {
+                None
+            };
             let client = if let Some(local) = &local {
                 local.client()
             } else if let Some((client, _, _)) = &remote_refresh {
+                client.clone()
+            } else if let Some((client, _)) = &live {
                 client.clone()
             } else {
                 api_cli::client(config.as_ref().expect("indexed config"), options)?
@@ -1156,7 +1168,16 @@ fn dispatch(
                 appearance
             };
             report_scan(&indexed.snapshot, appearance);
-            render_layout(
+            let catch_up = live.and_then(|(client, root)| {
+                root.and_then(|root| match api_cli::CatchUp::start(client, root) {
+                    Ok(worker) => Some(worker),
+                    Err(error) => {
+                        eprintln!("zdirstat cannot start indexed catch-up: {error}");
+                        None
+                    }
+                })
+            });
+            let result = render_layout(
                 &indexed.snapshot,
                 &indexed.layout,
                 output,
@@ -1164,8 +1185,15 @@ fn dispatch(
                 glyphs,
                 appearance,
                 geometry.terminal,
-            )?;
-            Ok(())
+            )
+            .map(|_| ());
+            if let Some(catch_up) = catch_up {
+                let flushed = stdout.lock().flush();
+                catch_up.finish();
+                result.and(flushed.map_err(Into::into))
+            } else {
+                result
+            }
         })();
         return finish(result, appearance);
     }

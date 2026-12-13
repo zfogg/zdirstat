@@ -677,6 +677,57 @@ async fn websocket_preview_coalesces_bursts_and_delivers_latest_frame() {
 }
 
 #[tokio::test]
+async fn cli_live_server_waits_for_first_index_and_renders_paged_output() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args([
+                "server",
+                "--index",
+                "--scan-method",
+                "walk",
+                "--port",
+                "0",
+                "--data-dir",
+            ])
+            .arg(fixture.path().join("index"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let command_dir = fixture.path().to_path_buf();
+    let outputs = tokio::time::timeout(
+        Duration::from_secs(45),
+        tokio::task::spawn_blocking(move || {
+            (0..2)
+                .map(|_| {
+                    binary(&command_dir)
+                        .env("PROGRAMDATA", &command_dir)
+                        .args(["--server", &endpoint, "--metric", "apparent"])
+                        .arg(&root)
+                        .output()
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    for output in outputs {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 4 B"));
+    }
+}
+
+#[tokio::test]
 async fn cli_forced_server_refresh_renders_committed_paged_index() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");
