@@ -46,8 +46,9 @@ pub struct AgeEvidence {
     pub incomplete_scan: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct AgeSummary {
+    #[serde(with = "crate::api::codec::optional_time")]
     timestamp: Option<SystemTime>,
     missing: bool,
     future: bool,

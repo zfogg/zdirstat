@@ -80,8 +80,16 @@ impl Treemap {
         self
     }
 
-    fn fits(self, rect: LayoutRect) -> bool {
+    pub(super) fn fits(self, rect: LayoutRect) -> bool {
         rect.width() >= self.min_width && rect.height() >= self.min_height
+    }
+
+    pub(super) fn recursive(self) -> bool {
+        self.recursive
+    }
+
+    pub(super) fn age_source(self) -> AgeSource {
+        self.age_source
     }
 }
 
@@ -440,6 +448,7 @@ struct Part {
 pub(super) struct BoundedPart {
     pub id: Option<TileId>,
     pub weight: Bytes,
+    pub area_weight: u128,
     pub rect: LayoutRect,
     pub age: AgeSummary,
     pub group_count: u64,
@@ -595,6 +604,19 @@ impl Treemap {
         parent_weight: u64,
         reference: std::time::SystemTime,
     ) -> std::io::Result<Vec<BoundedPart>> {
+        let mut siblings = self.bounded_siblings(metric, rect, reference)?;
+        for entry in entries {
+            siblings.push(entry)?;
+        }
+        self.partition_collected(parent, siblings, metric, rect, parent_weight)
+    }
+
+    pub(super) fn bounded_siblings(
+        self,
+        metric: ByteMetric,
+        rect: LayoutRect,
+        reference: std::time::SystemTime,
+    ) -> std::io::Result<super::bounded::BoundedSiblings> {
         let min_area = self.min_width * self.min_height;
         let canvas_area = rect.width() * rect.height();
         if rect.width() < 0.0
@@ -615,11 +637,19 @@ impl Treemap {
             .saturating_add(1)
             .max(1)
             .min(self.limit);
-        let mut siblings =
-            super::bounded::BoundedSiblings::new(capacity, metric, self.age_source, reference)?;
-        for entry in entries {
-            siblings.push(entry)?;
-        }
+        super::bounded::BoundedSiblings::new(capacity, metric, self.age_source, reference)
+    }
+
+    pub(super) fn partition_collected(
+        self,
+        parent: &Entry,
+        siblings: super::bounded::BoundedSiblings,
+        metric: ByteMetric,
+        rect: LayoutRect,
+        parent_weight: u64,
+    ) -> std::io::Result<Vec<BoundedPart>> {
+        let min_area = self.min_width * self.min_height;
+        let canvas_area = rect.width() * rect.height();
         let all = siblings.remainder(0)?;
         if all.area == 0 {
             return Ok(Vec::new());
@@ -729,6 +759,7 @@ impl Treemap {
                         .map(|((part, age, group_count), rect)| BoundedPart {
                             id: part.id,
                             weight: part.weight,
+                            area_weight: part.area_weight,
                             rect,
                             age,
                             group_count,

@@ -10,6 +10,11 @@ mod age;
     reason = "Bounded indexed layout is being connected to output"
 )]
 mod bounded;
+#[allow(
+    dead_code,
+    reason = "Disk-backed indexed output is being connected to rendering"
+)]
+mod indexed_stage;
 mod terminal;
 mod treemap;
 
