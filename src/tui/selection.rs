@@ -369,7 +369,7 @@ mod tests {
             "{wide}"
         );
         assert!(
-            wide.contains(&format!("Apparent {folder_size} B")),
+            wide.contains(&format!("Apparent: {folder_size} B")),
             "{wide}"
         );
         let narrow = render(&mut app, 40, 12);
@@ -383,7 +383,7 @@ mod tests {
         app.sync_selection(&selection);
         let wide = render(&mut app, 120, 40);
         assert!(
-            wide.contains(&format!("Apparent {} B", folder_size + 3)),
+            wide.contains(&format!("Apparent: {} B", folder_size + 3)),
             "{wide}"
         );
         for id in [alias.id, child.id] {

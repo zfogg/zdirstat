@@ -99,6 +99,7 @@ pub enum Outcome {
     Search,
     Candidates,
     Flag,
+    ClearUnresolvedTypeMarks,
     Review,
     ReviewPermanent,
     EditSelectedFile,

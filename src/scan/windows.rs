@@ -571,11 +571,16 @@ mod tests {
                 | windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES,
         )
         .unwrap();
+        match fs::read_dir(&protected) {
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+            Ok(_) => {
+                acl.restore().unwrap();
+                eprintln!("effective token bypasses the test ACL; elevated ACL test skipped");
+                return;
+            }
+            Err(error) => panic!("unexpected ACL fixture error: {error}"),
+        }
         let result = std::panic::catch_unwind(|| {
-            assert_eq!(
-                fs::read_dir(&protected).unwrap_err().kind(),
-                io::ErrorKind::PermissionDenied
-            );
             let snapshot = crate::scan::NativeSnapshotProvider
                 .scan(directory.path(), None, |_| ControlFlow::Continue(()))
                 .unwrap();

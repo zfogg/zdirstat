@@ -299,7 +299,7 @@ def overview(show_help=False):
         "dim",
     )
     s.footer(
-        "Arrows Select  +/- Zoom  Shift+Arrows Pan  Enter Open  Backspace Back  Tab Mark  Shift+Tab Pane",
+        "Arrows Select  +/- Zoom  Shift+Arrows Pan  Enter Open  Backspace Back  Space Mark  Tab/Shift+Tab Pane",
         "Caught up just now  ·  UTF-8 map  ·  Allocated area  ·  Zoom 1×",
     )
     if show_help:

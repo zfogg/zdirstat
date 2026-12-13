@@ -122,10 +122,36 @@ pub(crate) fn inspect_records_visit(
 /// Reuses independent MFT readers across random record inspections. This permits
 /// scoped directory discovery to validate only records in the selected subtree.
 pub(crate) struct MftInspector {
-    stream: ntfs_mft::MftStream<std::io::BufReader<ntfs_mft::MftByteReader>>,
-    raw_reader: Option<std::io::BufReader<ntfs_mft::MftByteReader>>,
+    stream: ntfs_mft::MftStream<super::ntfs_bulk::BufferedSeeker<InspectorSource>>,
+    raw_reader: Option<super::ntfs_bulk::BufferedSeeker<ntfs_mft::MftByteReader>>,
     raw_record: Vec<u8>,
     cluster_size: u64,
+}
+
+enum InspectorSource {
+    Logical(ntfs_mft::MftByteReader),
+    #[cfg(windows)]
+    Extents(super::ntfs_extents::MftExtentReader),
+}
+
+impl io::Read for InspectorSource {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Logical(reader) => io::Read::read(reader, bytes),
+            #[cfg(windows)]
+            Self::Extents(reader) => io::Read::read(reader, bytes),
+        }
+    }
+}
+
+impl io::Seek for InspectorSource {
+    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::Logical(reader) => io::Seek::seek(reader, position),
+            #[cfg(windows)]
+            Self::Extents(reader) => io::Seek::seek(reader, position),
+        }
+    }
 }
 
 impl MftInspector {
@@ -133,16 +159,48 @@ impl MftInspector {
         let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())
             .map_err(io::Error::other)?
             .resolve_extensions(true);
-        let reader = std::io::BufReader::with_capacity(
-            1024 * 1024,
-            mft.byte_reader().map_err(io::Error::other)?,
+        // Scoped record lookups seek between unrelated MFT records. A large
+        // sequential buffer amplifies each random read across the volume.
+        const RANDOM_READ_BUFFER: usize = 16 * 1024;
+        let reader = super::ntfs_bulk::BufferedSeeker::new(
+            RANDOM_READ_BUFFER,
+            InspectorSource::Logical(mft.byte_reader().map_err(io::Error::other)?),
         );
         Ok(Self {
             stream: ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?,
             raw_reader: mft
                 .byte_reader()
                 .ok()
-                .map(|reader| std::io::BufReader::with_capacity(1024 * 1024, reader)),
+                .map(|reader| super::ntfs_bulk::BufferedSeeker::new(RANDOM_READ_BUFFER, reader)),
+            raw_record: vec![0; mft.file_record_size()],
+            cluster_size: mft.cluster_size(),
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn for_discovery(
+        mft: &RawMft<'_>,
+        volume: &ntfs_mft::Volume,
+        serial: u64,
+    ) -> io::Result<Self> {
+        let source = match super::ntfs_extents::MftExtentReader::open(volume, mft, serial) {
+            Ok(reader) => InspectorSource::Extents(reader),
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                InspectorSource::Logical(mft.byte_reader().map_err(io::Error::other)?)
+            }
+            Err(error) => return Err(error),
+        };
+        let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())
+            .map_err(io::Error::other)?
+            .resolve_extensions(true);
+        let stream = ntfs_mft::MftStream::from_reader(
+            super::ntfs_bulk::BufferedSeeker::new(16 * 1024, source),
+            options,
+        )
+        .map_err(io::Error::other)?;
+        Ok(Self {
+            stream,
+            raw_reader: None,
             raw_record: vec![0; mft.file_record_size()],
             cluster_size: mft.cluster_size(),
         })
@@ -156,6 +214,12 @@ impl MftInspector {
         reference: u64,
     ) -> io::Result<RawMftEntry> {
         let number = reference & 0x0000_ffff_ffff_ffff;
+        if number >= mft.record_count() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "MFT reference is outside the captured record range",
+            ));
+        }
         match mft.bitmap_usage(number) {
             Some(true) => {}
             Some(false) => {
