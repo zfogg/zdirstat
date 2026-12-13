@@ -62,23 +62,32 @@ pub struct LinkIdentity {
     dead_code,
     reason = "direct-MFT service wiring consumes this scope verifier"
 )]
-pub(crate) struct NativeScope {
+pub(crate) struct NativeScope<'a> {
     root: PathBuf,
     root_reference: u64,
     volume: u64,
+    verify_reference: Box<dyn Fn(u64) -> io::Result<()> + 'a>,
 }
 
 #[allow(
     dead_code,
     reason = "direct-MFT service wiring consumes this scope verifier"
 )]
-impl NativeScope {
-    pub(crate) fn new(root: &Path, root_reference: u64, volume: u64) -> io::Result<Self> {
+impl<'a> NativeScope<'a> {
+    /// The verifier must read the full sequence-bearing reference from the
+    /// same pinned volume; an inode or record number alone is insufficient.
+    pub(crate) fn new(
+        root: &Path,
+        root_reference: u64,
+        volume: u64,
+        verify_reference: impl Fn(u64) -> io::Result<()> + 'a,
+    ) -> io::Result<Self> {
         let root = dunce::canonicalize(root)?;
         let scope = Self {
             root,
             root_reference,
             volume,
+            verify_reference: Box::new(verify_reference),
         };
         scope.check_directory(scope.root_reference, &scope.root)?;
         Ok(scope)
@@ -112,6 +121,7 @@ impl NativeScope {
                 "MFT directory identity changed",
             ));
         }
+        (self.verify_reference)(reference)?;
         Ok(())
     }
 
@@ -2304,6 +2314,31 @@ mod tests {
     use super::*;
     use crate::scan::direct_mft::{Link, Record, Slot};
     use std::cell::Cell;
+
+    #[test]
+    fn native_scope_requires_full_reference_verification() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temporary.path()).unwrap();
+        let (observed, issues) = crate::scan::observe_file(&root).unwrap();
+        assert!(issues.is_empty());
+        let object = observed.object.unwrap();
+        let reference = u64::try_from(object.file).unwrap();
+        let calls = Cell::new(0);
+        let result = NativeScope::new(&root, reference, object.volume, |_| {
+            calls.set(calls.get() + 1);
+            Err(io::Error::new(io::ErrorKind::InvalidData, "stale sequence"))
+        });
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(calls.get(), 1);
+
+        let scope = NativeScope::new(&root, reference, object.volume, |_| {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        scope.authorize(reference, &root).unwrap();
+        assert_eq!(calls.get(), 3);
+    }
 
     struct Source {
         generation: Cell<u64>,
