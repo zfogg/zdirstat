@@ -23,6 +23,8 @@ mod ntfs_extents;
 pub mod ntfs_index;
 #[cfg(any(windows, test))]
 mod ntfs_parallel_discovery;
+#[cfg(any(windows, test))]
+mod ntfs_parallel_records;
 mod ntfs_pipeline;
 #[allow(
     unused_imports,
@@ -39,6 +41,8 @@ pub mod progressive;
 mod windows_dirinfo;
 #[cfg(windows)]
 mod windows_dirscan;
+#[cfg(windows)]
+mod windows_dirscan_parallel;
 #[cfg(windows)]
 pub(crate) use native::file_identity;
 pub(crate) use native::observe as observe_file;
@@ -438,7 +442,7 @@ impl NativeSnapshotProvider {
                 #[cfg(windows)]
                 {
                     let mut published = false;
-                    let fast = windows_dirscan::scan(root, previous, |event| {
+                    let mut callback = |event: ScanEvent<'_>| {
                         published |= !matches!(
                             event,
                             ScanEvent::Started(_)
@@ -447,7 +451,15 @@ impl NativeSnapshotProvider {
                                 | ScanEvent::MftProgress { .. }
                         );
                         on_event(event)
-                    });
+                    };
+                    let workers = thread::available_parallelism()
+                        .map_or(1, |value| value.get())
+                        .min(MAX_WORKERS);
+                    let fast = if workers > 1 {
+                        windows_dirscan_parallel::scan(root, previous, workers, &mut callback)
+                    } else {
+                        windows_dirscan::scan(root, previous, &mut callback)
+                    };
                     match fast {
                         Ok(tree) => {
                             if on_event(ScanEvent::Provider("windows-directory")).is_break() {

@@ -1,7 +1,7 @@
 //! Compare native and MFT scan times on one already-mounted test tree.
 use std::{ops::ControlFlow, path::PathBuf, time::Instant};
 
-use zdirstat::scan::NativeSnapshotProvider;
+use zdirstat::scan::{DustSnapshotProvider, NativeSnapshotProvider};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -13,18 +13,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?
         .unwrap_or(4);
     let allow_fallback = mode.to_str() == Some("auto");
+    let dust_walk = mode.to_str() == Some("dust-walk");
     let providers: &[bool] = match mode.to_str() {
         Some("both") => &[true, false],
         Some("mft") => &[true],
         Some("auto") => &[true],
         Some("walk") => &[false],
-        _ => return Err("mode must be both, mft, auto, or walk".into()),
+        Some("dust-walk") => &[],
+        _ => return Err("mode must be both, mft, auto, walk, or dust-walk".into()),
     };
     if iterations == 0 || args.next().is_some() {
         return Err("supply a positive iteration count and no extra arguments".into());
     }
     let root = std::fs::canonicalize(root)?;
     for _ in 0..iterations {
+        if dust_walk {
+            let started = Instant::now();
+            let snapshot = DustSnapshotProvider
+                .dust_try_open(&root)?
+                .ok_or("Dust-backed scan required fallback")?;
+            println!(
+                "dust-walk {:.4}s entries={} apparent={:?} allocated={:?} coverage={:?}",
+                started.elapsed().as_secs_f64(),
+                snapshot.entries().len(),
+                snapshot.root().subtree_bytes.apparent,
+                snapshot.root().subtree_bytes.allocated,
+                snapshot.root().coverage,
+            );
+            continue;
+        }
         for &use_mft in providers {
             let mut used_mft = false;
             let mut provider = None;

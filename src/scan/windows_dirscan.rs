@@ -4,13 +4,13 @@
 //! and records unknown hard-link counts and incomplete allocation evidence.
 use super::{windows_dirinfo::DirectoryReader, *};
 
-const UNFENCED_DIRECTORY_ISSUE: &str =
+pub(super) const UNFENCED_DIRECTORY_ISSUE: &str =
     "Windows batched directory scan is provisional: individual file identities were not rechecked";
 
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../tests/support/windows_security.rs"]
-mod windows_security;
+pub(super) mod windows_security;
 
 /// Scan under the caller's effective token. Unsupported root enumeration is
 /// returned before any observations so the caller may safely use the walker.
@@ -250,6 +250,28 @@ mod tests {
         .err()
         .expect("scan should stop");
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn provisional_scan_retains_a_missing_previous_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("missing-later");
+        fs::write(&file, b"known").unwrap();
+        let previous = scan(root.path(), None, |_| ControlFlow::Continue(())).unwrap();
+        fs::remove_file(&file).unwrap();
+        let current = scan(root.path(), Some(&previous.snapshot), |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        let path = absolute_root(&file).unwrap();
+        let retained = current
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == path)
+            .unwrap();
+        assert!(retained.stale);
+        assert_eq!(retained.coverage, Coverage::Unobserved);
+        assert_eq!(current.snapshot.root().coverage, Coverage::Partial);
     }
 
     #[test]
