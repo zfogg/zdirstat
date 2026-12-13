@@ -385,4 +385,36 @@ mod tests {
             io::ErrorKind::NotFound
         );
     }
+
+    #[test]
+    fn rejected_stale_batch_does_not_advance_the_verifier() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"test").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap().unwrap();
+        let root_revision = index.read().unwrap().root_revision(&root).unwrap();
+        let update = crate::index::Update::changes(
+            root.clone(),
+            root_revision,
+            vec![crate::index::Change::MarkStale {
+                path: root.join("file"),
+                at: std::time::SystemTime::now(),
+            }],
+        );
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let mut verifier = FreshnessSession::new(index.read().unwrap(), root, revision).unwrap();
+        let cancelled = AtomicBool::new(false);
+        for _ in 0..2 {
+            assert_eq!(
+                verifier.step(&cancelled).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(verifier.checked, 0);
+            assert!(verifier.after.is_none());
+        }
+    }
 }
