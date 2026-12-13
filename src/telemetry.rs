@@ -29,6 +29,45 @@ const GRPC_LOCAL: &str = "http://127.0.0.1:29463";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
 
+// OTLP defaults to HTTP. If a protocol override is present, retain both
+// probes because signals can select their transports independently.
+fn collector_defaults(environment: &Environment) -> &'static [&'static str] {
+    const PROTOCOL_SETTINGS: [&str; 4] = [
+        "OTEL_EXPORTER_OTLP_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+        "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
+    ];
+    if PROTOCOL_SETTINGS
+        .iter()
+        .any(|key| environment.process(key).is_some())
+    {
+        &[HTTP_LOCAL, GRPC_LOCAL]
+    } else {
+        &[HTTP_LOCAL]
+    }
+}
+
+#[cfg(test)]
+mod collector_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn default_http_probe_ignores_unselected_grpc_port() {
+        let environment = Environment::from_process([]);
+        assert_eq!(collector_defaults(&environment), &[HTTP_LOCAL]);
+        for key in [
+            "OTEL_EXPORTER_OTLP_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
+        ] {
+            let environment = Environment::from_process([(key.into(), "grpc".into())]);
+            assert_eq!(collector_defaults(&environment), &[HTTP_LOCAL, GRPC_LOCAL]);
+        }
+    }
+}
+
 /// Identity shared by the process's three OTLP signals.
 #[derive(Clone, Copy)]
 pub enum Mode {
@@ -71,7 +110,7 @@ pub fn initialize(mode: Mode, environment: &Environment) -> Option<Runtime> {
     if matches!(mode, Mode::Cli)
         && !process::collector_available(
             &config,
-            &[HTTP_LOCAL, GRPC_LOCAL],
+            collector_defaults(environment),
             Duration::from_millis(25),
         )
     {
