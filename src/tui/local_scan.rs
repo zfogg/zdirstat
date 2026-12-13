@@ -302,7 +302,7 @@ impl LocalScanFeed {
         let remote_directory = Arc::new(Mutex::new(crate::api::PreviewBrowse::default()));
         let requested_directory = remote_directory.clone();
         let selected_directory = remote_directory.clone();
-        let remote_page = Arc::new(Mutex::new(None));
+        let remote_page = Arc::new(Mutex::new(None::<crate::api::PreviewDirectoryPage>));
         let published_page = remote_page.clone();
         thread::Builder::new().name("zdirstat-remote-refresh".into()).spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
