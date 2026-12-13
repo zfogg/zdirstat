@@ -24,7 +24,7 @@ struct Task {
 }
 
 enum Message {
-    Child { job: Job, descend: bool },
+    Children(Vec<(Job, bool)>),
     Done(usize),
     Failed(io::Error),
 }
@@ -71,7 +71,7 @@ where
     let cancelled = AtomicBool::new(false);
     let token = super::native::worker_token()?;
     std::thread::scope(|scope| {
-        let (messages, received) = mpsc::sync_channel::<Message>(workers * 16);
+        let (messages, received) = mpsc::sync_channel::<Message>(workers * 4);
         let mut senders = Vec::with_capacity(workers);
         for id in 0..workers {
             let (sender, tasks) = mpsc::sync_channel::<Task>(1);
@@ -124,30 +124,32 @@ where
                         active -= 1;
                         idle.push(id);
                     }
-                    Message::Child { job, descend } => {
-                        if !accept_name(
-                            &mut names,
-                            job.parent_reference,
-                            &job.child.name,
-                            job.child.reference,
-                        )? {
-                            continue;
-                        }
-                        if descend {
-                            directories.try_reserve(1).map_err(io::Error::other)?;
-                            if !directories.insert(job.child.reference) {
-                                return Err(io::Error::other("NTFS directory cycle or alias"));
+                    Message::Children(children) => {
+                        for (job, descend) in children {
+                            if !accept_name(
+                                &mut names,
+                                job.parent_reference,
+                                &job.child.name,
+                                job.child.reference,
+                            )? {
+                                continue;
                             }
-                            pending.try_reserve(1).map_err(io::Error::other)?;
-                            pending.push_back(Task {
-                                reference: job.child.reference,
-                                path: job.path.clone(),
-                            });
-                        }
-                        jobs.try_reserve(1).map_err(io::Error::other)?;
-                        jobs.push(job);
-                        if jobs.len() % 256 == 0 && progress().is_break() {
-                            return Err(interrupted());
+                            if descend {
+                                directories.try_reserve(1).map_err(io::Error::other)?;
+                                if !directories.insert(job.child.reference) {
+                                    return Err(io::Error::other("NTFS directory cycle or alias"));
+                                }
+                                pending.try_reserve(1).map_err(io::Error::other)?;
+                                pending.push_back(Task {
+                                    reference: job.child.reference,
+                                    path: job.path.clone(),
+                                });
+                            }
+                            jobs.try_reserve(1).map_err(io::Error::other)?;
+                            jobs.push(job);
+                            if jobs.len() % 256 == 0 && progress().is_break() {
+                                return Err(interrupted());
+                            }
                         }
                     }
                 }
@@ -207,6 +209,11 @@ where
             return Err(interrupted());
         }
         let mut failure = None;
+        const BATCH_SIZE: usize = 64;
+        let mut batch = Vec::new();
+        batch
+            .try_reserve_exact(BATCH_SIZE)
+            .map_err(io::Error::other)?;
         let result = index.visit_children_for_mft_verification(
             task.reference,
             || cancelled.load(Ordering::Acquire),
@@ -250,9 +257,12 @@ where
                     } else {
                         false
                     };
-                    messages
-                        .send(Message::Child { job, descend })
-                        .map_err(|_| interrupted())
+                    batch.push((job, descend));
+                    if batch.len() == BATCH_SIZE {
+                        messages.send(Message::Children(std::mem::take(&mut batch))).map_err(|_| interrupted())?;
+                        batch.try_reserve_exact(BATCH_SIZE).map_err(io::Error::other)?;
+                    }
+                    Ok(())
                 })();
                 match result {
                     Ok(()) => ControlFlow::Continue(()),
@@ -270,6 +280,11 @@ where
             Ok(Visit::Complete) => {}
             Ok(Visit::Stopped) => return Err(interrupted()),
             Err(error) => return Err(super::ntfs_index::directory_context(task.reference, error)),
+        }
+        if !batch.is_empty() {
+            messages
+                .send(Message::Children(batch))
+                .map_err(|_| interrupted())?;
         }
         messages
             .send(Message::Done(id))
