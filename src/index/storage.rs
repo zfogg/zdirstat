@@ -979,6 +979,7 @@ impl Read {
         let root = NativePath::new(&normalized(root)?);
         let mut next = Some(id);
         let mut result = Vec::new();
+        let mut bytes = 0_i64;
         while let Some(id) = next {
             let Some(entry) = by_id(&self.connection, &root, id)? else {
                 break;
@@ -986,6 +987,20 @@ impl Read {
             if result.len() == MAX_ANCESTORS as usize {
                 return Err(Error::limit("index ancestry", MAX_ANCESTORS, "entries"));
             }
+            let size = bincode::serialized_size(&entry.data)?
+                .checked_add(entry.path.0.len() as u64)
+                .and_then(|size| i64::try_from(size).ok())
+                .ok_or_else(|| {
+                    Error::limit("index ancestry", MAX_PAYLOAD_BYTES, "encoded bytes")
+                })?;
+            if size > i64::from(MAX_PAYLOAD_BYTES) {
+                return Err(Error::limit(
+                    "index ancestry",
+                    MAX_PAYLOAD_BYTES,
+                    "encoded bytes",
+                ));
+            }
+            charge_payload("index ancestry", &mut bytes, size)?;
             next = entry.parent;
             result.push(entry.indexed()?);
         }
