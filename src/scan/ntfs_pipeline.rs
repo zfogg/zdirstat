@@ -66,6 +66,28 @@ pub(super) enum ScanOutput {
     Progress,
 }
 
+#[cfg(any(windows, test))]
+fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<Vec<u64>> {
+    const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
+    ordered.sort_unstable_by_key(|(reference, _)| reference & RECORD_MASK);
+    let mut references = Vec::new();
+    references
+        .try_reserve(ordered.len())
+        .map_err(io::Error::other)?;
+    for (index, &(reference, _)) in ordered.iter().enumerate() {
+        if index > 0 && ordered[index - 1].0 & RECORD_MASK == reference & RECORD_MASK {
+            if ordered[index - 1].0 != reference {
+                return Err(io::Error::other(
+                    "NTFS slot changed during directory discovery",
+                ));
+            }
+        } else {
+            references.push(reference);
+        }
+    }
+    Ok(references)
+}
+
 /// Discover a scoped tree first, then read its distinct MFT slots in order.
 /// Directory verification occurs before descent and each discovered link is
 /// checked again against the selected record before any result is published.
@@ -113,7 +135,6 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     mut publish: impl FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
     before_records: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::collections::BTreeMap;
     drop(index);
     let mft = volume.raw_mft().map_err(io::Error::other)?;
     let jobs = super::ntfs_parallel_discovery::discover(
@@ -127,7 +148,10 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     before_records()?;
     let mut observations: Vec<Option<ScanOutput>> =
         std::iter::repeat_with(|| None).take(jobs.len()).collect();
-    let mut by_slot: BTreeMap<u64, (u64, Vec<usize>)> = BTreeMap::new();
+    let mut ordered = Vec::new();
+    ordered
+        .try_reserve_exact(jobs.len())
+        .map_err(io::Error::other)?;
     for (position, job) in jobs.iter().enumerate() {
         if job.vanished {
             observations[position] = Some(ScanOutput::Vanished(
@@ -139,21 +163,23 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
             ));
             continue;
         }
-        let reference = job.child.reference;
-        let group = by_slot
-            .entry(reference & 0x0000_ffff_ffff_ffff)
-            .or_insert_with(|| (reference, Vec::new()));
-        if group.0 != reference {
-            return Err(io::Error::other(
-                "NTFS slot changed during directory discovery",
-            ));
-        }
-        group.1.push(position);
+        ordered.push((job.child.reference, position));
     }
-    let references: Vec<_> = by_slot.values().map(|group| group.0).collect();
+    let references = ordered_slots(&mut ordered)?;
     let mut processed = 0usize;
+    let mut next_position = 0usize;
     let mut extended_index = None;
     super::ntfs_bulk::visit_selected(volume, &mft, volume_id, &references, |reference, record| {
+        let first = next_position;
+        while next_position < ordered.len() && ordered[next_position].0 == reference {
+            next_position += 1;
+        }
+        if first == next_position {
+            return Err(io::Error::other(
+                "NTFS record order changed during verification",
+            ));
+        }
+        let group = &ordered[first..next_position];
         processed += 1;
         if processed % 256 == 0 && publish(Event::Processed(ScanOutput::Progress)).is_break() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
@@ -161,7 +187,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
         let record = match record {
             Ok(record) => record,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                for &position in &by_slot[&(reference & 0x0000_ffff_ffff_ffff)].1 {
+                for &(_, position) in group {
                     let job = &jobs[position];
                     observations[position] = Some(ScanOutput::Vanished(
                         job.path.clone(),
@@ -178,7 +204,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
             changed_or_unreadable: false,
             physical_allocation: None,
         };
-        for &position in &by_slot[&(reference & 0x0000_ffff_ffff_ffff)].1 {
+        for &(_, position) in group {
             let job = &jobs[position];
             let matched = entry.links.iter().any(|link| {
                 link.namespace != FileNameNamespace::Dos
@@ -212,6 +238,9 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
         }
         Ok(())
     })?;
+    if next_position != ordered.len() {
+        return Err(io::Error::other("missing NTFS record verification"));
+    }
     // Discovery can race with deletion or replacement of a directory. Its
     // descendants are provisional and must not be published without their
     // verified parent. Keep the directory issue and suppress its subtree;
@@ -547,6 +576,18 @@ pub(super) fn verify_reference(
 mod suppression_tests {
     use super::*;
     use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+
+    #[test]
+    fn ordered_slots_group_hard_links_and_reject_reused_slots() {
+        let a = (2u64 << 48) | 30;
+        let b = (3u64 << 48) | 25;
+        let mut ordered = vec![(a, 0), (b, 1), (a, 2)];
+        assert_eq!(ordered_slots(&mut ordered).unwrap(), vec![b, a]);
+        assert_eq!(ordered[0], (b, 1));
+        assert!(ordered[1..].iter().all(|item| item.0 == a));
+        let mut changed = vec![(a, 0), ((4u64 << 48) | 30, 1)];
+        assert!(ordered_slots(&mut changed).is_err());
+    }
 
     fn job(path: &str, directory: bool) -> Job {
         Job {
