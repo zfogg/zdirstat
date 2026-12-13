@@ -2420,15 +2420,16 @@ where
 /// Assemble one native query session on the thread that owns its MFT readers.
 /// The supplied checkpoint must prove continuity for the same pinned volume;
 /// this function does not infer continuity from a journal head or a scan.
-/// Results remain provisional because raw-record directory enumeration does
-/// not yet prove complete hard-link names or coverage.
+/// The supplied directory source must read the same verified volume. Results
+/// remain provisional until it proves complete names, coverage and continuity.
 #[allow(dead_code, clippy::too_many_arguments)]
-pub(crate) fn serve_native_mft<R, C, V>(
+pub(crate) fn serve_native_mft<R, C, V, D>(
     root: &Path,
     root_reference: u64,
     volume: u64,
     mft: &ntfs_mft::RawMft<'_>,
     index: crate::scan::ntfs_index::DirectoryIndex<R>,
+    directory_source: D,
     checkpoint: C,
     verify_volume: V,
     max_directories: usize,
@@ -2438,11 +2439,12 @@ where
     R: io::Read + io::Seek,
     C: Fn() -> io::Result<Checkpoint>,
     V: Fn() -> io::Result<()>,
+    D: DirectorySource,
 {
     let scope = NativeScope::for_mft(root, root_reference, volume, mft, &verify_volume)?;
     let root_path = scope.root.clone();
     let metadata = VerifiedObservation::new(mft, index, volume, &verify_volume)?;
-    let guarded = Guarded::new(Raw(mft), checkpoint, |reference, path: &Path| {
+    let guarded = Guarded::new(directory_source, checkpoint, |reference, path: &Path| {
         scope.authorize(reference, path)
     });
     let source = WithMetadata::new(
