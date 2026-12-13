@@ -24,6 +24,8 @@ With the local HTTP telemetry collector active on a 16-logical-processor Windows
 
 The Windows Dust adapter now uses the existing eight-worker native scanner cap by default when more processors are available. Explicit `RAYON_NUM_THREADS` settings and an existing caller Rayon pool take precedence. A small local-collector check confirmed delivery of traces, metrics and logs with complete scan coverage. An experiment sharing Gotel's HTTP clients did not produce a meaningful improvement in 30 paired startup checks and was discarded.
 
+The committed bounded-pool build was then compared with the previous release binary and Dust with the local HTTP collector active, default Rayon settings and below-normal process priority. Five paired warm-cache runs took 0.983, 0.484, 0.552, 0.508 and 0.534 seconds for Dust (median 0.534), 1.724, 0.629, 0.627, 0.702 and 0.676 seconds for the previous zdirstat (median 0.676), and 0.551, 0.522, 0.543, 0.562 and 0.587 seconds for the bounded-pool build (median 0.551). Its median was about 3% above Dust and 18% below the previous zdirstat; it was faster than the previous binary in every pair. The first Dust and previous-zdirstat runs were outliers. This is a warm-cache measurement on the fixture above, not a cold-scan or cross-platform claim. A separate local-collector smoke test received nonempty trace, metric and log requests from the committed build.
+
 Foreground progress indicates that scanning and metadata checks are underway. The native streaming scan reports files sized over files found so far; its denominator can grow while directories are searched. Failed observations remain visible as scan issues and incomplete coverage. Redirected stderr does not receive progress control characters.
 
 ## Dust comparison
