@@ -2560,7 +2560,7 @@ mod tests {
                     generation: 4,
                 })
             },
-            |_, _| Ok(()),
+            |_: u64, _: &Path| Ok(()),
         );
         assert_eq!(
             children(&source, 1, &std::env::temp_dir(), None, 1, 1, || {
@@ -2975,7 +2975,7 @@ mod tests {
         let checkpoint = source().checkpoint().unwrap();
         let pinned = checkpoint.clone();
         let source = WithMetadata::new(
-            Guarded::new(Pages, move || Ok(pinned.clone()), |_, _| Ok(())),
+            Guarded::new(Pages, move || Ok(pinned.clone()), |_: u64, _: &Path| Ok(())),
             |parent: &Path, link: &LinkIdentity| {
                 Ok(crate::scan::Observation {
                     path: parent.join(&link.name),

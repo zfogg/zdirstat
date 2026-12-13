@@ -3,7 +3,6 @@
 pub mod candidate_stage;
 #[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
 mod generated;
-pub(crate) mod preview;
 mod queries;
 mod replay;
 pub mod source;
