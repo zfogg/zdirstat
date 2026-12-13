@@ -74,6 +74,28 @@ pub(crate) struct NativeScope<'a> {
     reason = "direct-MFT service wiring consumes this scope verifier"
 )]
 impl<'a> NativeScope<'a> {
+    /// Bind scope checks to a raw reader whose volume identity is verified on
+    /// both sides of each sequence-bearing record lookup.
+    pub(crate) fn for_mft<'volume>(
+        root: &Path,
+        root_reference: u64,
+        volume: u64,
+        mft: &'a ntfs_mft::RawMft<'volume>,
+        verify_volume: impl Fn() -> io::Result<()> + 'a,
+    ) -> io::Result<Self> {
+        Self::new(root, root_reference, volume, move |reference| {
+            verify_volume()?;
+            let record = direct_mft::read_raw_reference(mft, reference)?;
+            if !record.is_directory {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT scope reference is not a directory",
+                ));
+            }
+            verify_volume()
+        })
+    }
+
     /// The verifier must read the full sequence-bearing reference from the
     /// same pinned volume; an inode or record number alone is insufficient.
     pub(crate) fn new(
