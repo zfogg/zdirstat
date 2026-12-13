@@ -1275,6 +1275,46 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_ephemeral_scan_releases_temporary_index() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let owner = Arc::new(TemporaryIndexDirectory::new().unwrap());
+        let weak = Arc::downgrade(&owner);
+        let directory = owner.directory.path().to_owned();
+        let database = directory.join("index.sqlite");
+        let mut feed = LocalScanFeed::start_local_refresh_owned(
+            root,
+            database,
+            false,
+            Duration::ZERO,
+            Some(owner),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (latest, closed) = feed.poll();
+            if latest.is_some_and(|state| state.paged_ready.is_some()) {
+                break;
+            }
+            assert!(
+                !closed && Instant::now() < deadline,
+                "no scan preview was published"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(feed);
+        while weak.upgrade().is_some() || directory.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "cancelled scan retained its temporary index"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn ephemeral_scan_keeps_index_until_last_reader_closes() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("root");
