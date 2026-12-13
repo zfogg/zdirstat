@@ -1,5 +1,5 @@
-//! Dust v1.2.8 scanner, extracted from commit
-//! 09f8f43d21d5706baa62375c966fbe33c29a38f1.
+//! Dust v1.2.8 scanner, extracted from
+//! <https://github.com/bootandy/dust/tree/09f8f43d21d5706baa62375c966fbe33c29a38f1>.
 //! Copyright 2023 Andrew Boot, Apache-2.0; see third-party/dust/LICENSE.
 //! Extracted scanner definitions use `dust_` and `Dust` prefixes. The walker
 //! additionally accepts an optional observation hook for zdirstat metadata.
