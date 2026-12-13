@@ -317,6 +317,7 @@ impl LocalScanFeed {
                 tokio::select! {
                     result = crate::api::stream_forced_refresh_browsing(&client, &root, requested_directory, |update| {
                         updates.send_modify(|state| match update {
+                            crate::api::ForcedRefreshUpdate::Committed { .. } => {}
                             crate::api::ForcedRefreshUpdate::Preview(snapshot) => {
                                 preview_epoch = None;
                                 if let Ok(mut page) = published_page.lock() { *page = None; }

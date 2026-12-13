@@ -1291,10 +1291,16 @@ async fn forced_preview_survives_another_roots_commit() {
     let (updates, mut received) = tokio::sync::mpsc::unbounded_channel();
     let scan_root = root.clone();
     let task = tokio::spawn(async move {
-        zdirstat::api::stream_forced_refresh(&client, &scan_root, |update| {
-            if matches!(update, ForcedRefreshUpdate::Preview(_)) {
-                let _ = updates.send(());
+        zdirstat::api::stream_forced_refresh(&client, &scan_root, |update| match update {
+            ForcedRefreshUpdate::Preview(_) => {
+                let _ = updates.send(1);
             }
+            ForcedRefreshUpdate::Committed {
+                watermark: Revision(2),
+            } => {
+                let _ = updates.send(2);
+            }
+            _ => {}
         })
         .await
     });
@@ -1311,10 +1317,10 @@ async fn forced_preview_survives_another_roots_commit() {
         root: root.clone(),
         snapshot: snapshot.clone(),
     });
-    tokio::time::timeout(WAIT, received.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT, received.recv()).await.unwrap(),
+        Some(1)
+    );
 
     fs::write(other.join("change"), b"other root").unwrap();
     let scan = index
@@ -1323,19 +1329,22 @@ async fn forced_preview_survives_another_roots_commit() {
     let commit = index.commit(&[scan]).unwrap().unwrap();
     assert_eq!(commit.revision, Revision(2));
     api.publish(&[commit]).unwrap();
-    // Give the committed stream a chance to advance before the next
-    // coalesced preview publication.
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        tokio::time::timeout(WAIT, received.recv()).await.unwrap(),
+        Some(2)
+    );
     api.preview(Preview::Snapshot {
         generation: 1,
         base: Revision(1),
         root: root.clone(),
         snapshot,
     });
-    tokio::time::timeout(WAIT, received.recv())
-        .await
-        .expect("preview was lost after an unrelated commit")
-        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(WAIT, received.recv())
+            .await
+            .expect("preview was lost after an unrelated commit"),
+        Some(1)
+    );
     refresh
         .completion
         .lock()

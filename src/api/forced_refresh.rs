@@ -234,6 +234,10 @@ pub enum ForcedRefreshResult {
 
 /// Provisional frames are never committed evidence or cleanup authority.
 pub enum ForcedRefreshUpdate {
+    /// A committed stream revision was acknowledged; previews remain provisional.
+    Committed {
+        watermark: Revision,
+    },
     Preview(Snapshot),
     /// A bounded paged preview and its scan-local progress.
     Paged {
@@ -524,6 +528,7 @@ async fn stream_forced_refresh_inner(
                         }
                         stream.acknowledge(commit.revision).await.map_err(|error| error.to_string())?;
                         cursor = commit.revision;
+                        publish(ForcedRefreshUpdate::Committed { watermark: cursor });
                     }
                     StreamEvent::CommitPaged { revision } => {
                         if revision != Revision(cursor.0.saturating_add(1)) {
@@ -534,6 +539,7 @@ async fn stream_forced_refresh_inner(
                         // complete provisional snapshot fenced by the watermark.
                         stream.acknowledge(revision).await.map_err(|error| error.to_string())?;
                         cursor = revision;
+                        publish(ForcedRefreshUpdate::Committed { watermark: cursor });
                     }
                     StreamEvent::Resnapshot { .. } => {
                         publish(ForcedRefreshUpdate::Clear);

@@ -673,6 +673,7 @@ pub(super) fn open_server_refreshed(
             &client,
             &canonical,
             |update| match update {
+                api::ForcedRefreshUpdate::Committed { .. } => {}
                 api::ForcedRefreshUpdate::Preview(snapshot) => {
                     let files = snapshot
                         .entries()
