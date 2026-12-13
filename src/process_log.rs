@@ -23,11 +23,18 @@ pub fn initialize(mode: Mode) {
         .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
         .unwrap_or_else(std::env::temp_dir)
         .join("zdirstat/logs");
-    if fs::create_dir_all(&directory).is_ok() {
+    let result = (|| -> std::io::Result<()> {
+        fs::create_dir_all(&directory)?;
         let path: PathBuf = directory.join(format!("{label}.{}.log", std::process::id()));
-        if let Ok(file) = OpenOptions::new().create(true).append(true).open(path) {
-            let _ = LOG.set(Mutex::new(file));
-        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let _ = LOG.set(Mutex::new(file));
+        Ok(())
+    })();
+    if let Err(error) = result {
+        eprintln!(
+            "zdirstat: could not open process log in {}: {error}",
+            directory.display()
+        );
     }
 }
 
@@ -35,6 +42,8 @@ pub fn record(message: &str) {
     if let Some(log) = LOG.get()
         && let Ok(mut file) = log.lock()
     {
-        let _ = writeln!(file, "{message}");
+        if let Err(error) = writeln!(file, "{message}") {
+            eprintln!("zdirstat: could not write process log: {error}");
+        }
     }
 }
