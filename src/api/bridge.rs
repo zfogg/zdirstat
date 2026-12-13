@@ -681,9 +681,35 @@ mod tests {
         assert!(
             matches!(page.message, Response::PreviewPage { page: Some(page), error: None } if page.page.directory.entry.path == root)
         );
+        let child = crate::scan::Observation {
+            path: root.join("child"),
+            kind: crate::snapshot::EntryKind::File,
+            ..observation.clone()
+        };
+        builder
+            .accept(crate::scan::ScanEvent::Observed(&child))
+            .unwrap();
+        let newer = builder.publish(9, crate::index::Revision(0)).unwrap();
+        assert!(newer.revision > request.revision);
+        publisher.publish(crate::daemon::Preview::Paged(newer));
+        let _newer = read_frame_async::<Response>(&mut client).await.unwrap();
+        write_frame_async(
+            &mut client,
+            2,
+            Request::PreviewPage {
+                request: request.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let previous = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert!(
+            matches!(previous.message, Response::PreviewPage { page: Some(page), error: None }
+            if page.page.watermark == request.revision && page.page.children.is_empty())
+        );
         publisher.publish(crate::daemon::Preview::Clear { generation: 9 });
         let _clear = read_frame_async::<Response>(&mut client).await.unwrap();
-        write_frame_async(&mut client, 2, Request::PreviewPage { request })
+        write_frame_async(&mut client, 3, Request::PreviewPage { request })
             .await
             .unwrap();
         let stale = read_frame_async::<Response>(&mut client).await.unwrap();
