@@ -170,7 +170,7 @@ async fn stream_forced_refresh_inner(
     let mut last_preview_page = None;
     let mut latest_preview: Option<super::PreviewDescriptor> = None;
     let mut latest_root: Option<std::path::PathBuf> = None;
-    let mut requested_directory = PreviewBrowse::default();
+    let mut requested_directory: Option<PreviewBrowse> = None;
     let mut page_tasks: tokio::task::JoinSet<(
         super::PreviewDirectoryRequest,
         Revision,
@@ -186,28 +186,43 @@ async fn stream_forced_refresh_inner(
                     && matches_browse_request(directory.as_deref(), PreviewBrowse {
                         directory: request.directory, after: request.after, before: request.before,
                     })
-                    && let Some(page) = page
-                    && super::bridge::proxy::valid_preview_page(&request, &page)
                 {
-                    let mut descriptor = latest.clone();
-                    descriptor.revision = request.revision;
-                    publish(ForcedRefreshUpdate::Paged {
-                        instance: request.instance, root: request.root,
-                        generation: request.generation, descriptor, page: Some(page),
-                        page_request: Some(PreviewBrowse { directory: request.directory, after: request.after, before: request.before }),
-                    });
+                    let browse = PreviewBrowse { directory: request.directory, after: request.after, before: request.before };
+                    if let Some(page) = page.filter(|page| super::bridge::proxy::valid_preview_page(&request, page)) {
+                        let mut descriptor = latest.clone();
+                        descriptor.revision = request.revision;
+                        publish(ForcedRefreshUpdate::Paged {
+                            instance: request.instance, root: request.root,
+                            generation: request.generation, descriptor, page: Some(page),
+                            page_request: Some(browse),
+                        });
+                    } else {
+                        // A failed or stale page is not a successful navigation.
+                        // Retry the root on the next bounded polling interval.
+                        requested_directory = None;
+                        if browse != PreviewBrowse::default()
+                            && let Some(selected) = &directory
+                            && let Ok(mut selected) = selected.lock()
+                            && *selected == browse
+                        {
+                            *selected = PreviewBrowse::default();
+                            drop(selected);
+                            publish(ForcedRefreshUpdate::Clear);
+                            publish(ForcedRefreshUpdate::Problem("Scan preview page unavailable; returning to root".into()));
+                        }
+                    }
                 }
             }
             _ = poll.tick() => {
                 // Navigation must not wait for another scan publication: a
                 // scan can pause while the user changes directory or page.
                 let browse = directory.as_ref().and_then(|selected| selected.lock().ok().map(|v| *v)).unwrap_or_default();
-                if allow_paged && browse != requested_directory
+                if allow_paged && Some(browse) != requested_directory
                     && let (Some(paged), Some(root)) = (&latest_preview, &latest_root)
                     && admit_preview_page(&mut last_preview_page, paged.epoch, Instant::now())
                 {
                     page_tasks.abort_all();
-                    requested_directory = browse;
+                    requested_directory = Some(browse);
                     let request = super::PreviewDirectoryRequest {
                         instance: ticket.instance.clone(), root: root.clone(), generation: ticket.generation,
                         epoch: paged.epoch, revision: paged.revision,
@@ -303,14 +318,14 @@ async fn stream_forced_refresh_inner(
                             if latest_preview.as_ref().is_some_and(|old| old.epoch != paged.epoch) {
                                 page_tasks.abort_all();
                             }
-                            if requested_directory != browse {
+                            if requested_directory != Some(browse) {
                                 page_tasks.abort_all();
                             }
                             latest_preview = Some(paged.clone());
                             latest_root = Some(root.clone());
                             if allow_paged && page_tasks.is_empty()
                                 && admit_preview_page(&mut last_preview_page, paged.epoch, Instant::now()) {
-                                requested_directory = browse;
+                                requested_directory = Some(browse);
                                 let client = client.clone();
                                 page_tasks.spawn(async move {
                                     let page = tokio::time::timeout(Duration::from_secs(5), client.preview_directory(&request))
