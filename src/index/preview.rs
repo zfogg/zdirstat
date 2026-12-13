@@ -85,6 +85,119 @@ pub(crate) struct PreviewPage {
     pub ancestors: Vec<IndexedEntry>,
 }
 
+// Reserve space for the bridge envelope and descriptor in addition to the
+// measured page and its encoded root path.
+const PAGE_ENVELOPE_RESERVE: usize = 16 * 1024;
+
+struct JsonSize(usize);
+
+impl io::Write for JsonSize {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("preview page size overflow"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_size(value: &impl serde::Serialize) -> io::Result<usize> {
+    let mut size = JsonSize(0);
+    serde_json::to_writer(&mut size, value).map_err(io::Error::other)?;
+    Ok(size.0)
+}
+
+#[derive(serde::Serialize)]
+struct EncodedRoot<'a>(#[serde(with = "crate::api::codec::path")] &'a Path);
+
+fn fit_page_to_transport(
+    result: PreviewPage,
+    root: &Path,
+    revision: Revision,
+    before: bool,
+    limit: usize,
+) -> io::Result<PreviewPage> {
+    let mut page = crate::api::PreviewDirectoryPage {
+        page: crate::api::DirectoryPage {
+            watermark: revision,
+            reference_at: result.reference_at,
+            directory: result.directory,
+            children: result.children,
+            next: result.next,
+            previous: result.previous,
+        },
+        ancestors: result.ancestors,
+    };
+    let children = std::mem::take(&mut page.page.children);
+    let fixed = json_size(&page)?
+        .checked_add(json_size(&EncodedRoot(root))?)
+        .and_then(|size| size.checked_add(PAGE_ENVELOPE_RESERVE))
+        .ok_or_else(|| io::Error::other("preview page size overflow"))?;
+    if fixed > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "preview ancestry exceeds the transport limit",
+        ));
+    }
+    let mut used = fixed;
+    let mut retained = 0;
+    let mut add = |child: &IndexedEntry| -> io::Result<bool> {
+        let size = json_size(child)?
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("preview page size overflow"))?;
+        let Some(next) = used.checked_add(size) else {
+            return Ok(false);
+        };
+        if next > limit {
+            return Ok(false);
+        }
+        used = next;
+        retained += 1;
+        Ok(true)
+    };
+    if before {
+        for child in children.iter().rev() {
+            if !add(child)? {
+                break;
+            }
+        }
+    } else {
+        for child in &children {
+            if !add(child)? {
+                break;
+            }
+        }
+    }
+    if retained == 0 && !children.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "preview entry exceeds the transport limit",
+        ));
+    }
+    let count = children.len();
+    page.page.children = if before {
+        children.into_iter().skip(count - retained).collect()
+    } else {
+        children.into_iter().take(retained).collect()
+    };
+    if retained < count && before {
+        page.page.previous = page.page.children.first().map(|entry| entry.entry.id);
+    } else if retained < count {
+        page.page.next = page.page.children.last().map(|entry| entry.entry.id);
+    }
+    Ok(PreviewPage {
+        reference_at: page.page.reference_at,
+        directory: page.page.directory,
+        children: page.page.children,
+        next: page.page.next,
+        previous: page.page.previous,
+        ancestors: page.ancestors,
+    })
+}
+
 #[derive(Debug)]
 pub(crate) enum PreviewReadError {
     Changed,
@@ -409,14 +522,23 @@ impl PreviewHandle {
         let previous = (after.is_some() || (before.is_some() && overflow))
             .then(|| children.first().map(|child| child.entry.id))
             .flatten();
-        Ok(Some(PreviewPage {
+        let page = PreviewPage {
             reference_at,
             directory,
             children,
             next,
             previous,
             ancestors,
-        }))
+        };
+        fit_page_to_transport(
+            page,
+            &self.root,
+            self.revision,
+            before.is_some(),
+            crate::api::bridge::MAX_FRAME_BYTES,
+        )
+        .map(Some)
+        .map_err(crate::index::Error::Scan)
     }
 }
 
@@ -1011,6 +1133,65 @@ mod tests {
         registry.publish(next.clone()).unwrap();
         registry.close(&root, 7, replacement_handle.epoch).unwrap();
         assert!(registry.get(&root, 8, next.epoch, next.revision).is_ok());
+    }
+
+    #[test]
+    fn transport_sized_pages_keep_forward_and_reverse_cursors() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let mut preview = PreviewIndex::new(root.clone()).unwrap();
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.clone(),
+                EntryKind::Directory,
+            )))
+            .unwrap();
+        for name in ["aaaa", "bbbb", "cccc"] {
+            preview
+                .accept(ScanEvent::Observed(&observed(
+                    root.join(name),
+                    EntryKind::File,
+                )))
+                .unwrap();
+        }
+        let handle = preview.publish(9, Revision(4)).unwrap();
+        let full = handle.directory(None, None, None, 8).unwrap().unwrap();
+        assert_eq!(full.children.len(), 3);
+        let empty = crate::api::PreviewDirectoryPage {
+            page: crate::api::DirectoryPage {
+                watermark: handle.revision,
+                reference_at: full.reference_at,
+                directory: full.directory.clone(),
+                children: Vec::new(),
+                next: full.next,
+                previous: full.previous,
+            },
+            ancestors: full.ancestors.clone(),
+        };
+        let fixed = json_size(&empty).unwrap()
+            + json_size(&EncodedRoot(&root)).unwrap()
+            + PAGE_ENVELOPE_RESERVE;
+        let child_limit = full
+            .children
+            .iter()
+            .map(|entry| json_size(entry).unwrap())
+            .max()
+            .unwrap()
+            + 1;
+        let first = full.children.first().unwrap().entry.id;
+        let last = full.children.last().unwrap().entry.id;
+        let forward =
+            fit_page_to_transport(full, &root, handle.revision, false, fixed + child_limit)
+                .unwrap();
+        assert_eq!(forward.children.len(), 1);
+        assert_eq!(forward.children[0].entry.id, first);
+        assert_eq!(forward.next, Some(first));
+        let full = handle.directory(None, None, None, 8).unwrap().unwrap();
+        let reverse =
+            fit_page_to_transport(full, &root, handle.revision, true, fixed + child_limit).unwrap();
+        assert_eq!(reverse.children.len(), 1);
+        assert_eq!(reverse.children[0].entry.id, last);
+        assert_eq!(reverse.previous, Some(last));
     }
 
     #[test]
