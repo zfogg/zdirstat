@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::SystemTime,
+    time::{Instant, SystemTime},
 };
 
 use crate::{
@@ -91,8 +91,8 @@ pub(crate) enum PreviewReadError {
     Index(crate::index::Error),
 }
 
-/// Holds at most two published revisions per root. Closed generations leave a
-/// bounded tombstone so late producer messages cannot resurrect stale data.
+/// Holds the latest revision per root and a globally bounded set of previous
+/// revisions. Closed generations leave tombstones that reject late messages.
 #[derive(Clone, Default)]
 pub(crate) struct PreviewRegistry(Arc<Mutex<std::collections::BTreeMap<PathBuf, PreviewSlot>>>);
 
@@ -100,11 +100,12 @@ struct PreviewSlot {
     generation: u64,
     epoch: u64,
     handle: Option<PreviewHandle>,
-    previous: Option<PreviewHandle>,
+    previous: Option<(PreviewHandle, Instant)>,
 }
 
 impl PreviewRegistry {
     const MAX_ROOTS: usize = 256;
+    const MAX_PREVIOUS: usize = 32;
 
     pub fn publish(&self, handle: PreviewHandle) -> io::Result<()> {
         if !handle.root.is_absolute() || handle.root.as_os_str().len() > 32 * 1024 {
@@ -157,10 +158,30 @@ impl PreviewRegistry {
                 return None;
             }
             match slot.handle.as_ref() {
-                Some(current) if current.revision < handle.revision => Some(current.clone()),
+                Some(current) if current.revision < handle.revision => {
+                    Some((current.clone(), Instant::now()))
+                }
                 _ => slot.previous.clone(),
             }
         });
+        if previous.is_some()
+            && roots
+                .get(&handle.root)
+                .is_none_or(|slot| slot.previous.is_none())
+            && roots
+                .values()
+                .filter(|slot| slot.previous.is_some())
+                .count()
+                >= Self::MAX_PREVIOUS
+            && let Some(oldest) = roots
+                .iter()
+                .filter_map(|(root, slot)| slot.previous.as_ref().map(|(_, time)| (root, time)))
+                .min_by(|left, right| left.1.cmp(right.1))
+                .map(|(root, _)| root.clone())
+            && let Some(slot) = roots.get_mut(&oldest)
+        {
+            slot.previous = None;
+        }
         roots.insert(
             handle.root.clone(),
             PreviewSlot {
@@ -195,7 +216,7 @@ impl PreviewRegistry {
         }
         slot.handle
             .iter()
-            .chain(slot.previous.iter())
+            .chain(slot.previous.iter().map(|(handle, _)| handle))
             .find(|handle| handle.revision == revision)
             .cloned()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "preview revision changed"))
@@ -926,6 +947,46 @@ mod tests {
         registry.publish(next.clone()).unwrap();
         registry.close(&root, 7, replacement_handle.epoch).unwrap();
         assert!(registry.get(&root, 8, next.epoch, next.revision).is_ok());
+    }
+
+    #[test]
+    fn previous_revision_reads_have_a_global_limit() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let mut preview = PreviewIndex::new(root.clone()).unwrap();
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.clone(),
+                EntryKind::Directory,
+            )))
+            .unwrap();
+        let first = preview.publish(1, Revision(0)).unwrap();
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.join("file"),
+                EntryKind::File,
+            )))
+            .unwrap();
+        let second = preview.publish(1, Revision(0)).unwrap();
+        let registry = PreviewRegistry::default();
+        for number in 0..=PreviewRegistry::MAX_PREVIOUS {
+            let path = root.join(format!("scope-{number}"));
+            let mut old = first.clone();
+            old.root = path.clone();
+            let mut new = second.clone();
+            new.root = path.clone();
+            registry.publish(old).unwrap();
+            registry.publish(new.clone()).unwrap();
+            assert!(registry.get(&path, 1, first.epoch, first.revision).is_ok());
+        }
+        let slots = registry.0.lock().unwrap();
+        assert_eq!(
+            slots
+                .values()
+                .filter(|slot| slot.previous.is_some())
+                .count(),
+            PreviewRegistry::MAX_PREVIOUS
+        );
     }
 
     #[test]
