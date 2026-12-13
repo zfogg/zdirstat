@@ -27,6 +27,9 @@
 //! bytes differently, and host load varied; see `docs/scan-performance.md`.
 //! With the local telemetry collector active, the updated CLI's median was
 //! 3.378 s versus Dust's 2.069 s, so the normal command is still slower there.
+//! A later loaded-host comparison after progressive-scan integration measured
+//! 13.471 s versus Dust's 2.776 s; normal telemetry also made `--help` slow.
+//! See the performance document for the conditions and limitations.
 
 #[cfg(not(target_has_atomic = "64"))]
 use portable_atomic::AtomicU64;
@@ -415,6 +418,8 @@ pub struct DustObservation {
 
 /// Optional native observation performed alongside Dust's file traversal.
 pub type DustObserve<'a> = dyn Fn(&DirEntry) -> Option<DustObservation> + Send + Sync + 'a;
+/// Optional notification before a discovered directory is traversed.
+pub type DustObserveDirectory<'a> = dyn Fn(&DirEntry) -> bool + Send + Sync + 'a;
 
 #[derive(Debug, PartialEq)]
 pub enum DustFileTime {
@@ -530,6 +535,7 @@ pub enum DustOperator {
 
 pub struct DustWalkData<'a> {
     pub observe: Option<&'a DustObserve<'a>>,
+    pub observe_directory: Option<&'a DustObserveDirectory<'a>>,
     /// When set, stop scheduling work; the caller must discard a cancelled walk.
     pub cancelled: Option<&'a AtomicBool>,
     pub ignore_directories: HashSet<PathBuf>,
@@ -995,6 +1001,11 @@ fn dust_process_entry<'scope>(
 
     // If the entry is a directory we'll spawn off a new task to walk it.
     if data.is_dir() || (walk_data.follow_links && is_symlink) {
+        if let Some(observe) = walk_data.observe_directory
+            && !observe(entry)
+        {
+            return None;
+        }
         // Increment must happen before scope.spawn so a fast child's decrement
         // can never observe pending = 0 before this dust_walk_dir's dust_finalize_chain
         // runs. It can be Relaxed ordering because rayon's scope spawn does

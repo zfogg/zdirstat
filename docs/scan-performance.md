@@ -14,6 +14,8 @@ Collecting file observations during Dust's traversal and reusing Windows directo
 
 With normal telemetry settings and a local collector reachable on port 29462, five further pairs measured Dust at 2.028, 3.071, 2.273, 1.618 and 2.069 seconds (median 2.069) and the updated zdirstat at 3.402, 3.234, 3.378, 3.298 and 3.380 seconds (median 3.378). This remains slower end to end; disabling telemetry was only a diagnostic control, not a change to the application default.
 
+On December 13, after integrating the Dust walk into progressive local scans, five paired warm-cache runs on the same fixture with normal telemetry settings measured Dust at 1.716, 5.194, 2.776, 3.717 and 2.043 seconds (median 2.776), and zdirstat at 15.425, 13.288, 13.471, 29.699 and 8.942 seconds (median 13.471). Other builds were active, and the local gRPC collector port was reachable while the HTTP port was closed. A single `zdirstat --help` took 11.942 seconds with normal telemetry and 2.989 seconds with telemetry disabled; one telemetry-disabled scan took 4.300 seconds. These loaded-host measurements expose a substantial end-to-end slowdown, but do not isolate its cause or establish scanner parity.
+
 Foreground progress indicates that scanning and metadata checks are underway. The native streaming scan reports files sized over files found so far; its denominator can grow while directories are searched. Failed observations remain visible as scan issues and incomplete coverage. Redirected stderr does not receive progress control characters.
 
 ## Dust comparison

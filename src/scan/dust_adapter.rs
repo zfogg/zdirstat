@@ -1,4 +1,4 @@
-//! Snapshot adapter for the unmodified Dust traversal.
+//! Snapshot adapter for the Dust traversal and observation hooks.
 
 use std::{sync::Arc, time::Duration};
 
@@ -20,7 +20,43 @@ impl DustSnapshotProvider {
         root: &Path,
         cancelled: &std::sync::atomic::AtomicBool,
     ) -> io::Result<Option<Snapshot>> {
-        dust_try_open_inner(root, true, Some(cancelled))
+        dust_try_open_inner(root, true, Some(cancelled), None)
+    }
+
+    pub(crate) fn dust_try_open_progressive(
+        &self,
+        root: &Path,
+        cancelled: &std::sync::atomic::AtomicBool,
+        progress: &(dyn Fn(&Observation) + Send + Sync),
+    ) -> io::Result<Option<Snapshot>> {
+        if !telemetry::enabled() {
+            return dust_try_open_inner(root, true, Some(cancelled), Some(progress));
+        }
+        let operation = telemetry::operation("scan");
+        let attached = operation.attach();
+        let started = Instant::now();
+        let result = dust_try_open_inner(root, true, Some(cancelled), Some(progress));
+        let mut counts = [0; 4];
+        if let Ok(Some(snapshot)) = &result {
+            for entry in snapshot.entries() {
+                counts[dust_kind_index(entry.kind)] += 1;
+            }
+        }
+        record_scan_metrics(
+            &operation,
+            "root",
+            counts,
+            0,
+            started.elapsed(),
+            result.as_ref().ok().and_then(Option::as_ref),
+        );
+        drop(attached);
+        operation.finish(match &result {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Outcome::Cancelled,
+            Ok(Some(_)) => Outcome::Success,
+            _ => Outcome::Error,
+        });
+        result
     }
 
     /// Open a snapshot while notifying a terminal caller that work continues.
@@ -157,13 +193,14 @@ fn dust_kind_index(kind: EntryKind) -> usize {
 }
 
 fn dust_try_open(root: &Path, include_allocation: bool) -> io::Result<Option<Snapshot>> {
-    dust_try_open_inner(root, include_allocation, None)
+    dust_try_open_inner(root, include_allocation, None, None)
 }
 
 fn dust_try_open_inner(
     root: &Path,
     include_allocation: bool,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
+    progress: Option<&(dyn Fn(&Observation) + Send + Sync)>,
 ) -> io::Result<Option<Snapshot>> {
     let check_cancelled = || {
         if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
@@ -203,6 +240,47 @@ fn dust_try_open_inner(
 
     let errors = Arc::new(Mutex::new(DustRuntimeErrors::default()));
     let filetime = None;
+    let progress_directories = progress.map(|emit| {
+        emit(&root_observation);
+        Mutex::new(HashMap::from([(root.clone(), root_object)]))
+    });
+    let observe_directory = |entry: &fs::DirEntry| {
+        let Some((emit, directories)) = progress.zip(progress_directories.as_ref()) else {
+            return false;
+        };
+        let Ok((observation, issues)) = native::observe(&entry.path()) else {
+            return false;
+        };
+        if !issues.is_empty()
+            || observation.kind != EntryKind::Directory
+            || observation
+                .object
+                .is_none_or(|object| object.volume != root_object.volume)
+        {
+            return false;
+        }
+        let mut directories = directories.lock().unwrap();
+        let Some(parent) = observation.path.parent() else {
+            return false;
+        };
+        if !directories.contains_key(parent) {
+            return false;
+        }
+        let object = observation.object.unwrap();
+        let mut ancestor = Some(parent);
+        while let Some(path) = ancestor {
+            if directories.get(path) == Some(&object) {
+                return false;
+            }
+            if path == root.as_path() {
+                break;
+            }
+            ancestor = path.parent();
+        }
+        emit(&observation);
+        directories.insert(observation.path, object);
+        true
+    };
     let observe = |entry: &fs::DirEntry| {
         #[cfg(windows)]
         let metadata = entry.metadata().ok();
@@ -227,13 +305,26 @@ fn dust_try_open_inner(
                 )
             })
             .ok()?;
-        issues.is_empty().then_some(DustObservation {
+        if !issues.is_empty() {
+            return None;
+        }
+        if let Some((emit, directories)) = progress.zip(progress_directories.as_ref())
+            && observation
+                .path
+                .parent()
+                .is_some_and(|parent| directories.lock().unwrap().contains_key(parent))
+        {
+            emit(&observation);
+        }
+        Some(DustObservation {
             observation,
             sparse,
         })
     };
     let data = DustWalkData {
         observe: Some(&observe),
+        observe_directory: progress
+            .map(|_| &observe_directory as &super::dust::DustObserveDirectory<'_>),
         cancelled,
         ignore_directories: HashSet::new(),
         filter_regex: &[],

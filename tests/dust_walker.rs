@@ -32,6 +32,7 @@ fn copied_walker_reports_dust_apparent_totals_and_link_paths() {
     };
     let mut data = DustWalkData {
         observe: None,
+        observe_directory: None,
         cancelled: Some(&cancelled),
         ignore_directories: HashSet::new(),
         filter_regex: &[],
