@@ -897,23 +897,29 @@ impl DirectoryFrontier for MemoryFrontier {
     }
 }
 
-/// A transient, disk-backed directory frontier for large trees. The SQLite
-/// empty filename creates a private temporary database that is deleted when
-/// its connection closes; it stores only directory references and paths,
-/// never file observations or persistent index data.
+/// A transient, disk-backed directory frontier for large trees. Its private
+/// temporary directory is removed after the connection closes. It stores only
+/// directory references and paths, never persistent file observations.
 pub struct TemporaryFrontier {
     connection: rusqlite::Connection,
+    // Keep the protected directory alive until after the database closes.
+    _directory: crate::index::preview::PreviewDirectory,
 }
 
 impl TemporaryFrontier {
     pub fn new() -> io::Result<Self> {
-        let connection = rusqlite::Connection::open("").map_err(io::Error::other)?;
+        let directory = crate::index::preview::PreviewDirectory::create(None)?;
+        let connection = rusqlite::Connection::open(directory.path().join("frontier.sqlite"))
+            .map_err(io::Error::other)?;
         connection.execute_batch(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
              CREATE TABLE directories (sequence INTEGER PRIMARY KEY, reference BLOB NOT NULL UNIQUE, entry_id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, pending INTEGER NOT NULL);\
              CREATE INDEX pending_directories ON directories(pending, sequence);"
         ).map_err(io::Error::other)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            _directory: directory,
+        })
     }
 }
 
@@ -2688,6 +2694,20 @@ mod tests {
         let root = temporary.path().join("root");
         let child = root.join("child");
         let mut queue = TemporaryFrontier::new().unwrap();
+        let private_path = queue._directory.path().to_owned();
+        assert!(private_path.join("frontier.sqlite").is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&private_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+        }
         queue
             .enqueue(DirectoryNode {
                 reference: u64::MAX,
@@ -2749,6 +2769,8 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+        drop(queue);
+        assert!(!private_path.exists());
     }
 
     #[test]

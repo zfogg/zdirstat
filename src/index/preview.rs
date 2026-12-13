@@ -429,22 +429,8 @@ impl PreviewDirectory {
     }
 }
 
-impl PreviewIndex {
-    pub fn new(root: PathBuf) -> io::Result<Self> {
-        Self::create(root, None)
-    }
-
-    /// Keep service previews alongside the index's staging files.
-    pub(crate) fn new_in(root: PathBuf, parent: &Path) -> io::Result<Self> {
-        Self::create(root, Some(parent))
-    }
-
-    fn create(root: PathBuf, parent: Option<&Path>) -> io::Result<Self> {
-        let epoch = NEXT_EPOCH
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                value.checked_add(1)
-            })
-            .map_err(|_| io::Error::other("preview epoch exhausted"))?;
+impl PreviewDirectory {
+    pub(crate) fn create(parent: Option<&Path>) -> io::Result<Self> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("zdirstat-preview-");
         #[cfg(unix)]
@@ -484,15 +470,39 @@ impl PreviewIndex {
         #[cfg(not(windows))]
         let excluded = directory.path();
         let registration = crate::scan::internal_paths::InternalDirectory::register(excluded)?;
-        let index =
-            Index::open(directory.path().join("preview.sqlite")).map_err(io::Error::other)?;
-        let directory = Arc::new(PreviewDirectory {
+        Ok(Self {
             directory,
             _registration: registration,
             installed: AtomicBool::new(false),
             #[cfg(windows)]
             _private_parent: private_parent,
-        });
+        })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.directory.path()
+    }
+}
+
+impl PreviewIndex {
+    pub fn new(root: PathBuf) -> io::Result<Self> {
+        Self::create(root, None)
+    }
+
+    /// Keep service previews alongside the index's staging files.
+    pub(crate) fn new_in(root: PathBuf, parent: &Path) -> io::Result<Self> {
+        Self::create(root, Some(parent))
+    }
+
+    fn create(root: PathBuf, parent: Option<&Path>) -> io::Result<Self> {
+        let epoch = NEXT_EPOCH
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| io::Error::other("preview epoch exhausted"))?;
+        let directory = Arc::new(PreviewDirectory::create(parent)?);
+        let index =
+            Index::open(directory.path().join("preview.sqlite")).map_err(io::Error::other)?;
         Ok(Self {
             epoch,
             index,
