@@ -20,6 +20,10 @@ After correcting the default telemetry probe to use the HTTP port, five warm-cac
 
 With default Rayon parallelism, normal telemetry settings and below-normal process priority, three subsequent warm-cache pairs on the same fixture took 0.597, 0.733 and 0.459 seconds for Dust (median 0.597), and 0.639, 0.660 and 0.671 seconds for zdirstat (median 0.660). The zdirstat median was about 11% higher. Both commands exited successfully; zdirstat reported complete coverage and 136.7 KiB apparent file bytes, while Dust reported 3.9 MiB including directory sizes. These results do not establish cold-cache performance.
 
+With the local HTTP telemetry collector active on a 16-logical-processor Windows host, five more rounds compared Dust, the default zdirstat walk, and zdirstat with `RAYON_NUM_THREADS=8`. Their medians were 0.586, 0.729 and 0.560 seconds respectively; eight workers beat the default in all five pairs. A bounded-pool implementation then produced medians of 0.475 seconds for Dust, 0.646 for the previous zdirstat binary and 0.583 for the candidate over five pairs. The candidate was faster than the previous binary in four pairs, but its median was about 23% above Dust, so this does not establish parity across loads. Its first run was a 1.354-second outlier. The commands count directory bytes differently, as described above.
+
+The Windows Dust adapter now uses the existing eight-worker native scanner cap by default when more processors are available. Explicit `RAYON_NUM_THREADS` settings and an existing caller Rayon pool take precedence. A small local-collector check confirmed delivery of traces, metrics and logs with complete scan coverage. An experiment sharing Gotel's HTTP clients did not produce a meaningful improvement in 30 paired startup checks and was discarded.
+
 Foreground progress indicates that scanning and metadata checks are underway. The native streaming scan reports files sized over files found so far; its denominator can grow while directories are searched. Failed observations remain visible as scan issues and incomplete coverage. Redirected stderr does not receive progress control characters.
 
 ## Dust comparison
