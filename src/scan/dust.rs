@@ -29,6 +29,8 @@
 //! 3.378 s versus Dust's 2.069 s, so the normal command is still slower there.
 //! A later loaded-host comparison after progressive-scan integration measured
 //! 13.471 s versus Dust's 2.776 s; normal telemetry also made `--help` slow.
+//! After fixing the default telemetry probe, three normal-parallelism samples
+//! had medians of 0.660 s for zdirstat and 0.597 s for Dust, about 11% slower.
 //! See the performance document for the conditions and limitations.
 
 #[cfg(not(target_has_atomic = "64"))]
