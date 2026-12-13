@@ -253,6 +253,28 @@ mod tests {
     }
 
     #[test]
+    fn provisional_scan_retains_a_missing_previous_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("missing-later");
+        fs::write(&file, b"known").unwrap();
+        let previous = scan(root.path(), None, |_| ControlFlow::Continue(())).unwrap();
+        fs::remove_file(&file).unwrap();
+        let current = scan(root.path(), Some(&previous.snapshot), |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        let path = absolute_root(&file).unwrap();
+        let retained = current
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == path)
+            .unwrap();
+        assert!(retained.stale);
+        assert_eq!(retained.coverage, Coverage::Unobserved);
+        assert_eq!(current.snapshot.root().coverage, Coverage::Partial);
+    }
+
+    #[test]
     fn user_token_scan_reports_denied_subdirectory() {
         let root = tempfile::tempdir().unwrap();
         let denied = root.path().join("denied");
