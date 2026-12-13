@@ -122,7 +122,36 @@ struct PreviewFrame {
 #[error("index publication must follow committed revisions in order")]
 pub struct PublishError;
 
+// Roots can overlap. A commit to a parent or child root can affect the same
+// filesystem paths, so it must invalidate the same provisional scan.
+fn preview_roots_unchanged(
+    read: &Read,
+    root: &std::path::Path,
+    base: Revision,
+) -> Result<bool, index::Error> {
+    for indexed in read.roots()? {
+        let overlaps = report::scope_in_root(root, &indexed).is_some()
+            || report::scope_in_root(&indexed, root).is_some();
+        if overlaps && read.root_revision(&indexed)? > base {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl Api {
+    // A global revision can advance because a different configured root was
+    // committed. Preview data remains valid only if this root has not changed
+    // since the scan's base and the database and stream publisher agree.
+    fn preview_root_current(&self, root: &std::path::Path, base: Revision) -> io::Result<bool> {
+        let read = self.inner.index.read().map_err(io::Error::other)?;
+        let published = self.published_revision();
+        Ok(base <= published
+            && read.watermark() == published
+            && preview_roots_unchanged(&read, root, base).map_err(io::Error::other)?
+            && self.published_revision() == published)
+    }
+
     /// Publish a provisional page source received over an authenticated local
     /// indexer bridge. No path to its temporary database crosses the bridge.
     pub fn remote_paged_preview(
@@ -130,14 +159,7 @@ impl Api {
         mut descriptor: super::ScanPreviewDescriptor,
     ) -> io::Result<()> {
         if !self.inner.refresh.roots().contains(&descriptor.root)
-            || self.published_revision() != descriptor.base
-            || self
-                .inner
-                .index
-                .read()
-                .map_err(io::Error::other)?
-                .watermark()
-                != descriptor.base
+            || !self.preview_root_current(&descriptor.root, descriptor.base)?
         {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -160,10 +182,10 @@ impl Api {
             .preview_gate
             .lock()
             .map_err(|_| io::Error::other("preview publication unavailable"))?;
-        if self.published_revision() != descriptor.base {
+        if !self.preview_root_current(&descriptor.root, descriptor.base)? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "committed index changed",
+                "preview root or committed index changed",
             ));
         }
         if self.inner.preview.borrow().as_ref().is_some_and(|current| {
@@ -237,15 +259,7 @@ impl Api {
         producer: u64,
         preview: crate::index::preview::PublishedPreview,
     ) -> io::Result<super::ScanPreviewDescriptor> {
-        if self.published_revision() != preview.base
-            || self
-                .inner
-                .index
-                .read()
-                .map_err(io::Error::other)?
-                .watermark()
-                != preview.base
-        {
+        if !self.preview_root_current(&preview.root, preview.base)? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "committed index changed",
@@ -265,10 +279,10 @@ impl Api {
             .preview_gate
             .lock()
             .map_err(|_| io::Error::other("preview publication unavailable"))?;
-        if self.published_revision() != preview.base {
+        if !self.preview_root_current(&preview.root, preview.base)? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "committed index changed",
+                "preview root or committed index changed",
             ));
         }
         self.inner.preview_pages.publish(producer, preview)?;
@@ -280,15 +294,7 @@ impl Api {
         producer: u64,
         preview: crate::index::preview::PublishedPreview,
     ) -> io::Result<()> {
-        if self.published_revision() != preview.base
-            || self
-                .inner
-                .index
-                .read()
-                .map_err(io::Error::other)?
-                .watermark()
-                != preview.base
-        {
+        if !self.preview_root_current(&preview.root, preview.base)? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "committed index changed",
@@ -318,10 +324,10 @@ impl Api {
             .preview_gate
             .lock()
             .map_err(|_| io::Error::other("preview publication unavailable"))?;
-        if self.published_revision() != descriptor.base {
+        if !self.preview_root_current(&descriptor.root, descriptor.base)? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "committed index changed",
+                "preview root or committed index changed",
             ));
         }
         self.inner.preview_pages.publish(producer, preview)?;
@@ -849,6 +855,23 @@ impl Api {
         } else {
             router
         }
+    }
+
+    async fn preview_root_current_async(
+        &self,
+        root: PathBuf,
+        base: Revision,
+    ) -> Result<bool, Failure> {
+        let published = self.published_revision();
+        if base > published {
+            return Ok(false);
+        }
+        let current = self
+            .read(move |read| {
+                Ok(read.watermark() == published && preview_roots_unchanged(&read, &root, base)?)
+            })
+            .await?;
+        Ok(current && self.published_revision() == published)
     }
 
     async fn read<T: Send + 'static>(
@@ -1876,8 +1899,9 @@ async fn scan_preview_page(
                 == Some(&descriptor)
         };
         if !is_current()
-            || api.published_revision() != descriptor.base
-            || api.read(|read| Ok(read.watermark())).await? != descriptor.base
+            || !api
+                .preview_root_current_async(descriptor.root.clone(), descriptor.base)
+                .await?
         {
             return Err(Failure::Changed);
         }
@@ -1900,8 +1924,9 @@ async fn scan_preview_page(
         if page.preview != descriptor
             || page.page.watermark != descriptor.revision
             || !is_current()
-            || api.published_revision() != descriptor.base
-            || api.read(|read| Ok(read.watermark())).await? != descriptor.base
+            || !api
+                .preview_root_current_async(descriptor.root.clone(), descriptor.base)
+                .await?
         {
             return Err(Failure::Changed);
         }
@@ -1923,7 +1948,9 @@ async fn scan_preview_page(
     let worker_registry = registry.clone();
     let committed_index = api.inner.index.clone();
     let base = descriptor.base;
-    if api.published_revision() != base {
+    let published = api.published_revision();
+    let root = descriptor.root.clone();
+    if base > published {
         return Err(Failure::Changed);
     }
     let permit = api
@@ -1935,24 +1962,19 @@ async fn scan_preview_page(
         .map_err(|_| Failure::Internal)?;
     let page = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if committed_index
-            .read()
-            .map_err(io::Error::other)?
-            .watermark()
-            != base
-        {
+        let current = || -> io::Result<bool> {
+            let read = committed_index.read().map_err(io::Error::other)?;
+            Ok(read.watermark() == published
+                && preview_roots_unchanged(&read, &root, base).map_err(io::Error::other)?)
+        };
+        if !current()? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "committed index changed",
             ));
         }
         let page = worker_registry.page(&query)?;
-        if committed_index
-            .read()
-            .map_err(io::Error::other)?
-            .watermark()
-            != base
-        {
+        if !current()? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "committed index changed",
@@ -1968,7 +1990,9 @@ async fn scan_preview_page(
         io::ErrorKind::NotFound => Failure::MissingDirectory,
         _ => Failure::Internal,
     })?;
-    if api.published_revision() != base
+    if !api
+        .preview_root_current_async(descriptor.root.clone(), base)
+        .await?
         || registry
             .get(
                 descriptor.producer,
@@ -2992,6 +3016,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn preview_fence_tracks_its_root_across_other_root_commits() {
+        let fixture = tempfile::tempdir().unwrap();
+        let first = fixture.path().join("first");
+        let second = fixture.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(first.join("file"), b"one").unwrap();
+        std::fs::write(second.join("file"), b"two").unwrap();
+        let first = dunce::canonicalize(first).unwrap();
+        let second = dunce::canonicalize(second).unwrap();
+        let index = Index::open(fixture.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        let scan = |root: &Path| {
+            index
+                .scan(root, |_| std::ops::ControlFlow::Continue(()))
+                .unwrap()
+        };
+        let first_commit = index.commit(&[scan(&first)]).unwrap().unwrap();
+        let base = first_commit.revision;
+        api.publish(&[first_commit]).unwrap();
+        assert!(api.preview_root_current(&first, base).unwrap());
+        let other = index.commit(&[scan(&second)]).unwrap().unwrap();
+        assert!(!api.preview_root_current(&first, base).unwrap());
+        api.publish(&[other]).unwrap();
+        assert!(api.preview_root_current(&first, base).unwrap());
+        let nested = first.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let nested_commit = index.commit(&[scan(&nested)]).unwrap().unwrap();
+        let nested_base = nested_commit.revision;
+        api.publish(&[nested_commit]).unwrap();
+        assert!(!api.preview_root_current(&first, base).unwrap());
+        assert!(api.preview_root_current(&nested, nested_base).unwrap());
+        std::fs::write(first.join("file"), b"new").unwrap();
+        let same = index.commit(&[scan(&first)]).unwrap().unwrap();
+        api.publish(&[same]).unwrap();
+        assert!(!api.preview_root_current(&first, base).unwrap());
+        assert!(!api.preview_root_current(&nested, nested_base).unwrap());
+    }
+
     #[tokio::test]
     async fn paged_scan_preview_serves_bounded_fenced_pages() {
         use crate::scan::ScanEvent;
@@ -3061,6 +3125,30 @@ mod tests {
                 .unwrap_err()
                 .watermark_changed()
         );
+
+        // A different root may commit during this scan. Its revision must not
+        // suppress the still-current preview, even after the global watermark moves.
+        let other = temp.path().join("other");
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(other.join("other-file"), b"other").unwrap();
+        let other = dunce::canonicalize(other).unwrap();
+        let update = index
+            .scan(&other, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        let other_commit = index.commit(&[update]).unwrap().unwrap();
+        api.publish(&[other_commit]).unwrap();
+        assert_eq!(
+            remote
+                .scan_preview_page(&request)
+                .await
+                .unwrap()
+                .page
+                .children
+                .len(),
+            1
+        );
+        let next = scan.publish(1, 0, Revision(0)).unwrap().unwrap();
+        api.register_paged_preview(producer, next).unwrap();
 
         let update = index
             .scan(&root, |_| std::ops::ControlFlow::Continue(()))
