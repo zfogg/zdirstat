@@ -769,6 +769,62 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_existing_image_matches_single_worker() {
+        let root = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        assert!(
+            std::process::Command::new("sync")
+                .arg("-f")
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(&root).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let scan = |workers| {
+            let index =
+                DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+            let mut found = Vec::new();
+            let start = std::time::Instant::now();
+            run_scoped_batched(
+                index,
+                &root,
+                reference,
+                &volume,
+                0,
+                workers,
+                &|| Volume::from_device_path(&image).map_err(io::Error::other),
+                |event| {
+                    if let Event::Processed(ScanOutput::Observation(observation)) = event {
+                        found.push((observation.path, observation.object, observation.bytes));
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            (found, elapsed)
+        };
+        let (single, single_time) = scan(1);
+        let (parallel, parallel_time) = scan(8);
+        assert!(single.len() >= 100_000);
+        assert_eq!(single, parallel);
+        eprintln!(
+            "{} image entries: one worker {single_time:?}, eight workers {parallel_time:?}",
+            single.len()
+        );
+    }
+
+    #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and ZDIRSTAT_NTFS_TEST_IMAGE"]
     fn parallel_batched_image_failure_publishes_no_observations() {
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
