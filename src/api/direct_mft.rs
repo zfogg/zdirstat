@@ -382,6 +382,176 @@ pub struct SourcePage<P> {
     pub next: Option<P>,
 }
 
+/// A nonblocking poll of a bounded, owning-thread directory stream. Pending
+/// means the reader has not produced another child yet, not end of directory.
+pub enum ChildStreamPoll {
+    Child(Child),
+    Pending,
+    End,
+}
+
+/// Implementations must bound their output queue, propagate reader errors,
+/// cancel their worker without blocking on drop, and stop an abandoned idle worker. Each poll
+/// grants at most `work_budget` newly inspected index entries, including
+/// skipped entries; an owning worker must not run ahead without that credit.
+pub trait BoundedChildStream {
+    fn poll(&mut self, work_budget: usize) -> io::Result<ChildStreamPoll>;
+}
+
+/// Opens a stream on the same pinned volume as the query's metadata reader.
+/// The stream must validate the complete parent reference before enumerating.
+pub trait ChildStreamFactory {
+    type Stream: BoundedChildStream;
+    fn open(&self, parent: u64) -> io::Result<Self::Stream>;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StreamPosition {
+    token: u64,
+    sequence: u64,
+}
+
+struct OpenChildStream<S> {
+    parent: u64,
+    sequence: u64,
+    stream: S,
+}
+
+struct ChildStreams<S> {
+    next_token: u64,
+    open: HashMap<u64, OpenChildStream<S>>,
+    order: VecDeque<u64>,
+}
+
+/// Adapts bounded owning-thread streams to single-use directory continuations.
+/// Evicted or replayed continuations fail explicitly; they never restart at
+/// the first page. A continuity and scope proof must wrap this source.
+pub struct StreamDirectorySource<F: ChildStreamFactory> {
+    factory: F,
+    capacity: usize,
+    state: RefCell<ChildStreams<F::Stream>>,
+}
+
+impl<F: ChildStreamFactory> StreamDirectorySource<F> {
+    pub fn new(factory: F, capacity: usize) -> io::Result<Self> {
+        if !(1..=16).contains(&capacity) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT stream capacity",
+            ));
+        }
+        Ok(Self {
+            factory,
+            capacity,
+            state: RefCell::new(ChildStreams {
+                next_token: 1,
+                open: HashMap::new(),
+                order: VecDeque::new(),
+            }),
+        })
+    }
+}
+
+impl<F: ChildStreamFactory> DirectorySource for StreamDirectorySource<F> {
+    type Position = StreamPosition;
+
+    fn page(
+        &self,
+        parent: u64,
+        position: Option<&Self::Position>,
+        max_work: usize,
+        max_children: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<SourcePage<Self::Position>> {
+        if !(1..=MAX_RECORDS).contains(&max_work) || !(1..=MAX_CHILDREN).contains(&max_children) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT stream page bounds",
+            ));
+        }
+        if position.is_none() && cancelled().is_break() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let mut state = self.state.try_borrow_mut().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "MFT stream source is already in use",
+            )
+        })?;
+        let token = if let Some(position) = position {
+            match state.open.get(&position.token) {
+                Some(open) if open.parent == parent && open.sequence == position.sequence => {
+                    position.token
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "MFT stream cursor expired or was replayed",
+                    ));
+                }
+            }
+        } else {
+            let token = state.next_token;
+            state.next_token = token
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("MFT stream token exhausted"))?;
+            if state.open.len() == self.capacity {
+                let oldest = state
+                    .order
+                    .pop_front()
+                    .ok_or_else(|| io::Error::other("MFT stream state is inconsistent"))?;
+                state.open.remove(&oldest);
+            }
+            let stream = self.factory.open(parent)?;
+            state.open.insert(
+                token,
+                OpenChildStream {
+                    parent,
+                    sequence: 0,
+                    stream,
+                },
+            );
+            state.order.push_back(token);
+            token
+        };
+        let mut children = Vec::new();
+        let result = (|| {
+            let open = state
+                .open
+                .get_mut(&token)
+                .ok_or_else(|| io::Error::other("MFT stream disappeared"))?;
+            for _ in 0..max_work {
+                if cancelled().is_break() {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                match open.stream.poll(1)? {
+                    ChildStreamPoll::Child(child) => {
+                        children.push(child);
+                        if children.len() == max_children {
+                            break;
+                        }
+                    }
+                    ChildStreamPoll::Pending => break,
+                    ChildStreamPoll::End => return Ok(None),
+                }
+            }
+            open.sequence = open
+                .sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("MFT stream cursor exhausted"))?;
+            Ok(Some(StreamPosition {
+                token,
+                sequence: open.sequence,
+            }))
+        })();
+        if !matches!(&result, Ok(Some(_))) {
+            state.open.remove(&token);
+            state.order.retain(|id| *id != token);
+        }
+        result.map(|next| SourcePage { children, next })
+    }
+}
+
 /// A source supplies bounded directory reads and a verified scope and continuity
 /// boundary. `checkpoint` must fail when continuity cannot be proven, rather
 /// than return a value representing an unfenced observation.
@@ -2389,6 +2559,86 @@ mod tests {
     use super::*;
     use crate::scan::direct_mft::{Link, Record, Slot};
     use std::cell::Cell;
+
+    #[test]
+    fn streamed_directory_pages_are_bounded_single_use_and_cancellable() {
+        struct Factory(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        struct Stream {
+            parent: u64,
+            step: u8,
+            drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Drop for Stream {
+            fn drop(&mut self) {
+                self.drops
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        impl BoundedChildStream for Stream {
+            fn poll(&mut self, budget: usize) -> io::Result<ChildStreamPoll> {
+                assert_eq!(budget, 1);
+                let step = self.step;
+                self.step += 1;
+                Ok(match step {
+                    0 | 2 => ChildStreamPoll::Child(Child {
+                        reference: self.parent + u64::from(step) + 1,
+                        directory: false,
+                        name: format!("item-{step}").into(),
+                    }),
+                    1 => ChildStreamPoll::Pending,
+                    _ => ChildStreamPoll::End,
+                })
+            }
+        }
+        impl ChildStreamFactory for Factory {
+            type Stream = Stream;
+            fn open(&self, parent: u64) -> io::Result<Stream> {
+                Ok(Stream {
+                    parent,
+                    step: 0,
+                    drops: self.0.clone(),
+                })
+            }
+        }
+        let drops = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = StreamDirectorySource::new(Factory(drops.clone()), 1).unwrap();
+        let mut ready = || ControlFlow::Continue(());
+        let first = source.page(10, None, 1, 1, &mut ready).unwrap();
+        assert_eq!(first.children.len(), 1);
+        let cursor = first.next.unwrap();
+        let pending = source.page(10, Some(&cursor), 1, 1, &mut ready).unwrap();
+        assert!(pending.children.is_empty());
+        let next = pending.next.unwrap();
+        assert!(
+            matches!(source.page(10, Some(&cursor), 1, 1, &mut ready), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        );
+        let second = source.page(10, Some(&next), 1, 1, &mut ready).unwrap();
+        assert_eq!(second.children.len(), 1);
+        let end = source
+            .page(10, second.next.as_ref(), 1, 1, &mut ready)
+            .unwrap();
+        assert!(end.children.is_empty() && end.next.is_none());
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        let old = source
+            .page(20, None, 1, 1, &mut ready)
+            .unwrap()
+            .next
+            .unwrap();
+        let new = source
+            .page(30, None, 1, 1, &mut ready)
+            .unwrap()
+            .next
+            .unwrap();
+        assert!(
+            matches!(source.page(20, Some(&old), 1, 1, &mut ready), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        );
+        let mut cancel = || ControlFlow::Break(());
+        assert!(
+            matches!(source.page(30, Some(&new), 1, 1, &mut cancel), Err(error) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 3);
+    }
 
     #[test]
     fn native_scope_requires_full_reference_verification() {
