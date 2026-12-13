@@ -385,6 +385,46 @@ mod tests {
     }
 
     #[test]
+    fn changed_directory_omits_children_from_final_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("file"), b"x").unwrap();
+        let canonical = absolute_root(&directory).unwrap();
+        let mut changed = false;
+        let tree = scan(root.path(), None, 2, |event| {
+            if let ScanEvent::Observed(observation) = event
+                && observation.path == canonical.join("file")
+            {
+                fs::rename(&directory, root.path().join("old-directory")).unwrap();
+                fs::create_dir(&directory).unwrap();
+                changed = true;
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(changed);
+        let entry = tree
+            .snapshot
+            .entries()
+            .find(|entry| entry.path == canonical)
+            .unwrap();
+        assert_eq!(entry.coverage, Coverage::Unobserved);
+        assert!(
+            !tree
+                .snapshot
+                .entries()
+                .any(|entry| entry.path == canonical.join("file"))
+        );
+        assert!(
+            tree.snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.path == canonical)
+        );
+    }
+
+    #[test]
     fn emits_parents_before_descendants() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("one/two")).unwrap();
