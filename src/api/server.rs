@@ -73,6 +73,15 @@ pub struct Api {
     inner: Arc<Shared>,
 }
 
+#[derive(Clone)]
+pub(super) struct WeakApi(std::sync::Weak<Shared>);
+
+impl WeakApi {
+    pub(super) fn upgrade(&self) -> Option<Api> {
+        self.0.upgrade().map(|inner| Api { inner })
+    }
+}
+
 struct Shared {
     index: Index,
     refresh: Arc<dyn Refresh>,
@@ -110,6 +119,10 @@ struct PreviewFrame {
 pub struct PublishError;
 
 impl Api {
+    pub(super) fn downgrade(&self) -> WeakApi {
+        WeakApi(Arc::downgrade(&self.inner))
+    }
+
     pub fn new(index: Index, refresh: Arc<dyn Refresh>) -> Result<Self, index::Error> {
         let watermark = index.read()?.watermark();
         let mut semantic_key = [0; 32];

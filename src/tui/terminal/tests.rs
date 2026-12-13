@@ -8856,6 +8856,37 @@ fn read_only_intercepts_all_review_entry_points() {
 }
 
 #[test]
+fn provisional_index_never_authorizes_native_actions_or_cleanup() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+    let preview = crate::tui::preview_index::PreviewIndex::new(root.clone()).unwrap();
+    let mut workspace = Workspace {
+        local: true,
+        local_file_root: Some(root),
+        local_preview: Some(preview.owner()),
+        ..Workspace::default()
+    };
+    assert!(!workspace.verified_native_root(&snapshot));
+    workspace
+        .open_review::<TerminalMapSource>(None, false, None, false)
+        .unwrap();
+    assert!(
+        workspace
+            .file_message
+            .as_deref()
+            .unwrap()
+            .contains("unfinished scan")
+    );
+    assert!(workspace.review.is_none() && workspace.indexed_review.is_none());
+    workspace
+        .open_review_inner::<TerminalMapSource>(None, false, None)
+        .unwrap();
+    assert!(workspace.review.is_none() && workspace.indexed_review.is_none());
+}
+
+#[test]
 fn large_local_refresh_handoff_quarantines_preview_marks() {
     use crate::loading::{LoadingKind, LoadingProgress};
     use crate::snapshot::LocalSnapshotProvider;
@@ -8870,10 +8901,12 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
         .unwrap();
     let revision = index.commit_revision(&[update]).unwrap().unwrap();
+    let authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
     let snapshot = Arc::new(NativeSnapshotProvider.open(&root).unwrap());
     let initial = LocalScanView {
         snapshot: None,
         paged_ready: None,
+        authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,
             completed: 0,
@@ -8902,6 +8935,10 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         let workspace = Workspace {
             local_scan: Some(feed),
             local_after_scan: true,
+            local_scan_authority: Some(LocalScanAuthority {
+                root: authority,
+                ntfs_mft: false,
+            }),
             observer: Some(observations),
             ..Workspace::default()
         };
@@ -8981,6 +9018,11 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         .unwrap();
     disk_preview.flush().unwrap();
     wait(&|state| state.local_preview && state.snapshot_children.contains("later"));
+    preview.active = false;
+    preview.problem = Some("Refresh is incomplete; showing only newly observed entries".into());
+    updates.send_replace(preview.clone());
+    let state = wait(&|state| state.local_preview && state.local_scan_problem.is_some());
+    assert!(state.snapshot_children.contains("later"));
     events
         .send(key(KeyCode::Delete, KeyModifiers::NONE))
         .unwrap();
@@ -8988,6 +9030,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
     assert!(!state.review_open);
     assert_eq!(fs::read(root.join("fresh")).unwrap(), b"data");
     preview.active = false;
+    preview.problem = None;
     preview.paged_ready = Some(crate::tui::local_scan::PagedLocalReady {
         database,
         root: root.clone(),
@@ -9001,12 +9044,50 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
     assert_eq!(state.marks, 1);
     assert_eq!(state.quarantined, 1);
     assert_eq!(state.preview_tree_marks, 0);
+    assert_eq!(state.trusted_roots_count, 1);
     events
         .send(key(KeyCode::Delete, KeyModifiers::NONE))
         .unwrap();
     let state = wait(&|state| state.processed_inputs >= 4);
     assert!(!state.review_open);
     assert_eq!(fs::read(root.join("fresh")).unwrap(), b"data");
+    events
+        .send(key(KeyCode::Right, KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.active.as_ref() == Some(&root.join("fresh")));
+    events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+    wait(&|state| state.marks == 0);
+    events
+        .send(key(KeyCode::Delete, KeyModifiers::CONTROL))
+        .unwrap();
+    wait(&|state| state.review_state == Some((true, CleanupMode::Permanent, false, false, false)));
+    events
+        .send(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.review_state == Some((true, CleanupMode::Permanent, false, true, false)));
+    events
+        .send(key(KeyCode::Char('y'), KeyModifiers::NONE))
+        .unwrap();
+    events
+        .send(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.review_state == Some((true, CleanupMode::Permanent, false, false, true)));
+    events
+        .send(Event::Paste("DELETE PERMANENTLY".into()))
+        .unwrap();
+    events
+        .send(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.review_results_ready);
+    assert!(!root.join("fresh").exists());
+    assert!(
+        index
+            .read()
+            .unwrap()
+            .by_path(&root, &root.join("fresh"))
+            .unwrap()
+            .is_none()
+    );
     events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
     events
         .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
@@ -9031,6 +9112,7 @@ fn local_preview_renders_before_actions_are_enabled() {
     let initial = LocalScanView {
         snapshot: None,
         paged_ready: None,
+        authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,
             completed: 0,

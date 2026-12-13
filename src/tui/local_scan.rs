@@ -30,10 +30,17 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) struct LocalScanView {
     pub snapshot: Option<Arc<Snapshot>>,
     pub paged_ready: Option<PagedLocalReady>,
+    pub authority: Option<LocalScanAuthority>,
     pub progress: LoadingProgress,
     pub active: bool,
     pub following: bool,
     pub problem: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct LocalScanAuthority {
+    pub root: crate::cleanup::NativeCleanupRoot,
+    pub ntfs_mft: bool,
 }
 
 #[derive(Clone)]
@@ -47,6 +54,7 @@ pub(super) struct PagedLocalReady {
 enum FinishedLocalRefresh {
     Snapshot(Snapshot),
     Paged(PagedLocalReady),
+    Incomplete,
 }
 
 fn finish_local_refresh(
@@ -64,9 +72,7 @@ fn finish_local_refresh(
             break;
         }
         if page.iter().any(|entry| entry.entry.stale) {
-            return Err(
-                "refresh retained stale entries; a refreshed-only view is unavailable".into(),
-            );
+            return Ok(FinishedLocalRefresh::Incomplete);
         }
         count = count
             .checked_add(page.len() as u64)
@@ -132,6 +138,7 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
             paged_ready: None,
+            authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::RemoteIndex,
                 completed: 0,
@@ -238,6 +245,7 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: None,
             paged_ready: None,
+            authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
                 completed: 0,
@@ -452,6 +460,7 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
             paged_ready: None,
+            authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
                 completed: 0,
@@ -468,6 +477,12 @@ impl LocalScanFeed {
             .name("zdirstat-local-index-refresh".into())
             .spawn(move || {
                 let mut state = updates.borrow().clone();
+                state.authority = crate::cleanup::NativeCleanupRoot::capture(&root)
+                    .ok()
+                    .map(|root| LocalScanAuthority { root, ntfs_mft });
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
                 let result = (|| -> Result<FinishedLocalRefresh, Box<dyn std::error::Error + Send + Sync>> {
                     let parent = database
                         .parent()
@@ -552,7 +567,10 @@ impl LocalScanFeed {
                             preview_failure = Some(error.to_string());
                             return ControlFlow::Break(());
                         }
-                        if Instant::now() >= next {
+                        if Instant::now() >= next
+                            || (state.paged_ready.is_none()
+                                && matches!(event, ScanEvent::Observed(observation) if observation.path == root))
+                        {
                             if let Err(error) = builder.flush() {
                                 preview_failure = Some(error.to_string());
                                 return ControlFlow::Break(());
@@ -593,7 +611,11 @@ impl LocalScanFeed {
                     }
                     index.commit_revision(&[update])?;
                     let snapshot_limit = if state.paged_ready.is_some() { 0 } else { crate::index::MAX_SNAPSHOT_ENTRIES };
-                    finish_local_refresh(&index, &database, &root, snapshot_limit)
+                    let finished = finish_local_refresh(&index, &database, &root, snapshot_limit)?;
+                    if matches!(finished, FinishedLocalRefresh::Incomplete) {
+                        builder.flush()?;
+                    }
+                    Ok(finished)
                 })();
                 if cancelled.load(Ordering::Acquire) {
                     return;
@@ -611,6 +633,9 @@ impl LocalScanFeed {
                         state.paged_ready = Some(ready);
                         state.problem = None;
                         state.progress.total = Some(state.progress.completed);
+                    }
+                    Ok(FinishedLocalRefresh::Incomplete) => {
+                        state.problem = Some("Refresh is incomplete; showing only newly observed entries".into());
                     }
                     Err(error) => {
                         state.snapshot = Some(placeholder);
@@ -650,6 +675,7 @@ impl LocalScanFeed {
         let initial = LocalScanView {
             snapshot: None,
             paged_ready: None,
+            authority: None,
             progress: tracker.progress(),
             active: true,
             following: true,
@@ -741,6 +767,7 @@ mod tests {
         let mut view = LocalScanView {
             snapshot: Some(provisional),
             paged_ready: None,
+            authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
                 completed: 1,
@@ -761,6 +788,7 @@ mod tests {
         let initial = LocalScanView {
             snapshot: None,
             paged_ready: None,
+            authority: None,
             progress: tracker.progress(),
             active: true,
             following: false,
@@ -1022,11 +1050,10 @@ mod tests {
             }],
         );
         index.commit_revision(&[update]).unwrap();
-        let error = match finish_local_refresh(&index, &database, &root, 1) {
-            Ok(_) => panic!("stale entries must not enter the refreshed view"),
-            Err(error) => error,
-        };
-        assert!(error.to_string().contains("stale"));
+        assert!(matches!(
+            finish_local_refresh(&index, &database, &root, 1).unwrap(),
+            FinishedLocalRefresh::Incomplete
+        ));
     }
 
     #[cfg(unix)]
