@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::{
@@ -106,6 +106,17 @@ struct PreviewSlot {
 impl PreviewRegistry {
     const MAX_ROOTS: usize = 256;
     const MAX_PREVIOUS: usize = 32;
+    const PREVIOUS_LIFETIME: Duration = Duration::from_secs(5);
+
+    fn expire_previous(roots: &mut std::collections::BTreeMap<PathBuf, PreviewSlot>, now: Instant) {
+        for slot in roots.values_mut() {
+            if slot.previous.as_ref().is_some_and(|(_, since)| {
+                now.saturating_duration_since(*since) >= Self::PREVIOUS_LIFETIME
+            }) {
+                slot.previous = None;
+            }
+        }
+    }
 
     pub fn publish(&self, handle: PreviewHandle) -> io::Result<()> {
         if !handle.root.is_absolute() || handle.root.as_os_str().len() > 32 * 1024 {
@@ -118,6 +129,7 @@ impl PreviewRegistry {
             .0
             .lock()
             .map_err(|_| io::Error::other("preview registry unavailable"))?;
+        Self::expire_previous(&mut roots, Instant::now());
         if let Some(slot) = roots.get(&handle.root) {
             if (handle.generation, handle.epoch) < (slot.generation, slot.epoch)
                 || ((handle.generation, handle.epoch) == (slot.generation, slot.epoch)
@@ -182,6 +194,7 @@ impl PreviewRegistry {
         {
             slot.previous = None;
         }
+        let start_reaper = previous.is_some() && roots.values().all(|slot| slot.previous.is_none());
         roots.insert(
             handle.root.clone(),
             PreviewSlot {
@@ -191,6 +204,33 @@ impl PreviewRegistry {
                 previous,
             },
         );
+        if start_reaper {
+            let weak = Arc::downgrade(&self.0);
+            if std::thread::Builder::new()
+                .name("zdirstat-preview-reaper".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(Self::PREVIOUS_LIFETIME);
+                        let Some(registry) = weak.upgrade() else {
+                            break;
+                        };
+                        let Ok(mut roots) = registry.lock() else {
+                            break;
+                        };
+                        Self::expire_previous(&mut roots, Instant::now());
+                        if roots.values().all(|slot| slot.previous.is_none()) {
+                            break;
+                        }
+                    }
+                })
+                .is_err()
+            {
+                // If a cleanup thread cannot start, do not retain a pinned reader.
+                for slot in roots.values_mut() {
+                    slot.previous = None;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -987,6 +1027,14 @@ mod tests {
                 .count(),
             PreviewRegistry::MAX_PREVIOUS
         );
+        drop(slots);
+        let mut slots = registry.0.lock().unwrap();
+        PreviewRegistry::expire_previous(
+            &mut slots,
+            Instant::now() + PreviewRegistry::PREVIOUS_LIFETIME,
+        );
+        assert!(slots.values().all(|slot| slot.previous.is_none()));
+        assert!(slots.values().all(|slot| slot.handle.is_some()));
     }
 
     #[test]
