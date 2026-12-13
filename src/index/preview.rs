@@ -20,6 +20,8 @@ use crate::{
 };
 
 const BATCH: usize = 256;
+#[cfg(unix)]
+mod private_unix;
 #[cfg(windows)]
 mod private_windows;
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -399,7 +401,15 @@ impl PreviewIndex {
         )?;
         #[cfg(windows)]
         let directory = builder.tempdir_in(private_parent.path())?;
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        let directory = {
+            let selected = parent
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir);
+            let trusted = private_unix::trusted_parent(&selected)?;
+            builder.tempdir_in(trusted)?
+        };
+        #[cfg(not(any(windows, unix)))]
         let directory = match parent {
             Some(parent) => builder.tempdir_in(parent)?,
             None => builder.tempdir()?,
