@@ -48,7 +48,7 @@ fn ntfs_flag(default: bool) -> Arg {
         .value_parser(PossibleValuesParser::new(["walk", "mft"]))
         .help("Scan by filesystem walk or NTFS MFT");
     if default {
-        arg.default_value(if cfg!(windows) { "mft" } else { "walk" })
+        arg.default_value("walk")
     } else {
         arg
     }
@@ -1064,12 +1064,13 @@ fn dispatch(
             api_cli::open_server_refreshed(config.as_ref().expect("indexed config"), options, root)
                 .map(|snapshot| (snapshot, None))
         }
-        ScanMode::LocalScan => local_input::open_with_ntfs_and_glyphs(
+        ScanMode::LocalScan => local_input::open_with_options(
             root,
             options
                 .get_one::<String>("scan-method")
                 .is_some_and(|v| v == "mft"),
             glyphs == Glyphs::Utf8,
+            output.is_some() && metric == ByteMetric::Apparent,
         )
         .map(|snapshot| (snapshot, None)),
     };
@@ -1153,6 +1154,22 @@ fn finish(result: Result<(), FrameError>, appearance: Appearance) -> ExitCode {
 mod automatic_index_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn foreground_defaults_to_the_dust_walk() {
+        let options = command().try_get_matches_from(["zdirstat"]).unwrap();
+        assert_eq!(
+            options.get_one::<String>("scan-method").map(String::as_str),
+            Some("walk")
+        );
+        let options = command()
+            .try_get_matches_from(["zdirstat", "--scan-method", "mft"])
+            .unwrap();
+        assert_eq!(
+            options.get_one::<String>("scan-method").map(String::as_str),
+            Some("mft")
+        );
+    }
 
     #[test]
     fn explicit_choices_do_not_probe() {

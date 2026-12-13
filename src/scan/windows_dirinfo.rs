@@ -1,0 +1,250 @@
+//! Batched directory metadata obtained with the caller's Windows token.
+//!
+//! This reads the directory handle, not the raw volume. Link counts and the
+//! physical allocation of compressed/sparse files are not supplied by this
+//! information class and must remain unknown.
+use std::{
+    ffi::{OsString, c_void},
+    fs::{self, OpenOptions},
+    io,
+    mem::{offset_of, size_of},
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
+    path::Path,
+    ptr,
+    time::SystemTime,
+};
+
+use windows_sys::Win32::{
+    Foundation::ERROR_NO_MORE_FILES,
+    Storage::FileSystem::{
+        FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
+    },
+};
+
+use super::{Observation, native};
+use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const DIRECTORY: u32 = 0x10;
+const REPARSE: u32 = 0x400;
+const SPARSE_OR_COMPRESSED: u32 = 0x200 | 0x800;
+const SYMLINK_TAG: u32 = 0xa000_000c;
+
+pub(super) struct DirectoryReader {
+    file: fs::File,
+    volume: u64,
+    buffer: Box<[u64]>,
+    offset: Option<usize>,
+    finished: bool,
+}
+
+impl DirectoryReader {
+    /// Open a directory under the effective caller token and pin its identity.
+    pub fn open(path: &Path, expected: ObjectId) -> io::Result<Self> {
+        Self::open_reusing(path, expected, None)
+    }
+
+    pub fn open_reusing(
+        path: &Path,
+        expected: ObjectId,
+        buffer: Option<Box<[u64]>>,
+    ) -> io::Result<Self> {
+        let file = OpenOptions::new()
+            .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+            .open(path)?;
+        if native::file_identity(&file)? != Some(expected) {
+            return Err(io::Error::other("directory identity changed"));
+        }
+        Ok(Self {
+            file,
+            volume: expected.volume,
+            buffer: buffer
+                .unwrap_or_else(|| vec![0; 4 * 1024 * 1024 / size_of::<u64>()].into_boxed_slice()),
+            offset: None,
+            finished: false,
+        })
+    }
+
+    pub fn into_buffer(self) -> Box<[u64]> {
+        self.buffer
+    }
+
+    /// Read the next owned observation from the directory's current view.
+    pub fn next(&mut self, parent: &Path) -> Option<io::Result<Observation>> {
+        loop {
+            if self.finished {
+                return None;
+            }
+            if self.offset.is_none() {
+                // SAFETY: The live handle is a directory and the buffer is
+                // eight-byte aligned and writable for its full capacity.
+                let ok = unsafe {
+                    GetFileInformationByHandleEx(
+                        self.file.as_raw_handle(),
+                        FileIdExtdDirectoryInfo,
+                        self.buffer.as_mut_ptr().cast::<c_void>(),
+                        (self.buffer.len() * size_of::<u64>()) as u32,
+                    )
+                };
+                if ok == 0 {
+                    self.finished = true;
+                    let error = io::Error::last_os_error();
+                    return (error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32))
+                        .then_some(Err(error));
+                }
+                self.offset = Some(0);
+            }
+            let offset = self.offset.unwrap();
+            let capacity = self.buffer.len() * size_of::<u64>();
+            let name_offset = offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+            if offset % 8 != 0 || offset > capacity - name_offset {
+                self.finished = true;
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid directory entry offset",
+                )));
+            }
+            // SAFETY: Offset and header bounds are checked above; fields are
+            // read unaligned because the API owns the packed buffer layout.
+            let base = unsafe { self.buffer.as_ptr().cast::<u8>().add(offset) };
+            let read_u32 = |field| unsafe { ptr::read_unaligned(base.add(field).cast::<u32>()) };
+            let read_i64 = |field| unsafe { ptr::read_unaligned(base.add(field).cast::<i64>()) };
+            let next = read_u32(offset_of!(FILE_ID_EXTD_DIR_INFO, NextEntryOffset)) as usize;
+            let name_len = read_u32(offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength)) as usize;
+            if name_len % 2 != 0
+                || name_len > capacity - offset - name_offset
+                || (next != 0
+                    && (next % 8 != 0 || next < name_offset + name_len || next > capacity - offset))
+            {
+                self.finished = true;
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid directory entry length",
+                )));
+            }
+            let name = unsafe {
+                std::slice::from_raw_parts(base.add(name_offset).cast::<u16>(), name_len / 2)
+            };
+            let name = OsString::from_wide(name);
+            self.offset = (next != 0).then_some(offset + next);
+            if name == "." || name == ".." {
+                continue;
+            }
+            let mut components = Path::new(&name).components();
+            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                || components.next().is_some()
+            {
+                self.finished = true;
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid directory name",
+                )));
+            }
+            let attributes = read_u32(offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes));
+            let tag = read_u32(offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag));
+            let is_directory = attributes & DIRECTORY != 0;
+            let reparse = attributes & REPARSE != 0;
+            let kind = if reparse && (is_directory || tag == SYMLINK_TAG) {
+                EntryKind::Symlink
+            } else if is_directory {
+                EntryKind::Directory
+            } else {
+                EntryKind::File
+            };
+            let size = read_i64(offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile));
+            let allocation = read_i64(offset_of!(FILE_ID_EXTD_DIR_INFO, AllocationSize));
+            let id = unsafe {
+                ptr::read_unaligned(
+                    base.add(offset_of!(FILE_ID_EXTD_DIR_INFO, FileId))
+                        .cast::<[u8; 16]>(),
+                )
+            };
+            let file = u128::from_le_bytes(id);
+            let timestamp = |field| {
+                u64::try_from(read_i64(field))
+                    .ok()
+                    .and_then(|value| ntfs_mft::Filetime::new(value).to_system_time())
+            };
+            return Some(Ok(Observation {
+                path: parent.join(name),
+                kind,
+                object: (file != 0).then_some(ObjectId {
+                    volume: self.volume,
+                    file,
+                }),
+                links: None,
+                bytes: ByteSizes {
+                    apparent: u64::try_from(size).map_or(Bytes::Unknown, Bytes::Known),
+                    allocated: if reparse || attributes & SPARSE_OR_COMPRESSED != 0 {
+                        Bytes::Unknown
+                    } else if size > 0 && allocation == 0 {
+                        // Resident data can have nonzero filesystem allocation
+                        // even when directory information reports zero.
+                        Bytes::Partial(0)
+                    } else {
+                        u64::try_from(allocation).map_or(Bytes::Unknown, Bytes::Known)
+                    },
+                },
+                observed_at: SystemTime::now(),
+                modified_at: timestamp(offset_of!(FILE_ID_EXTD_DIR_INFO, LastWriteTime)),
+                created_at: timestamp(offset_of!(FILE_ID_EXTD_DIR_INFO, CreationTime)),
+            }));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn caller_directory_batch_matches_native_identity_and_sizes() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("first-長い名前");
+        fs::write(&file, [7u8; 8193]).unwrap();
+        fs::hard_link(&file, root.path().join("second")).unwrap();
+        let resident = root.path().join("resident");
+        fs::write(&resident, [2u8; 9]).unwrap();
+        fs::create_dir(root.path().join("child")).unwrap();
+        let parent = native::observe(root.path()).unwrap().0;
+        let mut reader = DirectoryReader::open(root.path(), parent.object.unwrap()).unwrap();
+        let mut results = BTreeMap::new();
+        while let Some(result) = reader.next(root.path()) {
+            let observation = result.unwrap();
+            results.insert(observation.path.clone(), observation);
+        }
+        assert_eq!(results.len(), 4);
+        for (path, actual) in &results {
+            let (expected, issues) = native::observe(path).unwrap();
+            assert!(issues.is_empty(), "{issues:?}");
+            assert_eq!(actual.kind, expected.kind);
+            assert_eq!(actual.object, expected.object);
+            assert_eq!(actual.bytes.apparent, expected.bytes.apparent);
+            if path == &resident && actual.bytes.allocated == Bytes::Partial(0) {
+                assert!(matches!(expected.bytes.allocated, Bytes::Known(_)));
+            } else {
+                assert_eq!(actual.bytes.allocated, expected.bytes.allocated);
+            }
+            assert_eq!(actual.modified_at, expected.modified_at);
+            assert_eq!(actual.created_at, expected.created_at);
+            assert_eq!(actual.links, None);
+        }
+        assert_eq!(
+            results[&file].object,
+            results[&root.path().join("second")].object
+        );
+        let child = root.path().join("child");
+        let mut reused = DirectoryReader::open_reusing(
+            &child,
+            results[&child].object.unwrap(),
+            Some(reader.into_buffer()),
+        )
+        .unwrap();
+        assert!(reused.next(&child).is_none());
+    }
+}

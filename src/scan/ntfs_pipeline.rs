@@ -21,7 +21,7 @@ pub(super) struct Job {
     pub path: PathBuf,
     pub parent_reference: u64,
     pub child: Child,
-    vanished: bool,
+    pub(super) vanished: bool,
 }
 
 /// Verify one path against the exact MFT reference and parent/name pair.
@@ -70,12 +70,18 @@ pub(super) enum ScanOutput {
 /// Directory verification occurs before descent and each discovered link is
 /// checked again against the selected record before any result is published.
 #[cfg(any(windows, test))]
-pub(super) fn run_scoped_batched<R: Read + Seek>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "source identity, concurrency and publication are independent"
+)]
+pub(super) fn run_scoped_batched<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>(
     index: DirectoryIndex<R>,
     root: &Path,
     root_reference: u64,
     volume: &Volume,
     volume_id: u64,
+    workers: usize,
+    open_verified: &F,
     publish: impl FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
 ) -> io::Result<()> {
     run_scoped_batched_with(
@@ -84,44 +90,39 @@ pub(super) fn run_scoped_batched<R: Read + Seek>(
         root_reference,
         volume,
         volume_id,
+        workers,
+        open_verified,
         publish,
         || Ok(()),
     )
 }
 
 #[cfg(any(windows, test))]
-fn run_scoped_batched_with<R: Read + Seek>(
-    mut index: DirectoryIndex<R>,
+#[expect(
+    clippy::too_many_arguments,
+    reason = "source identity, concurrency, publication and test hooks are independent"
+)]
+fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>(
+    index: DirectoryIndex<R>,
     root: &Path,
     root_reference: u64,
     volume: &Volume,
     volume_id: u64,
+    workers: usize,
+    open_verified: &F,
     mut publish: impl FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
     before_records: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     use std::collections::BTreeMap;
+    drop(index);
     let mft = volume.raw_mft().map_err(io::Error::other)?;
-    let cancelled = AtomicBool::new(false);
-    let mut jobs = Vec::new();
-    #[cfg(windows)]
-    let mut inspector = MftInspector::for_discovery(&mft, volume, volume_id)?;
-    #[cfg(not(windows))]
-    let mut inspector = MftInspector::new(&mft)?;
-    discover_with(
-        &mut index,
+    let jobs = super::ntfs_parallel_discovery::discover(
         root,
         root_reference,
-        &mft,
-        &mut inspector,
-        &cancelled,
-        &mut |job| {
-            jobs.push(job);
-            if jobs.len() % 256 == 0 && publish(Event::Processed(ScanOutput::Progress)).is_break() {
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
-            }
-            Ok(())
-        },
-        &mut |_| Ok(()),
+        volume_id,
+        workers,
+        open_verified,
+        || publish(Event::Processed(ScanOutput::Progress)),
     )?;
     before_records()?;
     let mut observations: Vec<Option<ScanOutput>> =
@@ -162,12 +163,6 @@ fn run_scoped_batched_with<R: Read + Seek>(
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 for &position in &by_slot[&(reference & 0x0000_ffff_ffff_ffff)].1 {
                     let job = &jobs[position];
-                    if job.child.directory {
-                        return Err(io::Error::new(
-                            io::ErrorKind::NotFound,
-                            "NTFS directory changed during discovery",
-                        ));
-                    }
                     observations[position] = Some(ScanOutput::Vanished(
                         job.path.clone(),
                         io::Error::new(error.kind(), error.to_string()),
@@ -208,9 +203,6 @@ fn run_scoped_batched_with<R: Read + Seek>(
             };
             if entry.is_directory != job.child.directory || !extended_match {
                 let error = io::Error::other("NTFS index and MFT names changed or disagree");
-                if job.child.directory || entry.is_directory {
-                    return Err(error);
-                }
                 observations[position] = Some(ScanOutput::Vanished(job.path.clone(), error));
                 continue;
             }
@@ -220,10 +212,15 @@ fn run_scoped_batched_with<R: Read + Seek>(
         }
         Ok(())
     })?;
+    // Discovery can race with deletion or replacement of a directory. Its
+    // descendants are provisional and must not be published without their
+    // verified parent. Keep the directory issue and suppress its subtree;
+    // the caller retains prior entries under partial coverage.
+    suppress_changed_subtrees(&jobs, &mut observations)?;
     for observation in &observations {
-        let observation = observation
-            .as_ref()
-            .ok_or_else(|| io::Error::other("missing NTFS observation"))?;
+        let Some(observation) = observation.as_ref() else {
+            continue;
+        };
         if matches!(observation, ScanOutput::Observation(entry) if entry.kind == crate::snapshot::EntryKind::File)
             && publish(Event::Discovered).is_break()
         {
@@ -236,6 +233,41 @@ fn run_scoped_batched_with<R: Read + Seek>(
     for observation in observations.into_iter().flatten() {
         if publish(Event::Processed(observation)).is_break() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn suppress_changed_subtrees(
+    jobs: &[Job],
+    observations: &mut [Option<ScanOutput>],
+) -> io::Result<()> {
+    if jobs.len() != observations.len() {
+        return Err(io::Error::other("missing NTFS observations"));
+    }
+    let mut suppressed_directories = HashSet::new();
+    for (job, observation) in jobs.iter().zip(observations) {
+        if observation.is_none() {
+            return Err(io::Error::other("missing NTFS observation"));
+        }
+        let parent_suppressed = job
+            .path
+            .parent()
+            .is_some_and(|path| suppressed_directories.contains(path));
+        if parent_suppressed {
+            if job.child.directory {
+                suppressed_directories
+                    .try_reserve(1)
+                    .map_err(io::Error::other)?;
+                suppressed_directories.insert(job.path.clone());
+            }
+            *observation = None;
+        } else if job.child.directory && matches!(observation, Some(ScanOutput::Vanished(..))) {
+            suppressed_directories
+                .try_reserve(1)
+                .map_err(io::Error::other)?;
+            suppressed_directories.insert(job.path.clone());
         }
     }
     Ok(())
@@ -320,25 +352,19 @@ fn discover_with<R: Read + Seek>(
     submit: &mut dyn FnMut(Job) -> io::Result<()>,
     before_directory: &mut dyn FnMut(&Job) -> io::Result<()>,
 ) -> io::Result<()> {
-    const MAX_DIRECTORIES: usize = 262_144;
-    const MAX_NAMES_BYTES: usize = 256 * 1024 * 1024;
     let mut directories = HashSet::from([root_reference]);
     let mut names = HashSet::new();
     let mut paths = HashSet::from([root.to_owned()]);
-    let mut names_bytes = 0usize;
     index.walk_for_mft_verification(
         root_reference,
         (root.to_owned(), root_reference),
-        MAX_DIRECTORIES,
+        usize::MAX,
         || cancelled.load(Ordering::Acquire),
         |(parent_path, parent_reference), child| {
             if child.namespace == Namespace::Dos || child.reference & 0x0000_ffff_ffff_ffff < 24 {
                 return Ok(None);
             }
-            names_bytes = names_bytes.saturating_add(128 + child.name.len().saturating_mul(2));
-            if names_bytes > MAX_NAMES_BYTES {
-                return Err(io::Error::other("NTFS discovery exceeds its memory limit"));
-            }
+            names.try_reserve(1).map_err(io::Error::other)?;
             if !names.insert((*parent_reference, child.reference, child.name.clone())) {
                 return Ok(None);
             }
@@ -363,12 +389,7 @@ fn discover_with<R: Read + Seek>(
                 child,
                 vanished: false,
             };
-            names_bytes = names_bytes.saturating_add(job.path.as_os_str().len().saturating_mul(2));
-            if names_bytes > MAX_NAMES_BYTES {
-                return Err(io::Error::other(
-                    "NTFS discovery paths exceed their memory limit",
-                ));
-            }
+            paths.try_reserve(1).map_err(io::Error::other)?;
             if !paths.insert(job.path.clone()) {
                 return Err(io::Error::other("duplicate NTFS path"));
             }
@@ -389,11 +410,11 @@ fn discover_with<R: Read + Seek>(
             } else {
                 false
             };
-            if descend
-                && (directories.len() >= MAX_DIRECTORIES
-                    || !directories.insert(job.child.reference))
-            {
-                return Err(io::Error::other("NTFS directory cycle or limit exceeded"));
+            if descend {
+                directories.try_reserve(1).map_err(io::Error::other)?;
+                if !directories.insert(job.child.reference) {
+                    return Err(io::Error::other("NTFS directory cycle or alias"));
+                }
             }
             let next = descend.then(|| (job.path.clone(), job.child.reference));
             submit(job)?;
@@ -487,7 +508,7 @@ pub(super) fn verify_and_size(
     ))
 }
 
-fn verify_reference(
+pub(super) fn verify_reference(
     job: &Job,
     mft: &RawMft<'_>,
     inspector: &mut MftInspector,
@@ -520,6 +541,69 @@ fn verify_reference(
         ));
     }
     Ok(entry)
+}
+
+#[cfg(test)]
+mod suppression_tests {
+    use super::*;
+    use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+
+    fn job(path: &str, directory: bool) -> Job {
+        Job {
+            path: PathBuf::from(path),
+            parent_reference: 1,
+            child: Child {
+                reference: 2,
+                name: Vec::new(),
+                namespace: Namespace::Win32,
+                directory,
+            },
+            vanished: false,
+        }
+    }
+
+    fn observed(path: &str) -> Option<ScanOutput> {
+        Some(ScanOutput::Observation(Observation {
+            path: PathBuf::from(path),
+            kind: EntryKind::File,
+            object: None,
+            links: None,
+            bytes: ByteSizes {
+                apparent: Bytes::Known(1),
+                allocated: Bytes::Unknown,
+            },
+            observed_at: std::time::SystemTime::now(),
+            modified_at: None,
+            created_at: None,
+        }))
+    }
+
+    #[test]
+    fn vanished_parent_suppresses_its_descendants_but_not_siblings() {
+        let jobs = [
+            job("root/gone", true),
+            job("root/gone/sub", true),
+            job("root/gone/sub/file", false),
+            job("root/keep", false),
+        ];
+        let mut output = [
+            Some(ScanOutput::Vanished(
+                PathBuf::from("root/gone"),
+                io::Error::other("changed"),
+            )),
+            observed("root/gone/sub"),
+            observed("root/gone/sub/file"),
+            observed("root/keep"),
+        ];
+        suppress_changed_subtrees(&jobs, &mut output).unwrap();
+        assert!(matches!(output[0].as_ref(), Some(ScanOutput::Vanished(..))));
+        assert!(output[1].is_none());
+        assert!(output[2].is_none());
+        assert!(matches!(
+            output[3].as_ref(),
+            Some(ScanOutput::Observation(_))
+        ));
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -591,6 +675,8 @@ mod tests {
             root_reference,
             &volume,
             0,
+            4,
+            &|| Volume::from_mount_point(&mount).map_err(io::Error::other),
             |event| {
                 match event {
                     Event::Processed(ScanOutput::Vanished(path, error)) => {
@@ -608,6 +694,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(vanished, [missing]);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn batched_scan_suppresses_descendants_of_a_vanished_directory() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let missing = root.path().join("vanished");
+        std::fs::create_dir_all(missing.join("nested")).unwrap();
+        std::fs::write(missing.join("nested/file"), b"data").unwrap();
+        let keep = root.path().join("keep");
+        std::fs::write(&keep, b"kept").unwrap();
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root_reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut vanished = Vec::new();
+        let mut observed = Vec::new();
+        let mut found = 0;
+        run_scoped_batched_with(
+            index,
+            root.path(),
+            root_reference,
+            &volume,
+            0,
+            2,
+            &|| Volume::from_mount_point(&mount).map_err(io::Error::other),
+            |event| {
+                match event {
+                    Event::Discovered => found += 1,
+                    Event::Processed(ScanOutput::Vanished(path, _)) => vanished.push(path),
+                    Event::Processed(ScanOutput::Observation(value)) => observed.push(value.path),
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            },
+            || std::fs::remove_dir_all(&missing),
+        )
+        .unwrap();
+        assert_eq!(vanished, [missing]);
+        assert_eq!(observed, [keep]);
+        assert_eq!(found, 1);
     }
 
     #[test]
@@ -634,6 +767,8 @@ mod tests {
             root_reference,
             &volume,
             0,
+            4,
+            &|| Volume::from_mount_point(&mount).map_err(io::Error::other),
             |event| {
                 match event {
                     Event::Processed(ScanOutput::Vanished(path, _)) => changed.push(path),
@@ -674,17 +809,26 @@ mod tests {
         let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
         let mut paths = Vec::new();
         let mut discovery_finished = false;
-        run_scoped_batched(index, root.path(), root_reference, &volume, 0, |event| {
-            match event {
-                Event::DiscoveryFinished => discovery_finished = true,
-                Event::Processed(ScanOutput::Observation(entry)) => {
-                    assert!(discovery_finished);
-                    paths.push((entry.path, entry.object));
+        run_scoped_batched(
+            index,
+            root.path(),
+            root_reference,
+            &volume,
+            0,
+            4,
+            &|| Volume::from_mount_point(&mount).map_err(io::Error::other),
+            |event| {
+                match event {
+                    Event::DiscoveryFinished => discovery_finished = true,
+                    Event::Processed(ScanOutput::Observation(entry)) => {
+                        assert!(discovery_finished);
+                        paths.push((entry.path, entry.object));
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            ControlFlow::Continue(())
-        })
+                ControlFlow::Continue(())
+            },
+        )
         .unwrap();
         assert_eq!(paths.len(), 23);
         let file_objects: Vec<_> = paths
@@ -707,14 +851,23 @@ mod tests {
         }
         let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
         let mut saw_progress = false;
-        let error = run_scoped_batched(index, root.path(), root_reference, &volume, 0, |event| {
-            if matches!(event, Event::Processed(ScanOutput::Progress)) {
-                saw_progress = true;
-                ControlFlow::Break(())
-            } else {
-                panic!("cancelled discovery published an observation")
-            }
-        })
+        let error = run_scoped_batched(
+            index,
+            root.path(),
+            root_reference,
+            &volume,
+            0,
+            4,
+            &|| Volume::from_mount_point(&mount).map_err(io::Error::other),
+            |event| {
+                if matches!(event, Event::Processed(ScanOutput::Progress)) {
+                    saw_progress = true;
+                    ControlFlow::Break(())
+                } else {
+                    panic!("cancelled discovery published an observation")
+                }
+            },
+        )
         .unwrap_err();
         assert!(saw_progress);
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);

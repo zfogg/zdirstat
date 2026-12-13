@@ -4,7 +4,6 @@
 //! from its base or extension record and attaches extensions only to the exact
 //! sequence-bearing base reference. It is not a journal-fenced snapshot.
 use std::{
-    collections::HashMap,
     io::{self, BufReader, Read, Seek, SeekFrom},
     ops::ControlFlow,
 };
@@ -139,7 +138,6 @@ pub(super) fn collect(
     mut progress: impl FnMut(u64, u64) -> ControlFlow<()>,
 ) -> io::Result<(MftRecords, Vec<MftEvidence>)> {
     const BUFFER_BYTES: usize = 4 * 1024 * 1024;
-    const MAX_RETAINED: usize = 1024 * 1024 * 1024;
     #[cfg(windows)]
     let (source, ranges): (Box<dyn ReadSeek>, Option<Vec<std::ops::Range<u64>>>) =
         match super::ntfs_extents::MftExtentReader::open(volume, mft, serial) {
@@ -166,7 +164,6 @@ pub(super) fn collect(
     let mut entries = Vec::<RawMftEntry>::new();
     let mut evidence = Vec::new();
     let mut extensions = Vec::new();
-    let mut retained = 0usize;
     let mut unaccounted_count = 0u64;
     let mut unaccounted_slots = Vec::new();
     let mut unknown_bitmap_slots = mft.record_count().saturating_sub(total);
@@ -198,37 +195,21 @@ pub(super) fn collect(
                 continue;
             }
         };
-        let entry = record.entry;
+        let mut entry = record.entry;
         if !entry.is_used || used == Some(false) {
             if entry.is_used != (used == Some(true)) && used.is_some() {
                 unaccounted_count += 1;
             }
             continue;
         }
-        let names = entry
-            .links
-            .iter()
-            .map(|link| link.file_name.as_utf16().len() * 2 + std::mem::size_of_val(link))
-            .sum::<usize>();
-        let streams = entry
-            .alternate_data_streams
-            .iter()
-            .map(|stream| stream.name.as_utf16().len() * 2 + std::mem::size_of_val(stream))
-            .sum::<usize>();
-        retained = retained.saturating_add(
-            std::mem::size_of::<RawMftEntry>()
-                + names
-                + streams
-                + entry.file_name.as_utf16().len() * 2,
-        );
-        if retained > MAX_RETAINED {
-            return Err(io::Error::other(
-                "NTFS MFT records exceed the 1 GiB scan limit",
-            ));
-        }
+        // Named stream descriptions are not consumed by scanner accounting.
+        entry.alternate_data_streams = Box::new([]);
         if let Some(base) = entry.base_reference() {
-            extensions.push((base.get(), entry));
+            extensions.try_reserve(1).map_err(io::Error::other)?;
+            extensions.push((base.get(), entry.links));
         } else {
+            super::ntfs::reserve_record_batch(&mut entries, 1)?;
+            evidence.try_reserve(1).map_err(io::Error::other)?;
             evidence.push(MftEvidence {
                 metadata: Some(record.metadata),
                 changed_or_unreadable: false,
@@ -242,23 +223,41 @@ pub(super) fn collect(
             "MFT retrieval runs do not cover every record",
         ));
     }
-    let positions: HashMap<_, _> = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| (entry.file_reference.get(), index))
-        .collect();
-    for (index, (base, extension)) in extensions.into_iter().enumerate() {
+    // Extension references encode the slot number. A flat slot table avoids
+    // a hash entry per live record and still checks the full sequence below.
+    let mut positions = Vec::new();
+    if !extensions.is_empty() {
+        let count = usize::try_from(total).map_err(io::Error::other)?;
+        positions
+            .try_reserve_exact(count)
+            .map_err(io::Error::other)?;
+        positions.resize(count, usize::MAX);
+        for (index, entry) in entries.iter().enumerate() {
+            let slot = usize::try_from(entry.record_number).map_err(io::Error::other)?;
+            let position = positions
+                .get_mut(slot)
+                .ok_or_else(|| io::Error::other("MFT record is out of range"))?;
+            if *position != usize::MAX {
+                return Err(io::Error::other("duplicate MFT record"));
+            }
+            *position = index;
+        }
+    }
+    for (index, (base, links_from_extension)) in extensions.into_iter().enumerate() {
         if index % 4096 == 0 && progress(total, total).is_break() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "NTFS scan cancelled",
             ));
         }
-        if let Some(&index) = positions.get(&base) {
+        let slot = usize::try_from(base & 0x0000_ffff_ffff_ffff).map_err(io::Error::other)?;
+        let index = positions.get(slot).copied().unwrap_or(usize::MAX);
+        if index != usize::MAX && entries[index].file_reference.get() == base {
             let entry = &mut entries[index];
             let mut links = std::mem::take(&mut entry.links).into_vec();
-            for link in extension.links.into_vec() {
+            for link in links_from_extension.into_vec() {
                 if !links.contains(&link) {
+                    links.try_reserve(1).map_err(io::Error::other)?;
                     links.push(link);
                 }
             }
