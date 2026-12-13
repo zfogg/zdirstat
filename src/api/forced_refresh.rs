@@ -57,6 +57,10 @@ fn preview_base_visible(base: Revision, committed: Revision) -> bool {
     base <= committed
 }
 
+fn deferred_preview_ready(event: &StreamEvent, committed: Revision) -> bool {
+    matches!(event, StreamEvent::Preview { base, .. } if preview_base_visible(*base, committed))
+}
+
 fn preview_page_current(
     page_base: Revision,
     page_epoch: u64,
@@ -201,6 +205,22 @@ mod preview_throttle_tests {
             Some(&descriptor)
         ));
     }
+
+    #[test]
+    fn future_preview_waits_for_its_base_revision() {
+        let event = StreamEvent::Preview {
+            generation: 1,
+            instance: "instance".into(),
+            base: Revision(11),
+            root: std::env::temp_dir(),
+            snapshot: None,
+            paged: None,
+            problem: None,
+        };
+        assert!(!deferred_preview_ready(&event, Revision(10)));
+        assert!(deferred_preview_ready(&event, Revision(11)));
+        assert!(deferred_preview_ready(&event, Revision(12)));
+    }
 }
 
 /// A completed refresh can be too large to materialize as one snapshot.
@@ -292,6 +312,7 @@ async fn stream_forced_refresh_inner(
     let mut latest_preview: Option<super::PreviewDescriptor> = None;
     let mut latest_root: Option<std::path::PathBuf> = None;
     let mut latest_base: Option<Revision> = None;
+    let mut pending_preview: Option<StreamEvent> = None;
     let mut requested_directory: Option<PreviewBrowse> = None;
     let mut page_tasks: tokio::task::JoinSet<(
         super::PreviewDirectoryRequest,
@@ -419,11 +440,25 @@ async fn stream_forced_refresh_inner(
                     }
                 }
             }
-            event = stream.recv_deferred() => {
+            event = async {
+                if pending_preview.as_ref().is_some_and(|event| deferred_preview_ready(event, cursor)) {
+                    Ok(pending_preview.take().expect("ready preview exists"))
+                } else {
+                    stream.recv_deferred().await
+                }
+            } => {
                 match event.map_err(|error| {
                     publish(ForcedRefreshUpdate::Clear);
                     format!("forced refresh stream disconnected: {error}")
                 })? {
+                    event if matches!(&event, StreamEvent::Preview { generation, instance, base, root, .. }
+                        if *generation == ticket.generation && *instance == ticket.instance
+                            && dunce::simplified(root) == dunce::simplified(requested)
+                            && *base > cursor) => {
+                        // The stream coalesces previews; retain at most one
+                        // while its committed base is still in flight.
+                        pending_preview = Some(event);
+                    }
                     StreamEvent::Preview { generation, instance, base, root, snapshot, problem, paged }
                         if generation == ticket.generation && instance == ticket.instance
                             && dunce::simplified(&root) == dunce::simplified(requested)
