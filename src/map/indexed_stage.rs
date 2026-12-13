@@ -639,8 +639,8 @@ mod tests {
         let read = index.read().unwrap();
         let reference = read.root_reference(&root).unwrap().unwrap();
         drop(read);
-        let api = crate::api::Api::new(index, std::sync::Arc::new(NoRefresh)).unwrap();
-        let client = crate::api::Client::in_process(api);
+        let api = crate::api::Api::new(index.clone(), std::sync::Arc::new(NoRefresh)).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
         let report = client
             .index_report(&crate::api::IndexReportRequest {
                 root: root.clone(),
@@ -731,6 +731,46 @@ mod tests {
             error
                 .to_string()
                 .contains("older than the completed refresh")
+        );
+        let update = crate::index::Update::changes(
+            root.clone(),
+            revision,
+            vec![crate::index::Change::MarkStale {
+                path: branch.join("file"),
+                at: SystemTime::now(),
+            }],
+        );
+        let commit = index.commit(&[update]).unwrap().unwrap();
+        api.publish(&[commit]).unwrap();
+        let stale = indexed_layout(
+            &client,
+            &branch,
+            &branch,
+            map,
+            bounds,
+            ByteMetric::Apparent,
+            true,
+            None,
+            |_| {},
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(stale.to_string().contains("refresh retained stale entries"));
+        assert!(
+            indexed_layout(
+                &client,
+                &branch,
+                &branch,
+                map,
+                bounds,
+                ByteMetric::Apparent,
+                false,
+                None,
+                |_| {}
+            )
+            .await
+            .is_ok()
         );
     }
 
