@@ -769,6 +769,52 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_image_failure_publishes_no_observations() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        std::fs::write(root.path().join("file"), b"x").unwrap();
+        assert!(
+            std::process::Command::new("sync")
+                .arg("-f")
+                .arg(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut published = 0;
+        let error = run_scoped_batched_with(
+            index,
+            root.path(),
+            reference,
+            &volume,
+            0,
+            4,
+            &|| Volume::from_device_path(&image).map_err(io::Error::other),
+            |event| {
+                if matches!(event, Event::Processed(ScanOutput::Observation(_))) {
+                    published += 1;
+                }
+                ControlFlow::Continue(())
+            },
+            || Err(io::Error::other("injected failure")),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "injected failure");
+        assert_eq!(published, 0);
+    }
+
+    #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
     fn vanished_directory_is_reported_without_descending() {
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
