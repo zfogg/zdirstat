@@ -360,6 +360,13 @@ async fn stream_forced_refresh_inner(
                             && dunce::simplified(&root) == dunce::simplified(requested) && base == cursor => {
                         if let Some(problem) = problem { publish(ForcedRefreshUpdate::Problem(problem)); }
                         if let Some(paged) = paged {
+                            if latest_preview.as_ref().is_some_and(|old| old.epoch != paged.epoch) {
+                                page_tasks.abort_all();
+                                requested_directory = None;
+                                if let Some(selected) = &directory && let Ok(mut selected) = selected.lock() {
+                                    *selected = PreviewBrowse::default();
+                                }
+                            }
                             let browse = directory.as_ref().and_then(|selected| selected.lock().ok().map(|v| *v)).unwrap_or_default();
                             let request = super::PreviewDirectoryRequest {
                                 instance: instance.clone(), root: root.clone(), generation,
@@ -367,9 +374,6 @@ async fn stream_forced_refresh_inner(
                                 directory: browse.directory,
                                 after: browse.after, before: browse.before, limit: super::MAX_QUERY_PAGE,
                             };
-                            if latest_preview.as_ref().is_some_and(|old| old.epoch != paged.epoch) {
-                                page_tasks.abort_all();
-                            }
                             if requested_directory != Some(browse) {
                                 page_tasks.abort_all();
                             }
@@ -390,7 +394,11 @@ async fn stream_forced_refresh_inner(
                         }
                         latest_preview = None;
                         latest_root = None;
+                        requested_directory = None;
                         page_tasks.abort_all();
+                        if let Some(selected) = &directory && let Ok(mut selected) = selected.lock() {
+                            *selected = PreviewBrowse::default();
+                        }
                         match snapshot {
                             Some(snapshot) => {
                                 let snapshot = snapshot.into_snapshot().map_err(|error| error.to_string())?;
