@@ -2247,6 +2247,53 @@ where
     Ok((sender, thread))
 }
 
+/// Assemble one native query session on the thread that owns its MFT readers.
+/// The supplied checkpoint must prove continuity for the same pinned volume;
+/// this function does not infer continuity from a journal head or a scan.
+/// Results remain provisional because raw-record directory enumeration does
+/// not yet prove complete hard-link names or coverage.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn serve_native_mft<R, C, V>(
+    root: &Path,
+    root_reference: u64,
+    volume: u64,
+    mft: &ntfs_mft::RawMft<'_>,
+    index: crate::scan::ntfs_index::DirectoryIndex<R>,
+    checkpoint: C,
+    verify_volume: V,
+    max_directories: usize,
+    requests: DirectRequests,
+) -> io::Result<()>
+where
+    R: io::Read + io::Seek,
+    C: Fn() -> io::Result<Checkpoint>,
+    V: Fn() -> io::Result<()>,
+{
+    let scope = NativeScope::for_mft(root, root_reference, volume, mft, &verify_volume)?;
+    let root_path = scope.root.clone();
+    let metadata = VerifiedObservation::new(mft, index, volume, &verify_volume)?;
+    let guarded = Guarded::new(Raw(mft), checkpoint, |reference, path: &Path| {
+        scope.authorize(reference, path)
+    });
+    let source = WithMetadata::new(
+        guarded,
+        |parent: &Path, link: &LinkIdentity| metadata.read(parent, link),
+        |reference, path: &Path| scope.authorize(reference, path),
+    );
+    let mut query = QuerySession::new(
+        source,
+        DirectoryNode {
+            reference: root_reference,
+            id: 1,
+            path: root_path,
+        },
+        TemporaryFrontier::new()?,
+        max_directories,
+    )?;
+    serve_direct_requests(&mut query, requests);
+    Ok(())
+}
+
 pub type DirectReplySender<T> = tokio::sync::oneshot::Sender<io::Result<T>>;
 pub type DirectReplyReceiver<T> = tokio::sync::oneshot::Receiver<io::Result<T>>;
 
