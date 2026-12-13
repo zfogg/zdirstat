@@ -556,13 +556,11 @@ fn unfenced_mft_scan_retains_missing_prior_entries() {
                 .arg(&self.mount)
                 .status()
                 .is_ok_and(|status| status.success());
-            if !unmounted {
-                if let Some(directory) = self.directory.take() {
-                    eprintln!(
-                        "could not unmount NTFS test fixture; retained {:?}",
-                        directory.keep()
-                    );
-                }
+            if !unmounted && let Some(directory) = self.directory.take() {
+                eprintln!(
+                    "could not unmount NTFS test fixture; retained {:?}",
+                    directory.keep()
+                );
             }
         }
     }

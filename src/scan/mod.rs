@@ -15,9 +15,13 @@ mod native;
 pub mod ntfs;
 mod ntfs_alloc;
 mod ntfs_bulk;
+#[cfg(any(windows, test))]
+mod ntfs_compact;
 #[cfg(windows)]
 mod ntfs_extents;
 pub mod ntfs_index;
+#[cfg(any(windows, test))]
+mod ntfs_parallel_discovery;
 mod ntfs_pipeline;
 #[allow(
     unused_imports,
@@ -29,6 +33,10 @@ pub mod ntfs_volume;
 mod parallel;
 pub mod preview;
 pub mod progressive;
+#[cfg(windows)]
+mod windows_dirinfo;
+#[cfg(windows)]
+mod windows_dirscan;
 #[cfg(windows)]
 pub(crate) use native::file_identity;
 pub(crate) use native::observe as observe_file;
@@ -116,6 +124,10 @@ pub enum ScanEvent<'a> {
 
 pub(crate) struct ScanTree {
     pub snapshot: Snapshot,
+    #[allow(
+        dead_code,
+        reason = "retained for index consumers that need direct scan metadata"
+    )]
     pub observations: HashMap<EntryId, (Coverage, Option<u64>)>,
 }
 
@@ -371,6 +383,35 @@ impl NativeSnapshotProvider {
                         io::ErrorKind::Interrupted,
                         "filesystem scan cancelled",
                     ));
+                }
+                #[cfg(windows)]
+                {
+                    let mut published = false;
+                    let fast = windows_dirscan::scan(root, previous, |event| {
+                        published |= !matches!(
+                            event,
+                            ScanEvent::Started(_)
+                                | ScanEvent::Discovering
+                                | ScanEvent::FileFound
+                                | ScanEvent::MftProgress { .. }
+                        );
+                        on_event(event)
+                    });
+                    match fast {
+                        Ok(tree) => {
+                            if on_event(ScanEvent::Provider("windows-directory")).is_break() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "filesystem scan cancelled",
+                                ));
+                            }
+                            return Ok(tree.snapshot);
+                        }
+                        Err(error) if published || error.kind() == io::ErrorKind::Interrupted => {
+                            return Err(error);
+                        }
+                        Err(_) => {}
+                    }
                 }
                 self.scan(root, previous, on_event)
             }
@@ -984,10 +1025,23 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         }
     }
 
-    fn finish(
+    fn finish(self, previous: Option<&Snapshot>, started_at: SystemTime) -> io::Result<ScanTree> {
+        self.finish_inner(previous, started_at, false)
+    }
+
+    fn finish_with_observations(
+        self,
+        previous: Option<&Snapshot>,
+        started_at: SystemTime,
+    ) -> io::Result<ScanTree> {
+        self.finish_inner(previous, started_at, true)
+    }
+
+    fn finish_inner(
         mut self,
         previous: Option<&Snapshot>,
         started_at: SystemTime,
+        include_observations: bool,
     ) -> io::Result<ScanTree> {
         let staged = self.stage.is_some();
         if let Some(stage) = self.stage.take() {
@@ -997,7 +1051,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             self.retain(previous);
         }
         assign_ids(&mut self.nodes, previous)?;
-        let observations = if staged {
+        let observations = if staged || include_observations {
             self.nodes
                 .iter()
                 .filter(|node| !node.entry.stale)
@@ -1263,6 +1317,32 @@ mod tests {
             modified_at: None,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn finish_can_preserve_direct_coverage_and_link_counts() {
+        let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut on_event);
+        scan.add(
+            None,
+            observation(PathBuf::from("root"), EntryKind::Directory, None),
+            vec![],
+        );
+        scan.nodes[0].entry.coverage = Coverage::Partial;
+        let mut child = observation(PathBuf::from("root/file"), EntryKind::File, None);
+        child.links = Some(2);
+        scan.add(Some(0), child, vec![]);
+        let tree = scan
+            .finish_with_observations(None, SystemTime::now())
+            .unwrap();
+        let root = tree.snapshot.root();
+        let file = tree
+            .snapshot
+            .entries()
+            .find(|entry| entry.kind == EntryKind::File)
+            .unwrap();
+        assert_eq!(tree.observations[&root.id], (Coverage::Partial, None));
+        assert_eq!(tree.observations[&file.id], (Coverage::Complete, Some(2)));
     }
 
     #[test]

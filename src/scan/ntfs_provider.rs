@@ -170,6 +170,29 @@ pub(super) fn observation(
     evidence: &ntfs::MftEvidence,
     volume: u64,
 ) -> Observation {
+    let (kind, bytes, timestamps_complete) = record_measurements(entry, evidence);
+    let timestamp = |value: ntfs_mft::Filetime| {
+        (timestamps_complete && !value.is_zero())
+            .then(|| value.to_system_time())
+            .flatten()
+    };
+    Observation {
+        path: path.to_owned(),
+        kind,
+        object: Some(object_id(entry, volume)),
+        links: Some(entry.hard_link_count.into()),
+        bytes,
+        observed_at: SystemTime::now(),
+        modified_at: timestamp(entry.si_modified),
+        created_at: timestamp(entry.si_created),
+    }
+}
+
+/// Interpret a parsed record without allocating a path or reading the clock.
+pub(super) fn record_measurements(
+    entry: &RawMftEntry,
+    evidence: &ntfs::MftEvidence,
+) -> (EntryKind, ByteSizes, bool) {
     let kind = entry_kind(entry);
     let data = evidence.metadata.map(|metadata| metadata.unnamed_data);
     let size =
@@ -197,24 +220,14 @@ pub(super) fn observation(
         && evidence
             .metadata
             .is_some_and(|metadata| present_complete(metadata.standard_information));
-    let timestamp = |value: ntfs_mft::Filetime| {
-        (timestamps_complete && !value.is_zero())
-            .then(|| value.to_system_time())
-            .flatten()
-    };
-    Observation {
-        path: path.to_owned(),
+    (
         kind,
-        object: Some(object_id(entry, volume)),
-        links: Some(entry.hard_link_count.into()),
-        bytes: ByteSizes {
+        ByteSizes {
             apparent: size.map_or(Bytes::Unknown, Bytes::Known),
             allocated,
         },
-        observed_at: SystemTime::now(),
-        modified_at: timestamp(entry.si_modified),
-        created_at: timestamp(entry.si_created),
-    }
+        timestamps_complete,
+    )
 }
 
 fn resident_allocation(size: u64) -> Bytes {
@@ -315,6 +328,8 @@ where
             root_reference,
             &volume,
             root_object.volume,
+            workers,
+            &open_verified,
             &mut publish,
         )
     };
@@ -355,24 +370,7 @@ where
             "filesystem scan cancelled",
         ));
     }
-    let direct: HashMap<_, _> = scan
-        .nodes
-        .iter()
-        .map(|node| (node.entry.path.clone(), (node.entry.coverage, node.links)))
-        .collect();
-    let mut tree = scan.finish(previous, started)?;
-    tree.observations = tree
-        .snapshot
-        .entries()
-        .filter(|entry| !entry.stale)
-        .filter_map(|entry| {
-            direct
-                .get(&entry.path)
-                .copied()
-                .map(|value| (entry.id, value))
-        })
-        .collect();
-    Ok(tree)
+    scan.finish_with_observations(previous, started)
 }
 
 #[cfg(all(test, windows))]
@@ -442,6 +440,93 @@ mod scoped_identity_tests {
             .is_err()
         );
     }
+}
+
+/// Convert compact bulk records into the ordinary scan and accounting model.
+#[cfg(windows)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scan context and event callback are independent"
+)]
+fn scan_bulk_compact(
+    root: &Path,
+    root_object: ObjectId,
+    root_observation: Observation,
+    root_issues: Vec<io::Error>,
+    volume: &Volume,
+    mft: &ntfs_mft::RawMft<'_>,
+    previous: Option<&Snapshot>,
+    started: SystemTime,
+    on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<ScanTree> {
+    let records =
+        super::ntfs_compact::collect(volume, mft, root_object.volume, |processed, total| {
+            on_event(ScanEvent::MftProgress {
+                processed,
+                total,
+                verifying: false,
+            })
+        })?;
+    let reference = u64::try_from(root_object.file).map_err(io::Error::other)?;
+    let paths = records.paths_under(reference, root)?;
+    let (bases, unaccounted, unknown_bitmap) = records.into_bases();
+    let current_root = native::observe(root)?.0;
+    if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {
+        return Err(io::Error::other("NTFS scan root changed during the scan"));
+    }
+    let incomplete_evidence = unaccounted != 0
+        || unknown_bitmap != 0
+        || bases
+            .iter()
+            .any(|entry| entry.reference & 0x0000_ffff_ffff_ffff >= 24 && !entry.names_complete());
+    let mut scan = Scan::new(on_event);
+    scan.add(None, root_observation, root_issues);
+    for path in paths.iter().skip(1) {
+        if bases[path.record_index].kind() == EntryKind::File {
+            scan.emit(ScanEvent::FileFound);
+        }
+        if scan.cancelled {
+            break;
+        }
+    }
+    scan.emit(ScanEvent::DiscoveryFinished);
+    for path in paths.into_iter().skip(1) {
+        if scan.cancelled {
+            break;
+        }
+        let observation = bases[path.record_index].observation_owned(path.path, root_object.volume);
+        scan.add(path.parent, observation, Vec::new());
+    }
+    if scan.cancelled {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    for node in &mut scan.nodes {
+        if node.entry.kind == EntryKind::Directory {
+            node.entry.coverage = Coverage::Partial;
+            node.retain_missing = true;
+        }
+    }
+    if incomplete_evidence {
+        scan.issue(
+            root,
+            &io::Error::other("NTFS MFT records changed or could not be inspected completely"),
+        );
+    }
+    scan.issue(
+        root,
+        &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
+    );
+    scan.emit(ScanEvent::TraversalFinished);
+    if scan.cancelled {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    scan.finish_with_observations(previous, started)
 }
 
 /// Attempt an MFT snapshot; callers can fall back before any events are emitted.
@@ -527,13 +612,20 @@ pub(super) fn scan(
                 return Err(io::Error::other("NTFS volume does not match scan root"));
             }
         }
-        super::ntfs_bulk::collect(&volume, &mft, root_object.volume, |processed, total| {
-            on_event(ScanEvent::MftProgress {
-                processed,
-                total,
-                verifying: false,
-            })
-        })?
+        #[cfg(windows)]
+        return scan_bulk_compact(
+            &root,
+            root_object,
+            root_observation,
+            root_issues,
+            &volume,
+            &mft,
+            previous,
+            started,
+            &mut on_event,
+        );
+        #[cfg(not(windows))]
+        unreachable!("bulk MFT scanning is only selected on Windows");
     } else if scoped {
         if on_event(ScanEvent::Started(&root)).is_break() {
             return Err(io::Error::new(
@@ -732,24 +824,7 @@ pub(super) fn scan(
             "filesystem scan cancelled",
         ));
     }
-    let direct: HashMap<_, _> = scan
-        .nodes
-        .iter()
-        .map(|node| (node.entry.path.clone(), (node.entry.coverage, node.links)))
-        .collect();
-    let mut tree = scan.finish(previous, started)?;
-    tree.observations = tree
-        .snapshot
-        .entries()
-        .filter(|entry| !entry.stale)
-        .filter_map(|entry| {
-            direct
-                .get(&entry.path)
-                .copied()
-                .map(|value| (entry.id, value))
-        })
-        .collect();
-    Ok(tree)
+    scan.finish_with_observations(previous, started)
 }
 
 fn stage_paths(

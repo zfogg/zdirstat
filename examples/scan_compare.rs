@@ -12,11 +12,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|value| value.to_string_lossy().parse())
         .transpose()?
         .unwrap_or(4);
+    let allow_fallback = mode.to_str() == Some("auto");
     let providers: &[bool] = match mode.to_str() {
         Some("both") => &[true, false],
         Some("mft") => &[true],
+        Some("auto") => &[true],
         Some("walk") => &[false],
-        _ => return Err("mode must be both, mft, or walk".into()),
+        _ => return Err("mode must be both, mft, auto, or walk".into()),
     };
     if iterations == 0 || args.next().is_some() {
         return Err("supply a positive iteration count and no extra arguments".into());
@@ -25,11 +27,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for _ in 0..iterations {
         for &use_mft in providers {
             let mut used_mft = false;
+            let mut provider = None;
             let mut last_mft_report = 0;
             let mut discovery_events = 0usize;
             let started = Instant::now();
             let observe = |event: zdirstat::scan::ScanEvent<'_>| {
                 used_mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
+                if let zdirstat::scan::ScanEvent::Provider(name) = event {
+                    provider = Some(name);
+                }
                 if matches!(event, zdirstat::scan::ScanEvent::Discovering) {
                     discovery_events += 1;
                     if discovery_events.is_multiple_of(100) {
@@ -53,10 +59,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 if matches!(event, zdirstat::scan::ScanEvent::Fallback) {
                     eprintln!(
-                        "NTFS provider fell back to native traversal after {:.4}s",
+                        "NTFS MFT provider fell back after {:.4}s",
                         started.elapsed().as_secs_f64()
                     );
-                    if use_mft {
+                    if use_mft && !allow_fallback {
                         return ControlFlow::Break(());
                     }
                 }
@@ -69,14 +75,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             };
             println!(
                 "{} {:.4}s entries={} apparent={:?} allocated={:?} coverage={:?}",
-                if used_mft { "mft" } else { "native" },
+                if used_mft {
+                    "mft"
+                } else {
+                    provider.unwrap_or("native")
+                },
                 started.elapsed().as_secs_f64(),
                 snapshot.entries().len(),
                 snapshot.root().subtree_bytes.apparent,
                 snapshot.root().subtree_bytes.allocated,
                 snapshot.root().coverage,
             );
-            if use_mft && !used_mft {
+            if use_mft && !used_mft && !allow_fallback {
                 return Err("MFT unavailable; comparison would use fallback".into());
             }
         }
