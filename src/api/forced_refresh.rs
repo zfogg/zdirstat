@@ -463,6 +463,9 @@ async fn stream_forced_refresh_inner(
                         if generation == ticket.generation && instance == ticket.instance
                             && dunce::simplified(&root) == dunce::simplified(requested)
                             && preview_base_visible(base, cursor) => {
+                        // A later matching publication, including a clear,
+                        // supersedes any earlier deferred frame.
+                        pending_preview = None;
                         if let Some(problem) = problem { publish(ForcedRefreshUpdate::Problem(problem)); }
                         if let Some(paged) = paged {
                             if latest_preview.as_ref().is_some_and(|old| old.epoch != paged.epoch)
