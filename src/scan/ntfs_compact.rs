@@ -342,8 +342,8 @@ impl Records {
         }];
         let mut pending = VecDeque::from([0usize]);
         let mut directories = HashSet::from([root]);
-        let mut seen_paths = HashSet::from([root_path.to_owned()]);
         while let Some(parent) = pending.pop_front() {
+            let mut seen_names = HashSet::new();
             let reference = self.bases[paths[parent].record_index].reference;
             let first = self
                 .names
@@ -370,16 +370,16 @@ impl Records {
                 let name =
                     std::ffi::OsString::from(String::from_utf16(units).map_err(io::Error::other)?);
                 let mut components = Path::new(&name).components();
-                if !matches!(components.next(), Some(Component::Normal(_)))
+                if !matches!(components.next(), Some(Component::Normal(component)) if component == name)
                     || components.next().is_some()
                 {
                     return Err(io::Error::other("invalid NTFS path component"));
                 }
-                let path = paths[parent].path.join(name);
-                seen_paths.try_reserve(1).map_err(io::Error::other)?;
-                if !seen_paths.insert(path.clone()) {
+                seen_names.try_reserve(1).map_err(io::Error::other)?;
+                if !seen_names.insert(name.clone()) {
                     return Err(io::Error::other("duplicate NTFS path"));
                 }
+                let path = paths[parent].path.join(name);
                 let child = paths.len();
                 paths.try_reserve(1).map_err(io::Error::other)?;
                 paths.push(super::ntfs::MftPath {
@@ -601,6 +601,44 @@ mod tests {
         assert_eq!(observed.bytes.allocated, Bytes::Known(32));
         assert_eq!(observed.links, Some(2));
         assert!(std::mem::size_of::<Base>() <= 48);
+    }
+
+    #[test]
+    fn compact_paths_reject_duplicate_names_with_different_targets() {
+        let root = (3u64 << 48) | 5;
+        let first = (7u64 << 48) | 24;
+        let second = (8u64 << 48) | 25;
+        let mut names = Names::default();
+        names
+            .push(root, first, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(root, second, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names.finish();
+        let mut positions = vec![usize::MAX; 26];
+        positions[5] = 0;
+        positions[24] = 1;
+        positions[25] = 2;
+        let mut records = Records {
+            bases: vec![
+                base(root, DIRECTORY | KIND_DIRECTORY),
+                base(first, 0),
+                base(second, 0),
+            ],
+            positions,
+            names,
+            unaccounted: 0,
+            unknown_bitmap: 0,
+        };
+        assert!(records.paths_under(root, Path::new("root")).is_err());
+        let mut invalid = Names::default();
+        invalid
+            .push(root, first, &[b'x' as u16, b'/' as u16], Win32, false)
+            .unwrap();
+        invalid.finish();
+        records.names = invalid;
+        assert!(records.paths_under(root, Path::new("root")).is_err());
     }
 
     #[test]

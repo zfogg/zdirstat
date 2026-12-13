@@ -47,6 +47,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut provider = None;
             let mut last_mft_report = 0;
             let mut discovery_events = 0usize;
+            let mut directories = 0usize;
+            let mut files = 0usize;
             let started = Instant::now();
             let observe = |event: zdirstat::scan::ScanEvent<'_>| {
                 used_mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
@@ -61,6 +63,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             started.elapsed().as_secs_f64()
                         );
                     }
+                }
+                if matches!(event, zdirstat::scan::ScanEvent::DirectoryFinished { .. }) {
+                    directories += 1;
+                }
+                if matches!(event, zdirstat::scan::ScanEvent::FileFound) {
+                    files += 1;
+                }
+                if matches!(event, zdirstat::scan::ScanEvent::TraversalFinished) {
+                    eprintln!(
+                        "traversal finished after {:.4}s, {directories} directories, {files} files",
+                        started.elapsed().as_secs_f64()
+                    );
                 }
                 if let zdirstat::scan::ScanEvent::MftProgress {
                     processed, total, ..

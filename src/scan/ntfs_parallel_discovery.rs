@@ -1,6 +1,6 @@
 //! Bounded parallel directory-index discovery for scoped MFT scans.
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     ops::ControlFlow,
     path::{Component, Path, PathBuf},
@@ -33,6 +33,26 @@ fn interrupted() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "NTFS discovery cancelled")
 }
 
+fn accept_name(
+    names: &mut HashMap<(u64, Vec<u16>), u64>,
+    parent: u64,
+    name: &[u16],
+    reference: u64,
+) -> io::Result<bool> {
+    let key = (parent, name.to_vec());
+    names.try_reserve(1).map_err(io::Error::other)?;
+    match names.entry(key) {
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(reference);
+            Ok(true)
+        }
+        std::collections::hash_map::Entry::Occupied(slot) if *slot.get() == reference => Ok(false),
+        std::collections::hash_map::Entry::Occupied(_) => {
+            Err(io::Error::other("duplicate NTFS path"))
+        }
+    }
+}
+
 /// Run workers with independent verified volume handles. Result and work
 /// queues are bounded; directory jobs are queued only after their parent job
 /// is accepted, so the returned observations remain parent-before-child.
@@ -49,6 +69,7 @@ where
 {
     let workers = workers.clamp(1, 16);
     let cancelled = AtomicBool::new(false);
+    let token = super::native::worker_token()?;
     std::thread::scope(|scope| {
         let (messages, received) = mpsc::sync_channel::<Message>(workers * 16);
         let mut senders = Vec::with_capacity(workers);
@@ -57,8 +78,10 @@ where
             senders.push(sender);
             let messages = messages.clone();
             let cancelled = &cancelled;
+            let token = token.clone();
             scope.spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    super::native::apply_worker_token(&token)?;
                     worker(id, tasks, &messages, cancelled, volume_id, open_verified)
                 }));
                 let error = match result {
@@ -79,8 +102,7 @@ where
             let mut active = 0usize;
             let mut jobs = Vec::new();
             let mut directories = HashSet::from([root_reference]);
-            let mut names = HashSet::new();
-            let mut paths = HashSet::from([root.to_owned()]);
+            let mut names = HashMap::new();
             loop {
                 while !pending.is_empty() && !idle.is_empty() {
                     let id = idle.pop().unwrap();
@@ -103,18 +125,13 @@ where
                         idle.push(id);
                     }
                     Message::Child { job, descend } => {
-                        let key = (
+                        if !accept_name(
+                            &mut names,
                             job.parent_reference,
+                            &job.child.name,
                             job.child.reference,
-                            job.child.name.clone(),
-                        );
-                        names.try_reserve(1).map_err(io::Error::other)?;
-                        if !names.insert(key) {
+                        )? {
                             continue;
-                        }
-                        paths.try_reserve(1).map_err(io::Error::other)?;
-                        if !paths.insert(job.path.clone()) {
-                            return Err(io::Error::other("duplicate NTFS path"));
                         }
                         if descend {
                             directories.try_reserve(1).map_err(io::Error::other)?;
@@ -142,6 +159,21 @@ where
         drop(senders);
         outcome
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_names_are_scoped_to_parent_and_verify_reference() {
+        let mut names = HashMap::new();
+        assert!(accept_name(&mut names, 1, &[120], 7).unwrap());
+        assert!(!accept_name(&mut names, 1, &[120], 7).unwrap());
+        assert!(accept_name(&mut names, 1, &[120], 8).is_err());
+        assert!(accept_name(&mut names, 2, &[120], 8).unwrap());
+        assert!(accept_name(&mut names, 1, &[121], 7).unwrap());
+    }
 }
 
 fn worker<F>(
@@ -195,7 +227,7 @@ where
                         String::from_utf16(&child.name).map_err(io::Error::other)?,
                     );
                     let mut components = Path::new(&name).components();
-                    if !matches!(components.next(), Some(Component::Normal(_)))
+                    if !matches!(components.next(), Some(Component::Normal(component)) if component == name)
                         || components.next().is_some()
                     {
                         return Err(io::Error::other("invalid NTFS path component"));

@@ -4,13 +4,13 @@
 //! and records unknown hard-link counts and incomplete allocation evidence.
 use super::{windows_dirinfo::DirectoryReader, *};
 
-const UNFENCED_DIRECTORY_ISSUE: &str =
+pub(super) const UNFENCED_DIRECTORY_ISSUE: &str =
     "Windows batched directory scan is provisional: individual file identities were not rechecked";
 
 #[cfg(test)]
 #[allow(dead_code)]
 #[path = "../../tests/support/windows_security.rs"]
-mod windows_security;
+pub(super) mod windows_security;
 
 /// Scan under the caller's effective token. Unsupported root enumeration is
 /// returned before any observations so the caller may safely use the walker.
