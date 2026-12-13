@@ -692,6 +692,27 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(current.snapshot.root().path, root);
+        let branch = root.join("branch");
+        let selected = indexed_layout(
+            &client,
+            &branch,
+            &branch,
+            map,
+            bounds,
+            ByteMetric::Apparent,
+            true,
+            Some(revision),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(selected.snapshot.root().path, branch);
+        assert!(
+            selected
+                .snapshot
+                .entries()
+                .any(|entry| entry.path == branch.join("file"))
+        );
         let error = indexed_layout(
             &client,
             &root,
