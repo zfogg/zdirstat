@@ -952,6 +952,20 @@ mod tests {
         assert!(registry.ensure_current_attempt(&first).is_ok());
         assert!(registry.directory(&request).unwrap().is_some());
         assert!(registry.publish(first.clone()).is_err());
+        {
+            let mut slots = registry.0.lock().unwrap();
+            PreviewRegistry::expire_previous(
+                &mut slots,
+                Instant::now() + PreviewRegistry::PREVIOUS_LIFETIME,
+            );
+        }
+        assert!(matches!(
+            registry.directory(&request),
+            Err(PreviewReadError::Changed)
+        ));
+        // Expiration releases the registry's pin, not an already-admitted read.
+        assert!(registry.ensure_current_attempt(&first).is_ok());
+        assert!(first.directory(None, None, None, 1).unwrap().is_some());
         preview
             .accept(ScanEvent::Observed(&observed(
                 root.join("two"),
