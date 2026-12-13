@@ -53,6 +53,19 @@ fn navigation_due(
     Some(selected) != requested && admit_preview_page(last, epoch, now)
 }
 
+fn preview_base_visible(base: Revision, committed: Revision) -> bool {
+    base <= committed
+}
+
+fn preview_page_current(
+    page_base: Revision,
+    page_epoch: u64,
+    latest_base: Option<Revision>,
+    latest: Option<&super::PreviewDescriptor>,
+) -> bool {
+    latest_base == Some(page_base) && latest.is_some_and(|view| view.epoch == page_epoch)
+}
+
 #[cfg(test)]
 mod preview_throttle_tests {
     use super::*;
@@ -156,6 +169,38 @@ mod preview_throttle_tests {
         assert_eq!(requested, None);
         assert!(!matches_browse_request(Some(&selected), child));
     }
+
+    #[test]
+    fn committed_revisions_do_not_invalidate_an_independent_preview_attempt() {
+        let descriptor = super::super::PreviewDescriptor {
+            epoch: 7,
+            revision: Revision(3),
+            files_sized: 1,
+            files_found: 2,
+            discovery_complete: false,
+        };
+        assert!(preview_base_visible(Revision(10), Revision(10)));
+        assert!(preview_base_visible(Revision(10), Revision(11)));
+        assert!(!preview_base_visible(Revision(12), Revision(11)));
+        assert!(preview_page_current(
+            Revision(10),
+            7,
+            Some(Revision(10)),
+            Some(&descriptor)
+        ));
+        assert!(!preview_page_current(
+            Revision(11),
+            7,
+            Some(Revision(10)),
+            Some(&descriptor)
+        ));
+        assert!(!preview_page_current(
+            Revision(10),
+            8,
+            Some(Revision(10)),
+            Some(&descriptor)
+        ));
+    }
 }
 
 /// A completed refresh can be too large to materialize as one snapshot.
@@ -246,6 +291,7 @@ async fn stream_forced_refresh_inner(
     let mut last_preview_page = None;
     let mut latest_preview: Option<super::PreviewDescriptor> = None;
     let mut latest_root: Option<std::path::PathBuf> = None;
+    let mut latest_base: Option<Revision> = None;
     let mut requested_directory: Option<PreviewBrowse> = None;
     let mut page_tasks: tokio::task::JoinSet<(
         super::PreviewDirectoryRequest,
@@ -256,9 +302,8 @@ async fn stream_forced_refresh_inner(
         tokio::select! {
             result = page_tasks.join_next(), if !page_tasks.is_empty() => {
                 if let Some(Ok((request, base, page))) = result
-                    && base == cursor
+                    && preview_page_current(base, request.epoch, latest_base, latest_preview.as_ref())
                     && let Some(latest) = latest_preview.as_ref()
-                    && latest.epoch == request.epoch
                     && matches_browse_request(directory.as_deref(), PreviewBrowse {
                         directory: request.directory, after: request.after, before: request.before,
                     })
@@ -294,7 +339,7 @@ async fn stream_forced_refresh_inner(
                 // scan can pause while the user changes directory or page.
                 let browse = directory.as_ref().and_then(|selected| selected.lock().ok().map(|v| *v)).unwrap_or_default();
                 if allow_paged
-                    && let (Some(paged), Some(root)) = (&latest_preview, &latest_root)
+                    && let (Some(paged), Some(root), Some(base)) = (&latest_preview, &latest_root, latest_base)
                     && navigation_due(browse, requested_directory, &mut last_preview_page, paged.epoch, Instant::now())
                 {
                     page_tasks.abort_all();
@@ -309,7 +354,7 @@ async fn stream_forced_refresh_inner(
                     page_tasks.spawn(async move {
                         let page = tokio::time::timeout(Duration::from_secs(5), client.preview_directory(&request))
                             .await.ok().and_then(Result::ok);
-                        (request, cursor, page)
+                        (request, base, page)
                     });
                 }
                 let status = client.force_refresh_status(&ticket).await.map_err(|error| {
@@ -381,10 +426,13 @@ async fn stream_forced_refresh_inner(
                 })? {
                     StreamEvent::Preview { generation, instance, base, root, snapshot, problem, paged }
                         if generation == ticket.generation && instance == ticket.instance
-                            && dunce::simplified(&root) == dunce::simplified(requested) && base == cursor => {
+                            && dunce::simplified(&root) == dunce::simplified(requested)
+                            && preview_base_visible(base, cursor) => {
                         if let Some(problem) = problem { publish(ForcedRefreshUpdate::Problem(problem)); }
                         if let Some(paged) = paged {
-                            if latest_preview.as_ref().is_some_and(|old| old.epoch != paged.epoch) {
+                            if latest_preview.as_ref().is_some_and(|old| old.epoch != paged.epoch)
+                                || latest_base.is_some_and(|old| old != base)
+                            {
                                 page_tasks.abort_all();
                                 reset_browse(directory.as_deref(), &mut requested_directory);
                             }
@@ -400,6 +448,7 @@ async fn stream_forced_refresh_inner(
                             }
                             latest_preview = Some(paged.clone());
                             latest_root = Some(root.clone());
+                            latest_base = Some(base);
                             if allow_paged && page_tasks.is_empty()
                                 && admit_preview_page(&mut last_preview_page, paged.epoch, Instant::now()) {
                                 requested_directory = Some(browse);
@@ -415,6 +464,7 @@ async fn stream_forced_refresh_inner(
                         }
                         latest_preview = None;
                         latest_root = None;
+                        latest_base = None;
                         page_tasks.abort_all();
                         reset_browse(directory.as_deref(), &mut requested_directory);
                         match snapshot {
@@ -430,19 +480,14 @@ async fn stream_forced_refresh_inner(
                         }
                     }
                     StreamEvent::Commit { commit } => {
-                        latest_preview = None;
-                        page_tasks.abort_all();
                         if commit.revision != Revision(cursor.0.saturating_add(1)) {
                             publish(ForcedRefreshUpdate::Clear);
                             return Err("forced refresh stream has a revision gap".into());
                         }
                         stream.acknowledge(commit.revision).await.map_err(|error| error.to_string())?;
                         cursor = commit.revision;
-                        publish(ForcedRefreshUpdate::Clear);
                     }
                     StreamEvent::CommitPaged { revision } => {
-                        latest_preview = None;
-                        page_tasks.abort_all();
                         if revision != Revision(cursor.0.saturating_add(1)) {
                             publish(ForcedRefreshUpdate::Clear);
                             return Err("forced refresh stream has a revision gap".into());
@@ -451,7 +496,6 @@ async fn stream_forced_refresh_inner(
                         // complete provisional snapshot fenced by the watermark.
                         stream.acknowledge(revision).await.map_err(|error| error.to_string())?;
                         cursor = revision;
-                        publish(ForcedRefreshUpdate::Clear);
                     }
                     StreamEvent::Resnapshot { .. } => {
                         publish(ForcedRefreshUpdate::Clear);
