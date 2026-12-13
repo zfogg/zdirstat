@@ -15,21 +15,44 @@ use windows_sys::Win32::{
     Storage::FileSystem::{CreateDirectoryW, GetVolumeInformationW, GetVolumePathNameW},
 };
 
-pub(super) struct PrivateDirectory(PathBuf);
+mod parent;
+
+pub(super) fn default_parent() -> io::Result<PathBuf> {
+    if crate::util::elevation::is_elevated()? {
+        let windows = std::env::var_os("WINDIR").ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "Windows directory is unavailable")
+        })?;
+        Ok(PathBuf::from(windows).join(r"System32\config\systemprofile\AppData\Local"))
+    } else {
+        Ok(std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir))
+    }
+}
+
+pub(super) struct PrivateDirectory {
+    path: PathBuf,
+    _ancestors: Vec<std::fs::File>,
+}
 
 impl PrivateDirectory {
     pub(super) fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     pub(super) fn create(parent: &Path) -> io::Result<Self> {
         let parent = dunce::canonicalize(parent)?;
         ensure_persistent_acls(&parent)?;
-        // Owner, LocalSystem and administrators may access the directory and
-        // its descendants. Do not inherit potentially permissive parent ACLs.
-        let sddl: Vec<u16> = "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
-            .encode_utf16()
-            .collect();
+        let ancestors = parent::pin(&parent)?;
+        // An elevated user's ordinary SID is also present in its unelevated
+        // token. Use the Administrators owner and suppress implicit owner ACL
+        // changes on descendants, while allowing System and Administrators.
+        let sddl = if crate::util::elevation::is_elevated()? {
+            "O:BAD:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
+        } else {
+            "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
+        };
+        let sddl: Vec<u16> = sddl.encode_utf16().collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
         // SAFETY: sddl is NUL terminated and descriptor is an out pointer.
         if unsafe {
@@ -72,7 +95,10 @@ impl PrivateDirectory {
             let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
             // SAFETY: name and attributes remain valid throughout the call.
             if unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } != 0 {
-                return Ok(Self(path));
+                return Ok(Self {
+                    path,
+                    _ancestors: ancestors,
+                });
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::AlreadyExists {
@@ -123,35 +149,54 @@ fn ensure_persistent_acls(parent: &Path) -> io::Result<()> {
 
 impl Drop for PrivateDirectory {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.0);
+        let _ = std::fs::remove_dir(&self.path);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        fs::OpenOptions,
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
+    };
     use windows_sys::Win32::Security::{
+        ACL,
         Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
-            SE_FILE_OBJECT,
+            SE_FILE_OBJECT, SetSecurityInfo,
         },
-        DACL_SECURITY_INFORMATION,
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, IsWellKnownSid,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
+        WinBuiltinAdministratorsSid,
     };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, WRITE_DAC,
+    };
+
+    fn fixture() -> tempfile::TempDir {
+        let base = default_parent().unwrap();
+        tempfile::Builder::new()
+            .prefix("zdirstat-acl-test-")
+            .tempdir_in(base)
+            .unwrap()
+    }
 
     #[test]
     fn preview_directory_has_private_inheritable_acl_and_is_removed() {
-        let parent = tempfile::tempdir().unwrap();
+        let parent = fixture();
         let private = PrivateDirectory::create(parent.path()).unwrap();
         let path = private.path().to_owned();
         let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        let mut owner: PSID = ptr::null_mut();
         // SAFETY: name is NUL terminated, unused outputs are null, and descriptor is writable.
         let status = unsafe {
             GetNamedSecurityInfoW(
                 name.as_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
+                DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                &mut owner,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -159,6 +204,12 @@ mod tests {
             )
         };
         assert_eq!(status, 0);
+        if crate::util::elevation::is_elevated().unwrap() {
+            assert_ne!(
+                unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) },
+                0
+            );
+        }
         let mut text = ptr::null_mut();
         let mut length = 0u32;
         // SAFETY: descriptor is returned by Windows and the output pointers are writable.
@@ -181,6 +232,9 @@ mod tests {
             LocalFree(descriptor.cast());
         }
         assert!(sddl.starts_with("D:P"), "{sddl}");
+        if crate::util::elevation::is_elevated().unwrap() {
+            assert!(sddl.contains("(D;OICI;"), "{sddl}");
+        }
         assert_eq!(sddl.matches("OICI").count(), 3, "{sddl}");
         for sid in ["OW", "SY", "BA"] {
             assert!(sddl.contains(&format!(";;;{sid})")), "{sddl}");
@@ -192,5 +246,72 @@ mod tests {
         std::fs::remove_file(path.join("probe")).unwrap();
         drop(private);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn parent_guard_rejects_untrusted_delete_child_grant() {
+        let fixture = fixture();
+        let file = OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(fixture.path())
+            .unwrap();
+        let sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)(A;;0x00000040;;;WD)\0"
+            .encode_utf16()
+            .collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let mut present = 0;
+        let mut defaulted = 0;
+        let mut dacl: *mut ACL = ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)
+            },
+            0
+        );
+        assert_ne!(present, 0);
+        let status = unsafe {
+            SetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                dacl,
+                ptr::null(),
+            )
+        };
+        unsafe {
+            LocalFree(descriptor.cast());
+        }
+        assert_eq!(status, 0);
+        drop(file);
+        assert_eq!(
+            parent::pin(fixture.path()).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn parent_guard_prevents_rename_until_released() {
+        let fixture = fixture();
+        let original = fixture.path().to_owned();
+        let moved = original.with_extension("moved");
+        let guard = parent::pin(&original).unwrap();
+        assert!(std::fs::rename(&original, &moved).is_err());
+        drop(guard);
+        std::fs::rename(&original, &moved).unwrap();
+        std::fs::rename(&moved, &original).unwrap();
     }
 }

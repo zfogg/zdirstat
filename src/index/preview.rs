@@ -392,7 +392,11 @@ impl PreviewIndex {
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
         #[cfg(windows)]
-        let default_parent = parent.is_none().then(std::env::temp_dir);
+        let default_parent = if parent.is_none() {
+            Some(private_windows::default_parent()?)
+        } else {
+            None
+        };
         #[cfg(windows)]
         let private_parent = private_windows::PrivateDirectory::create(
             parent

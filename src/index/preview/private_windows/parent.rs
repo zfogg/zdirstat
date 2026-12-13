@@ -1,0 +1,273 @@
+//! Pin and validate the parent chain before creating a privileged preview.
+
+use std::{
+    fs::{File, OpenOptions},
+    io, mem,
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
+    path::Path,
+    ptr,
+};
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, ERROR_NO_TOKEN, ERROR_SUCCESS, HANDLE, LocalFree},
+    Security::{
+        ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+        Authorization::{ConvertStringSidToSidW, GetSecurityInfo, SE_FILE_OBJECT},
+        DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetTokenInformation, INHERIT_ONLY_ACE,
+        IsValidAcl, IsValidSid, IsWellKnownSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        PSID, TOKEN_QUERY, TOKEN_USER, TokenUser, WinBuiltinAdministratorsSid,
+        WinCreatorOwnerRightsSid, WinLocalSystemSid,
+    },
+    Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, READ_CONTROL,
+    },
+    System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken},
+};
+
+// Delete, delete-child, write owner/DACL/attributes/data, generic write/all.
+const REPLACE_RIGHTS: u32 = 0x500d_0142;
+
+struct Handle(HANDLE);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: this wrapper owns a token handle returned by Windows.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+struct Descriptor(PSECURITY_DESCRIPTOR);
+impl Drop for Descriptor {
+    fn drop(&mut self) {
+        // SAFETY: GetSecurityInfo allocated this security descriptor.
+        unsafe {
+            LocalFree(self.0.cast());
+        }
+    }
+}
+
+struct LocalSid(PSID);
+impl Drop for LocalSid {
+    fn drop(&mut self) {
+        // SAFETY: ConvertStringSidToSidW allocated this SID.
+        unsafe {
+            LocalFree(self.0.cast());
+        }
+    }
+}
+
+struct Identity {
+    user: Vec<usize>,
+    installer: LocalSid,
+    trust_user: bool,
+}
+
+impl Identity {
+    fn current() -> io::Result<Self> {
+        let mut token = ptr::null_mut();
+        // SAFETY: pseudo-handles are valid and token is an output pointer.
+        // Prefer the effective thread token when impersonating.
+        if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_NO_TOKEN as i32) {
+                return Err(error);
+            }
+            // SAFETY: the process pseudo-handle and output pointer are valid.
+            if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let token = Handle(token);
+        let mut size = 0;
+        // SAFETY: this call queries the required buffer size.
+        unsafe {
+            GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut size);
+        }
+        if size < mem::size_of::<TOKEN_USER>() as u32 || size > 64 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid preview identity",
+            ));
+        }
+        let mut user = vec![0usize; (size as usize).div_ceil(mem::size_of::<usize>())];
+        // SAFETY: user is aligned and has at least the requested byte length.
+        if unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenUser,
+                user.as_mut_ptr().cast(),
+                size,
+                &mut size,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let sid: Vec<u16> = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464\0"
+            .encode_utf16()
+            .collect();
+        let mut installer = ptr::null_mut();
+        // SAFETY: the input is NUL-terminated and installer is writable.
+        if unsafe { ConvertStringSidToSidW(sid.as_ptr(), &mut installer) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            user,
+            installer: LocalSid(installer),
+            // An elevated UAC token and its unelevated counterpart share the
+            // same user SID. That SID alone is not an elevated trust boundary.
+            trust_user: !crate::util::elevation::is_elevated()?,
+        })
+    }
+
+    fn trusted(&self, sid: PSID, owner_rights: bool) -> bool {
+        // SAFETY: caller supplies a bounded SID from the Windows descriptor.
+        if sid.is_null() || unsafe { IsValidSid(sid) } == 0 {
+            return false;
+        }
+        // SAFETY: user contains the aligned, live TokenUser response.
+        let current = unsafe { (*(self.user.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        // SAFETY: each SID is valid and remains alive for these comparisons.
+        unsafe {
+            (self.trust_user && EqualSid(sid, current) != 0)
+                || EqualSid(sid, self.installer.0) != 0
+                || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+                || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+                || (owner_rights && IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0)
+        }
+    }
+}
+
+/// Holds ancestor handles without delete sharing until the preview is removed.
+pub(super) fn pin(parent: &Path) -> io::Result<Vec<File>> {
+    let identity = Identity::current()?;
+    let ancestors: Vec<_> = parent.ancestors().collect();
+    let mut handles = Vec::with_capacity(ancestors.len());
+    for path in ancestors.into_iter().rev() {
+        let file = OpenOptions::new()
+            .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "preview parent contains a reparse point",
+            ));
+        }
+        check_acl(&file, &identity)?;
+        handles.push(file);
+    }
+    Ok(handles)
+}
+
+fn check_acl(file: &File, identity: &Identity) -> io::Result<()> {
+    let mut owner: PSID = ptr::null_mut();
+    let mut dacl: *mut ACL = ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: file is open and all output pointers are writable.
+    let status = unsafe {
+        GetSecurityInfo(
+            file.as_raw_handle(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            &mut dacl,
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let _descriptor = Descriptor(descriptor);
+    // SAFETY: dacl is part of the descriptor retained above when non-null.
+    if !identity.trusted(owner, false) || dacl.is_null() || unsafe { IsValidAcl(dacl) } == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "preview parent has an untrusted owner or ACL",
+        ));
+    }
+    // SAFETY: the ACL has been validated and remains owned by descriptor.
+    let count = unsafe { (*dacl).AceCount };
+    for number in 0..u32::from(count) {
+        let mut raw = ptr::null_mut();
+        // SAFETY: number is within the validated ACL and raw is writable.
+        if unsafe { GetAce(dacl, number, &mut raw) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: GetAce returned an aligned entry in the validated ACL.
+        let header = unsafe { &*(raw.cast::<ACE_HEADER>()) };
+        if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
+            continue;
+        }
+        match header.AceType {
+            1 => continue, // A deny ACE cannot grant replacement rights.
+            0 => {
+                let sid_offset = mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
+                let ace_size = usize::from(header.AceSize);
+                if ace_size < sid_offset + 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid preview parent ACE",
+                    ));
+                }
+                // SAFETY: the ACE size was checked before casting.
+                let ace = unsafe { &*(raw.cast::<ACCESS_ALLOWED_ACE>()) };
+                let sid = ptr::addr_of!(ace.SidStart).cast_mut().cast();
+                // The SID has an eight-byte header followed by 32-bit
+                // subauthorities. Check its declared length before passing
+                // the pointer to any Windows SID routine.
+                // SAFETY: the minimum SID header fits within this ACE.
+                let count = unsafe { *ptr::addr_of!(ace.SidStart).cast::<u8>().add(1) } as usize;
+                if count > 15 || sid_offset + 8 + count * 4 > ace_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid preview parent SID",
+                    ));
+                }
+                if ace.Mask & REPLACE_RIGHTS != 0 && !identity.trusted(sid, true) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "preview parent grants replacement rights to another principal",
+                    ));
+                }
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "unsupported preview parent ACE",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elevated_policy_does_not_trust_the_ordinary_user_sid() {
+        let mut identity = Identity::current().unwrap();
+        // SAFETY: the token buffer remains alive and contains TOKEN_USER.
+        let user = unsafe { (*(identity.user.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        if unsafe { IsWellKnownSid(user, WinLocalSystemSid) } != 0
+            || unsafe { IsWellKnownSid(user, WinBuiltinAdministratorsSid) } != 0
+            || unsafe { EqualSid(user, identity.installer.0) } != 0
+        {
+            return;
+        }
+        identity.trust_user = true;
+        assert!(identity.trusted(user, false));
+        identity.trust_user = false;
+        assert!(!identity.trusted(user, false));
+    }
+}
