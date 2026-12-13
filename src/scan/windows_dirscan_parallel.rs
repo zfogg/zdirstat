@@ -287,7 +287,9 @@ pub(super) fn scan(
     if scan.cancelled {
         return Err(interrupted());
     }
-    scan.finish_with_observations(previous, started)
+    // This foreground fallback returns only the snapshot to its caller.
+    // Avoid building a second per-entry observation map that it discards.
+    scan.finish(previous, started)
 }
 
 #[cfg(test)]
