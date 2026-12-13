@@ -1226,6 +1226,132 @@ impl Refresh for FakeRefresh {
     }
 }
 
+struct HeldPreviewRefresh {
+    root: PathBuf,
+    completion: std::sync::Mutex<Option<zdirstat::api::ReconcileCompletion>>,
+}
+
+impl Refresh for HeldPreviewRefresh {
+    fn roots(&self) -> Vec<PathBuf> {
+        vec![self.root.clone()]
+    }
+
+    fn request(&self, _: &Path) -> RefreshReply {
+        RefreshReply::Fresh
+    }
+
+    fn force(&self, root: &Path, completion: zdirstat::api::ReconcileCompletion) -> Option<u64> {
+        if root != self.root {
+            return None;
+        }
+        *self.completion.lock().unwrap() = Some(completion);
+        Some(1)
+    }
+}
+
+#[tokio::test]
+async fn forced_preview_survives_another_roots_commit() {
+    use zdirstat::{
+        api::ForcedRefreshUpdate, daemon::Preview, scan::NativeSnapshotProvider,
+        snapshot::LocalSnapshotProvider,
+    };
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("root");
+    let other = fixture.path().join("other");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&other).unwrap();
+    fs::write(root.join("fresh"), b"data").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let other = fs::canonicalize(other).unwrap();
+    let index = Index::open(fixture.path().join("index.sqlite")).unwrap();
+    let initial = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    assert_eq!(
+        index.commit(&[initial]).unwrap().unwrap().revision,
+        Revision(1)
+    );
+    let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+    let refresh = Arc::new(HeldPreviewRefresh {
+        root: root.clone(),
+        completion: std::sync::Mutex::new(None),
+    });
+    let api = Api::new(index.clone(), refresh.clone()).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let addr = bound.addresses()[0];
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let client = Client::new(&format!("http://{addr}"), None, None).unwrap();
+    let (updates, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let scan_root = root.clone();
+    let task = tokio::spawn(async move {
+        zdirstat::api::stream_forced_refresh(&client, &scan_root, |update| {
+            if matches!(update, ForcedRefreshUpdate::Preview(_)) {
+                let _ = updates.send(());
+            }
+        })
+        .await
+    });
+    tokio::time::timeout(WAIT, async {
+        while refresh.completion.lock().unwrap().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("forced refresh was not admitted");
+    api.preview(Preview::Snapshot {
+        generation: 1,
+        base: Revision(1),
+        root: root.clone(),
+        snapshot: snapshot.clone(),
+    });
+    tokio::time::timeout(WAIT, received.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    fs::write(other.join("change"), b"other root").unwrap();
+    let scan = index
+        .scan(&other, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit = index.commit(&[scan]).unwrap().unwrap();
+    assert_eq!(commit.revision, Revision(2));
+    api.publish(&[commit]).unwrap();
+    // Give the committed stream a chance to advance before the next
+    // coalesced preview publication.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    api.preview(Preview::Snapshot {
+        generation: 1,
+        base: Revision(1),
+        root: root.clone(),
+        snapshot,
+    });
+    tokio::time::timeout(WAIT, received.recv())
+        .await
+        .expect("preview was lost after an unrelated commit")
+        .unwrap();
+    refresh
+        .completion
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap()
+        .send(Ok(()))
+        .unwrap();
+    tokio::time::timeout(WAIT, task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    server.abort();
+}
+
 #[tokio::test]
 async fn query_pins_pages_and_stream_recovers_across_failed_and_delayed_publication() {
     let temp = tempfile::tempdir().unwrap();
