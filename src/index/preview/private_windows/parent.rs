@@ -208,7 +208,9 @@ fn check_acl(file: &File, identity: &Identity) -> io::Result<()> {
             continue;
         }
         match header.AceType {
-            1 => continue, // A deny ACE cannot grant replacement rights.
+            // Standard, object, callback, and callback-object deny ACEs
+            // cannot grant a principal replacement rights.
+            1 | 6 | 10 | 12 => continue,
             0 => {
                 let sid_offset = mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart);
                 let ace_size = usize::from(header.AceSize);
