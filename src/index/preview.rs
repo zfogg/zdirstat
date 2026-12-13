@@ -34,7 +34,7 @@ pub(crate) struct PreviewIndex {
 }
 
 pub(crate) struct PreviewDirectory {
-    directory: tempfile::TempDir,
+    directory: crate::index::private_temp::PrivateTempDir,
     _registration: crate::scan::internal_paths::InternalDirectory,
     installed: AtomicBool,
 }
@@ -558,9 +558,7 @@ impl PreviewDirectory {
 
 impl PreviewIndex {
     pub fn new(root: PathBuf) -> io::Result<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix("zdirstat-preview-")
-            .tempdir()?;
+        let directory = crate::index::private_temp::PrivateTempDir::new("zdirstat-preview-")?;
         let registration =
             crate::scan::internal_paths::InternalDirectory::register(directory.path())?;
         let index =
@@ -808,6 +806,20 @@ impl PreviewIndex {
 mod tests {
     use super::*;
     use crate::snapshot::{ByteSizes, Bytes};
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_directory_is_private_at_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let preview = PreviewIndex::new(root).unwrap();
+        let mode = std::fs::metadata(preview.directory.directory.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o077, 0);
+    }
 
     #[test]
     fn transport_sized_pages_keep_forward_and_reverse_cursors() {

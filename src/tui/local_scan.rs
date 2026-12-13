@@ -57,15 +57,13 @@ pub(super) struct PagedLocalReady {
 }
 
 struct TemporaryIndexDirectory {
-    directory: tempfile::TempDir,
+    directory: crate::index::private_temp::PrivateTempDir,
     _registration: crate::scan::internal_paths::InternalDirectory,
 }
 
 impl TemporaryIndexDirectory {
     fn new() -> io::Result<Self> {
-        let directory = tempfile::Builder::new()
-            .prefix("zdirstat-scan-")
-            .tempdir()?;
+        let directory = crate::index::private_temp::PrivateTempDir::new("zdirstat-scan-")?;
         let registration =
             crate::scan::internal_paths::InternalDirectory::register(directory.path())?;
         Ok(Self {

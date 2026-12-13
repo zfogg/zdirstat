@@ -85,6 +85,98 @@ impl Treemap {
     }
 }
 
+#[cfg(test)]
+mod bounded_layout_tests {
+    use super::*;
+    use crate::snapshot::{ByteSizes, Counts};
+    use std::time::UNIX_EPOCH;
+
+    fn entry(id: u64, parent: Option<EntryId>, value: Bytes, kind: EntryKind) -> Entry {
+        Entry {
+            id: EntryId(id),
+            parent,
+            path: format!("root/{id}").into(),
+            kind,
+            object: None,
+            observed_bytes: ByteSizes {
+                apparent: value,
+                allocated: value,
+            },
+            subtree_bytes: ByteSizes {
+                apparent: value,
+                allocated: value,
+            },
+            descendants: Counts::default(),
+            observed_at: None,
+            modified_at: None,
+            created_at: None,
+            coverage: Coverage::Complete,
+            stale: false,
+        }
+    }
+
+    #[test]
+    fn bounded_partition_matches_existing_geometry_and_group_totals() {
+        let parent = entry(1, None, Bytes::Known(1000), EntryKind::Directory);
+        let entries: Vec<_> = (2..402)
+            .map(|id| {
+                let bytes = if id % 31 == 0 {
+                    Bytes::Unknown
+                } else if id % 23 == 0 {
+                    Bytes::Partial(id % 53)
+                } else {
+                    Bytes::Known(id % 53)
+                };
+                entry(id, Some(parent.id), bytes, EntryKind::File)
+            })
+            .collect();
+        let map = Treemap::with_minimum_footprint(4, 3);
+        for rect in [
+            LayoutRect {
+                left: 0.0,
+                top: 0.0,
+                right: 20.0,
+                bottom: 10.0,
+            },
+            LayoutRect {
+                left: 0.0,
+                top: 0.0,
+                right: 40.0,
+                bottom: 30.0,
+            },
+        ] {
+            let baseline = map.partition(
+                &parent,
+                entries.iter().collect(),
+                ByteMetric::Apparent,
+                rect,
+                1000,
+            );
+            let bounded = map
+                .partition_bounded(
+                    &parent,
+                    entries.iter().cloned().map(|entry| {
+                        let age =
+                            AgeSummary::for_entry(&entry, UNIX_EPOCH, AgeSource::Modification);
+                        super::super::bounded::Candidate { entry, age }
+                    }),
+                    ByteMetric::Apparent,
+                    rect,
+                    1000,
+                    UNIX_EPOCH,
+                )
+                .unwrap();
+            assert_eq!(bounded.len(), baseline.len());
+            for (actual, (expected, expected_rect)) in bounded.iter().zip(baseline) {
+                assert_eq!(actual.id, expected.id);
+                assert_eq!(actual.weight, expected.weight);
+                assert_eq!(actual.rect, expected_rect);
+                assert_eq!(actual.group_count, expected.members.len() as u64);
+            }
+        }
+    }
+}
+
 impl LayoutRect {
     pub fn width(self) -> f64 {
         self.right - self.left
@@ -342,6 +434,17 @@ struct Part {
     members: Vec<EntryId>,
 }
 
+/// A layout part whose grouped members stay in the index instead of being
+/// copied into a vector. The output adapter uses count for its Other label.
+#[allow(dead_code, reason = "Indexed output is being connected to this layout")]
+pub(super) struct BoundedPart {
+    pub id: Option<TileId>,
+    pub weight: Bytes,
+    pub rect: LayoutRect,
+    pub age: AgeSummary,
+    pub group_count: u64,
+}
+
 fn pack(mut parts: &[Part], mut rect: LayoutRect, mut total: u128) -> Vec<LayoutRect> {
     let mut output = Vec::with_capacity(parts.len());
     while let Some(first) = parts.first() {
@@ -480,6 +583,162 @@ impl Siblings<'_> {
 }
 
 impl Treemap {
+    /// Partition an indexed directory while retaining only siblings that
+    /// could occupy a standalone footprint in this output rectangle.
+    #[allow(dead_code, reason = "Indexed output is being connected to this layout")]
+    pub(super) fn partition_bounded(
+        self,
+        parent: &Entry,
+        entries: impl IntoIterator<Item = super::bounded::Candidate>,
+        metric: ByteMetric,
+        rect: LayoutRect,
+        parent_weight: u64,
+        reference: std::time::SystemTime,
+    ) -> std::io::Result<Vec<BoundedPart>> {
+        let min_area = self.min_width * self.min_height;
+        let canvas_area = rect.width() * rect.height();
+        if rect.width() < 0.0
+            || rect.height() < 0.0
+            || !min_area.is_finite()
+            || min_area <= 0.0
+            || !canvas_area.is_finite()
+            || canvas_area < 0.0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid bounded map geometry",
+            ));
+        }
+        // Include one extra candidate to avoid excluding a boundary tile due
+        // to floating-point rounding. BTreeMap grows only as entries arrive.
+        let capacity = ((canvas_area / min_area).ceil() as usize)
+            .saturating_add(1)
+            .max(1)
+            .min(self.limit);
+        let mut siblings =
+            super::bounded::BoundedSiblings::new(capacity, metric, self.age_source, reference)?;
+        for entry in entries {
+            siblings.push(entry)?;
+        }
+        let all = siblings.remainder(0)?;
+        if all.area == 0 {
+            return Ok(Vec::new());
+        }
+        let overhead = parent_weight.saturating_sub(all.area.try_into().unwrap_or(u64::MAX));
+        let total = all
+            .area
+            .checked_add(u128::from(overhead))
+            .ok_or_else(|| std::io::Error::other("map area weight overflow"))?;
+        let top: Vec<_> = siblings.top().collect();
+        let mut standalone = top
+            .iter()
+            .take_while(|item| {
+                let weight = amount(item.entry.subtree_bytes.get(metric));
+                weight > 0 && weight as f64 / total as f64 * canvas_area >= min_area
+            })
+            .count()
+            .clamp(1, top.len());
+        loop {
+            let mut parts: Vec<_> = top[..standalone]
+                .iter()
+                .map(|item| {
+                    let weight = item.entry.subtree_bytes.get(metric);
+                    (
+                        Part {
+                            id: Some(TileId::Entry(item.entry.id)),
+                            weight,
+                            area_weight: u128::from(amount(weight)),
+                            members: Vec::new(),
+                        },
+                        item.age,
+                        0,
+                    )
+                })
+                .collect();
+            let rest = siblings.remainder(standalone)?;
+            if rest.area > 0 {
+                let anchor = rest.first.expect("nonempty remainder").1;
+                let id = if rest.count == 1 {
+                    TileId::Entry(anchor)
+                } else {
+                    TileId::Group(GroupId {
+                        parent: parent.id,
+                        anchor,
+                    })
+                };
+                let age = if rest.count == 1 {
+                    rest.first_age.expect("single remainder age")
+                } else {
+                    rest.age
+                };
+                parts.push((
+                    Part {
+                        id: Some(id),
+                        weight: rest.weight(),
+                        area_weight: rest.area,
+                        members: Vec::new(),
+                    },
+                    age,
+                    if rest.count == 1 { 0 } else { rest.count },
+                ));
+            }
+            if overhead > 0 {
+                parts.push((
+                    Part {
+                        id: None,
+                        weight: Bytes::Known(overhead),
+                        area_weight: overhead.into(),
+                        members: Vec::new(),
+                    },
+                    AgeSummary::default(),
+                    0,
+                ));
+            }
+            parts.sort_by_key(|(part, _, _)| std::cmp::Reverse(part.area_weight));
+            let geometry: Vec<_> = parts
+                .iter()
+                .map(|(part, _, _)| Part {
+                    id: part.id,
+                    weight: part.weight,
+                    area_weight: part.area_weight,
+                    members: Vec::new(),
+                })
+                .collect();
+            let rectangles = pack(&geometry, rect, total);
+            let failed = parts
+                .iter()
+                .zip(&rectangles)
+                .find_map(|((part, _, _), rect)| {
+                    let Some(TileId::Entry(id)) = part.id else {
+                        return None;
+                    };
+                    if self.fits(*rect) {
+                        return None;
+                    }
+                    top[..standalone]
+                        .iter()
+                        .position(|item| item.entry.id == id)
+                        .filter(|index| *index > 0)
+                });
+            match failed {
+                Some(index) => standalone = index,
+                None => {
+                    return Ok(parts
+                        .into_iter()
+                        .zip(rectangles)
+                        .map(|((part, age, group_count), rect)| BoundedPart {
+                            id: part.id,
+                            weight: part.weight,
+                            rect,
+                            age,
+                            group_count,
+                        })
+                        .collect());
+                }
+            }
+        }
+    }
+
     fn partition(
         self,
         parent: &Entry,

@@ -5,6 +5,11 @@ use std::time::SystemTime;
 use crate::snapshot::{ByteMetric, Bytes, Coverage, EntryId, Snapshot};
 
 mod age;
+#[allow(
+    dead_code,
+    reason = "Bounded indexed layout is being connected to output"
+)]
+mod bounded;
 mod terminal;
 mod treemap;
 
