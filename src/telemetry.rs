@@ -48,26 +48,6 @@ fn collector_defaults(environment: &Environment) -> &'static [&'static str] {
     }
 }
 
-#[cfg(test)]
-mod collector_defaults_tests {
-    use super::*;
-
-    #[test]
-    fn default_http_probe_ignores_unselected_grpc_port() {
-        let environment = Environment::from_process([]);
-        assert_eq!(collector_defaults(&environment), &[HTTP_LOCAL]);
-        for key in [
-            "OTEL_EXPORTER_OTLP_PROTOCOL",
-            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
-            "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
-            "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
-        ] {
-            let environment = Environment::from_process([(key.into(), "grpc".into())]);
-            assert_eq!(collector_defaults(&environment), &[HTTP_LOCAL, GRPC_LOCAL]);
-        }
-    }
-}
-
 /// Identity shared by the process's three OTLP signals.
 #[derive(Clone, Copy)]
 pub enum Mode {
@@ -188,4 +168,24 @@ pub fn operation_with_kind(name: &'static str, parent: &Context, kind: SpanKind)
 /// Emit a zdirstat event under the active operation.
 pub fn event(severity: Severity, name: &'static str, attributes: &[KeyValue]) {
     INSTRUMENTATION.event(severity, name, attributes);
+}
+
+#[cfg(test)]
+mod collector_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn default_http_probe_ignores_unselected_grpc_port() {
+        let environment = Environment::from_process([]);
+        assert_eq!(collector_defaults(&environment), &[HTTP_LOCAL]);
+        for key in [
+            "OTEL_EXPORTER_OTLP_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_TRACES_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_METRICS_PROTOCOL",
+            "OTEL_EXPORTER_OTLP_LOGS_PROTOCOL",
+        ] {
+            let environment = Environment::from_process([(key.into(), "grpc".into())]);
+            assert_eq!(collector_defaults(&environment), &[HTTP_LOCAL, GRPC_LOCAL]);
+        }
+    }
 }
