@@ -89,7 +89,7 @@ pub(crate) enum PreviewReadError {
     Index(crate::index::Error),
 }
 
-/// Holds only the latest published view per root. Closed generations leave a
+/// Holds at most two published revisions per root. Closed generations leave a
 /// bounded tombstone so late producer messages cannot resurrect stale data.
 #[derive(Clone, Default)]
 pub(crate) struct PreviewRegistry(Arc<Mutex<std::collections::BTreeMap<PathBuf, PreviewSlot>>>);
@@ -98,6 +98,7 @@ struct PreviewSlot {
     generation: u64,
     epoch: u64,
     handle: Option<PreviewHandle>,
+    previous: Option<PreviewHandle>,
 }
 
 impl PreviewRegistry {
@@ -149,12 +150,22 @@ impl PreviewRegistry {
                 "preview root limit reached",
             ));
         }
+        let previous = roots.get(&handle.root).and_then(|slot| {
+            if (slot.generation, slot.epoch) != (handle.generation, handle.epoch) {
+                return None;
+            }
+            match slot.handle.as_ref() {
+                Some(current) if current.revision < handle.revision => Some(current.clone()),
+                _ => slot.previous.clone(),
+            }
+        });
         roots.insert(
             handle.root.clone(),
             PreviewSlot {
                 generation: handle.generation,
                 epoch: handle.epoch,
                 handle: Some(handle),
+                previous,
             },
         );
         Ok(())
@@ -171,17 +182,21 @@ impl PreviewRegistry {
             .0
             .lock()
             .map_err(|_| io::Error::other("preview registry unavailable"))?;
-        let handle = roots
+        let slot = roots
             .get(root)
-            .and_then(|slot| slot.handle.as_ref())
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "preview is unavailable"))?;
-        if handle.generation != generation || handle.epoch != epoch || handle.revision != revision {
+        if slot.generation != generation || slot.epoch != epoch || slot.handle.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "preview generation or revision changed",
+                "preview attempt changed",
             ));
         }
-        Ok(handle.clone())
+        slot.handle
+            .iter()
+            .chain(slot.previous.iter())
+            .find(|handle| handle.revision == revision)
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "preview revision changed"))
     }
 
     fn ensure_current_attempt(&self, handle: &PreviewHandle) -> io::Result<()> {
@@ -251,6 +266,7 @@ impl PreviewRegistry {
                     generation,
                     epoch,
                     handle: None,
+                    previous: None,
                 };
             }
         } else {
@@ -266,6 +282,7 @@ impl PreviewRegistry {
                     generation,
                     epoch,
                     handle: None,
+                    previous: None,
                 },
             );
         }
@@ -858,21 +875,24 @@ mod tests {
         // A read that already pinned the earlier revision may finish while a
         // newer revision of the same attempt is published.
         assert!(registry.ensure_current_attempt(&first).is_ok());
+        assert!(registry.directory(&request).unwrap().is_some());
+        assert!(registry.publish(first.clone()).is_err());
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.join("two"),
+                EntryKind::File,
+            )))
+            .unwrap();
+        let latest = preview.publish(7, Revision(3)).unwrap();
+        registry.publish(latest.clone()).unwrap();
         assert!(matches!(
             registry.directory(&request),
             Err(PreviewReadError::Changed)
         ));
-        assert_eq!(
-            registry
-                .get(&root, 7, first.epoch, first.revision)
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(registry.publish(first).is_err());
-        registry.close(&root, 7, newer.epoch).unwrap();
+        assert!(registry.get(&root, 7, newer.epoch, newer.revision).is_ok());
+        registry.close(&root, 7, latest.epoch).unwrap();
         assert!(registry.ensure_current_attempt(&newer).is_err());
+        assert!(registry.get(&root, 7, newer.epoch, newer.revision).is_err());
         assert!(registry.publish(newer.clone()).is_err());
         let mut replacement = PreviewIndex::new(root.clone()).unwrap();
         let replacement_handle = replacement.publish(7, Revision(3)).unwrap();
