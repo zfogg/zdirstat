@@ -818,8 +818,21 @@ mod tests {
         let (parallel, parallel_time) = scan(8);
         assert!(single.len() >= 100_000);
         assert_eq!(single, parallel);
+        let bulk_start = std::time::Instant::now();
+        let records =
+            super::super::ntfs_compact::collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(()))
+                .unwrap();
+        let paths = records.paths_under(reference, &root).unwrap();
+        let mut bulk = Vec::new();
+        for path in paths.into_iter().skip(1) {
+            let observation = records.bases[path.record_index].observation_owned(path.path, 0);
+            bulk.push((observation.path, observation.object, observation.bytes));
+        }
+        let bulk_time = bulk_start.elapsed();
+        bulk.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(single, bulk);
         eprintln!(
-            "{} image entries: one worker {single_time:?}, eight workers {parallel_time:?}",
+            "{} image entries: one worker {single_time:?}, eight workers {parallel_time:?}, bulk {bulk_time:?}",
             single.len()
         );
     }
