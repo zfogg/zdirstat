@@ -398,6 +398,164 @@ pub trait BoundedChildStream {
     fn poll(&mut self, work_budget: usize) -> io::Result<ChildStreamPoll>;
 }
 
+/// One inspected index entry consumes one credit, including keyless or
+/// deliberately skipped entries. End and errors are explicit terminal items.
+pub enum ChildStreamItem {
+    Child(Child),
+    Skipped,
+    End,
+    Error(io::Error),
+}
+
+/// Consumer side of a one-credit, one-item owning-thread stream.
+pub struct ChannelChildStream {
+    credits: std::sync::mpsc::SyncSender<()>,
+    items: std::sync::mpsc::Receiver<ChildStreamItem>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    outstanding: bool,
+}
+
+/// Reader-side endpoint. It must request a credit before every index entry,
+/// then report one item, including `Skipped` for entries without a child.
+/// An initialization error or end of enumeration must also consume a credit.
+pub struct ChildStreamWorker {
+    credits: std::sync::mpsc::Receiver<()>,
+    items: std::sync::mpsc::SyncSender<ChildStreamItem>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    credit_held: std::sync::atomic::AtomicBool,
+}
+
+/// Construct bounded channels before starting the owning reader thread.
+pub fn child_stream_channel() -> (ChannelChildStream, ChildStreamWorker) {
+    let (credit_tx, credit_rx) = std::sync::mpsc::sync_channel(1);
+    let (item_tx, item_rx) = std::sync::mpsc::sync_channel(1);
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    (
+        ChannelChildStream {
+            credits: credit_tx,
+            items: item_rx,
+            cancelled: cancelled.clone(),
+            outstanding: false,
+        },
+        ChildStreamWorker {
+            credits: credit_rx,
+            items: item_tx,
+            cancelled,
+            credit_held: std::sync::atomic::AtomicBool::new(false),
+        },
+    )
+}
+
+impl Drop for ChannelChildStream {
+    fn drop(&mut self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl BoundedChildStream for ChannelChildStream {
+    fn poll(&mut self, work_budget: usize) -> io::Result<ChildStreamPoll> {
+        if work_budget != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MFT channel requires one work credit",
+            ));
+        }
+        if !self.outstanding {
+            self.credits.try_send(()).map_err(|error| match error {
+                std::sync::mpsc::TrySendError::Full(()) => {
+                    io::Error::other("MFT credit state is inconsistent")
+                }
+                std::sync::mpsc::TrySendError::Disconnected(()) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "MFT reader stopped")
+                }
+            })?;
+            self.outstanding = true;
+        }
+        match self.items.try_recv() {
+            Ok(item) => {
+                self.outstanding = false;
+                match item {
+                    ChildStreamItem::Child(child) => Ok(ChildStreamPoll::Child(child)),
+                    ChildStreamItem::Skipped => Ok(ChildStreamPoll::Pending),
+                    ChildStreamItem::End => Ok(ChildStreamPoll::End),
+                    ChildStreamItem::Error(error) => Err(error),
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => Ok(ChildStreamPoll::Pending),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "MFT reader stopped",
+            )),
+        }
+    }
+}
+
+impl ChildStreamWorker {
+    /// Wait for one inspection credit, waking for cancellation and idle expiry.
+    pub fn wait_for_credit(&self) -> io::Result<()> {
+        use std::sync::atomic::Ordering;
+        if self.credit_held.load(Ordering::Acquire) {
+            return Err(io::Error::other("MFT reader still holds a work credit"));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            match self
+                .credits
+                .recv_timeout(std::time::Duration::from_millis(100))
+            {
+                Ok(()) if self.cancelled.load(Ordering::Acquire) => {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                Ok(()) => {
+                    self.credit_held.store(true, Ordering::Release);
+                    return Ok(());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if std::time::Instant::now() >= deadline =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "MFT directory stream was idle",
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A worker may report exactly one item for each received credit.
+    pub fn report(&self, item: ChildStreamItem) -> io::Result<()> {
+        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if !self
+            .credit_held
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(io::Error::other("MFT reader has no work credit"));
+        }
+        self.items.try_send(item).map_err(|error| match error {
+            std::sync::mpsc::TrySendError::Full(_) => {
+                io::Error::other("MFT reader exceeded its output credit")
+            }
+            std::sync::mpsc::TrySendError::Disconnected(_) => {
+                io::Error::from(io::ErrorKind::Interrupted)
+            }
+        })
+    }
+}
+
 /// Opens a stream on the same pinned volume as the query's metadata reader.
 /// The stream must validate the complete parent reference before enumerating.
 pub trait ChildStreamFactory {
@@ -2561,6 +2719,38 @@ mod tests {
     use super::*;
     use crate::scan::direct_mft::{Link, Record, Slot};
     use std::cell::Cell;
+
+    #[test]
+    fn child_stream_credit_bounds_output_and_cancels_worker() {
+        let (mut stream, worker) = child_stream_channel();
+        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::Pending));
+        worker.wait_for_credit().unwrap();
+        assert!(worker.wait_for_credit().is_err());
+        worker.report(ChildStreamItem::Skipped).unwrap();
+        assert!(worker.report(ChildStreamItem::Skipped).is_err());
+        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::Pending));
+        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::Pending));
+        worker.wait_for_credit().unwrap();
+        worker
+            .report(ChildStreamItem::Child(Child {
+                reference: 42,
+                directory: false,
+                name: "file".into(),
+            }))
+            .unwrap();
+        assert!(
+            matches!(stream.poll(1).unwrap(), ChildStreamPoll::Child(child) if child.reference == 42)
+        );
+        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::Pending));
+        worker.wait_for_credit().unwrap();
+        worker.report(ChildStreamItem::End).unwrap();
+        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::End));
+        drop(stream);
+        assert!(worker.is_cancelled());
+        assert!(
+            matches!(worker.wait_for_credit(), Err(error) if error.kind() == io::ErrorKind::Interrupted)
+        );
+    }
 
     #[test]
     fn streamed_directory_pages_are_bounded_single_use_and_cancellable() {
