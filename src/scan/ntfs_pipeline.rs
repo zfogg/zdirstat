@@ -927,6 +927,63 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_image_cancel_during_discovery() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        for index in 0..512 {
+            std::fs::write(root.path().join(format!("file-{index:04}")), b"x").unwrap();
+        }
+        assert!(
+            std::process::Command::new("sync")
+                .arg("-f")
+                .arg(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut published = 0;
+        let mut reached_verification = false;
+        let error = run_scoped_batched_with(
+            index,
+            root.path(),
+            reference,
+            &volume,
+            0,
+            8,
+            &|| Volume::from_device_path(&image).map_err(io::Error::other),
+            |event| {
+                if matches!(&event, Event::Processed(ScanOutput::Observation(_))) {
+                    published += 1;
+                }
+                if matches!(&event, Event::Processed(ScanOutput::Progress)) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+            || {
+                reached_verification = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(published, 0);
+        assert!(!reached_verification);
+    }
+
+    #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
     fn vanished_directory_is_reported_without_descending() {
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
