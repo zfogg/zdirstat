@@ -1305,7 +1305,11 @@ async fn forced_preview_survives_another_roots_commit() {
         .await
     });
     tokio::time::timeout(WAIT, async {
-        while refresh.completion.lock().unwrap().is_none() {
+        loop {
+            let admitted = refresh.completion.lock().unwrap().is_some();
+            if admitted {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
