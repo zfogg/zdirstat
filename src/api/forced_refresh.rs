@@ -24,6 +24,15 @@ fn matches_browse_request(
     selected.is_none_or(|selected| selected.lock().is_ok_and(|selected| *selected == requested))
 }
 
+fn reset_browse(selected: Option<&Mutex<PreviewBrowse>>, requested: &mut Option<PreviewBrowse>) {
+    *requested = None;
+    if let Some(selected) = selected
+        && let Ok(mut selected) = selected.lock()
+    {
+        *selected = PreviewBrowse::default();
+    }
+}
+
 fn admit_preview_page(last: &mut Option<(u64, Instant)>, epoch: u64, now: Instant) -> bool {
     if last.is_some_and(|(previous_epoch, previous)| {
         previous_epoch == epoch && now.saturating_duration_since(previous) < PREVIEW_PAGE_INTERVAL
@@ -130,6 +139,21 @@ mod preview_throttle_tests {
         assert!(!matches_browse_request(Some(&selected), root));
         assert!(matches_browse_request(Some(&selected), child));
         selected.lock().unwrap().after = Some(crate::snapshot::EntryId(100));
+        assert!(!matches_browse_request(Some(&selected), child));
+    }
+
+    #[test]
+    fn new_preview_attempt_discards_previous_directory_and_cursor() {
+        let child = PreviewBrowse {
+            directory: Some(crate::snapshot::EntryId(42)),
+            after: Some(crate::snapshot::EntryId(100)),
+            before: None,
+        };
+        let selected = Mutex::new(child);
+        let mut requested = Some(child);
+        reset_browse(Some(&selected), &mut requested);
+        assert_eq!(*selected.lock().unwrap(), PreviewBrowse::default());
+        assert_eq!(requested, None);
         assert!(!matches_browse_request(Some(&selected), child));
     }
 }
@@ -362,10 +386,7 @@ async fn stream_forced_refresh_inner(
                         if let Some(paged) = paged {
                             if latest_preview.as_ref().is_some_and(|old| old.epoch != paged.epoch) {
                                 page_tasks.abort_all();
-                                requested_directory = None;
-                                if let Some(selected) = &directory && let Ok(mut selected) = selected.lock() {
-                                    *selected = PreviewBrowse::default();
-                                }
+                                reset_browse(directory.as_deref(), &mut requested_directory);
                             }
                             let browse = directory.as_ref().and_then(|selected| selected.lock().ok().map(|v| *v)).unwrap_or_default();
                             let request = super::PreviewDirectoryRequest {
@@ -394,11 +415,8 @@ async fn stream_forced_refresh_inner(
                         }
                         latest_preview = None;
                         latest_root = None;
-                        requested_directory = None;
                         page_tasks.abort_all();
-                        if let Some(selected) = &directory && let Ok(mut selected) = selected.lock() {
-                            *selected = PreviewBrowse::default();
-                        }
+                        reset_browse(directory.as_deref(), &mut requested_directory);
                         match snapshot {
                             Some(snapshot) => {
                                 let snapshot = snapshot.into_snapshot().map_err(|error| error.to_string())?;
