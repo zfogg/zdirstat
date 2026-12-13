@@ -386,6 +386,7 @@ pub struct SourcePage<P> {
 /// means the reader has not produced another child yet, not end of directory.
 pub enum ChildStreamPoll {
     Child(Child),
+    Skipped,
     Pending,
     End,
 }
@@ -394,6 +395,7 @@ pub enum ChildStreamPoll {
 /// cancel their worker without blocking on drop, and stop an abandoned idle worker. Each poll
 /// grants at most `work_budget` newly inspected index entries, including
 /// skipped entries; an owning worker must not run ahead without that credit.
+/// A zero budget drains already-granted work without granting more.
 pub trait BoundedChildStream {
     fn poll(&mut self, work_budget: usize) -> io::Result<ChildStreamPoll>;
 }
@@ -407,41 +409,43 @@ pub enum ChildStreamItem {
     Error(io::Error),
 }
 
-/// Consumer side of a one-credit, one-item owning-thread stream.
+/// Consumer side of a bounded, credit-controlled owning-thread stream.
 pub struct ChannelChildStream {
-    credits: std::sync::mpsc::SyncSender<()>,
+    credits: std::sync::mpsc::SyncSender<usize>,
     items: std::sync::mpsc::Receiver<ChildStreamItem>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    outstanding: bool,
+    outstanding: usize,
 }
 
 /// Reader-side endpoint. It must request a credit before every index entry,
 /// then report one item, including `Skipped` for entries without a child.
 /// An initialization error or end of enumeration must also consume a credit.
 pub struct ChildStreamWorker {
-    credits: std::sync::mpsc::Receiver<()>,
+    credits: std::sync::mpsc::Receiver<usize>,
     items: std::sync::mpsc::SyncSender<ChildStreamItem>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     credit_held: std::sync::atomic::AtomicBool,
+    remaining: std::sync::atomic::AtomicUsize,
 }
 
 /// Construct bounded channels before starting the owning reader thread.
 pub fn child_stream_channel() -> (ChannelChildStream, ChildStreamWorker) {
     let (credit_tx, credit_rx) = std::sync::mpsc::sync_channel(1);
-    let (item_tx, item_rx) = std::sync::mpsc::sync_channel(1);
+    let (item_tx, item_rx) = std::sync::mpsc::sync_channel(MAX_CHILDREN);
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (
         ChannelChildStream {
             credits: credit_tx,
             items: item_rx,
             cancelled: cancelled.clone(),
-            outstanding: false,
+            outstanding: 0,
         },
         ChildStreamWorker {
             credits: credit_rx,
             items: item_tx,
             cancelled,
             credit_held: std::sync::atomic::AtomicBool::new(false),
+            remaining: std::sync::atomic::AtomicUsize::new(0),
         },
     )
 }
@@ -455,31 +459,41 @@ impl Drop for ChannelChildStream {
 
 impl BoundedChildStream for ChannelChildStream {
     fn poll(&mut self, work_budget: usize) -> io::Result<ChildStreamPoll> {
-        if work_budget != 1 {
+        if work_budget > MAX_RECORDS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "MFT channel requires one work credit",
+                "MFT channel work budget is too large",
             ));
         }
-        if !self.outstanding {
-            self.credits.try_send(()).map_err(|error| match error {
-                std::sync::mpsc::TrySendError::Full(()) => {
-                    io::Error::other("MFT credit state is inconsistent")
-                }
-                std::sync::mpsc::TrySendError::Disconnected(()) => {
-                    io::Error::new(io::ErrorKind::BrokenPipe, "MFT reader stopped")
-                }
-            })?;
-            self.outstanding = true;
+        if self.outstanding == 0 && work_budget != 0 {
+            self.credits
+                .try_send(work_budget)
+                .map_err(|error| match error {
+                    std::sync::mpsc::TrySendError::Full(_) => {
+                        io::Error::other("MFT credit state is inconsistent")
+                    }
+                    std::sync::mpsc::TrySendError::Disconnected(_) => {
+                        io::Error::new(io::ErrorKind::BrokenPipe, "MFT reader stopped")
+                    }
+                })?;
+            self.outstanding = work_budget;
         }
         match self.items.try_recv() {
             Ok(item) => {
-                self.outstanding = false;
+                self.outstanding = self.outstanding.checked_sub(1).ok_or_else(|| {
+                    io::Error::other("MFT reader produced an item without a credit")
+                })?;
                 match item {
                     ChildStreamItem::Child(child) => Ok(ChildStreamPoll::Child(child)),
-                    ChildStreamItem::Skipped => Ok(ChildStreamPoll::Pending),
-                    ChildStreamItem::End => Ok(ChildStreamPoll::End),
-                    ChildStreamItem::Error(error) => Err(error),
+                    ChildStreamItem::Skipped => Ok(ChildStreamPoll::Skipped),
+                    ChildStreamItem::End => {
+                        self.outstanding = 0;
+                        Ok(ChildStreamPoll::End)
+                    }
+                    ChildStreamItem::Error(error) => {
+                        self.outstanding = 0;
+                        Err(error)
+                    }
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(ChildStreamPoll::Pending),
@@ -498,6 +512,14 @@ impl ChildStreamWorker {
         if self.credit_held.load(Ordering::Acquire) {
             return Err(io::Error::other("MFT reader still holds a work credit"));
         }
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if self.remaining.load(Ordering::Acquire) != 0 {
+            self.remaining.fetch_sub(1, Ordering::AcqRel);
+            self.credit_held.store(true, Ordering::Release);
+            return Ok(());
+        }
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             if self.cancelled.load(Ordering::Acquire) {
@@ -507,13 +529,15 @@ impl ChildStreamWorker {
                 .credits
                 .recv_timeout(std::time::Duration::from_millis(100))
             {
-                Ok(()) if self.cancelled.load(Ordering::Acquire) => {
+                Ok(_) if self.cancelled.load(Ordering::Acquire) => {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
                 }
-                Ok(()) => {
+                Ok(count) if (1..=MAX_RECORDS).contains(&count) => {
+                    self.remaining.store(count - 1, Ordering::Release);
                     self.credit_held.store(true, Ordering::Release);
                     return Ok(());
                 }
+                Ok(_) => return Err(io::Error::other("invalid MFT credit batch")),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
                 }
@@ -535,7 +559,7 @@ impl ChildStreamWorker {
     }
 
     /// A worker may report exactly one item for each received credit.
-    pub fn report(&self, item: ChildStreamItem) -> io::Result<()> {
+    pub fn report(&self, mut item: ChildStreamItem) -> io::Result<()> {
         if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
@@ -545,14 +569,34 @@ impl ChildStreamWorker {
         {
             return Err(io::Error::other("MFT reader has no work credit"));
         }
-        self.items.try_send(item).map_err(|error| match error {
-            std::sync::mpsc::TrySendError::Full(_) => {
-                io::Error::other("MFT reader exceeded its output credit")
+        if matches!(&item, ChildStreamItem::Child(child) if !valid_name(&child.name)) {
+            item = ChildStreamItem::Error(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid MFT stream child name",
+            ));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if self.is_cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
             }
-            std::sync::mpsc::TrySendError::Disconnected(_) => {
-                io::Error::from(io::ErrorKind::Interrupted)
+            match self.items.try_send(item) {
+                Ok(()) => return Ok(()),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    item = returned;
+                    if std::time::Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "MFT directory consumer was idle",
+                        ));
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_millis(10));
+                }
             }
-        })
+        }
     }
 }
 
@@ -678,17 +722,18 @@ impl<F: ChildStreamFactory> DirectorySource for StreamDirectorySource<F> {
                 .open
                 .get_mut(&token)
                 .ok_or_else(|| io::Error::other("MFT stream disappeared"))?;
-            for _ in 0..max_work {
+            for number in 0..max_work {
                 if cancelled().is_break() {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
                 }
-                match open.stream.poll(1)? {
+                match open.stream.poll(if number == 0 { max_work } else { 0 })? {
                     ChildStreamPoll::Child(child) => {
                         children.push(child);
                         if children.len() == max_children {
                             break;
                         }
                     }
+                    ChildStreamPoll::Skipped => {}
                     ChildStreamPoll::Pending => break,
                     ChildStreamPoll::End => return Ok(None),
                 }
@@ -2723,13 +2768,11 @@ mod tests {
     #[test]
     fn child_stream_credit_bounds_output_and_cancels_worker() {
         let (mut stream, worker) = child_stream_channel();
-        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::Pending));
+        assert!(matches!(stream.poll(3).unwrap(), ChildStreamPoll::Pending));
         worker.wait_for_credit().unwrap();
         assert!(worker.wait_for_credit().is_err());
         worker.report(ChildStreamItem::Skipped).unwrap();
         assert!(worker.report(ChildStreamItem::Skipped).is_err());
-        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::Pending));
-        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::Pending));
         worker.wait_for_credit().unwrap();
         worker
             .report(ChildStreamItem::Child(Child {
@@ -2738,18 +2781,50 @@ mod tests {
                 name: "file".into(),
             }))
             .unwrap();
-        assert!(
-            matches!(stream.poll(1).unwrap(), ChildStreamPoll::Child(child) if child.reference == 42)
-        );
-        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::Pending));
         worker.wait_for_credit().unwrap();
         worker.report(ChildStreamItem::End).unwrap();
-        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::End));
+        assert!(matches!(stream.poll(0).unwrap(), ChildStreamPoll::Skipped));
+        assert!(
+            matches!(stream.poll(0).unwrap(), ChildStreamPoll::Child(child) if child.reference == 42)
+        );
+        assert!(matches!(stream.poll(0).unwrap(), ChildStreamPoll::End));
         drop(stream);
         assert!(worker.is_cancelled());
         assert!(
             matches!(worker.wait_for_credit(), Err(error) if error.kind() == io::ErrorKind::Interrupted)
         );
+    }
+
+    #[test]
+    fn child_stream_prefetches_a_bounded_batch() {
+        let (mut stream, worker) = child_stream_channel();
+        assert!(matches!(stream.poll(64).unwrap(), ChildStreamPoll::Pending));
+        for number in 0..64 {
+            worker.wait_for_credit().unwrap();
+            worker
+                .report(ChildStreamItem::Child(Child {
+                    reference: number,
+                    directory: false,
+                    name: format!("file-{number}").into(),
+                }))
+                .unwrap();
+        }
+        for number in 0..64 {
+            assert!(
+                matches!(stream.poll(0).unwrap(), ChildStreamPoll::Child(child) if child.reference == number)
+            );
+        }
+        assert!(matches!(stream.poll(0).unwrap(), ChildStreamPoll::Pending));
+        assert!(matches!(stream.poll(1).unwrap(), ChildStreamPoll::Pending));
+        worker.wait_for_credit().unwrap();
+        worker
+            .report(ChildStreamItem::Child(Child {
+                reference: 65,
+                directory: false,
+                name: "../escape".into(),
+            }))
+            .unwrap();
+        assert!(matches!(stream.poll(0), Err(error) if error.kind() == io::ErrorKind::InvalidData));
     }
 
     #[test]
