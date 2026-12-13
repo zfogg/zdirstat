@@ -8,7 +8,7 @@ use std::{io, path::Path, time::SystemTime};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{
-    AgeSource, GroupId, Layout, LayoutRequest, StyleRole, Tile, TileId, Treemap,
+    AgeSource, Layout, LayoutRequest, StyleRole, Tile, TileId, Treemap,
     age::AgeSummary,
     bounded::Candidate,
     treemap::{amount, effective_metric},
@@ -28,10 +28,12 @@ pub(super) async fn load(
     root: &Path,
     revision: crate::index::Revision,
     source: AgeSource,
-    reference: SystemTime,
+    times: SnapshotTimes,
+    fresh_scope: Option<&Path>,
     mut progress: impl FnMut(u64),
 ) -> Result<(IndexedMapStage, EntryId)> {
-    let mut stage = IndexedMapStage::new(source, reference)?;
+    let mut stage = IndexedMapStage::new(source, times.reference_at)?;
+    stage.times = times;
     let mut cursor = None;
     let mut root_id = None;
     let mut files = 0_u64;
@@ -75,6 +77,12 @@ pub(super) async fn load(
                     .into());
                 }
             }
+            if fresh_scope.is_some_and(|scope| entry.stale && entry.path.starts_with(scope)) {
+                return Err(io::Error::other(
+                    "refresh retained stale entries; a refreshed-only view is unavailable",
+                )
+                .into());
+            }
             if entry.kind == EntryKind::File {
                 files = files
                     .checked_add(1)
@@ -108,14 +116,122 @@ pub(super) struct IndexedMapStage {
     _directory: crate::index::private_temp::PrivateTempDir,
     source: AgeSource,
     reference: SystemTime,
+    times: SnapshotTimes,
     complete: bool,
 }
 
-pub(super) struct IndexedLayout {
+pub struct IndexedLayout {
     pub snapshot: Snapshot,
     pub layout: Layout,
-    pub group_counts: std::collections::HashMap<GroupId, u64>,
-    pub unknown_count: u64,
+}
+
+/// Build an output layout from one pinned index revision without loading the
+/// complete index into a Snapshot. The caller supplies output geometry.
+pub async fn indexed_layout(
+    client: &crate::api::Client,
+    requested: &Path,
+    canonical: &Path,
+    map: Treemap,
+    bounds: super::LayoutRect,
+    metric: ByteMetric,
+    require_fresh: bool,
+    minimum_revision: Option<crate::index::Revision>,
+    mut progress: impl FnMut(u64),
+) -> std::result::Result<IndexedLayout, Box<dyn std::error::Error + Send + Sync>> {
+    let status = client.status().await?;
+    let revision = status.watermark;
+    if minimum_revision.is_some_and(|minimum| revision < minimum) {
+        return Err(io::Error::other("index is older than the completed refresh").into());
+    }
+    let mut roots = status.roots;
+    roots.sort_by_key(|root| std::cmp::Reverse(root.root.components().count()));
+    let mut selected = None;
+    for root in roots {
+        if root.revision == crate::index::Revision(0) {
+            continue;
+        }
+        for path in [requested, canonical] {
+            let response = client
+                .query(&crate::api::QueryRequest {
+                    root: root.root.clone(),
+                    watermark: Some(revision),
+                    query: crate::api::Query::ByPath {
+                        path: path.to_owned(),
+                    },
+                })
+                .await?;
+            if response.watermark != revision || response.entries.len() > 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "indexed map lookup is inconsistent",
+                )
+                .into());
+            }
+            if let Some(entry) = response.entries.into_iter().next() {
+                if entry.entry.kind != EntryKind::Directory {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "indexed map path is not a directory",
+                    )
+                    .into());
+                }
+                selected = Some((root.root.clone(), entry.entry));
+                break;
+            }
+            if path == canonical {
+                break;
+            }
+        }
+        if selected.is_some() {
+            break;
+        }
+    }
+    let (root, selected) = selected.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "indexed map path is unavailable")
+    })?;
+    let report = client
+        .index_report(&crate::api::IndexReportRequest {
+            root: root.clone(),
+            watermark: revision,
+        })
+        .await?;
+    if report.watermark != revision {
+        return Err(io::Error::other("index changed while reading its report").into());
+    }
+    let issues = report
+        .issues
+        .into_iter()
+        .filter(|issue| issue.path.starts_with(&selected.path))
+        .collect();
+    let (stage, _) = load(
+        client,
+        &root,
+        revision,
+        map.age_source(),
+        report.times,
+        require_fresh.then_some(selected.path.as_path()),
+        &mut progress,
+    )
+    .await?;
+    if stage
+        .entry(selected.id)?
+        .is_none_or(|entry| entry.entry != selected)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "indexed map selection changed while staging",
+        )
+        .into());
+    }
+    stage.layout(
+        map,
+        LayoutRequest {
+            root: selected.id,
+            metric,
+            bounds,
+        },
+        issues,
+    )
 }
 
 fn number(id: EntryId) -> io::Result<i64> {
@@ -147,6 +263,11 @@ impl IndexedMapStage {
             _directory: directory,
             source,
             reference,
+            times: SnapshotTimes {
+                started_at: reference,
+                finished_at: reference,
+                reference_at: reference,
+            },
             complete: false,
         })
     }
@@ -399,8 +520,9 @@ impl IndexedMapStage {
             age_source: map.age_source(),
             bounds,
             tiles: Vec::new(),
+            group_counts: Default::default(),
+            unknown_count: Some(unknown_count),
         };
-        let mut group_counts = std::collections::HashMap::new();
         let weight = root.entry.subtree_bytes.get(metric);
         let mut pending = Vec::new();
         if bounds.width() > 0.0 && bounds.height() > 0.0 && amount(weight) > 0 {
@@ -454,7 +576,7 @@ impl IndexedMapStage {
                                 child
                             }
                             TileId::Group(group) => {
-                                group_counts.insert(group, part.group_count);
+                                layout.group_counts.insert(group, part.group_count);
                                 group.anchor
                             }
                         };
@@ -475,20 +597,11 @@ impl IndexedMapStage {
         let snapshot = Snapshot::new(
             request.root,
             entries.into_values(),
-            SnapshotTimes {
-                started_at: self.reference,
-                finished_at: self.reference,
-                reference_at: self.reference,
-            },
+            self.times,
             ByteAttribution::OncePerObject,
             issues,
         )?;
-        Ok(IndexedLayout {
-            snapshot,
-            layout,
-            group_counts,
-            unknown_count,
-        })
+        Ok(IndexedLayout { snapshot, layout })
     }
 
     pub fn path(&self) -> &Path {
@@ -528,13 +641,22 @@ mod tests {
         drop(read);
         let api = crate::api::Api::new(index, std::sync::Arc::new(NoRefresh)).unwrap();
         let client = crate::api::Client::in_process(api);
+        let report = client
+            .index_report(&crate::api::IndexReportRequest {
+                root: root.clone(),
+                watermark: revision,
+            })
+            .await
+            .unwrap();
+        assert_eq!(report.times.reference_at, reference);
         let mut observed = 0;
         let (stage, root_id) = load(
             &client,
             &root,
             revision,
             AgeSource::Modification,
-            reference,
+            report.times,
+            None,
             |files| observed = files,
         )
         .await
@@ -549,6 +671,46 @@ mod tests {
             })
             .unwrap();
         assert_eq!(children, vec![root.join("branch")]);
+        let bounds = super::super::LayoutRect {
+            left: 0.0,
+            top: 0.0,
+            right: 20.0,
+            bottom: 10.0,
+        };
+        let map = Treemap::with_minimum_footprint(4, 3);
+        let current = indexed_layout(
+            &client,
+            &root,
+            &root,
+            map,
+            bounds,
+            ByteMetric::Apparent,
+            true,
+            Some(revision),
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(current.snapshot.root().path, root);
+        let error = indexed_layout(
+            &client,
+            &root,
+            &root,
+            map,
+            bounds,
+            ByteMetric::Apparent,
+            true,
+            Some(crate::index::Revision(revision.0 + 1)),
+            |_| {},
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("older than the completed refresh")
+        );
     }
 
     fn entry(
@@ -708,13 +870,75 @@ mod tests {
                 if let TileId::Group(group) = actual_tile.id {
                     assert!(actual_tile.members.is_empty());
                     assert_eq!(
-                        actual.group_counts[&group],
+                        actual.layout.group_counts[&group],
                         expected_tile.members.len() as u64
                     );
                 }
             }
             assert!(actual.snapshot.entries().count() < full.entries().count());
-            assert_eq!(actual.unknown_count, 0);
+            assert_eq!(actual.layout.unknown_count, Some(0));
+            let metrics = crate::map::TerminalMetrics::from_cell_aspect(1.0);
+            let clip = crate::map::CellRect {
+                left: 0,
+                top: 0,
+                right: 20,
+                bottom: 10,
+            };
+            let viewport = crate::map::TerminalViewport::new(clip);
+            let expected_frame = crate::map::TerminalFrame::quantize(&expected, metrics, viewport);
+            let actual_frame =
+                crate::map::TerminalFrame::quantize(&actual.layout, metrics, viewport);
+            let text = crate::map::TerminalText {
+                glyphs: crate::map::Glyphs::Ascii,
+            };
+            assert_eq!(
+                text.render(
+                    &actual.snapshot,
+                    &actual.layout,
+                    &actual_frame,
+                    clip,
+                    ByteMetric::Apparent
+                ),
+                text.render(
+                    &full,
+                    &expected,
+                    &expected_frame,
+                    clip,
+                    ByteMetric::Apparent
+                )
+            );
+            let png_options = crate::png_export::PngOptions::new(480, 240).unwrap();
+            let png_map = Treemap::with_minimum_footprint(48, 30).with_age_source(source);
+            let png_request = LayoutRequest {
+                root: root.id,
+                metric: ByteMetric::Apparent,
+                bounds: png_options.map_bounds(),
+            };
+            let expected_png_layout = png_map.layout(&full, png_request).unwrap();
+            let actual_png = stage.layout(png_map, png_request, Vec::new()).unwrap();
+            let colors = |_| crate::png_export::PngColors {
+                ink: [220, 220, 220],
+                fill: [40, 40, 40],
+            };
+            let mut expected_png = Vec::new();
+            let mut actual_png_bytes = Vec::new();
+            crate::png_export::encode_png(
+                &mut expected_png,
+                &full,
+                &expected_png_layout,
+                png_options,
+                colors,
+            )
+            .unwrap();
+            crate::png_export::encode_png(
+                &mut actual_png_bytes,
+                &actual_png.snapshot,
+                &actual_png.layout,
+                png_options,
+                colors,
+            )
+            .unwrap();
+            assert_eq!(actual_png_bytes, expected_png);
         }
     }
 

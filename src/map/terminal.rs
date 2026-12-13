@@ -410,8 +410,10 @@ impl TerminalText {
                     let name = path.file_name().unwrap_or(path.as_os_str());
                     escape_label(name, self.glyphs)
                 }),
-                TileId::Group(_) if readable_sizes => format!("Other ({})", tile.members.len()),
-                TileId::Group(_) => format!("Other items ({})", tile.members.len()),
+                TileId::Group(_) if readable_sizes => {
+                    format!("Other ({})", layout.group_count(tile))
+                }
+                TileId::Group(_) => format!("Other items ({})", layout.group_count(tile)),
             };
             let size = if readable_sizes {
                 crate::util::format::format_byte_measure(
@@ -524,7 +526,7 @@ impl TerminalText {
                 writeln!(output, "Container file length: {ink}{number}{ink:#} B",).unwrap();
             }
             writeln!(output, "Coverage: {}", root.coverage.as_str()).unwrap();
-            let unknown = layout.entries_without_bytes(snapshot).count();
+            let unknown = layout.unknown_count(snapshot);
             if unknown > 0 {
                 writeln!(
                     output,

@@ -15,6 +15,7 @@ mod bounded;
     reason = "Disk-backed indexed output is being connected to rendering"
 )]
 mod indexed_stage;
+pub use indexed_stage::{IndexedLayout, indexed_layout};
 mod terminal;
 mod treemap;
 
@@ -98,6 +99,28 @@ pub struct Layout {
     pub bounds: LayoutRect,
     /// Paint order, with any nested foreground tile after its containing tile.
     pub tiles: Vec<Tile>,
+    /// Counts for groups whose members remain in a disk-backed source.
+    pub group_counts: std::collections::HashMap<GroupId, u64>,
+    /// Exact unknown-size count when the supplied snapshot is a projection.
+    pub unknown_count: Option<u64>,
+}
+
+impl Layout {
+    pub fn group_count(&self, tile: &Tile) -> u64 {
+        match tile.id {
+            TileId::Group(group) => self
+                .group_counts
+                .get(&group)
+                .copied()
+                .unwrap_or(tile.members.len() as u64),
+            TileId::Entry(_) => 0,
+        }
+    }
+
+    pub fn unknown_count(&self, snapshot: &Snapshot) -> u64 {
+        self.unknown_count
+            .unwrap_or_else(|| self.entries_without_bytes(snapshot).count() as u64)
+    }
 }
 
 /// The terminal adapter supplies aspect-corrected physical bounds. The PNG adapter

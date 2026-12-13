@@ -776,6 +776,7 @@ impl Api {
             .route("/v1/status", get(status))
             .route("/v1/snapshot", post(snapshot))
             .route("/v1/query", post(query))
+            .route("/v1/index-report", post(index_report))
             .route("/v1/directory", post(directory_page))
             .route("/v1/scan-preview/page", post(scan_preview_page))
             .route("/v1/candidate-session/start", post(candidate_session_start))
@@ -2250,6 +2251,28 @@ async fn semantic_replay_version(
         events,
         next,
     }))
+}
+
+async fn index_report(
+    State(api): State<Api>,
+    request: Result<Json<super::IndexReportRequest>, JsonRejection>,
+) -> Result<Json<super::IndexReport>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    let result = api
+        .read(move |read| {
+            if read.watermark() != request.watermark {
+                return Err(Failure::Changed);
+            }
+            let root = indexed_root(&read, &request.root)?;
+            let (times, issues) = read.snapshot_report(&root)?.ok_or(Failure::MissingRoot)?;
+            Ok(super::IndexReport {
+                watermark: read.watermark(),
+                times,
+                issues,
+            })
+        })
+        .await?;
+    Ok(Json(result))
 }
 
 async fn query(

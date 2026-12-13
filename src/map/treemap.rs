@@ -879,6 +879,8 @@ impl Treemap {
             age_source: self.age_source,
             bounds,
             tiles: Vec::new(),
+            group_counts: Default::default(),
+            unknown_count: None,
         };
         let roots = members.map(|ids| {
             ids.iter()

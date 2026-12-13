@@ -631,13 +631,28 @@ pub(super) fn open_local_refreshed(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<Snapshot, FrameError> {
+    let (lease, database, root) = refresh_local_index(args, requested)?;
+    let index = Index::open(&database)?;
+    let snapshot = index
+        .read()?
+        .snapshot(&root)?
+        .ok_or("refresh produced no committed snapshot")?;
+    drop(lease);
+    require_refreshed_entries(snapshot)
+}
+
+/// Refresh locally and retain the writer lease while the caller consumes the result.
+pub(super) fn refresh_local_index(
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<(WriterLease, PathBuf, PathBuf), FrameError> {
     let root = crate::local_input::resolve_directory(requested)?;
     let database = local_database(args)?;
     let parent = database
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let (_lease, database) = WriterLease::acquire_for_index(parent, &database)?;
+    let (lease, database) = WriterLease::acquire_for_index(parent, &database)?;
     let index = Index::open(&database)?;
     let unicode = args
         .get_one::<String>("glyphs")
@@ -651,11 +666,7 @@ pub(super) fn open_local_refreshed(
         std::ops::ControlFlow::Continue(())
     })?;
     index.commit_revision(&[update])?;
-    let snapshot = index
-        .read()?
-        .snapshot(&root)?
-        .ok_or("refresh produced no committed snapshot")?;
-    require_refreshed_entries(snapshot)
+    Ok((lease, database, root))
 }
 
 pub(super) fn open_server_refreshed(
@@ -663,6 +674,24 @@ pub(super) fn open_server_refreshed(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<Snapshot, FrameError> {
+    let (client, root, watermark) = refresh_server_index(config, args, requested)?;
+    let response = runtime()?.block_on(client.snapshot(&root))?;
+    if response.watermark < watermark {
+        return Err("server returned a snapshot older than the completed refresh".into());
+    }
+    let snapshot = response
+        .snapshot
+        .ok_or("completed refresh has no committed snapshot")?
+        .into_snapshot()?;
+    require_refreshed_entries(snapshot)
+}
+
+/// Wait for the ticketed server refresh without loading the committed tree.
+pub(super) fn refresh_server_index(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<(Client, PathBuf, zdirstat::index::Revision), FrameError> {
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = fs::canonicalize(&root).unwrap_or(root);
     let client = client(config, args)?;
@@ -675,8 +704,8 @@ pub(super) fn open_server_refreshed(
     let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
     let current_preview = Arc::new(std::sync::Mutex::new(None::<api::ScanPreviewDescriptor>));
     let preview_reader = Arc::new(tokio::sync::Semaphore::new(1));
-    let snapshot = runtime()?
-        .block_on(api::stream_forced_refresh(
+    let (root, watermark) = runtime()?
+        .block_on(api::stream_forced_refresh_indexed(
             &client,
             &canonical,
             |update| match update {
@@ -734,7 +763,7 @@ pub(super) fn open_server_refreshed(
             },
         ))
         .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;
-    require_refreshed_entries(snapshot)
+    Ok((client, root, watermark))
 }
 
 pub(super) fn open_local_existing(

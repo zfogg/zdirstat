@@ -1025,36 +1025,15 @@ impl Read {
         self.snapshot_with(root, |_| Ok(()))
     }
 
-    /// Inspect link evidence while building the same pinned snapshot used by the map.
-    pub(crate) fn snapshot_with(
+    /// Read scan times and overlaid issues independently of the entry count.
+    pub fn snapshot_report(
         &self,
         root: &Path,
-        inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
-    ) -> Result<Option<Snapshot>, Error> {
-        use crate::telemetry::Outcome;
-
-        measured_as(
-            "sqlite.snapshot",
-            || self.snapshot_impl(root, inspect),
-            |result| match result {
-                Ok(_) => Outcome::Success,
-                Err(Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
-                    Outcome::Cancelled
-                }
-                Err(_) => Outcome::Error,
-            },
-        )
-    }
-
-    fn snapshot_impl(
-        &self,
-        root: &Path,
-        mut inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
-    ) -> Result<Option<Snapshot>, Error> {
+    ) -> Result<Option<(SnapshotTimes, Vec<ScanIssue>)>, Error> {
         let root = NativePath::new(&normalized(root)?);
-        let Some(entry) = by_path(&self.connection, &root, &root)? else {
+        if by_path(&self.connection, &root, &root)?.is_none() {
             return Ok(None);
-        };
+        }
         let scan = self.completed_scan(&root.decode()?)?;
         let reference_at = decode_reference(
             ReadRootReference::builder()
@@ -1087,6 +1066,42 @@ impl Read {
             issues.retain(|issue| !issue.path.starts_with(&scan.path));
             issues.extend(scan.scan.issues);
         }
+        Ok(Some((times, issues)))
+    }
+
+    /// Inspect link evidence while building the same pinned snapshot used by the map.
+    pub(crate) fn snapshot_with(
+        &self,
+        root: &Path,
+        inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
+    ) -> Result<Option<Snapshot>, Error> {
+        use crate::telemetry::Outcome;
+
+        measured_as(
+            "sqlite.snapshot",
+            || self.snapshot_impl(root, inspect),
+            |result| match result {
+                Ok(_) => Outcome::Success,
+                Err(Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    Outcome::Cancelled
+                }
+                Err(_) => Outcome::Error,
+            },
+        )
+    }
+
+    fn snapshot_impl(
+        &self,
+        root: &Path,
+        mut inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
+    ) -> Result<Option<Snapshot>, Error> {
+        let root = NativePath::new(&normalized(root)?);
+        let Some(entry) = by_path(&self.connection, &root, &root)? else {
+            return Ok(None);
+        };
+        let (times, issues) = self
+            .snapshot_report(&root.decode()?)?
+            .ok_or(Error::Invalid("indexed root disappeared"))?;
         let entries = ListRootEntries::builder()
             .root(&root.0)
             .limit(i64::from(MAX_ENTRIES) + 1)

@@ -17,8 +17,8 @@ use clap_builder::{
 use zdirstat::{
     appearance::Appearance,
     map::{
-        AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame,
-        TerminalMetrics, TerminalText, TerminalViewport, Treemap,
+        AgeSource, CellRect, Glyphs, Layout, LayoutRect, LayoutRequest, MapLayout, StyleRole,
+        TerminalFrame, TerminalMetrics, TerminalText, TerminalViewport, Treemap,
     },
     palette::{ColorChoice, PngStyle, Theme},
     png_export::{PngOptions, write_png_file},
@@ -391,19 +391,72 @@ fn render_inner(
     glyphs: Glyphs,
     appearance: Appearance,
 ) -> Result<Option<u64>, FrameError> {
-    let root = snapshot.root().id;
+    let geometry = output_geometry(&output, age_source);
+    let layout = geometry.map.layout(
+        snapshot,
+        LayoutRequest {
+            root: snapshot.root().id,
+            metric,
+            bounds: geometry.bounds,
+        },
+    )?;
+    render_layout(
+        snapshot,
+        &layout,
+        output,
+        metric,
+        glyphs,
+        appearance,
+        geometry.terminal,
+    )
+}
+
+struct OutputGeometry {
+    map: Treemap,
+    bounds: LayoutRect,
+    terminal: Option<(TerminalMetrics, CellRect)>,
+}
+
+fn output_geometry(output: &Output<'_>, age_source: AgeSource) -> OutputGeometry {
+    if let Output::Png(_, options) = output {
+        return OutputGeometry {
+            map: Treemap::with_minimum_footprint(48, 30).with_age_source(age_source),
+            bounds: options.map_bounds(),
+            terminal: None,
+        };
+    }
+    let stdout = io::stdout();
+    let (size, pixels) = if matches!(output, Output::Stdout) && stdout.is_terminal() {
+        terminal_viewport()
+    } else {
+        ((80, 24), None)
+    };
+    let (width, height) = size;
+    let metrics = TerminalMetrics::from_viewport(width, height, pixels);
+    let clip = CellRect {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    OutputGeometry {
+        map: metrics.treemap().with_age_source(age_source),
+        bounds: metrics.bounds(width, height),
+        terminal: Some((metrics, clip)),
+    }
+}
+
+fn render_layout(
+    snapshot: &Snapshot,
+    layout: &Layout,
+    output: Output<'_>,
+    metric: ByteMetric,
+    glyphs: Glyphs,
+    appearance: Appearance,
+    terminal: Option<(TerminalMetrics, CellRect)>,
+) -> Result<Option<u64>, FrameError> {
     if let Output::Png(path, options) = output {
-        let layout = Treemap::with_minimum_footprint(48, 30)
-            .with_age_source(age_source)
-            .layout(
-                snapshot,
-                LayoutRequest {
-                    root,
-                    metric,
-                    bounds: options.map_bounds(),
-                },
-            )?;
-        write_png_file(path, snapshot, &layout, options, |role| {
+        write_png_file(path, snapshot, layout, options, |role| {
             let style = appearance.theme.unwrap_or_default().png_style(role);
             if appearance.color == ColorChoice::Never {
                 let gray = |[r, g, b]: [u8; 3]| {
@@ -425,38 +478,18 @@ fn render_inner(
     }
 
     let stdout = io::stdout();
-    let (size, pixels) = if matches!(output, Output::Stdout) && stdout.is_terminal() {
-        terminal_viewport()
-    } else {
-        ((80, 24), None)
-    };
-    let (width, height) = size;
-    let metrics = TerminalMetrics::from_viewport(width, height, pixels);
-    let clip = CellRect {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: height,
-    };
-    let layout = metrics.treemap().with_age_source(age_source).layout(
-        snapshot,
-        LayoutRequest {
-            root,
-            metric,
-            bounds: metrics.bounds(width, height),
-        },
-    )?;
-    let frame = TerminalFrame::quantize(&layout, metrics, TerminalViewport::new(clip));
+    let (metrics, clip) = terminal.ok_or("terminal output geometry is missing")?;
+    let frame = TerminalFrame::quantize(layout, metrics, TerminalViewport::new(clip));
     let text = TerminalText { glyphs };
     if let Output::Text(path) = output {
-        let content = text.render(snapshot, &layout, &frame, clip, metric);
+        let content = text.render(snapshot, layout, &frame, clip, metric);
         write_text_file(path, &content).map_err(|error| format!("write text {path:?}: {error}"))?;
         Ok(Some(content.len() as u64))
     } else {
         let palette = appearance.palette(&stdout);
         let content = text.render_styled(
             snapshot,
-            &layout,
+            layout,
             &frame,
             clip,
             metric,
@@ -1046,6 +1079,96 @@ fn dispatch(
     } else {
         None
     };
+    if !options.get_flag("tui")
+        && matches!(
+            mode,
+            ScanMode::LocalExisting
+                | ScanMode::ServerExisting
+                | ScanMode::LocalRefresh
+                | ScanMode::ServerRefresh
+        )
+    {
+        let result = (|| -> Result<(), FrameError> {
+            let output = output.ok_or("indexed output is unavailable")?;
+            let requested = std::path::absolute(local_input::expand_home(root)?)?;
+            let canonical = std::fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+            // Retain the writer lease and local owner through staging and output.
+            let refreshed = if mode == ScanMode::LocalRefresh {
+                Some(api_cli::refresh_local_index(options, root)?)
+            } else {
+                None
+            };
+            let local = if matches!(mode, ScanMode::LocalExisting | ScanMode::LocalRefresh) {
+                let database = match &refreshed {
+                    Some((_, database, _)) => database.clone(),
+                    None => api_cli::local_database(options)?,
+                };
+                Some(zdirstat::api::LocalIndex::open(&database)?)
+            } else {
+                None
+            };
+            let remote_refresh = if mode == ScanMode::ServerRefresh {
+                Some(api_cli::refresh_server_index(
+                    config.as_ref().expect("indexed config"),
+                    options,
+                    root,
+                )?)
+            } else {
+                None
+            };
+            let client = if let Some(local) = &local {
+                local.client()
+            } else if let Some((client, _, _)) = &remote_refresh {
+                client.clone()
+            } else {
+                api_cli::client(config.as_ref().expect("indexed config"), options)?
+            };
+            let geometry = output_geometry(&output, age_source);
+            let kind = if local.is_some() {
+                zdirstat::loading::LoadingKind::LocalIndex
+            } else {
+                zdirstat::loading::LoadingKind::RemoteIndex
+            };
+            let tracker = std::sync::Arc::new(zdirstat::loading::LoadingTracker::new(kind));
+            let _animation = zdirstat::loading::TerminalLoading::start(
+                tracker.clone(),
+                true,
+                glyphs == Glyphs::Utf8,
+            );
+            let indexed = api_cli::runtime()?.block_on(zdirstat::map::indexed_layout(
+                &client,
+                &requested,
+                &canonical,
+                geometry.map,
+                geometry.bounds,
+                metric,
+                matches!(mode, ScanMode::LocalRefresh | ScanMode::ServerRefresh),
+                remote_refresh.as_ref().map(|(_, _, revision)| *revision),
+                |files| tracker.update(kind, files, None),
+            ))?;
+            tracker.finish();
+            let appearance = if matches!(output, Output::Stdout) {
+                Appearance {
+                    theme: Some(appearance.resolve_cli()),
+                    ..appearance
+                }
+            } else {
+                appearance
+            };
+            report_scan(&indexed.snapshot, appearance);
+            render_layout(
+                &indexed.snapshot,
+                &indexed.layout,
+                output,
+                metric,
+                glyphs,
+                appearance,
+                geometry.terminal,
+            )?;
+            Ok(())
+        })();
+        return finish(result, appearance);
+    }
     let snapshot = match mode {
         ScanMode::ServerLive => {
             api_cli::open(config.as_ref().expect("indexed config"), options, root)

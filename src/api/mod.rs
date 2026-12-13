@@ -314,6 +314,21 @@ pub struct QueryResult {
     pub next: Option<EntryId>,
 }
 
+/// Scan diagnostics and times at one committed watermark, without entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexReportRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub watermark: Revision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexReport {
+    pub watermark: Revision,
+    pub times: crate::snapshot::SnapshotTimes,
+    pub issues: Vec<crate::snapshot::ScanIssue>,
+}
+
 /// Direct children and stored rollup of a directory at one committed watermark.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectoryRequest {

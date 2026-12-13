@@ -677,6 +677,66 @@ async fn websocket_preview_coalesces_bursts_and_delivers_latest_frame() {
 }
 
 #[tokio::test]
+async fn cli_forced_server_refresh_renders_committed_paged_index() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"old").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args([
+                "server",
+                "--index",
+                "--scan-method",
+                "walk",
+                "--port",
+                "0",
+                "--data-dir",
+            ])
+            .arg(fixture.path().join("index"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe(Revision(0)).await.unwrap();
+    assert_eq!(client.refresh(&root).await.unwrap(), RefreshReply::Queued);
+    tokio::time::timeout(Duration::from_secs(30), next_commit(&mut stream))
+        .await
+        .unwrap();
+    fs::write(root.join("file"), b"new content").unwrap();
+    let command_dir = fixture.path().to_path_buf();
+    let command_root = root.clone();
+    let output = tokio::time::timeout(
+        Duration::from_secs(45),
+        tokio::task::spawn_blocking(move || {
+            binary(&command_dir)
+                .env("PROGRAMDATA", &command_dir)
+                .args([
+                    "--server",
+                    &endpoint,
+                    "--indexed",
+                    "--refresh-index",
+                    "--metric",
+                    "apparent",
+                ])
+                .arg(command_root)
+                .output()
+                .unwrap()
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 11 B"));
+}
+
+#[tokio::test]
 async fn first_scan_streams_bounded_preview_without_advancing_revision() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");

@@ -190,6 +190,13 @@ impl Client {
         self.post("/v1/query", query, false).await
     }
 
+    pub async fn index_report(
+        &self,
+        request: &super::IndexReportRequest,
+    ) -> Result<super::IndexReport, Error> {
+        self.post("/v1/index-report", request, false).await
+    }
+
     pub async fn directory(
         &self,
         request: &super::DirectoryRequest,

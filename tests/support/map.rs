@@ -49,6 +49,8 @@ pub fn layout() -> Layout {
         age_source: Default::default(),
         root: ROOT,
         metric: ByteMetric::Allocated,
+        group_counts: Default::default(),
+        unknown_count: None,
         bounds: rect(0.0, 0.0, 80.0, 60.0),
         tiles: vec![
             tile(
