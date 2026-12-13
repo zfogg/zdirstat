@@ -181,6 +181,19 @@ pub(super) struct LocalScanFeed {
     remote_page: Option<Arc<Mutex<Option<crate::api::PreviewDirectoryPage>>>>,
 }
 
+fn same_preview_directory(
+    previous: &crate::index::IndexedEntry,
+    next: &crate::index::IndexedEntry,
+) -> bool {
+    let before = &previous.entry;
+    let after = &next.entry;
+    before.id == after.id
+        && before.path == after.path
+        && before.kind == after.kind
+        && before.object == after.object
+        && before.created_at == after.created_at
+}
+
 impl LocalScanFeed {
     #[cfg(test)]
     pub fn fixture(initial: LocalScanView) -> (Self, watch::Sender<LocalScanView>) {
@@ -320,11 +333,15 @@ impl LocalScanFeed {
                                 state.clear_remote_preview(&placeholder);
                             }
                             crate::api::ForcedRefreshUpdate::Paged { descriptor: paged, mut page, page_request, .. } => {
+                                let mut directory_changed = false;
                                 if page_request.is_none() {
                                     page = None;
                                 }
-                                if let Some(request) = page_request {
-                                    if let Ok(mut selected) = selected_directory.lock() {
+                                if let (Ok(mut selected), Ok(mut current)) =
+                                    (selected_directory.lock(), published_page.lock())
+                                {
+                                    if preview_epoch != Some(paged.epoch) { *current = None; }
+                                    if let Some(request) = page_request {
                                         if *selected != request {
                                             page = None;
                                         } else if page.as_ref().is_some_and(|page| page.page.children.is_empty())
@@ -333,15 +350,31 @@ impl LocalScanFeed {
                                             selected.before = None;
                                             page = None;
                                         }
-                                    } else {
-                                        page = None;
                                     }
-                                }
-                                if let Ok(mut current) = published_page.lock() {
-                                    if preview_epoch != Some(paged.epoch) { *current = None; }
+                                    if let (Some(previous), Some(next), Some(request)) =
+                                        (current.as_ref(), page.as_ref(), page_request)
+                                        && request.directory.is_some()
+                                    {
+                                        directory_changed = !same_preview_directory(
+                                            &previous.page.directory, &next.page.directory,
+                                        );
+                                    }
+                                    if directory_changed {
+                                        *current = None;
+                                        page = None;
+                                        *selected = crate::api::PreviewBrowse::default();
+                                    }
                                     if let Some(page) = &page { *current = Some(page.clone()); }
+                                } else {
+                                    page = None;
+                                }
+                                if directory_changed {
+                                    state.clear_remote_preview(&placeholder);
                                 }
                                 state.apply_remote_page(&placeholder, &mut preview_epoch, paged, page);
+                                if directory_changed {
+                                    state.problem = Some("Scan preview directory changed; returning to root".into());
+                                }
                             }
                             crate::api::ForcedRefreshUpdate::Verifying { checked } => {
                                 state.progress.kind = LoadingKind::RemoteIndex;
@@ -1063,6 +1096,10 @@ mod tests {
                 previous: observed.previous,
             },
         };
+        let mut replaced = page.page.directory.clone();
+        assert!(same_preview_directory(&page.page.directory, &replaced));
+        replaced.entry.path = root.join("replacement");
+        assert!(!same_preview_directory(&page.page.directory, &replaced));
         let snapshot = provisional_page_snapshot(page.clone()).unwrap();
         assert_eq!(snapshot.root().coverage, Coverage::Partial);
         assert_eq!(snapshot.entries().count(), 2);

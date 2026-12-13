@@ -169,6 +169,7 @@ async fn stream_forced_refresh_inner(
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_preview_page = None;
     let mut latest_preview: Option<super::PreviewDescriptor> = None;
+    let mut latest_root: Option<std::path::PathBuf> = None;
     let mut requested_directory = PreviewBrowse::default();
     let mut page_tasks: tokio::task::JoinSet<(
         super::PreviewDirectoryRequest,
@@ -198,6 +199,28 @@ async fn stream_forced_refresh_inner(
                 }
             }
             _ = poll.tick() => {
+                // Navigation must not wait for another scan publication: a
+                // scan can pause while the user changes directory or page.
+                let browse = directory.as_ref().and_then(|selected| selected.lock().ok().map(|v| *v)).unwrap_or_default();
+                if allow_paged && browse != requested_directory
+                    && let (Some(paged), Some(root)) = (&latest_preview, &latest_root)
+                    && admit_preview_page(&mut last_preview_page, paged.epoch, Instant::now())
+                {
+                    page_tasks.abort_all();
+                    requested_directory = browse;
+                    let request = super::PreviewDirectoryRequest {
+                        instance: ticket.instance.clone(), root: root.clone(), generation: ticket.generation,
+                        epoch: paged.epoch, revision: paged.revision,
+                        directory: browse.directory, after: browse.after, before: browse.before,
+                        limit: super::MAX_QUERY_PAGE,
+                    };
+                    let client = client.clone();
+                    page_tasks.spawn(async move {
+                        let page = tokio::time::timeout(Duration::from_secs(5), client.preview_directory(&request))
+                            .await.ok().and_then(Result::ok);
+                        (request, cursor, page)
+                    });
+                }
                 let status = client.force_refresh_status(&ticket).await.map_err(|error| {
                     publish(ForcedRefreshUpdate::Clear);
                     error.to_string()
@@ -282,11 +305,12 @@ async fn stream_forced_refresh_inner(
                             }
                             if requested_directory != browse {
                                 page_tasks.abort_all();
-                                requested_directory = browse;
                             }
                             latest_preview = Some(paged.clone());
+                            latest_root = Some(root.clone());
                             if allow_paged && page_tasks.is_empty()
                                 && admit_preview_page(&mut last_preview_page, paged.epoch, Instant::now()) {
+                                requested_directory = browse;
                                 let client = client.clone();
                                 page_tasks.spawn(async move {
                                     let page = tokio::time::timeout(Duration::from_secs(5), client.preview_directory(&request))
@@ -298,6 +322,7 @@ async fn stream_forced_refresh_inner(
                             continue;
                         }
                         latest_preview = None;
+                        latest_root = None;
                         page_tasks.abort_all();
                         match snapshot {
                             Some(snapshot) => {
