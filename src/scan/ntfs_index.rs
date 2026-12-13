@@ -170,7 +170,47 @@ impl<R: Read + Seek> DirectoryIndex<R> {
         &mut self,
         parent: u64,
         verify_target: bool,
+        cancelled: impl FnMut() -> bool,
+        visit: impl FnMut(Child) -> ControlFlow<()>,
+    ) -> io::Result<Visit> {
+        self.visit_children_hooked(
+            parent,
+            verify_target,
+            cancelled,
+            || Ok(()),
+            || Ok(()),
+            || Ok(()),
+            visit,
+        )
+    }
+
+    /// The credit callback runs before every raw index read, including reads
+    /// that yield no key or the end marker. `skipped` and `finished` consume
+    /// those credits; a child callback consumes the credit for a keyed entry.
+    pub(crate) fn visit_children_with_credits(
+        &mut self,
+        parent: u64,
+        cancelled: impl FnMut() -> bool,
+        credit: impl FnMut() -> io::Result<()>,
+        skipped: impl FnMut() -> io::Result<()>,
+        finished: impl FnMut() -> io::Result<()>,
+        visit: impl FnMut(Child) -> ControlFlow<()>,
+    ) -> io::Result<Visit> {
+        self.visit_children_hooked(parent, true, cancelled, credit, skipped, finished, visit)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reader policy and callbacks are independent"
+    )]
+    fn visit_children_hooked(
+        &mut self,
+        parent: u64,
+        verify_target: bool,
         mut cancelled: impl FnMut() -> bool,
+        mut credit: impl FnMut() -> io::Result<()>,
+        mut skipped: impl FnMut() -> io::Result<()>,
+        mut finished: impl FnMut() -> io::Result<()>,
         mut visit: impl FnMut(Child) -> ControlFlow<()>,
     ) -> io::Result<Visit> {
         let number = parent & 0x0000_ffff_ffff_ffff;
@@ -208,11 +248,22 @@ impl<R: Read + Seek> DirectoryIndex<R> {
                     "NTFS directory visit cancelled",
                 ));
             }
+            credit()?;
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS directory visit cancelled",
+                ));
+            }
             let Some(entry) = entries.next(&mut self.reader) else {
+                finished()?;
                 return Ok(Visit::Complete);
             };
             let entry = entry.map_err(io::Error::other)?;
-            let Some(key) = entry.key() else { continue };
+            let Some(key) = entry.key() else {
+                skipped()?;
+                continue;
+            };
             let key = key.map_err(io::Error::other)?;
             let indexed_parent = key.parent_directory_reference();
             if packed(

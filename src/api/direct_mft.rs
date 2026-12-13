@@ -558,6 +558,18 @@ impl ChildStreamWorker {
         self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    fn report_failure(&self, error: io::Error) {
+        if !self.credit_held.load(std::sync::atomic::Ordering::Acquire)
+            && (matches!(
+                error.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::TimedOut
+            ) || self.wait_for_credit().is_err())
+        {
+            return;
+        }
+        let _ = self.report(ChildStreamItem::Error(error));
+    }
+
     /// A worker may report exactly one item for each received credit.
     pub fn report(&self, mut item: ChildStreamItem) -> io::Result<()> {
         if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
@@ -605,6 +617,135 @@ impl ChildStreamWorker {
 pub trait ChildStreamFactory {
     type Stream: BoundedChildStream;
     fn open(&self, parent: u64) -> io::Result<Self::Stream>;
+}
+
+/// Opens each directory index on its owning worker thread. The opener must pin
+/// and verify the same selected volume and authorized root as the MFT reader;
+/// it must not return an index for a merely similar device or mount.
+#[allow(
+    dead_code,
+    reason = "used when a continuity-backed service installs the source"
+)]
+pub(crate) struct NativeChildStreamFactory<F, R> {
+    open: std::sync::Arc<F>,
+    reader: std::marker::PhantomData<fn() -> R>,
+}
+
+#[allow(
+    dead_code,
+    reason = "used when a continuity-backed service installs the source"
+)]
+impl<F, R> NativeChildStreamFactory<F, R> {
+    pub(crate) fn new(open: F) -> Self {
+        Self {
+            open: std::sync::Arc::new(open),
+            reader: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<F, R> ChildStreamFactory for NativeChildStreamFactory<F, R>
+where
+    F: Fn() -> io::Result<crate::scan::ntfs_index::DirectoryIndex<R>> + Send + Sync + 'static,
+    R: io::Read + io::Seek + 'static,
+{
+    type Stream = ChannelChildStream;
+
+    fn open(&self, parent: u64) -> io::Result<Self::Stream> {
+        let (stream, worker) = child_stream_channel();
+        let open = self.open.clone();
+        std::thread::Builder::new()
+            .name("zdirstat-mft-directory".into())
+            .spawn(move || {
+                let mut index = match open() {
+                    Ok(index) => index,
+                    Err(error) => {
+                        worker.report_failure(error);
+                        return;
+                    }
+                };
+                let mut failed = None;
+                let mut terminal = false;
+                let mut previous: Option<(Vec<u16>, u64)> = None;
+                let result = index.visit_children_with_credits(
+                    parent,
+                    || worker.is_cancelled(),
+                    || worker.wait_for_credit(),
+                    || worker.report(ChildStreamItem::Skipped),
+                    || worker.report(ChildStreamItem::End),
+                    |child| {
+                        if child.namespace == crate::scan::ntfs_index::Namespace::Dos {
+                            if let Err(error) = worker.report(ChildStreamItem::Skipped) {
+                                failed = Some(error);
+                                return ControlFlow::Break(());
+                            }
+                            return ControlFlow::Continue(());
+                        }
+                        if child.name.len() > MAX_NAME_BYTES {
+                            let _ = worker.report(ChildStreamItem::Error(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "NTFS directory name is too large",
+                            )));
+                            terminal = true;
+                            return ControlFlow::Break(());
+                        }
+                        if let Some((name, reference)) = &previous
+                            && *name == child.name
+                        {
+                            if *reference == child.reference {
+                                if let Err(error) = worker.report(ChildStreamItem::Skipped) {
+                                    failed = Some(error);
+                                    return ControlFlow::Break(());
+                                }
+                                return ControlFlow::Continue(());
+                            }
+                            let _ = worker.report(ChildStreamItem::Error(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "NTFS directory contains an ambiguous name",
+                            )));
+                            terminal = true;
+                            return ControlFlow::Break(());
+                        }
+                        previous = Some((child.name.clone(), child.reference));
+                        #[cfg(windows)]
+                        let name = {
+                            use std::os::windows::ffi::OsStringExt;
+                            OsString::from_wide(&child.name)
+                        };
+                        #[cfg(not(windows))]
+                        let name = match String::from_utf16(&child.name) {
+                            Ok(name) => OsString::from(name),
+                            Err(error) => {
+                                let _ = worker.report(ChildStreamItem::Error(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    error,
+                                )));
+                                terminal = true;
+                                return ControlFlow::Break(());
+                            }
+                        };
+                        match worker.report(ChildStreamItem::Child(Child {
+                            reference: child.reference,
+                            directory: child.directory,
+                            name,
+                        })) {
+                            Ok(()) => ControlFlow::Continue(()),
+                            Err(error) => {
+                                failed = Some(error);
+                                ControlFlow::Break(())
+                            }
+                        }
+                    },
+                );
+                if let Some(error) = failed.or_else(|| result.err())
+                    && !terminal
+                    && !worker.is_cancelled()
+                {
+                    worker.report_failure(error);
+                }
+            })?;
+        Ok(stream)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -2926,6 +3067,33 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(seen, (10..110).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn native_child_stream_reports_opener_failure_after_credit() {
+        let factory = NativeChildStreamFactory::new(|| {
+            crate::scan::ntfs_index::DirectoryIndex::new(io::Cursor::new(vec![0; 4096]))
+        });
+        let mut stream = factory.open(1).unwrap();
+        match stream.poll(1) {
+            Err(_) => return,
+            Ok(ChildStreamPoll::Pending) => {}
+            _ => panic!("invalid volume unexpectedly returned a child or end"),
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "reader error was not reported"
+            );
+            match stream.poll(0) {
+                Ok(ChildStreamPoll::Pending) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
+                Err(_) => break,
+                _ => panic!("invalid volume unexpectedly returned a child or end"),
+            }
+        }
     }
 
     #[test]
