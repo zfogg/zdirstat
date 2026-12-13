@@ -50,7 +50,7 @@ pub(super) struct PagedLocalReady {
     pub database: PathBuf,
     pub root: PathBuf,
     pub revision: crate::index::Revision,
-    pub preview: Option<Arc<super::preview_index::PreviewDirectory>>,
+    pub preview: Option<Arc<crate::index::preview::PreviewDirectory>>,
     pub database_owner: Option<Arc<dyn Send + Sync>>,
 }
 
@@ -532,7 +532,7 @@ impl LocalScanFeed {
                     let (_lease, database) =
                         crate::api::WriterLease::acquire_for_index(parent, &database)?;
                     let index = crate::index::Index::open(&database)?;
-                    let mut builder = super::preview_index::PreviewIndex::new(root.clone())?;
+                    let mut builder = crate::index::preview::PreviewIndex::new(root.clone())?;
                     let mut found = 0_u64;
                     let mut sized = 0_u64;
                     let mut denied = None;
@@ -574,7 +574,7 @@ impl LocalScanFeed {
                             ScanEvent::Fallback => {
                                 found = 0;
                                 sized = 0;
-                                match super::preview_index::PreviewIndex::new(root.clone()) {
+                                match crate::index::preview::PreviewIndex::new(root.clone()) {
                                     Ok(next) => builder = next,
                                     Err(error) => {
                                         preview_failure = Some(error.to_string());

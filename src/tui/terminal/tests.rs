@@ -8941,7 +8941,7 @@ fn provisional_index_never_authorizes_native_actions_or_cleanup() {
     let temp = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(temp.path()).unwrap();
     let snapshot = NativeSnapshotProvider.open(&root).unwrap();
-    let preview = crate::tui::preview_index::PreviewIndex::new(root.clone()).unwrap();
+    let preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
     let mut workspace = Workspace {
         local: true,
         local_file_root: Some(root),
@@ -9135,7 +9135,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
         .unwrap();
     wait(&|state| state.preview_tree_marks == 1);
-    let mut disk_preview = crate::tui::preview_index::PreviewIndex::new(root.clone()).unwrap();
+    let mut disk_preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
     let root_observation = crate::scan::observe_file(&root).unwrap().0;
     let fresh_observation = crate::scan::observe_file(&root.join("fresh")).unwrap().0;
     disk_preview

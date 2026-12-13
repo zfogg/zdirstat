@@ -21,7 +21,7 @@ use crate::{
 
 const BATCH: usize = 256;
 
-pub(super) struct PreviewIndex {
+pub(crate) struct PreviewIndex {
     // Drop the database before the directory on Windows.
     index: Index,
     directory: Arc<PreviewDirectory>,
@@ -32,7 +32,7 @@ pub(super) struct PreviewIndex {
     failed_directory: bool,
 }
 
-pub(super) struct PreviewDirectory {
+pub(crate) struct PreviewDirectory {
     directory: tempfile::TempDir,
     _registration: crate::scan::internal_paths::InternalDirectory,
     installed: AtomicBool,

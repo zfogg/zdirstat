@@ -113,7 +113,7 @@ struct Workspace {
     paged: Option<PagedFeed>,
     retired_paged: Option<RetiredPaged>,
     // The temporary database must outlive both its feed and any retiring feed.
-    local_preview: Option<Arc<super::preview_index::PreviewDirectory>>,
+    local_preview: Option<Arc<crate::index::preview::PreviewDirectory>>,
     paged_view: PagedView,
     displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
     page_loading: bool,
