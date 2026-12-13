@@ -60,6 +60,7 @@ impl LocalIndex {
         source: crate::snapshot::Entry,
         authority: &crate::cleanup::NativeCleanupRoot,
         ntfs_mft: bool,
+        owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<Self, index::Error> {
         if !authority.matches_indexed(&source) {
             return Err(index::Error::Invalid(
@@ -67,7 +68,7 @@ impl LocalIndex {
             ));
         }
         super::local_refresh::verify_root(&source)?;
-        Self::open_inner(database, None, Some((source, ntfs_mft)))
+        Self::open_inner(database, owner, Some((source, ntfs_mft)))
     }
 
     fn open_inner(
@@ -210,7 +211,8 @@ mod tests {
             .unwrap()
             .entry;
         let authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
-        let local = LocalIndex::open_refreshable(&database, source, &authority, false).unwrap();
+        let local =
+            LocalIndex::open_refreshable(&database, source, &authority, false, None).unwrap();
         let client = local.client();
         std::fs::remove_file(root.join("selected")).unwrap();
         client.reconcile_after_mutation(&root).await.unwrap();

@@ -8967,6 +8967,75 @@ fn provisional_index_never_authorizes_native_actions_or_cleanup() {
 }
 
 #[test]
+fn fresh_local_scan_reaches_indexed_terminal_with_cleanup_authority() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("fresh"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let feed = LocalScanFeed::start_ephemeral(root.clone(), false).unwrap();
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            local_after_scan: true,
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("fresh scan did not reach terminal");
+        if !state.local_preview
+            && !state.page_loading
+            && state.trusted_roots_count == 1
+            && state.snapshot_children.contains("fresh")
+            && state.paged_connected
+        {
+            break;
+        }
+    }
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    result
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .unwrap();
+    ui.join().unwrap();
+}
+
+#[test]
 fn large_local_refresh_handoff_quarantines_preview_marks() {
     use crate::loading::{LoadingKind, LoadingProgress};
     use crate::snapshot::LocalSnapshotProvider;
@@ -9082,6 +9151,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         root: root.clone(),
         revision: disk_preview.revision(),
         preview: Some(disk_preview.owner()),
+        database_owner: None,
     });
     updates.send_replace(preview.clone());
     let state = wait(&|state| {
@@ -9118,6 +9188,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         root: root.clone(),
         revision,
         preview: None,
+        database_owner: None,
     });
     updates.send_replace(preview);
     let state = wait(&|state| {

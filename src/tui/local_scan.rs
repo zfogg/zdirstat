@@ -1,10 +1,11 @@
+#[cfg(test)]
+use crate::scan::{
+    preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
+    progressive::{LoadingEvent, LoadingScan},
+};
 use crate::{
     loading::{LoadingKind, LoadingProgress, LoadingSource, LoadingTracker},
-    scan::{
-        ScanEvent,
-        preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
-        progressive::{LoadingEvent, LoadingScan},
-    },
+    scan::ScanEvent,
     snapshot::{
         ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind, Snapshot,
         SnapshotTimes,
@@ -23,6 +24,7 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[cfg(test)]
 const PREVIEW_LIMIT: usize = 100_000;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -49,6 +51,26 @@ pub(super) struct PagedLocalReady {
     pub root: PathBuf,
     pub revision: crate::index::Revision,
     pub preview: Option<Arc<super::preview_index::PreviewDirectory>>,
+    pub database_owner: Option<Arc<dyn Send + Sync>>,
+}
+
+struct TemporaryIndexDirectory {
+    directory: tempfile::TempDir,
+    _registration: crate::scan::internal_paths::InternalDirectory,
+}
+
+impl TemporaryIndexDirectory {
+    fn new() -> io::Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("zdirstat-scan-")
+            .tempdir()?;
+        let registration =
+            crate::scan::internal_paths::InternalDirectory::register(directory.path())?;
+        Ok(Self {
+            directory,
+            _registration: registration,
+        })
+    }
 }
 
 enum FinishedLocalRefresh {
@@ -93,10 +115,12 @@ fn finish_local_refresh(
         root: root.to_owned(),
         revision: read.watermark(),
         preview: None,
+        database_owner: None,
     }))
 }
 
 impl LocalScanView {
+    #[cfg(test)]
     fn fail_generation(&mut self, initial: Option<Arc<Snapshot>>, message: String) {
         self.snapshot = initial;
         self.problem = Some(message);
@@ -241,6 +265,7 @@ impl LocalScanFeed {
         Ok(Arc::new(placeholder))
     }
 
+    #[cfg(test)]
     pub fn start(root: PathBuf, ntfs_mft: bool) -> io::Result<Self> {
         let initial = LocalScanView {
             snapshot: None,
@@ -450,11 +475,27 @@ impl LocalScanFeed {
         Self::start_local_refresh_interval(root, database, ntfs_mft, PREVIEW_INTERVAL)
     }
 
+    pub fn start_ephemeral(root: PathBuf, ntfs_mft: bool) -> io::Result<Self> {
+        let owner = Arc::new(TemporaryIndexDirectory::new()?);
+        let database = owner.directory.path().join("index.sqlite");
+        Self::start_local_refresh_owned(root, database, ntfs_mft, PREVIEW_INTERVAL, Some(owner))
+    }
+
     fn start_local_refresh_interval(
         root: PathBuf,
         database: PathBuf,
         ntfs_mft: bool,
         preview_interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_local_refresh_owned(root, database, ntfs_mft, preview_interval, None)
+    }
+
+    fn start_local_refresh_owned(
+        root: PathBuf,
+        database: PathBuf,
+        ntfs_mft: bool,
+        preview_interval: Duration,
+        database_owner: Option<Arc<dyn Send + Sync>>,
     ) -> io::Result<Self> {
         let placeholder = Self::placeholder(&root)?;
         let initial = LocalScanView {
@@ -583,6 +624,7 @@ impl LocalScanFeed {
                                     root: root.clone(),
                                     revision: builder.revision(),
                                     preview: Some(builder.owner()),
+                                    database_owner: None,
                                 });
                             }
                             updates.send_replace(state.clone());
@@ -629,7 +671,8 @@ impl LocalScanFeed {
                         state.problem = None;
                         state.progress.total = Some(state.progress.completed);
                     }
-                    Ok(FinishedLocalRefresh::Paged(ready)) => {
+                    Ok(FinishedLocalRefresh::Paged(mut ready)) => {
+                        ready.database_owner = database_owner;
                         state.paged_ready = Some(ready);
                         state.problem = None;
                         state.progress.total = Some(state.progress.completed);
@@ -1229,6 +1272,55 @@ mod tests {
             !directory.exists(),
             "cancelled preview directory was retained"
         );
+    }
+
+    #[test]
+    fn ephemeral_scan_keeps_index_until_last_reader_closes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("fresh"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let feed = LocalScanFeed::start_ephemeral(root.clone(), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ready = loop {
+            let state = feed.view.borrow().clone();
+            if let Some(preview) = state
+                .paged_ready
+                .as_ref()
+                .and_then(|ready| ready.preview.as_ref())
+            {
+                preview.acknowledge();
+            }
+            if !state.active {
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                break state.paged_ready.expect("completed paged scan");
+            }
+            assert!(Instant::now() < deadline, "ephemeral scan did not finish");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(ready.preview.is_none());
+        let directory = ready.database.parent().unwrap().to_owned();
+        let local =
+            crate::api::LocalIndex::open_with_owner(&ready.database, ready.database_owner.clone())
+                .unwrap();
+        let read = local.index().read().unwrap();
+        assert!(read.by_path(&root, &root.join("fresh")).unwrap().is_some());
+        drop(ready);
+        drop(feed);
+        drop(local);
+        assert!(
+            directory.exists(),
+            "reader must retain its temporary database"
+        );
+        drop(read);
+        while directory.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "temporary database was not removed"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

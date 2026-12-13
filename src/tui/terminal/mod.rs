@@ -2192,7 +2192,7 @@ pub fn run_local_scanning(
                     LocalScanFeed::start_local_refresh(root, database, ntfs_mft)?
                 }
                 (Some(database), false) => LocalScanFeed::start_index(root, database)?,
-                (None, _) => LocalScanFeed::start(root, ntfs_mft)?,
+                (None, _) => LocalScanFeed::start_ephemeral(root, ntfs_mft)?,
             };
             let workspace = Workspace {
                 local: false,
@@ -4930,7 +4930,8 @@ where
                 let owner = ready
                     .preview
                     .clone()
-                    .map(|owner| owner as Arc<dyn Send + Sync>);
+                    .map(|owner| owner as Arc<dyn Send + Sync>)
+                    .or_else(|| ready.database_owner.clone());
                 let mut local = crate::api::LocalIndex::open_with_owner(&ready.database, owner)?;
                 let mut initial = local.resolve_directory(&ready.root)?;
                 if initial.revision < ready.revision
@@ -4957,6 +4958,7 @@ where
                         initial.source.clone(),
                         &authority.root,
                         authority.ntfs_mft,
+                        ready.database_owner.clone(),
                     )?;
                     initial = local.resolve_directory(&ready.root)?;
                     if initial.revision != ready.revision
