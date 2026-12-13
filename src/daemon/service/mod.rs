@@ -17,8 +17,12 @@ mod logging;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_cpu;
+#[cfg(windows)]
 mod windows_security;
 pub use logging::{Log, LogGuard};
+#[cfg(windows)]
+pub use windows_cpu::limit_cpu;
 #[cfg(windows)]
 pub use windows_security::validate_privileged_directory;
 

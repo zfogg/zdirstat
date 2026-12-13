@@ -566,6 +566,16 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         let managed = shutdown.is_managed(&manager, &name, &scope, explicit_manager);
         let _log = service::redirect_logs(&log_dir)?;
         #[cfg(windows)]
+        let _cpu_limit = if managed {
+            let limit = service::limit_cpu()?;
+            eprintln!(
+                "managed service CPU limit: 5% of total processor capacity; below-normal priority"
+            );
+            Some(limit)
+        } else {
+            None
+        };
+        #[cfg(windows)]
         if system {
             service::validate_privileged_directory(&data)?;
             let config_dir = config

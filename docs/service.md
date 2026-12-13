@@ -88,6 +88,9 @@ watching its roots and performs its first scan when a client requests one.
 On restart it reconciles any previously indexed roots to catch offline changes.
 Managed Windows services use the native filesystem watcher so NTFS journal
 path resolution does not perform unpaced disk work during a fresh traversal.
+Windows managed services run at below-normal priority and use a Windows job
+object to cap the whole service at 5% of total CPU capacity. This limit includes
+the API as well as indexing; foreground commands do not use it.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports
