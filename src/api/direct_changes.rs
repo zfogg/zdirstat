@@ -45,11 +45,16 @@ impl State {
             return;
         }
         // Reading the source itself should not continuously invalidate it.
-        // Unknown access and close-after-write events remain invalidating.
+        // Some backends report every open with an unknown mode, including
+        // our own read opens. Ignore those, but not explicit write opens or
+        // close-after-write events. This remains only best-effort detection.
         if matches!(
             event.kind,
             EventKind::Access(
-                AccessKind::Read | AccessKind::Open(_) | AccessKind::Close(AccessMode::Read)
+                AccessKind::Read
+                    | AccessKind::Open(AccessMode::Read)
+                    | AccessKind::Open(AccessMode::Any)
+                    | AccessKind::Close(AccessMode::Read)
             ) | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
         ) {
             return;
@@ -181,6 +186,27 @@ mod tests {
             Event::new(EventKind::Any).set_flag(notify::event::Flag::Rescan)
         ));
         assert!(rescan.generation().is_err());
+    }
+
+    #[test]
+    fn explicit_write_open_invalidates_but_read_and_unknown_opens_do_not() {
+        let state = State::default();
+        state.record(Ok(Event::new(EventKind::Access(AccessKind::Open(
+            AccessMode::Read,
+        )))));
+        assert_eq!(state.generation().unwrap(), 0);
+        state.record(Ok(Event::new(EventKind::Access(AccessKind::Open(
+            AccessMode::Write,
+        )))));
+        assert_eq!(state.generation().unwrap(), 1);
+        state.record(Ok(Event::new(EventKind::Access(AccessKind::Open(
+            AccessMode::Any,
+        )))));
+        assert_eq!(state.generation().unwrap(), 1);
+        state.record(Ok(Event::new(EventKind::Access(AccessKind::Close(
+            AccessMode::Write,
+        )))));
+        assert_eq!(state.generation().unwrap(), 2);
     }
 
     #[test]
