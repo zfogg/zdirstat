@@ -183,6 +183,74 @@ fn mac_user_install_uses_background_for_new_and_preserves_existing_gui() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn mac_uninstall_handles_absent_gui_only_after_index_is_released() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid only reads the process identity.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for (stopped, domain_status, removed) in
+        [(false, 125, false), (true, 125, true), (true, 1, false)]
+    {
+        let fixture = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n"),
+            (
+                "launchctl",
+                "#!/bin/sh\ncase \"$1:$2\" in print:gui/*/*|print:user/*/*) exit 1 ;; print:gui/*) exit \"$DOMAIN_STATUS\" ;; print:user/*) exit 0 ;; *) exit 1 ;; esac\n",
+            ),
+        ] {
+            let executable = fixture.path().join(name);
+            fs::write(&executable, body).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let definition = fixture
+            .path()
+            .join("Library/LaunchAgents/gg.zfo.zdirstat.zdirstat-fixture.plist");
+        fs::create_dir_all(definition.parent().unwrap()).unwrap();
+        fs::write(&definition, "existing GUI agent").unwrap();
+        let executable = fixture
+            .path()
+            .join("Library/Application Support/zdirstat/zdirstat-fixture/bin/zdirstat");
+        fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        fs::write(
+            &executable,
+            if stopped {
+                "#!/bin/sh\nexit 0\n"
+            } else {
+                "#!/bin/sh\nexit 1\n"
+            },
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut paths = vec![fixture.path().to_owned()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let output = script()
+            .args(["--remove", "--scope=user", "--name=zdirstat-fixture"])
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("HOME", fixture.path())
+            .env("DOMAIN_STATUS", domain_status.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.success(),
+            removed,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(definition.exists(), !removed);
+        if !stopped {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("has not released its index"));
+        } else if !removed {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("Cannot inspect"));
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_compatibility_entry_point_forwards_arguments_and_exit_status() {

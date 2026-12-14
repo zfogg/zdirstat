@@ -221,6 +221,9 @@ The default system plist is `/Library/LaunchDaemons/gg.zfo.zdirstat.plist`.
 LaunchAgents load in their applicable user session; enabled LaunchDaemons load
 at boot. Stop disables and unloads a job. Start enables and loads it again.
 User Agents inherit the account's filesystem access and macOS privacy restrictions.
+An unloaded GUI agent can be removed while its GUI domain is absent, provided
+the service has released its index; a standalone stop still requires the domain
+so the job can be disabled.
 
 ## Windows
 

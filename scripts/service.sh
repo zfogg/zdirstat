@@ -160,7 +160,7 @@ fi
 # Staged definitions remain inspectable without a running launchd session.
 if [ "$backend" = launchctl ] && [ "$scope" = user ] && [ -z "$stage" ]; then
     case "$action" in
-        install|start|restart)
+        install|start|stop|restart)
             launchctl print "$domain" >/dev/null 2>&1 ||
                 die "The macOS user service needs an accessible $domain launchd domain for $identity. Sign in to that user session and rerun this command, or use a system service with sudo."
             ;;
@@ -358,7 +358,20 @@ case "$action" in
         ;;
     remove)
         require_install
-        stop
+        domain_status=0
+        if [ "$backend" = launchctl ] && [ "$scope" = user ]; then
+            launchctl print "$domain" >/dev/null 2>&1 || domain_status=$?
+        fi
+        if [ "$domain_status" -eq 125 ]; then
+            # An absent user domain cannot contain a loaded job. Still prove
+            # the daemon released its index before removing the definition.
+            "$executable" daemon stopped --data-dir "$data" >/dev/null 2>&1 ||
+                die "The $domain launchd domain is unavailable and the service has not released its index. Stop it before removing the definition."
+        elif [ "$domain_status" -ne 0 ]; then
+            die "Cannot inspect the $domain launchd domain (exit $domain_status); the service was not removed."
+        else
+            stop
+        fi
         if [ "$backend" = systemd ]; then systemctl_for_scope disable "$unit"; fi
         rm -- "$definition"
         if [ "$backend" = systemd ]; then systemctl_for_scope daemon-reload; fi
