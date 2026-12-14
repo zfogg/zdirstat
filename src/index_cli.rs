@@ -231,6 +231,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let settings = Settings {
         roots: roots.clone(),
         ntfs_mft: false,
+        resumable_initial_walk: true,
         state_directory: Some(data.clone()),
         index_file: Some(database.clone()),
         ..Settings::default()

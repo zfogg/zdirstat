@@ -516,6 +516,72 @@ async fn separate_server_clears_indexer_root_authority_on_disconnect() {
 }
 
 #[tokio::test]
+async fn standalone_walk_indexer_resumes_and_reconciles_an_interrupted_scan() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("root");
+    fs::create_dir(&root).unwrap();
+    for number in 0..400 {
+        fs::write(root.join(format!("file-{number:04}")), b"data").unwrap();
+    }
+    let root = dunce::canonicalize(root).unwrap();
+    let data = fixture.path().join("state");
+    let database = data.join("index.sqlite3");
+    let start = || {
+        Server(
+            binary(fixture.path())
+                .args(["index", "--scan-method", "walk", "--root"])
+                .arg(&root)
+                .arg("--data-dir")
+                .arg(&data)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let mut first = start();
+    let victim = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(read) = Index::read_existing(&database)
+                && let Ok(Some(directory)) = read.by_path(&root, &root)
+                && directory.direct_coverage == zdirstat::snapshot::Coverage::Unobserved
+                && let Ok(children) = read.children_after(&root, directory.entry.id, None, 10)
+                && let Some(child) = children
+                    .into_iter()
+                    .find(|child| child.entry.path != root.join("file-0399"))
+            {
+                break child.entry.path;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("indexer did not commit an incremental batch");
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    fs::remove_file(&victim).unwrap();
+    let _resumed = start();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Ok(read) = Index::read_existing(&database)
+                && let Ok(Some(directory)) = read.by_path(&root, &root)
+                && directory.direct_coverage == zdirstat::snapshot::Coverage::Complete
+                && read.by_path(&root, &victim).unwrap().is_none()
+                && read
+                    .by_path(&root, &root.join("file-0399"))
+                    .unwrap()
+                    .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("resumed indexer did not reconcile the deleted file");
+}
+
+#[tokio::test]
 async fn standalone_indexer_and_server_share_a_custom_database() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");
@@ -545,10 +611,17 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
     );
     tokio::time::timeout(Duration::from_secs(45), async {
         loop {
-            if Index::read_existing(&database)
-                .ok()
-                .and_then(|read| read.snapshot(&stored_root).ok().flatten())
-                .is_some()
+            if let Ok(read) = Index::read_existing(&database)
+                && let Ok(Some(directory)) = read.by_path(&stored_root, &stored_root.join("bulk"))
+                && directory.direct_coverage == zdirstat::snapshot::Coverage::Complete
+                && read
+                    .by_path(&stored_root, &stored_root.join("initial"))
+                    .unwrap()
+                    .is_some()
+                && read
+                    .by_path(&stored_root, &stored_root.join("bulk").join("fixture-0699"))
+                    .unwrap()
+                    .is_some()
             {
                 break;
             }
@@ -586,7 +659,8 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
     tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             if let StreamEvent::Commit { commit } = stream.recv().await.unwrap()
-                && commit.roots.iter().any(|delta| delta.root == stored_root)
+                && commit.roots.iter().any(|delta| delta.root == stored_root && delta.entries.iter().any(|entry|
+                    matches!(entry, zdirstat::index::EntryDelta::Upsert(value) if value.entry.path == stored_root.join("new"))))
             {
                 break;
             }
