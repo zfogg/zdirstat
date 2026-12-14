@@ -231,7 +231,7 @@ impl MftInspector {
                     || entry.si_modified != current.si_modified
                     || entry.si_mft_modified != current.si_mft_modified
                     || entry.hard_link_count != current.hard_link_count
-                    || names(entry) != names(current);
+                    || !same_names(entry, current);
                 let physical_allocation = if !changed
                     && (entry.is_sparse || entry.is_compressed)
                     && matches!(
@@ -281,6 +281,16 @@ fn names(entry: &RawMftEntry) -> HashSet<(u64, &ntfs_mft::NtfsName)> {
         names.insert((entry.parent_reference.get(), &entry.file_name));
     }
     names
+}
+
+fn same_names(first: &RawMftEntry, second: &RawMftEntry) -> bool {
+    // The common case is a stable record in the same on-disk order. Keep the
+    // set comparison for reordered links and DOS aliases so the result is
+    // identical to the existing order-independent comparison.
+    (first.parent_reference == second.parent_reference
+        && first.file_name == second.file_name
+        && first.links == second.links)
+        || names(first) == names(second)
 }
 
 /// One path reconstructed from an MFT record and its parent link.
@@ -644,6 +654,33 @@ pub(super) fn reserve_record_batch(
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod scoped_record_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn name_comparison_handles_reordered_and_changed_links() {
+        use std::os::unix::fs::MetadataExt;
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let path = root.path().join("first");
+        std::fs::write(&path, b"data").unwrap();
+        std::fs::hard_link(&path, root.path().join("second")).unwrap();
+        let volume = ntfs_mft::Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let entry = mft
+            .read_record(std::fs::metadata(&path).unwrap().ino())
+            .unwrap()
+            .unwrap();
+        let mut reordered = entry.clone();
+        reordered.links.reverse();
+        assert_eq!(
+            same_names(&entry, &reordered),
+            names(&entry) == names(&reordered)
+        );
+        let mut changed = entry.clone();
+        changed.file_name = ntfs_mft::NtfsName::from("changed");
+        assert!(!same_names(&entry, &changed));
+        assert!(same_names(&entry, &entry));
+    }
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with a valid NTFS filesystem"]
