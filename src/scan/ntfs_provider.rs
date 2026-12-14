@@ -312,11 +312,11 @@ where
                     ));
                     return ControlFlow::Break(());
                 };
-                let path = observation.path.clone();
-                let directory = observation.kind == EntryKind::Directory;
+                let path =
+                    (observation.kind == EntryKind::Directory).then(|| observation.path.clone());
                 let id = scan.nodes.len();
                 scan.add(Some(parent), observation, Vec::new());
-                if directory {
+                if let Some(path) = path {
                     parents.insert(path, id);
                 }
             }
