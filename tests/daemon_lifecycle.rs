@@ -254,6 +254,72 @@ fn managed_mft_selects_direct_or_walk_without_duplicate_indexing() {
     });
 }
 
+#[cfg(unix)]
+#[test]
+fn foreground_service_starts_without_a_config_using_the_user_home() {
+    // This command intentionally uses its standard port. Avoid interfering
+    // with an existing service or scanning the host root under a root token.
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return;
+    }
+    let Ok(port) = TcpListener::bind((Ipv4Addr::LOCALHOST, 8118)) else {
+        return;
+    };
+    drop(port);
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().join("home");
+    let data = fixture.path().join("state");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join("visible"), b"fresh").unwrap();
+    let home = dunce::canonicalize(home).unwrap();
+    let mut process = Process(
+        Command::new(BINARY)
+            .arg("service")
+            .arg("--data-dir")
+            .arg(&data)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", fixture.path().join("config"))
+            .env("XDG_STATE_HOME", fixture.path().join("xdg-state"))
+            .env_remove("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let client = Client::new("http://127.0.0.1:8118", None, None).unwrap();
+    wait_for_pid(&client, process.0.id());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    until("the default service root to be indexed", || {
+        runtime
+            .block_on(client.snapshot(&home))
+            .ok()
+            .and_then(|response| response.snapshot)
+            .and_then(|snapshot| snapshot.into_snapshot().ok())
+            .is_some_and(|snapshot| {
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path == home.join("visible"))
+            })
+    });
+    let output = Command::new(BINARY)
+        .args(["service", "request-stop", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    expect_success(output);
+    until("the foreground service to stop", || {
+        process
+            .0
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+}
+
 #[test]
 fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     let fixture = Fixture::new();

@@ -8,6 +8,11 @@ includes the issue count and up to three affected paths and error kinds.
 
 ## Install and configure
 
+`zdirstat service` runs the indexer and API together in the foreground. If its
+default config does not exist, it scans the filesystem root when elevated or
+the current user's home otherwise. An explicitly selected config and an
+installed service's config must exist; missing files are reported as errors.
+
 `zdirstat service install` installs the combined indexer and API and starts it.
 Use `--start=false` to install without starting, and `--root PATH` to choose a
 root. The default system scope runs elevated and scans `C:\` on Windows or `/`

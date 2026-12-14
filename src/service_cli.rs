@@ -158,7 +158,7 @@ fn validate_install_config(options: &ArgMatches) -> RunResult {
 
 pub fn run(matches: &ArgMatches) -> RunResult {
     let Some((verb, options)) = matches.subcommand() else {
-        return crate::daemon_cli::run(matches);
+        return crate::daemon_cli::run_service(matches);
     };
     if verb == "__validate-install-config" {
         return validate_install_config(options);

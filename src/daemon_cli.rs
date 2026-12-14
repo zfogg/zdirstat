@@ -145,6 +145,24 @@ impl FileConfig {
         Ok(config)
     }
 
+    fn read_or_default(
+        path: &Path,
+        expected_hash: Option<&str>,
+        allow_default: bool,
+    ) -> Result<Self, RunError> {
+        if allow_default && expected_hash.is_none() {
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let mut config = Self::default();
+                    config.daemon.roots.push(crate::index_cli::default_root()?);
+                    return Ok(config);
+                }
+                _ => {}
+            }
+        }
+        Self::read_checked(path, expected_hash)
+    }
+
     fn refresh_settings(&self, path: &Path, data_dir: &Path) -> Result<Settings, RunError> {
         let defaults = Settings::default();
         let dotenv = path.with_file_name(".env");
@@ -752,10 +770,10 @@ async fn serve(
     data_dir: &Path,
     log_dir: &Path,
     label: &str,
-    config_hash: Option<&str>,
+    config_mode: (Option<&str>, bool),
     ntfs_mft: Option<bool>,
 ) -> RunResult {
-    let config = FileConfig::read_checked(config_path, config_hash)?;
+    let config = FileConfig::read_or_default(config_path, config_mode.0, config_mode.1)?;
     let mut settings = config.refresh_settings(config_path, data_dir)?;
     if let Some(ntfs_mft) = ntfs_mft {
         settings.ntfs_mft = ntfs_mft;
@@ -960,6 +978,14 @@ fn control(matches: &ArgMatches, verb: &str) -> RunResult {
 }
 
 pub fn run(matches: &ArgMatches) -> RunResult {
+    run_mode(matches, false)
+}
+
+pub fn run_service(matches: &ArgMatches) -> RunResult {
+    run_mode(matches, true)
+}
+
+fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
     if let Some((verb, subcommand)) = matches.subcommand() {
         return control(subcommand, verb);
     }
@@ -993,6 +1019,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         .cloned()
         .unwrap_or_else(|| std::env::temp_dir().join("zdirstat"));
     let config_hash = matches.get_one::<String>("config-sha256").cloned();
+    let allow_default_config = service
+        && matches.value_source("config").is_none()
+        && matches.value_source("service-manager").is_none();
     let name = matches.get_one::<String>("service-name").unwrap();
     let label = format!("{manager} {scope} instance {name}");
     let scm_name = (manager == "windows" && system).then(|| name.clone());
@@ -1027,7 +1056,7 @@ pub fn run(matches: &ArgMatches) -> RunResult {
             &data,
             &log_dir,
             &label,
-            config_hash.as_deref(),
+            (config_hash.as_deref(), allow_default_config),
             ntfs_mft,
         ));
         if let Err(error) = &result {
@@ -1041,6 +1070,35 @@ pub fn run(matches: &ArgMatches) -> RunResult {
 mod tests {
     use super::FileConfig;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn foreground_service_uses_defaults_only_for_an_implicit_missing_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let config = FileConfig::read_or_default(&path, None, true).unwrap();
+        assert_eq!(
+            config.daemon.roots,
+            vec![crate::index_cli::default_root().unwrap()]
+        );
+        assert!(FileConfig::read_or_default(&path, None, false).is_err());
+        assert!(FileConfig::read_or_default(&path, Some("expected"), true).is_err());
+        std::fs::write(&path, "[daemon]\nroots = []\n").unwrap();
+        assert!(
+            FileConfig::read_or_default(&path, None, true)
+                .unwrap()
+                .daemon
+                .roots
+                .is_empty()
+        );
+        std::fs::write(&path, "[daemon\n").unwrap();
+        assert!(FileConfig::read_or_default(&path, None, true).is_err());
+        #[cfg(unix)]
+        {
+            let dangling = temp.path().join("dangling.toml");
+            std::os::unix::fs::symlink(temp.path().join("missing.toml"), &dangling).unwrap();
+            assert!(FileConfig::read_or_default(&dangling, None, true).is_err());
+        }
+    }
 
     #[test]
     fn legacy_index_overlap_blocks_direct_migration_in_either_direction() {
