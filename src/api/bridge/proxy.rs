@@ -1682,6 +1682,197 @@ mod tests {
     use crate::api::bridge::{IndexerControl, serve_indexer};
     use std::sync::Mutex;
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bridged_direct_stream_invalidates_after_discovery() {
+        bridged_direct_stream_invalidates(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bridged_direct_stream_invalidates_when_indexer_disconnects() {
+        bridged_direct_stream_invalidates(true).await;
+    }
+
+    async fn bridged_direct_stream_invalidates(disconnect: bool) {
+        use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
+        use std::{
+            ops::ControlFlow,
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        struct Source {
+            valid: Arc<AtomicBool>,
+            verifies: Arc<AtomicUsize>,
+        }
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                self.verifies.fetch_add(1, Ordering::SeqCst);
+                if self.valid.load(Ordering::SeqCst) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("changed"))
+                }
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        struct Control {
+            root: PathBuf,
+            source: super::super::DirectSource,
+        }
+        impl IndexerControl for Control {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn refresh(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn force(&self, _: &Path, _: ReconcileCompletion) -> Option<u64> {
+                None
+            }
+            fn direct_source(&self, root: &Path) -> Option<super::super::DirectSource> {
+                (root == self.root).then(|| self.source.clone())
+            }
+            fn direct_roots(&self) -> Vec<super::super::DirectAnnouncement> {
+                vec![super::super::DirectAnnouncement {
+                    root: self.root.clone(),
+                    instance: self.source.instance.clone(),
+                    startup: self.source.sender.startup_status(),
+                }]
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let (lease, database) =
+            crate::api::WriterLease::acquire_for_index(&root, &root.join("index.sqlite")).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let verifies = Arc::new(AtomicUsize::new(0));
+        let source_valid = valid.clone();
+        let source_verifies = verifies.clone();
+        let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, move |requests| {
+            crate::api::direct_mft::serve_direct_requests(
+                &mut Source {
+                    valid: source_valid,
+                    verifies: source_verifies,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        sender.mark_test_observed();
+        let control = Arc::new(Control {
+            root: root.clone(),
+            source: super::super::DirectSource {
+                instance: "b".repeat(32),
+                sender: sender.clone(),
+            },
+        });
+        let (_previews, receiver) = super::super::PreviewPublisher::channel();
+        let _bridge =
+            super::super::endpoint::listen(&database, Arc::new(lease), control, receiver).unwrap();
+        let stream = super::super::endpoint::connect(&database).await.unwrap();
+        let (proxy, commands) = channel_discovered(Vec::new);
+        let actor = tokio::spawn(run(stream, commands, |_| {}));
+        let api =
+            crate::api::Api::new(crate::index::Index::open(&database).unwrap(), proxy.clone())
+                .unwrap();
+        let monitor = tokio::spawn(supervise_remote_direct(
+            proxy,
+            database.clone(),
+            api.clone(),
+        ));
+        let instance = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(source) = api.bridge_direct_source(&root) {
+                    break source.instance;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let listener = crate::api::ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = listener.addresses()[0];
+        let server = tokio::spawn(listener.serve(std::future::pending()));
+        let client = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let mut subscription = client.subscribe_direct_mft(&root, &instance).await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            crate::api::direct_live::DirectLiveEvent::Finished { .. }
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(650), subscription.recv())
+                .await
+                .is_err(),
+            "completed stream closed before its source changed"
+        );
+        let before = verifies.load(Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while verifies.load(Ordering::SeqCst) == before {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("bridge did not continue verifying after discovery");
+        if disconnect {
+            actor.abort();
+        } else {
+            valid.store(false, Ordering::SeqCst);
+        }
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+                .await
+                .unwrap(),
+            Err(crate::api::Error::DirectResnapshot)
+        ));
+        if disconnect {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while api.bridge_direct_source(&root).is_some() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("disconnected indexer remained registered");
+        }
+        drop(subscription);
+        api.stop();
+        server.abort();
+        monitor.abort();
+        actor.abort();
+        sender.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn slow_remote_restart_does_not_block_other_roots() {
         use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
