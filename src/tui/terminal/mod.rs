@@ -3091,6 +3091,14 @@ fn begin_untrusted_reset<R: FrameSource>(
     }
 }
 
+fn invalidate_stale_local_authority(workspace: &mut Workspace) {
+    workspace.local_scan_authority = None;
+    workspace.trusted_cleanup_roots.clear();
+    workspace.mark_evidence.clear();
+    workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
+    workspace.flags_changed = true;
+}
+
 /// Fence an unprovable ancestry before processing any further input.
 fn update_degraded_epoch<R: FrameSource>(
     workspace: &mut Workspace,
@@ -4967,6 +4975,18 @@ where
             if let Some(feed) = workspace.local_scan.as_mut() {
                 let (latest, is_closed) = feed.poll();
                 if let Some(latest) = latest {
+                    if latest.problem.is_some()
+                        && latest
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.root().stale)
+                    {
+                        invalidate_stale_local_authority(workspace);
+                        if let Some(review) = app.as_mut().and_then(|map| map.tree.review.as_mut())
+                        {
+                            review.invalidate_scope();
+                        }
+                    }
                     // A new scan generation must not leave the old paged
                     // preview visible while its replacement is opening.
                     if latest.active

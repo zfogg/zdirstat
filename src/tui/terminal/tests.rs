@@ -11,6 +11,41 @@ use crate::{
     tui::Glyphs,
 };
 
+#[test]
+fn stale_local_view_revokes_cleanup_authority_and_quarantines_marks() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("item"), b"data").unwrap();
+    let snapshot = NativeSnapshotProvider.open(temp.path()).unwrap();
+    let entry = snapshot
+        .entries()
+        .find(|entry| entry.path.ends_with("item"))
+        .unwrap();
+    let mark = FilesystemMark::from_snapshot(&snapshot, entry.id, vec![]).unwrap();
+    let authority = crate::cleanup::NativeCleanupRoot::capture(temp.path()).unwrap();
+    let mut workspace = Workspace {
+        trusted_cleanup_roots: vec![authority.clone()],
+        local_scan_authority: Some(LocalScanAuthority {
+            root: authority,
+            ntfs_mft: false,
+        }),
+        ..Workspace::default()
+    };
+    workspace.selection.flag_filesystem(mark);
+    invalidate_stale_local_authority(&mut workspace);
+    assert!(workspace.local_scan_authority.is_none());
+    assert!(workspace.trusted_cleanup_roots.is_empty());
+    assert!(workspace.mark_evidence.is_empty());
+    assert!(workspace.quarantine_all_marks);
+    assert_eq!(workspace.selection.filesystem().len(), 1);
+    assert!(workspace.flags_changed);
+    let stale = snapshot.stale_copy();
+    let plan = workspace
+        .selection
+        .plan(Some(&stale), CleanupMode::Permanent);
+    assert!(plan.rows()[0].blocked.is_some());
+}
+
 mod paged_host_races {
     use super::*;
     use crate::{

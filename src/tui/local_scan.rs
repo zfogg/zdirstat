@@ -34,6 +34,18 @@ enum DirectFeedError {
     Walk { root: PathBuf, scope: PathBuf },
 }
 
+fn retained_stale_view(
+    current: Option<&Arc<Snapshot>>,
+    placeholder: &Arc<Snapshot>,
+) -> Arc<Snapshot> {
+    let current = current.unwrap_or(placeholder);
+    if current.entries().all(|entry| entry.stale) {
+        current.clone()
+    } else {
+        Arc::new(current.stale_copy())
+    }
+}
+
 struct DirectLiveTask(tokio::task::JoinHandle<()>);
 impl Drop for DirectLiveTask {
     fn drop(&mut self) {
@@ -718,9 +730,14 @@ impl LocalScanFeed {
                         }
                         if let Ok(mut selected) = requested.lock() { *selected = crate::api::PreviewBrowse::default(); }
                         updates.send_modify(|state| {
-                            state.snapshot = Some(placeholder.clone()); state.active = true; state.following = true;
+                            state.snapshot = Some(retained_stale_view(state.snapshot.as_ref(), &placeholder));
+                            state.authority = None;
+                            state.remote_revision = None;
+                            state.remote_follow = None;
+                            state.paged_ready = None;
+                            state.active = true; state.following = true;
                             state.progress = LoadingProgress { kind: LoadingKind::RemoteMftRoot, completed: 0, total: None };
-                            state.problem = Some(format!("Reconnecting: {error}"));
+                            state.problem = Some(format!("Stale view; reconnecting: {error}"));
                         });
                         let deadline = Instant::now() + backoff;
                         while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
@@ -1695,6 +1712,21 @@ impl Drop for LocalScanFeed {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retained_direct_view_is_stale_without_mutating_or_recopying_the_original() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let original = LocalScanFeed::placeholder(temp.path()).unwrap();
+        let stale = retained_stale_view(Some(&original), &original);
+        assert!(!original.root().stale);
+        assert!(stale.entries().all(|entry| entry.stale));
+        assert_eq!(stale.root().path, original.root().path);
+        assert!(Arc::ptr_eq(
+            &stale,
+            &retained_stale_view(Some(&stale), &original)
+        ));
+    }
+
     #[tokio::test]
     async fn direct_live_errors_and_overflow_bypass_a_full_queue() {
         use super::*;
@@ -2445,13 +2477,12 @@ mod tests {
         valid.store(false, Ordering::Release);
         loop {
             let state = feed.view.borrow().clone();
-            if state.problem.is_some() {
+            if let Some(problem) = &state.problem {
                 assert!(state.active && state.following);
-                assert_eq!(
-                    state.snapshot.unwrap().entries().len(),
-                    1,
-                    "stale direct entries must be cleared"
-                );
+                let snapshot = state.snapshot.unwrap();
+                assert!(snapshot.entry(EntryId(2)).is_some());
+                assert!(snapshot.entries().all(|entry| entry.stale));
+                assert!(problem.contains("Stale view"));
                 break;
             }
             assert!(
@@ -2477,7 +2508,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         // The server can withdraw a generation while a directory request is
-        // still blocked. The live stream must clear the old view and cancel
+        // still blocked. Invalidation must mark the old view stale and cancel
         // that request rather than waiting for the page to finish.
         entered.store(false, Ordering::Release);
         feed.browse_remote_directory(Some(EntryId(2)));
@@ -2491,10 +2522,10 @@ mod tests {
         loop {
             let state = feed.view.borrow().clone();
             if state.problem.is_some()
-                && state
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.entries().len() == 1)
+                && state.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.entry(EntryId(2)).is_some()
+                        && snapshot.entries().all(|entry| entry.stale)
+                })
             {
                 break;
             }

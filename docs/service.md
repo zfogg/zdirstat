@@ -149,6 +149,10 @@ or its backing device cannot be accessed, the indexer reports the reason and
 uses walk. A running direct source retries transient failures; if recovery
 continues to fail for at least 15 seconds, it detaches the direct source and
 returns the root to the walk indexer.
+When a direct view is invalidated, the TUI retains its last displayed page as
+stale while reconnecting to that source, until a replacement page or walk
+fallback takes over. The retained entries cannot provide cleanup
+authority; existing marks are quarantined until they are verified again.
 The direct-MFT traversal frontier and provisional directory aggregates use
 protected temporary disk storage. They do not retain a persistent copy of
 per-file MFT metadata. Storage or scan failures invalidate the provisional
