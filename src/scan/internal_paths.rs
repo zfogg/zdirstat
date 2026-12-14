@@ -24,12 +24,28 @@ pub(crate) struct InternalDirectory(PathBuf);
 impl InternalDirectory {
     pub(crate) fn register(path: &Path) -> io::Result<Self> {
         let path = dunce::canonicalize(path)?;
+        Ok(Self::insert(path))
+    }
+
+    /// Register one known file path, including a sidecar that may not exist
+    /// yet. Its parent must already exist and is resolved before registration.
+    pub(crate) fn register_file(path: &Path) -> io::Result<Self> {
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "internal file has no parent")
+        })?;
+        let name = path.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "internal file has no name")
+        })?;
+        Ok(Self::insert(dunce::canonicalize(parent)?.join(name)))
+    }
+
+    fn insert(path: PathBuf) -> Self {
         let mut registered = paths()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         registered.push(path.clone());
         HAS_PATHS.store(true, Ordering::Release);
-        Ok(Self(path))
+        Self(path)
     }
 }
 

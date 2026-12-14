@@ -635,6 +635,23 @@ pub(super) fn open_existing(
     let path = crate::local_input::expand_home(requested)?;
     let root = std::path::absolute(path)?;
     let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let direct_root = if direct_service_supports(&client, &root) {
+        Some(root.clone())
+    } else if canonical != root && direct_service_supports(&client, &canonical) {
+        Some(canonical.clone())
+    } else {
+        None
+    };
+    if let Some(direct_root) = direct_root {
+        tracker.update(zdirstat::loading::LoadingKind::RemoteMftDirectory, 0, None);
+        return runtime()?
+            .block_on(api::direct_snapshot::load_existing(
+                &client,
+                &direct_root,
+                tracker.as_ref(),
+            ))
+            .map_err(|error| connect_error(&client, error).into());
+    }
     let mut source = api::source::RemoteIndexSource {
         client: client.clone(),
         requested: root,

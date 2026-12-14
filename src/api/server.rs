@@ -287,7 +287,7 @@ impl Api {
         Ok(instance)
     }
 
-    pub(crate) fn detach_direct_instance(
+    pub fn detach_direct_instance(
         &self,
         root: &std::path::Path,
         expected: &str,
@@ -312,6 +312,19 @@ impl Api {
         } else {
             Ok(false)
         }
+    }
+
+    pub(crate) fn owns_direct(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+        sender: &super::direct_mft::DirectRequestSender,
+    ) -> bool {
+        self.inner.direct.lock().is_ok_and(|roots| {
+            roots
+                .get(root)
+                .is_some_and(|entry| entry.instance == instance && entry.sender.same_worker(sender))
+        })
     }
 
     /// Advance the delivery gate from the IndexWriter publication callback.
@@ -3421,7 +3434,12 @@ mod tests {
     async fn direct_directory_requires_the_current_instance_and_configured_root() {
         use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::ops::ControlFlow;
-        struct Fake(PathBuf, Arc<std::sync::atomic::AtomicBool>, bool);
+        struct Fake(
+            PathBuf,
+            Arc<std::sync::atomic::AtomicBool>,
+            bool,
+            Arc<std::sync::atomic::AtomicUsize>,
+        );
         impl DirectQuery for Fake {
             fn verify(&self) -> io::Result<()> {
                 if self.1.load(std::sync::atomic::Ordering::Acquire) {
@@ -3482,6 +3500,7 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                self.3.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if self.2 {
                     return Ok(None);
                 }
@@ -3526,9 +3545,11 @@ mod tests {
         let worker_root = root.clone();
         let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let worker_valid = valid.clone();
+        let scan_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_calls = scan_calls.clone();
         let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
             direct_mft::serve_direct_requests(
-                &mut Fake(worker_root, worker_valid, false),
+                &mut Fake(worker_root, worker_valid, false, worker_calls),
                 requests,
             );
             Ok(())
@@ -3550,6 +3571,13 @@ mod tests {
         assert!(response.provisional);
         assert_eq!(response.instance, instance);
         let client = crate::api::Client::in_process(api.clone());
+        let tracker =
+            crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
+        let existing = super::super::direct_snapshot::load_existing(&client, &root, &tracker)
+            .await
+            .unwrap();
+        assert_eq!(existing.root().descendants.directories, 1);
+        assert_eq!(scan_calls.load(std::sync::atomic::Ordering::Acquire), 0);
         let roots = client.direct_mft_roots().await.unwrap();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].root, root);

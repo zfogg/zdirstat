@@ -328,7 +328,7 @@ impl LocalScanFeed {
     /// on navigation. It is not wired to the TUI until direct live invalidation
     /// and a production continuity source are available.
     #[allow(dead_code)]
-    pub fn start_direct(client: crate::api::Client, root: PathBuf) -> io::Result<Self> {
+    pub fn start_direct(client: crate::api::Client, root: PathBuf, live: bool) -> io::Result<Self> {
         use crate::api::source::{DirectMftPageSource, IncrementalDirectorySource};
         let placeholder = Self::placeholder(&root)?;
         let initial = LocalScanView {
@@ -342,7 +342,7 @@ impl LocalScanFeed {
                 total: None,
             },
             active: true,
-            following: true,
+            following: live,
             problem: None,
         };
         let (updates, view) = watch::channel(initial);
@@ -371,16 +371,21 @@ impl LocalScanFeed {
                         }
                     };
                     let base = handle.id;
-                    let mut subscription = client.subscribe_direct_mft(&handle.root, &handle.instance).await.map_err(direct_feed_error)?;
-                    if subscription.continuity() != handle.continuity { return Err(DirectFeedError::Retry("direct MFT continuity changed".into())); }
                     let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(2);
-                    let _live_task = DirectLiveTask(tokio::spawn(async move {
-                        loop {
-                            let event = subscription.recv().await;
-                            let terminal = event.is_err() || matches!(event, Ok(crate::api::direct_live::DirectLiveEvent::Finished { .. }));
-                            if live_tx.send(event).await.is_err() || terminal { break; }
-                        }
-                    }));
+                    let _live_task = if live {
+                        let mut subscription = client.subscribe_direct_mft(&handle.root, &handle.instance).await.map_err(direct_feed_error)?;
+                        if subscription.continuity() != handle.continuity { return Err(DirectFeedError::Retry("direct MFT continuity changed".into())); }
+                        Some(DirectLiveTask(tokio::spawn(async move {
+                            loop {
+                                let event = subscription.recv().await;
+                                let terminal = event.is_err() || matches!(event, Ok(crate::api::direct_live::DirectLiveEvent::Finished { .. }));
+                                if live_tx.send(event).await.is_err() || terminal { break; }
+                            }
+                        })))
+                    } else {
+                        let _ = live_tx.try_send(Ok(crate::api::direct_live::DirectLiveEvent::Finished { sequence: 0 }));
+                        None
+                    };
                     let mut source = DirectMftPageSource::new(client.clone(), handle, 256).map_err(direct_feed_error)?;
                     updates.send_modify(|state| {
                         state.progress = LoadingProgress { kind: LoadingKind::RemoteMftDirectory, completed: 0, total: None };
@@ -494,10 +499,14 @@ impl LocalScanFeed {
                 match result {
                     Ok(()) => break,
                     Err(DirectFeedError::Fatal(error)) => {
-                        updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.active = false; state.following = true; state.problem = Some(error); });
+                        updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.active = false; state.following = live; state.problem = Some(error); });
                         break;
                     }
                     Err(DirectFeedError::Retry(error)) => {
+                        if !live {
+                            updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.active = false; state.following = false; state.problem = Some(error); });
+                            break;
+                        }
                         if let Ok(mut selected) = requested.lock() { *selected = crate::api::PreviewBrowse::default(); }
                         updates.send_modify(|state| {
                             state.snapshot = Some(placeholder.clone()); state.active = true; state.following = true;
@@ -1285,6 +1294,7 @@ mod tests {
             block: Arc<AtomicBool>,
             entered: Arc<AtomicBool>,
             root_calls: Arc<AtomicUsize>,
+            scan_calls: Arc<AtomicUsize>,
             valid: Arc<AtomicBool>,
             scanned: bool,
         }
@@ -1356,6 +1366,7 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                self.scan_calls.fetch_add(1, Ordering::AcqRel);
                 if self.scanned {
                     return Ok(None);
                 }
@@ -1400,11 +1411,13 @@ mod tests {
         let block = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(AtomicBool::new(false));
         let root_calls = Arc::new(AtomicUsize::new(0));
+        let scan_calls = Arc::new(AtomicUsize::new(0));
         let valid = Arc::new(AtomicBool::new(true));
         let worker_root = root.clone();
         let worker_block = block.clone();
         let worker_entered = entered.clone();
         let worker_calls = root_calls.clone();
+        let worker_scan_calls = scan_calls.clone();
         let worker_valid = valid.clone();
         let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
             api::direct_mft::serve_direct_requests(
@@ -1413,6 +1426,7 @@ mod tests {
                     block: worker_block,
                     entered: worker_entered,
                     root_calls: worker_calls,
+                    scan_calls: worker_scan_calls,
                     valid: worker_valid,
                     scanned: false,
                 },
@@ -1422,8 +1436,32 @@ mod tests {
         })
         .unwrap();
         api.attach_direct(root.clone(), sender).unwrap();
-        let feed = LocalScanFeed::start_direct(api::Client::in_process(api.clone()), root.clone())
-            .unwrap();
+        let existing =
+            LocalScanFeed::start_direct(api::Client::in_process(api.clone()), root.clone(), false)
+                .unwrap();
+        let existing_deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = existing.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if !state.active
+                && state
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.entry(EntryId(2)).is_some())
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < existing_deadline,
+                "existing direct view did not load"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+        drop(existing);
+        let feed =
+            LocalScanFeed::start_direct(api::Client::in_process(api.clone()), root.clone(), true)
+                .unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let state = feed.view.borrow().clone();

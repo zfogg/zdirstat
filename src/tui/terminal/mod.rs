@@ -2221,6 +2221,7 @@ pub fn run_local_scanning(
 pub fn run_direct_appearance(
     client: Client,
     root: PathBuf,
+    live: bool,
     mut options: Options,
     mut renderer: impl FrameSource,
     config: Config,
@@ -2247,7 +2248,7 @@ pub fn run_direct_appearance(
                 app.draw_in(frame, area, cell_aspect(area.width, area.height))
                     .map_err(io::Error::other)
             })?;
-            let feed = LocalScanFeed::start_direct(client, root)?;
+            let feed = LocalScanFeed::start_direct(client, root, live)?;
             let workspace = Workspace {
                 local_scan: Some(feed),
                 file_message: Some(

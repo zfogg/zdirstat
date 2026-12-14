@@ -74,6 +74,47 @@ pub struct Settings {
     pub index_file: Option<PathBuf>,
 }
 
+/// Registers only service-owned storage and log paths as internal while a
+/// direct source is active. Returns `None` if a configured root is itself
+/// inside one of those directories; such a root must use the walk backend.
+pub struct ServiceInternalPaths {
+    _paths: Vec<crate::scan::internal_paths::InternalDirectory>,
+}
+
+impl ServiceInternalPaths {
+    pub fn register(
+        data_dir: &Path,
+        log_dir: &Path,
+        database: &Path,
+        roots: &[PathBuf],
+    ) -> io::Result<Option<Self>> {
+        let data_dir = dunce::canonicalize(data_dir)?;
+        let log_dir = dunce::canonicalize(log_dir)?;
+        for root in roots {
+            // An unresolved alias could point inside an excluded directory.
+            // Leave it to the walk backend instead of hiding requested data.
+            let Ok(root) = dunce::canonicalize(root) else {
+                return Ok(None);
+            };
+            if root.starts_with(&data_dir) || root.starts_with(&log_dir) {
+                return Ok(None);
+            }
+        }
+        let mut paths = vec![
+            crate::scan::internal_paths::InternalDirectory::register(&data_dir)?,
+            crate::scan::internal_paths::InternalDirectory::register(&log_dir)?,
+        ];
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut path = database.as_os_str().to_owned();
+            path.push(suffix);
+            paths.push(
+                crate::scan::internal_paths::InternalDirectory::register_file(Path::new(&path))?,
+            );
+        }
+        Ok(Some(Self { _paths: paths }))
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -1838,6 +1879,47 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn service_internal_paths_are_exact_and_reject_overlapping_roots() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let data = root.join("state");
+        let logs = root.join("logs");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let db = root.join("custom.sqlite");
+        let guard = ServiceInternalPaths::register(&data, &logs, &db, std::slice::from_ref(&root))
+            .unwrap()
+            .unwrap();
+        assert!(crate::scan::internal_paths::contains(
+            &data.join("index.sqlite")
+        ));
+        assert!(crate::scan::internal_paths::contains(
+            &logs.join("service.log")
+        ));
+        assert!(crate::scan::internal_paths::contains(
+            &root.join("custom.sqlite-wal")
+        ));
+        assert!(!crate::scan::internal_paths::contains(
+            &root.join("custom.sqlite-backup")
+        ));
+        drop(guard);
+        assert!(!crate::scan::internal_paths::contains(
+            &data.join("index.sqlite")
+        ));
+        assert!(
+            ServiceInternalPaths::register(&data, &logs, &db, std::slice::from_ref(&data))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            ServiceInternalPaths::register(&data, &logs, &db, &[root.join("missing")])
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn direct_root_handoff_preserves_queued_work_and_requires_an_unstarted_writer() {
         use super::*;

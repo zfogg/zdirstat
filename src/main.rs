@@ -874,6 +874,57 @@ fn dispatch(
         );
     }
     let indexed = mode == ScanMode::ServerLive;
+    if options.get_flag("tui") && mode == ScanMode::ServerExisting {
+        let direct = (|| -> Result<_, zdirstat::tui::FrameError> {
+            let config = config_cli::startup(options)?;
+            let client = api_cli::client(&config, options)?;
+            let requested = std::path::absolute(local_input::expand_home(root)?)?;
+            let canonical = std::fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+            let path = if api_cli::direct_service_supports(&client, &requested) {
+                Some(requested)
+            } else if canonical != requested
+                && api_cli::direct_service_supports(&client, &canonical)
+            {
+                Some(canonical)
+            } else {
+                None
+            };
+            Ok(path.map(|path| (config, client, path)))
+        })();
+        match direct {
+            Err(error) => return finish(Err(error.into()), appearance),
+            Ok(Some((config, client, path))) => {
+                if options.get_flag("local-file-actions")
+                    || options.get_flag("trust-local-cleanup-index")
+                    || options.contains_id("trust-local-cleanup-root")
+                {
+                    return finish(
+                        Err(
+                            "direct MFT views do not grant local file actions or cleanup authority"
+                                .into(),
+                        ),
+                        appearance,
+                    );
+                }
+                return finish(
+                    tui::run_direct_appearance(
+                        client,
+                        path,
+                        false,
+                        map_options,
+                        TerminalMapSource::new(output_palette),
+                        config,
+                        config_cli::scope(options),
+                        output_palette,
+                        fps,
+                        appearance,
+                    ),
+                    appearance,
+                );
+            }
+            Ok(None) => {}
+        }
+    }
     if options.get_flag("tui") && mode == ScanMode::ServerRefresh {
         let result = (|| {
             let config = config_cli::startup(options)?;
@@ -1008,6 +1059,7 @@ fn dispatch(
                 return tui::run_direct_appearance(
                     client,
                     direct_root,
+                    true,
                     map_options,
                     TerminalMapSource::new(output_palette),
                     config,

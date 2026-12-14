@@ -376,12 +376,15 @@ clients rather than silently dropping observations. `Client::subscribe_direct_mf
 instance, batch sequence, scope and provisional coverage; callers must still buffer and reconcile
 the initial snapshot. The live-server TUI selects this adapter when the service advertises a
 matching direct scope; it clears its provisional view if the stream fails. Explicit existing-index
-and forced-refresh modes retain their own routing. The production service does not yet register a
-direct backend. The live-server text CLI reads a bounded provisional tree through directory pages
-while checking the stream; its current limits are one million entries and 256 MiB of native paths.
+mode reads direct directory pages without starting a background scan. Forced-refresh support for
+direct scopes remains incomplete. The live-server text CLI reads a bounded provisional tree through
+directory pages while checking the stream; its current limits are one million entries and 256 MiB
+of native paths.
 The direct worker supervisor can restart a failed source with a fresh instance while retaining an
 unavailable advertisement during recovery. A fenced source factory requires independent
 continuity evidence; supervision and filesystem notifications do not establish that evidence.
 An observed candidate distinguishes a still-running startup from a failed probe; only a ready
-candidate is adopted, without reopening its pinned root. These pieces are not yet selected by the
-managed service.
+candidate is adopted, without reopening its pinned root. Managed startup can select this source for
+roots without overlapping legacy index data and falls back to walking when the candidate fails.
+An already-open direct TUI currently retries if its initial candidate falls back to walking; reopen
+the view to select the walk backend. This transition does not yet switch feeds automatically.

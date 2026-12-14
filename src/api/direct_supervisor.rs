@@ -36,6 +36,14 @@ struct ObservedSettings {
 }
 
 impl DirectCandidate {
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    pub fn sender(&self) -> Option<DirectRequestSender> {
+        self.sender.clone()
+    }
+
     pub fn startup_status(&self) -> Option<super::direct_mft::DirectStartupStatus> {
         self.sender
             .as_ref()
@@ -142,6 +150,24 @@ impl DirectCandidate {
     /// generations reopen the same scope with the same resource limits.
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn supervise_observed(&mut self, api: Api) -> io::Result<DirectSupervisor> {
+        self.supervise_observed_inner(api, None)
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub fn supervise_registered(
+        &mut self,
+        api: Api,
+        instance: String,
+    ) -> io::Result<DirectSupervisor> {
+        self.supervise_observed_inner(api, Some(instance))
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn supervise_observed_inner(
+        &mut self,
+        api: Api,
+        instance: Option<String>,
+    ) -> io::Result<DirectSupervisor> {
         let settings = self.settings.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -164,24 +190,38 @@ impl DirectCandidate {
             )
         })?;
         let root = self.root.clone();
+        if let Some(instance) = &instance
+            && !api.owns_direct(&root, instance, &initial.0)
+        {
+            initial.0.shutdown();
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "direct MFT startup registration changed",
+            ));
+        }
         let worker_root = root.clone();
         let initial = std::sync::Mutex::new(Some(initial));
-        Ok(DirectSupervisor::start(api, root, move || {
-            if let Some(worker) = initial
-                .lock()
-                .map_err(|_| io::Error::other("direct MFT startup state unavailable"))?
-                .take()
-            {
-                return Ok(worker);
-            }
-            super::direct_mft::spawn_observed_scoped_mft(
-                worker_root.clone(),
-                settings.max_directories,
-                settings.stream_capacity,
-                settings.startup_entries_per_window,
-                settings.startup_window,
-            )
-        }))
+        Ok(DirectSupervisor::start_inner(
+            api,
+            root,
+            instance,
+            move || {
+                if let Some(worker) = initial
+                    .lock()
+                    .map_err(|_| io::Error::other("direct MFT startup state unavailable"))?
+                    .take()
+                {
+                    return Ok(worker);
+                }
+                super::direct_mft::spawn_observed_scoped_mft(
+                    worker_root.clone(),
+                    settings.max_directories,
+                    settings.stream_capacity,
+                    settings.startup_entries_per_window,
+                    settings.startup_window,
+                )
+            },
+        ))
     }
 }
 
@@ -214,9 +254,16 @@ impl DirectSupervisor {
     where
         F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
     {
+        Self::start_inner(api, root, None, factory)
+    }
+
+    fn start_inner<F>(api: Api, root: PathBuf, registration: Option<String>, factory: F) -> Self
+    where
+        F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
+    {
         let (stop, stopped) = watch::channel(false);
         let (updates, status) = watch::channel(DirectSupervisorStatus::Starting);
-        let task = tokio::spawn(run(api, root, factory, stopped, updates));
+        let task = tokio::spawn(run(api, root, registration, factory, stopped, updates));
         Self {
             stop,
             status,
@@ -255,13 +302,14 @@ async fn pause(stop: &mut watch::Receiver<bool>, duration: Duration) -> bool {
 async fn run<F>(
     api: Api,
     root: PathBuf,
+    mut initial_registration: Option<String>,
     factory: F,
     mut stop: watch::Receiver<bool>,
     status: watch::Sender<DirectSupervisorStatus>,
 ) where
     F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
 {
-    let mut instance: Option<String> = None;
+    let mut instance = initial_registration.clone();
     let mut backoff = Duration::from_millis(250);
     while !*stop.borrow() {
         let (sender, worker) = match factory() {
@@ -277,9 +325,16 @@ async fn run<F>(
                 continue;
             }
         };
-        let registration = match &instance {
-            None => api.attach_direct(root.clone(), sender.clone()),
-            Some(previous) => api.replace_direct(&root, previous, sender.clone()),
+        let registration = match initial_registration.take() {
+            Some(existing) if api.owns_direct(&root, &existing, &sender) => Ok(existing),
+            Some(_) => Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "direct MFT startup registration changed",
+            )),
+            None => match &instance {
+                None => api.attach_direct(root.clone(), sender.clone()),
+                Some(previous) => api.replace_direct(&root, previous, sender.clone()),
+            },
         };
         let current = match registration {
             Ok(current) => current,
@@ -614,7 +669,10 @@ mod tests {
             worker: Some(worker),
             failure: None,
         };
-        let supervisor = candidate.supervise_observed(api.clone()).unwrap();
+        let instance = api.attach_direct(root.clone(), sender.clone()).unwrap();
+        let supervisor = candidate
+            .supervise_registered(api.clone(), instance.clone())
+            .unwrap();
         drop(candidate);
         let mut status = supervisor.subscribe();
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -636,6 +694,7 @@ mod tests {
             .unwrap();
         assert_eq!(roots.len(), 1);
         assert_eq!(roots[0].root, root);
+        assert_eq!(roots[0].instance, instance);
         assert_eq!(
             roots[0].startup.continuity,
             api::direct_mft::DirectContinuity::Observed

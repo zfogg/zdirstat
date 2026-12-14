@@ -51,7 +51,7 @@ impl Fixture {
         // generated fixture, including Windows backslashes and spaces.
         let root = serde_json::to_string(self.root.to_str().unwrap()).unwrap();
         fs::write(&self.config, format!(
-            "[daemon]\nroots = [{root}]\nobservations_per_second = {rate}\n\n[api]\nport = {}\n{api}",
+            "[daemon]\nroots = [{root}]\nntfs_mft = false\nobservations_per_second = {rate}\n\n[api]\nport = {}\n{api}",
             self.port,
         )).unwrap();
     }
@@ -99,6 +99,9 @@ impl Fixture {
                 "--server", endpoint, "--metric", "apparent", "--color", "never",
             ])
             .arg(&self.root)
+            .env("PROGRAMDATA", &self.directory)
+            .env("APPDATA", &self.directory)
+            .env("XDG_CONFIG_HOME", &self.directory)
             .env_remove("ZDIRSTAT_ENDPOINT")
             .env_remove("ZDIRSTAT_API_CA_FILE")
             .env_remove("ZDIRSTAT_API_TOKEN_FILE")
@@ -163,6 +166,87 @@ fn wait_for_pid(client: &Client, pid: u32) {
             assert_eq!(status.pid, pid, "unexpected daemon on the fixture port");
             true
         })
+    });
+}
+
+#[test]
+fn managed_mft_selects_direct_or_walk_without_duplicate_indexing() {
+    use zdirstat::api::direct_mft::{DirectContinuity, DirectStartupPhase};
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("file"), b"data").unwrap();
+    let mut command = fixture.daemon(&fixture.data);
+    command
+        .args(["--scan-method", "mft"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let mut process = Process(command.spawn().unwrap());
+    let endpoint = format!("http://127.0.0.1:{}", fixture.port);
+    let client = Client::new(&endpoint, None, None).unwrap();
+    wait_for_pid(&client, process.0.id());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let direct = loop {
+        if let Ok(roots) = runtime.block_on(client.direct_mft_roots()) {
+            if let Some(root) = roots
+                .iter()
+                .find(|root| root.startup.phase == DirectStartupPhase::Ready)
+            {
+                assert_eq!(root.startup.continuity, DirectContinuity::Observed);
+                break true;
+            }
+        }
+        if status(&client).is_some_and(|status| status.watermark.0 > 0) {
+            break false;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "MFT classification did not finish"
+        );
+        thread::sleep(Duration::from_millis(30));
+    };
+    eprintln!(
+        "managed MFT fixture selected {}",
+        if direct { "direct" } else { "walk fallback" }
+    );
+    if direct {
+        let tracker = zdirstat::loading::LoadingTracker::new(
+            zdirstat::loading::LoadingKind::RemoteMftDirectory,
+        );
+        let snapshot = runtime
+            .block_on(zdirstat::api::direct_snapshot::load(
+                &client,
+                &fixture.root,
+                &tracker,
+            ))
+            .unwrap();
+        assert!(snapshot.entries().any(|entry| entry.path.ends_with("file")));
+        assert!(!snapshot.issues().is_empty());
+        let index =
+            zdirstat::index::Index::open_existing(fixture.data.join("index.sqlite3")).unwrap();
+        assert!(
+            index.read().unwrap().roots().unwrap().is_empty(),
+            "direct root was also persisted in the walk index"
+        );
+    } else {
+        let snapshot = runtime
+            .block_on(client.snapshot(&fixture.root))
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .into_snapshot()
+            .unwrap();
+        assert!(snapshot.entries().any(|entry| entry.path.ends_with("file")));
+    }
+    expect_success(fixture.control("request-stop"));
+    until("the classified daemon to stop", || {
+        process
+            .0
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
     });
 }
 

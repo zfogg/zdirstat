@@ -274,6 +274,36 @@ impl Refresh for ManagedRefresh {
     }
 }
 
+/// Advertise configured roots while walk roots are admitted independently
+/// after backend classification. Direct roots do not accept index mutations.
+struct ClassifiedRefresh {
+    roots: Vec<PathBuf>,
+    walk: ManagedRefresh,
+}
+
+impl Refresh for ClassifiedRefresh {
+    fn roots(&self) -> Vec<PathBuf> {
+        self.roots.clone()
+    }
+    fn request(&self, root: &Path) -> RefreshReply {
+        self.walk.request(root)
+    }
+    fn force(&self, root: &Path, completion: api::ReconcileCompletion) -> Option<u64> {
+        self.walk.force(root, completion)
+    }
+    fn reconcile_path(
+        &self,
+        root: &Path,
+        path: &Path,
+        completion: api::ReconcileCompletion,
+    ) -> bool {
+        self.walk.reconcile_path(root, path, completion)
+    }
+    fn reconcile(&self, root: &Path, completion: api::ReconcileCompletion) -> bool {
+        self.walk.reconcile(root, completion)
+    }
+}
+
 const PLATFORM: &str = if cfg!(windows) {
     "windows"
 } else if cfg!(target_os = "macos") {
@@ -356,10 +386,184 @@ fn asynchronous() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+fn overlaps_legacy_index(root: &Path, indexed: &[PathBuf]) -> bool {
+    let resolved_root = dunce::canonicalize(root);
+    indexed.iter().any(|existing| {
+        let resolved_existing = dunce::canonicalize(existing);
+        match (&resolved_root, resolved_existing) {
+            (Ok(root), Ok(existing)) => root.starts_with(&existing) || existing.starts_with(root),
+            _ if cfg!(any(windows, target_os = "macos")) => true,
+            _ => {
+                let root = dunce::simplified(root);
+                let existing = dunce::simplified(existing);
+                root.starts_with(existing) || existing.starts_with(root)
+            }
+        }
+    })
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+struct DirectStartupRegistration {
+    api: Api,
+    root: PathBuf,
+    instance: String,
+    armed: bool,
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+impl Drop for DirectStartupRegistration {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.api.detach_direct_instance(&self.root, &self.instance);
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+async fn classify_managed_root(
+    root: PathBuf,
+    api: Api,
+    walk: RefreshHandle,
+    observations_per_second: usize,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    use api::direct_supervisor::{DirectCandidate, DirectCandidateState, DirectSupervisorStatus};
+    let fallback = |message: String| {
+        eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
+        match walk.add_root(root.clone()) {
+            Ok(_) => api.progress(api::Progress {
+                root: root.clone(),
+                phase: RefreshPhase::Queued,
+                observed: 0,
+                issues: 0,
+                message: Some("Using filesystem walk".into()),
+            }),
+            Err(error) => api.progress(api::Progress {
+                root: root.clone(),
+                phase: RefreshPhase::Failed,
+                observed: 0,
+                issues: 1,
+                message: Some(error.to_string()),
+            }),
+        }
+    };
+    let mut candidate = match DirectCandidate::observed(
+        root.clone(),
+        1_000_000,
+        8,
+        observations_per_second,
+        Duration::from_secs(1),
+    ) {
+        Ok(candidate) => candidate,
+        Err(error) => {
+            fallback(error.to_string());
+            return;
+        }
+    };
+    let candidate_root = candidate.root().to_owned();
+    let Some(sender) = candidate.sender() else {
+        fallback("direct MFT candidate stopped".into());
+        return;
+    };
+    let instance = match api.attach_direct(candidate_root.clone(), sender) {
+        Ok(instance) => instance,
+        Err(error) => {
+            api.progress(api::Progress {
+                root: root.clone(),
+                phase: RefreshPhase::Failed,
+                observed: 0,
+                issues: 1,
+                message: Some(error.to_string()),
+            });
+            return;
+        }
+    };
+    let mut registration = DirectStartupRegistration {
+        api: api.clone(),
+        root: candidate_root,
+        instance,
+        armed: true,
+    };
+    loop {
+        let state = tokio::select! {
+            _ = stop.changed() => return,
+            state = candidate.wait_for(Duration::from_millis(250)) => state,
+        };
+        match state {
+            DirectCandidateState::Starting => {
+                let observed = candidate
+                    .startup_status()
+                    .map_or(0, |status| status.entries_inspected);
+                api.progress(api::Progress {
+                    root: root.clone(),
+                    phase: RefreshPhase::Scanning,
+                    observed,
+                    issues: 0,
+                    message: Some("Checking direct MFT root".into()),
+                });
+            }
+            DirectCandidateState::Failed { message } => {
+                drop(registration);
+                fallback(message);
+                return;
+            }
+            DirectCandidateState::Ready => break,
+        }
+    }
+    let supervisor =
+        match candidate.supervise_registered(api.clone(), registration.instance.clone()) {
+            Ok(supervisor) => {
+                registration.armed = false;
+                supervisor
+            }
+            Err(error) => {
+                drop(registration);
+                fallback(error.to_string());
+                return;
+            }
+        };
+    let mut status = supervisor.subscribe();
+    loop {
+        let current = status.borrow_and_update().clone();
+        match current {
+            DirectSupervisorStatus::Starting => {}
+            DirectSupervisorStatus::Ready { .. } => {
+                api.progress(api::Progress {
+                    root: root.clone(),
+                    phase: RefreshPhase::Complete,
+                    observed: 0,
+                    issues: 0,
+                    message: Some(
+                        "Direct MFT ready; data is provisional and changes may be missed".into(),
+                    ),
+                });
+            }
+            DirectSupervisorStatus::Recovering { message } => {
+                api.progress(api::Progress {
+                    root: root.clone(),
+                    phase: RefreshPhase::Scanning,
+                    observed: 0,
+                    issues: 1,
+                    message: Some(format!("Restarting direct MFT: {message}")),
+                });
+            }
+            DirectSupervisorStatus::Stopped => {
+                fallback("direct MFT supervisor stopped".into());
+                return;
+            }
+        }
+        tokio::select! {
+            _ = stop.changed() => { supervisor.shutdown().await; return; }
+            changed = status.changed() => { if changed.is_err() { fallback("direct MFT supervisor stopped".into()); return; } }
+        }
+    }
+}
+
 async fn serve(
     shutdown: Shutdown,
     config_path: &Path,
     data_dir: &Path,
+    log_dir: &Path,
     label: &str,
     config_hash: Option<&str>,
     ntfs_mft: Option<bool>,
@@ -379,13 +583,58 @@ async fn serve(
         .unwrap_or_else(|| data_dir.join("index.sqlite3"));
     let (lease, database) = WriterLease::acquire_for_index(data_dir, &requested_database)?;
     settings.index_file = Some(database.clone());
-    let index = Index::open(database)?;
+    let index = Index::open(&database)?;
     let mut control = Control::create(data_dir)?;
-    let refresh = RefreshHandle::new(settings.roots.clone())?;
-    let api = Api::new(index.clone(), Arc::new(ManagedRefresh(refresh.clone())))?;
-    for root in refresh.roots() {
+    let configured = RefreshHandle::new(settings.roots.clone())?.roots();
+    let internal_paths = if settings.ntfs_mft {
+        match zdirstat::daemon::ServiceInternalPaths::register(
+            data_dir,
+            log_dir,
+            &database,
+            &configured,
+        ) {
+            Ok(paths) => paths,
+            Err(error) => {
+                eprintln!("direct MFT unavailable: cannot protect service paths: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    let classify = settings.ntfs_mft && internal_paths.is_some();
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    let classify = false;
+    let rate = settings.observations_per_second.get() as usize;
+    let indexed_roots = index.read()?.roots()?;
+    let (candidates, walk_roots): (Vec<_>, Vec<_>) = configured
+        .iter()
+        .cloned()
+        .partition(|root| classify && !overlaps_legacy_index(root, &indexed_roots));
+    if classify {
+        for root in &walk_roots {
+            eprintln!(
+                "retaining existing index for {root:?}; direct MFT migration is not yet available"
+            );
+        }
+    }
+    let refresh = RefreshHandle::new(walk_roots)?;
+    if classify {
+        settings.ntfs_mft = false;
+    }
+    let refresh_api: Arc<dyn Refresh> = if classify {
+        Arc::new(ClassifiedRefresh {
+            roots: configured.clone(),
+            walk: ManagedRefresh(refresh.clone()),
+        })
+    } else {
+        Arc::new(ManagedRefresh(refresh.clone()))
+    };
+    let api = Api::new(index.clone(), refresh_api)?;
+    for root in &configured {
         api.progress(api::Progress {
-            root,
+            root: root.clone(),
             phase: RefreshPhase::Queued,
             observed: 0,
             issues: 0,
@@ -396,11 +645,12 @@ async fn serve(
         format!("{label}: {error}. If the other scope owns this port, change [api].port in {config_path:?}")
     })?;
     let commit_api = api.clone();
+    let progress_api = api.clone();
     let preview_api = api.clone();
     let runtime = Runtime::start_revisions_with_preview(
         index,
         settings,
-        refresh,
+        refresh.clone(),
         move |commits| Ok(commit_api.publish_revisions(commits)?),
         move |progress| {
             let phase = if progress.committing {
@@ -412,7 +662,7 @@ async fn serve(
             } else {
                 RefreshPhase::Complete
             };
-            api.progress(api::Progress {
+            progress_api.progress(api::Progress {
                 root: progress.root,
                 phase,
                 observed: progress.observed,
@@ -422,6 +672,20 @@ async fn serve(
         },
         move |preview| preview_api.preview(preview),
     )?;
+    let (classification_stop, stopped) = tokio::sync::watch::channel(false);
+    let mut classifications = Vec::new();
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    if classify {
+        for root in candidates {
+            classifications.push(tokio::spawn(classify_managed_root(
+                root,
+                api.clone(),
+                refresh.clone(),
+                rate,
+                stopped.clone(),
+            )));
+        }
+    }
     let endpoint = config.api.endpoint();
     control.mark_ready(endpoint.clone())?;
     shutdown.running()?;
@@ -430,7 +694,17 @@ async fn serve(
         bound.addresses()
     );
     let result = bound.serve(shutdown.wait(&control)).await;
+    classification_stop.send_replace(true);
+    for mut task in classifications {
+        if tokio::time::timeout(Duration::from_secs(5), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+        }
+    }
     drop(runtime);
+    drop(internal_paths);
     drop(control);
     drop(lease);
     Ok(result?)
@@ -527,6 +801,7 @@ pub fn run(matches: &ArgMatches) -> RunResult {
             shutdown,
             &config,
             &data,
+            &log_dir,
             &label,
             config_hash.as_deref(),
             ntfs_mft,
@@ -542,6 +817,39 @@ pub fn run(matches: &ArgMatches) -> RunResult {
 mod tests {
     use super::FileConfig;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn legacy_index_overlap_blocks_direct_migration_in_either_direction() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("child").join("nested")).unwrap();
+        std::fs::create_dir(root.join("sibling")).unwrap();
+        let indexed = vec![root.join("child")];
+        assert!(super::overlaps_legacy_index(&root, &indexed));
+        assert!(super::overlaps_legacy_index(
+            &root.join("child").join("nested"),
+            &indexed
+        ));
+        assert!(!super::overlaps_legacy_index(
+            &root.join("sibling"),
+            &indexed
+        ));
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn failed_direct_candidate_is_added_to_walk_backend() {
+        use std::sync::Arc;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("missing");
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api =
+            zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        super::classify_managed_root(root.clone(), api, walk.clone(), 100, stopped).await;
+        assert_eq!(walk.roots(), vec![root]);
+    }
 
     #[test]
     fn system_config_hash_is_checked_against_the_bytes_parsed() {

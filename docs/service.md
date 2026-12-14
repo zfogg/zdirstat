@@ -69,6 +69,14 @@ also be overridden with `zdirstat daemon --scan-method walk|mft` or
 watching its roots and performs its first scan when a client requests one.
 On restart it reconciles any previously indexed roots to catch offline changes.
 
+For a managed daemon, an MFT request probes each root separately. A supported,
+accessible root without overlapping legacy index data uses the provisional
+direct-MFT source; unavailable or unsupported roots use the walk indexer.
+Slow probes remain pending rather than triggering a second indexer. Direct
+results use best-effort notifications, which can be delayed or missed. Roots
+with existing overlapping index data continue using the walk indexer until a
+safe migration is available; that data is not deleted automatically.
+
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports
 the selected service, configuration and logs, and checks that the API responds

@@ -32,6 +32,24 @@ pub async fn load(
     requested: &Path,
     progress: &dyn LoadingReporter,
 ) -> Result<Snapshot, Error> {
+    load_mode(client, requested, progress, true).await
+}
+
+/// Read direct MFT pages without starting or advancing the background scan.
+pub async fn load_existing(
+    client: &Client,
+    requested: &Path,
+    progress: &dyn LoadingReporter,
+) -> Result<Snapshot, Error> {
+    load_mode(client, requested, progress, false).await
+}
+
+async fn load_mode(
+    client: &Client,
+    requested: &Path,
+    progress: &dyn LoadingReporter,
+    live: bool,
+) -> Result<Snapshot, Error> {
     let handle = loop {
         match client
             .resolve_direct_mft_directory(requested, 1_000_000)
@@ -45,19 +63,23 @@ pub async fn load(
             Err(error) => return Err(error),
         }
     };
-    let mut subscription = client
-        .subscribe_direct_mft(&handle.root, &handle.instance)
-        .await?;
-    if subscription.continuity() != handle.continuity {
-        return Err(Error::DirectResnapshot);
-    }
-    let mut stream = Some(StreamTask(tokio::spawn(async move {
-        loop {
-            if matches!(subscription.recv().await?, DirectLiveEvent::Finished { .. }) {
-                return Ok(());
-            }
+    let mut stream = if live {
+        let mut subscription = client
+            .subscribe_direct_mft(&handle.root, &handle.instance)
+            .await?;
+        if subscription.continuity() != handle.continuity {
+            return Err(Error::DirectResnapshot);
         }
-    })));
+        Some(StreamTask(tokio::spawn(async move {
+            loop {
+                if matches!(subscription.recv().await?, DirectLiveEvent::Finished { .. }) {
+                    return Ok(());
+                }
+            }
+        })))
+    } else {
+        None
+    };
     let started = SystemTime::now();
     let unknown = ByteSizes {
         apparent: Bytes::Unknown,

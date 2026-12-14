@@ -2773,6 +2773,9 @@ impl DirectRequests {
 }
 
 impl DirectRequestSender {
+    pub(super) fn same_worker(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.stopped, &other.stopped)
+    }
     #[cfg(test)]
     pub(super) fn mark_test_observed(&self) {
         self.startup
