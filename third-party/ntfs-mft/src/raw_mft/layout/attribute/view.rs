@@ -84,6 +84,15 @@ impl<'a> NtfsAttribute<'a> {
         &self.data[..self.length]
     }
 
+    /// Preserve the validated header while narrowing the borrowed slice.
+    pub(crate) fn exact_view(&self) -> Self {
+        Self {
+            data: self.data(),
+            header: self.header,
+            length: self.length,
+        }
+    }
+
     /// Return the raw attribute type code.
     pub fn type_id(&self) -> u32 {
         self.header.type_id

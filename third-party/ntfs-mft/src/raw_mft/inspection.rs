@@ -201,11 +201,8 @@ pub(in crate::raw_mft) fn inspect_view<'a>(
     let mut attributes = Vec::new();
     let complete = for_each_attribute_checked(view.data, offset, used, |attr| {
         if inspection.observe(view.number, attr) {
-            // NtfsAttribute deliberately does not expose Clone. Reborrow the
-            // already-validated exact slice without copying any payload bytes.
-            if let Some(attr) = NtfsAttribute::new(attr.data()) {
-                attributes.push(attr);
-            }
+            // Retain the validated header and exact borrowed slice.
+            attributes.push(attr.exact_view());
         }
     });
     if !complete {
