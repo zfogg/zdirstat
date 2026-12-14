@@ -459,6 +459,10 @@ async fn monitor_managed_direct(
     let mut status = supervisor.subscribe();
     let mut recovery = DirectRecovery::default();
     loop {
+        if *stop.borrow() {
+            supervisor.shutdown().await;
+            return None;
+        }
         let current = status.borrow_and_update().clone();
         match current {
             DirectSupervisorStatus::Starting => {}
@@ -570,7 +574,11 @@ pub(super) async fn classify_managed_root(
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     use api::direct_supervisor::{DirectCandidate, DirectCandidateState};
+    let fallback_stop = stop.clone();
     let fallback = |message: String| {
+        if *fallback_stop.borrow() {
+            return;
+        }
         eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
         api.progress(api::Progress {
             root: root.clone(),
@@ -1242,6 +1250,39 @@ mod tests {
         super::classify_managed_root(root.clone(), None, api, walk.clone(), 100, false, stopped)
             .await;
         assert_eq!(walk.roots(), vec![root]);
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn stopped_service_does_not_start_a_walk_fallback() {
+        use std::sync::Arc;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("missing");
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api =
+            zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
+        let (_stop, mut stopped) = tokio::sync::watch::channel(true);
+        let supervisor = zdirstat::api::direct_supervisor::DirectSupervisor::start(
+            api.clone(),
+            root.clone(),
+            || Err(std::io::Error::other("unavailable")),
+        );
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::monitor_managed_direct(
+                supervisor,
+                &root,
+                &api,
+                &mut stopped,
+                std::time::Duration::ZERO,
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        super::classify_managed_root(root, None, api, walk.clone(), 100, false, stopped).await;
+        assert!(walk.roots().is_empty());
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
