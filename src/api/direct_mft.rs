@@ -619,6 +619,10 @@ pub trait ChildStreamFactory {
     fn open(&self, parent: u64) -> io::Result<Self::Stream>;
 }
 
+fn special_index_name(name: &[u16]) -> bool {
+    name == [u16::from(b'.')] || name == [u16::from(b'.'), u16::from(b'.')]
+}
+
 /// Opens each directory index on its owning worker thread. The opener must pin
 /// and verify the same selected volume and authorized root as the MFT reader;
 /// it must not return an index for a merely similar device or mount.
@@ -674,7 +678,9 @@ where
                     || worker.report(ChildStreamItem::Skipped),
                     || worker.report(ChildStreamItem::End),
                     |child| {
-                        if child.namespace == crate::scan::ntfs_index::Namespace::Dos {
+                        if child.namespace == crate::scan::ntfs_index::Namespace::Dos
+                            || special_index_name(&child.name)
+                        {
                             if let Err(error) = worker.report(ChildStreamItem::Skipped) {
                                 failed = Some(error);
                                 return ControlFlow::Break(());
@@ -2905,6 +2911,22 @@ mod tests {
     use super::*;
     use crate::scan::direct_mft::{Link, Record, Slot};
     use std::cell::Cell;
+
+    #[test]
+    fn ntfs_special_index_names_do_not_become_children() {
+        assert!(special_index_name(&[u16::from(b'.')]));
+        assert!(special_index_name(&[u16::from(b'.'), u16::from(b'.')]));
+        assert!(!special_index_name(&[
+            u16::from(b'.'),
+            u16::from(b'.'),
+            u16::from(b'.')
+        ]));
+        assert!(!special_index_name(&[
+            u16::from(b'a'),
+            u16::from(b'/'),
+            u16::from(b'b')
+        ]));
+    }
 
     #[test]
     fn child_stream_credit_bounds_output_and_cancels_worker() {
