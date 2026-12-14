@@ -3153,6 +3153,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cancelling_stream_interrupts_root_verification_waiting_for_credit() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Completion(std::sync::Arc<AtomicBool>);
+        impl Drop for Completion {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let finished = std::sync::Arc::new(AtomicBool::new(false));
+        let completed = finished.clone();
+        let factory = NativeChildStreamFactory::new(move |worker: &ChildStreamWorker| {
+            let _completion = Completion(completed.clone());
+            worker.wait_for_credit()?;
+            worker.report(ChildStreamItem::Skipped)?;
+            worker.wait_for_credit()?;
+            crate::scan::ntfs_index::DirectoryIndex::new(io::Cursor::new(vec![0; 4096]))
+        });
+        let mut stream = factory.open(1).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut first = true;
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "verification never began"
+            );
+            match stream
+                .poll(usize::from(std::mem::replace(&mut first, false)))
+                .unwrap()
+            {
+                ChildStreamPoll::Skipped => break,
+                ChildStreamPoll::Pending => std::thread::sleep(std::time::Duration::from_millis(1)),
+                _ => panic!("unexpected verification output"),
+            }
+        }
+        drop(stream);
+        while !finished.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "verification did not cancel"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
