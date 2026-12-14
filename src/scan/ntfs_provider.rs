@@ -517,6 +517,9 @@ mod scoped_identity_tests {
         assert_ne!(expected, 0);
         source.reference ^= 1 << 48;
         assert!(source.open_index().is_err());
+        source.reference = expected;
+        source.object.volume = source.object.volume.wrapping_add(1);
+        assert!(source.open_index().is_err());
     }
 
     #[test]
