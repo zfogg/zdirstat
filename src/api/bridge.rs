@@ -615,6 +615,7 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const PROTOCOL_VERSION: u8 = 1;
 const MAX_PENDING: usize = 64;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
+const DIRECT_BUSY_RESPONSE: &str = "direct source busy";
 
 /// Tracks outstanding forced scans for one authenticated indexer connection.
 /// Replacing or losing the connection invalidates every pending request.
@@ -1272,8 +1273,15 @@ where
                     let still_current = control.roots().contains(&root)
                         && control.direct_source(&root).is_some_and(|source| source.instance == source_instance)
                         && cancellation.as_ref().is_none_or(|cancelled| !cancelled.load(std::sync::atomic::Ordering::Acquire));
-                    let result = if still_current { result.ok() } else { None };
-                    let error = result.is_none().then(|| "direct source changed or request failed".into());
+                    let (result, error) = if !still_current {
+                        (None, Some("direct source changed or request failed".into()))
+                    } else {
+                        match result {
+                            Ok(value) => (Some(value), None),
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => (None, Some(DIRECT_BUSY_RESPONSE.into())),
+                            Err(_) => (None, Some("direct source changed or request failed".into())),
+                        }
+                    };
                     let reply = Response::Direct { result, error };
                     if encode(id, &reply).is_err() {
                         send(&mut writer, id, Response::Direct { result: None, error: Some("direct reply exceeds the bridge size limit".into()) }).await?;

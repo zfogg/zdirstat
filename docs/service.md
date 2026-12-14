@@ -147,6 +147,9 @@ direct source for an exact indexed root is verified, the daemon retires that
 root's duplicate entries and removes its records from the replay journal. Other
 roots and their journal records are retained; live clients resnapshot across
 the transition. Ambiguous or overlapping indexed roots remain on walk.
+The direct traversal reserves its active directory continuation. If all
+bounded directory streams are in use, a concurrent client receives a busy
+response and can retry without interrupting the scan.
 Retirement rewrites retained history in one transaction, during which other
 index writes wait. Stopping the daemon cancels and rolls back an unfinished
 retirement.

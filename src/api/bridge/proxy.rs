@@ -454,14 +454,16 @@ impl Proxy {
                     Response::Direct {
                         result: Some(result),
                         error: None,
-                    } if reply.id == 1 => break result,
+                    } if reply.id == 1 => break Ok(result),
                     Response::Direct {
                         result: None,
-                        error: Some(_),
+                        error: Some(error),
                     } if reply.id == 1 => {
-                        return Err(io::Error::other(
-                            "direct indexer request failed or source changed",
-                        ));
+                        break Err(if error == super::DIRECT_BUSY_RESPONSE {
+                            io::Error::new(io::ErrorKind::WouldBlock, "direct indexer is busy")
+                        } else {
+                            io::Error::other("direct indexer request failed or source changed")
+                        });
                     }
                     _ => {
                         return Err(io::Error::new(
@@ -471,7 +473,6 @@ impl Proxy {
                     }
                 }
             };
-            expected.validate(root, &result)?;
             if self
                 .session
                 .read()
@@ -484,6 +485,8 @@ impl Proxy {
                     "indexer bridge connection changed",
                 ));
             }
+            let result = result?;
+            expected.validate(root, &result)?;
             Ok(result)
         };
         tokio::time::timeout(Duration::from_secs(30), operation)
@@ -2853,6 +2856,7 @@ mod tests {
         struct Source {
             root: PathBuf,
             scanned: bool,
+            busy: Arc<AtomicBool>,
             entered: Arc<AtomicBool>,
             cancelled: Arc<AtomicBool>,
             release: Arc<AtomicBool>,
@@ -2870,6 +2874,9 @@ mod tests {
                 _: usize,
                 stop: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<QueryPage> {
+                if self.busy.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
                 self.entered.store(true, Ordering::Release);
                 while !self.release.load(Ordering::Acquire) && stop().is_continue() {
                     std::thread::sleep(Duration::from_millis(5));
@@ -3002,6 +3009,7 @@ mod tests {
         )
         .unwrap();
         let entered = Arc::new(AtomicBool::new(false));
+        let busy = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let block_scan = Arc::new(AtomicBool::new(false));
@@ -3010,6 +3018,7 @@ mod tests {
         let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, {
             let root = root.clone();
             let entered = entered.clone();
+            let busy = busy.clone();
             let cancelled = cancelled.clone();
             let release = release.clone();
             let block_scan = block_scan.clone();
@@ -3018,6 +3027,7 @@ mod tests {
                     &mut Source {
                         root,
                         scanned: false,
+                        busy,
                         entered,
                         cancelled,
                         release,
@@ -3081,6 +3091,23 @@ mod tests {
                 .unwrap(),
             DirectResult::Verified
         ));
+        busy.store(true, Ordering::Release);
+        let error = proxy
+            .direct(
+                &database,
+                &root,
+                &"b".repeat(32),
+                DirectOperation::Page {
+                    directory: 1,
+                    cursor: None,
+                    max_work: 1,
+                    limit: 1,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        busy.store(false, Ordering::Release);
         assert!(
             proxy
                 .direct(&database, &root, &"c".repeat(32), DirectOperation::Verify)

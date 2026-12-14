@@ -383,6 +383,12 @@ impl IdentityCache {
 pub trait DirectorySource {
     type Position: Clone + Eq;
 
+    /// Protect a traversal continuation from eviction by independent queries.
+    /// Sources without an evictable cursor pool need no special handling.
+    fn protect_position(&self, _position: &Self::Position) -> io::Result<()> {
+        Ok(())
+    }
+
     fn page(
         &self,
         parent: u64,
@@ -787,7 +793,23 @@ pub struct StreamPosition {
 struct OpenChildStream<S> {
     parent: u64,
     sequence: u64,
+    protected: bool,
     stream: S,
+}
+
+#[derive(Debug)]
+struct StreamCapacity;
+impl std::fmt::Display for StreamCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MFT directory stream capacity is reserved for an active scan")
+    }
+}
+impl std::error::Error for StreamCapacity {}
+
+fn stream_capacity_error(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<StreamCapacity>())
 }
 
 struct ChildStreams<S> {
@@ -855,6 +877,20 @@ pub(crate) fn pinned_scoped_directory_source(
 impl<F: ChildStreamFactory> DirectorySource for StreamDirectorySource<F> {
     type Position = StreamPosition;
 
+    fn protect_position(&self, position: &StreamPosition) -> io::Result<()> {
+        let mut state = self
+            .state
+            .try_borrow_mut()
+            .map_err(|_| io::ErrorKind::WouldBlock)?;
+        let stream = state
+            .open
+            .get_mut(&position.token)
+            .filter(|stream| stream.sequence == position.sequence)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "MFT scan cursor expired"))?;
+        stream.protected = true;
+        Ok(())
+    }
+
     fn page(
         &self,
         parent: u64,
@@ -891,23 +927,34 @@ impl<F: ChildStreamFactory> DirectorySource for StreamDirectorySource<F> {
                 }
             }
         } else {
+            if state.open.len() == self.capacity {
+                let position = state
+                    .order
+                    .iter()
+                    .position(|token| {
+                        state
+                            .open
+                            .get(token)
+                            .is_some_and(|stream| !stream.protected)
+                    })
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, StreamCapacity))?;
+                let oldest = state
+                    .order
+                    .remove(position)
+                    .ok_or_else(|| io::Error::other("MFT stream state is inconsistent"))?;
+                state.open.remove(&oldest);
+            }
             let token = state.next_token;
             state.next_token = token
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("MFT stream token exhausted"))?;
-            if state.open.len() == self.capacity {
-                let oldest = state
-                    .order
-                    .pop_front()
-                    .ok_or_else(|| io::Error::other("MFT stream state is inconsistent"))?;
-                state.open.remove(&oldest);
-            }
             let stream = self.factory.open(parent)?;
             state.open.insert(
                 token,
                 OpenChildStream {
                     parent,
                     sequence: 0,
+                    protected: false,
                     stream,
                 },
             );
@@ -996,6 +1043,9 @@ impl<S, M, A> WithMetadata<S, M, A> {
 
 impl<S: DirectorySource, M, A> DirectorySource for WithMetadata<S, M, A> {
     type Position = S::Position;
+    fn protect_position(&self, position: &Self::Position) -> io::Result<()> {
+        self.source.protect_position(position)
+    }
     fn page(
         &self,
         parent: u64,
@@ -1139,6 +1189,9 @@ impl<S, C, A> Guarded<S, C, A> {
 
 impl<S: DirectorySource, C, A> DirectorySource for Guarded<S, C, A> {
     type Position = S::Position;
+    fn protect_position(&self, position: &Self::Position) -> io::Result<()> {
+        self.source.protect_position(position)
+    }
     fn page(
         &self,
         parent: u64,
@@ -2897,7 +2950,10 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                 next: page.next,
             })
         })();
-        if result.is_err() {
+        if result
+            .as_ref()
+            .is_err_and(|error| !stream_capacity_error(error))
+        {
             self.failed = true;
         }
         result
@@ -3104,6 +3160,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                 ));
             }
             if let Some(next) = page.next {
+                source.protect_position(&next.next)?;
                 self.current.as_mut().expect("current directory").1 = Some(next);
             } else {
                 self.current = None;
@@ -5030,6 +5087,7 @@ mod tests {
         let source = StreamDirectorySource::new(factory, 1).unwrap();
         let mut position = None;
         let mut actual = Vec::new();
+        let mut reserved = false;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             assert!(
@@ -5047,12 +5105,22 @@ mod tests {
                     .map(|child| (child.reference, child.name.into_string().unwrap())),
             );
             position = page.next;
+            if let Some(cursor) = &position
+                && !reserved
+            {
+                source.protect_position(cursor).unwrap();
+                assert!(
+                    matches!(source.page(root, None, 1, 1, &mut || ControlFlow::Continue(())), Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+                );
+                reserved = true;
+            }
             if position.is_none() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         actual.sort();
+        assert!(reserved, "fixture did not exercise a live continuation");
         assert_eq!(actual, expected);
         assert!(
             actual
@@ -5441,6 +5509,105 @@ mod tests {
             matches!(source.page(30, Some(&new), 1, 1, &mut cancel), Err(error) if error.kind() == io::ErrorKind::Interrupted)
         );
         assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 3);
+
+        let source = StreamDirectorySource::new(Factory(drops), 2).unwrap();
+        let scan = source
+            .page(40, None, 1, 1, &mut ready)
+            .unwrap()
+            .next
+            .unwrap();
+        source.protect_position(&scan).unwrap();
+        let old_query = source
+            .page(50, None, 1, 1, &mut ready)
+            .unwrap()
+            .next
+            .unwrap();
+        let new_query = source
+            .page(60, None, 1, 1, &mut ready)
+            .unwrap()
+            .next
+            .unwrap();
+        assert!(
+            matches!(source.page(50, Some(&old_query), 1, 1, &mut ready), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        );
+        assert!(source.page(40, Some(&scan), 1, 1, &mut ready).is_ok());
+        assert!(source.page(60, Some(&new_query), 1, 1, &mut ready).is_ok());
+    }
+
+    #[test]
+    fn client_page_cannot_evict_active_scan_cursor() {
+        struct Factory;
+        struct Stream(bool);
+        impl ChildStreamFactory for Factory {
+            type Stream = Stream;
+            fn open(&self, _: u64) -> io::Result<Stream> {
+                Ok(Stream(false))
+            }
+        }
+        impl BoundedChildStream for Stream {
+            fn poll(&mut self, _: usize) -> io::Result<ChildStreamPoll> {
+                if std::mem::replace(&mut self.0, true) {
+                    Ok(ChildStreamPoll::End)
+                } else {
+                    Ok(ChildStreamPoll::Pending)
+                }
+            }
+        }
+        let checkpoint = Checkpoint {
+            instance: [1; 16],
+            volume: [2; 16],
+            journal: 1,
+            generation: 1,
+            continuity: DirectContinuity::Observed,
+        };
+        let raw = StreamDirectorySource::new(Factory, 1).unwrap();
+        let guarded = Guarded::new(raw, move || Ok(checkpoint.clone()), |_, _: &Path| Ok(()));
+        let source = WithMetadata::new(
+            guarded,
+            |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> { unreachable!() },
+            |_, _: &Path| Ok(()),
+        );
+        let root = std::env::temp_dir().join("zdirstat-reserved-scan");
+        let mut query = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root,
+            },
+            MemoryFrontier::new(2).unwrap(),
+            2,
+        )
+        .unwrap();
+        assert!(
+            query
+                .scan_next(1, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_some()
+        );
+        let error = match query.page(1, None, 1, 1, || ControlFlow::Continue(())) {
+            Ok(_) => panic!("client unexpectedly displaced the scan"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(!query.traversal.failed);
+        assert!(
+            query
+                .scan_next(1, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            query
+                .scan_next(1, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            query
+                .page(1, None, 1, 1, || ControlFlow::Continue(()))
+                .is_ok()
+        );
     }
 
     #[test]
