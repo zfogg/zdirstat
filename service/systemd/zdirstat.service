@@ -7,12 +7,15 @@ After=local-fs.target
 [Service]
 Type=exec
 User=root
+CPUQuota=50%
+IOWeight=25
 WorkingDirectory=/var/lib/zdirstat/zdirstat
 ExecStart=/usr/local/lib/zdirstat/zdirstat/zdirstat service --service-manager systemd --service-scope system --service-name zdirstat --config /etc/zdirstat/zdirstat/config.toml --data-dir /var/lib/zdirstat/zdirstat --log-dir /var/lib/zdirstat/zdirstat/logs
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=45s
 Nice=10
+IOSchedulingClass=idle
 NoNewPrivileges=yes
 UMask=0077
 

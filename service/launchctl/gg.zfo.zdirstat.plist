@@ -4,7 +4,12 @@
 <plist version="1.0"><dict>
 <key>Label</key><string>gg.zfo.zdirstat</string>
 <key>RunAtLoad</key><true/>
+<key>LowPriorityIO</key><true/>
+<key>Nice</key><integer>10</integer>
+<key>Umask</key><integer>63</integer>
+<key>ExitTimeOut</key><integer>45</integer>
 <key>UserName</key><string>root</string>
+<key>WorkingDirectory</key><string>/Library/Application Support/zdirstat/system/zdirstat/state</string>
 <key>ProgramArguments</key><array>
 <string>/Library/Application Support/zdirstat/system/zdirstat/bin/zdirstat</string>
 <string>service</string><string>--service-manager</string><string>launchctl</string>

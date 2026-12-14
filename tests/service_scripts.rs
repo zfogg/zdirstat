@@ -622,12 +622,43 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
                 definition.contains("<key>UserName</key>"),
                 scope == "system"
             );
+            if scope == "system" {
+                let reference = include_str!("../service/launchctl/gg.zfo.zdirstat.plist");
+                for setting in [
+                    "<key>LowPriorityIO</key><true/>",
+                    "<key>Nice</key><integer>10</integer>",
+                    "<key>Umask</key><integer>63</integer>",
+                    "<key>ExitTimeOut</key><integer>45</integer>",
+                    "<key>WorkingDirectory</key>",
+                ] {
+                    assert!(
+                        reference.contains(setting) && definition.contains(setting),
+                        "{setting}"
+                    );
+                }
+            }
         } else {
             assert!(definition.contains("WorkingDirectory=/"));
             assert_eq!(
                 definition.contains("WantedBy=multi-user.target"),
                 scope == "system"
             );
+            if scope == "system" {
+                let reference = include_str!("../service/systemd/zdirstat.service");
+                for setting in [
+                    "CPUQuota=50%",
+                    "IOWeight=25",
+                    "Nice=10",
+                    "IOSchedulingClass=idle",
+                    "NoNewPrivileges=yes",
+                    "UMask=0077",
+                ] {
+                    assert!(
+                        reference.contains(setting) && definition.contains(setting),
+                        "{setting}"
+                    );
+                }
+            }
             if let Ok(verification) = Command::new("systemd-analyze")
                 .arg("verify")
                 .arg(definition_path)
