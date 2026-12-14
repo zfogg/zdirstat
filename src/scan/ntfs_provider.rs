@@ -404,6 +404,55 @@ mod scoped_identity_tests {
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn scoped_provider_preserves_nested_parents() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = mount.join("sample");
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let (root_observation, issues) = native::observe(&root).unwrap();
+        let object = root_observation.object.unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(&root).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let reader = super::super::ntfs_volume::open(&volume).unwrap();
+        let index = super::super::ntfs_index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
+        let tree = scan_scoped(
+            index,
+            &root,
+            reference,
+            object,
+            root_observation,
+            issues,
+            None,
+            SystemTime::now(),
+            2,
+            || Volume::from_mount_point(&mount).map_err(io::Error::other),
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let find = |path: &Path| {
+            tree.snapshot
+                .entries()
+                .find(|entry| entry.path == path)
+                .unwrap()
+        };
+        let directory = find(&root.join("sub"));
+        assert_eq!(directory.parent, Some(tree.snapshot.root().id));
+        assert_eq!(
+            find(&root.join("hello.txt")).parent,
+            Some(tree.snapshot.root().id)
+        );
+        assert_eq!(
+            find(&root.join("sub/hardlink.txt")).parent,
+            Some(directory.id)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
     fn rejects_scoped_root_identity_or_sequence_mismatch() {
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = mount.join("sample");
