@@ -144,6 +144,94 @@ Expect-Root $app
 
 #[cfg(windows)]
 #[test]
+fn windows_system_migration_prefers_registered_programdata_and_preserves_source() {
+    use std::ops::ControlFlow;
+    use zdirstat::index::Index;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let old = temp.path().join("programdata-state");
+    let profile = temp.path().join("profile-state");
+    let legacy = temp.path().join("legacy-state");
+    let target = temp.path().join("new-state");
+    for path in [&root, &old, &profile, &legacy, &target] {
+        fs::create_dir(path).unwrap();
+    }
+    fs::write(root.join("from-programdata"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let old_index = Index::open(old.join("index.sqlite3")).unwrap();
+    old_index
+        .commit(&[old_index
+            .scan(&root, |_| ControlFlow::Continue(()))
+            .unwrap()])
+        .unwrap();
+    drop(old_index);
+    // A second candidate must not be chosen when the registered location exists.
+    fs::write(profile.join("index.sqlite3"), b"not a valid index").unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_WINDOWS_SCRIPT, [ref]$tokens, [ref]$errors)
+if ($errors.Count -ne 0) { throw 'Could not parse service script' }
+foreach ($name in @('Assert-RegularFile', 'Copy-SystemIndexIfNeeded')) {
+    $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    if (!$definition) { throw "Missing function $name" }
+    Invoke-Expression $definition.Extent.Text
+}
+function Assert-AdminOnlyInstallPath([string] $Path, [bool] $IsFile = $false) { }
+$missingConfig = Join-Path $env:ZDIRSTAT_FIXTURE 'missing.toml'
+Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $env:ZDIRSTAT_TARGET $env:ZDIRSTAT_OLD $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
+Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $env:ZDIRSTAT_TARGET $env:ZDIRSTAT_OLD $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
+$namedTarget = Join-Path $env:ZDIRSTAT_FIXTURE 'named-state'
+New-Item -ItemType Directory -Path $namedTarget | Out-Null
+$missingState = Join-Path $env:ZDIRSTAT_FIXTURE 'missing-state'
+Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $namedTarget $missingState $missingConfig '' $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
+if (Test-Path -LiteralPath (Join-Path $namedTarget 'index.sqlite3')) { throw 'Named instance imported the default profile index' }
+$profileTarget = Join-Path $env:ZDIRSTAT_FIXTURE 'profile-target'
+New-Item -ItemType Directory -Path $profileTarget | Out-Null
+Copy-Item -LiteralPath (Join-Path $env:ZDIRSTAT_OLD 'index.sqlite3') -Destination (Join-Path $env:ZDIRSTAT_PROFILE 'index.sqlite3') -Force
+Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $profileTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
+if (!(Test-Path -LiteralPath (Join-Path $profileTarget 'index.sqlite3'))) { throw 'Default profile index was not migrated' }
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", check])
+        .env("ZDIRSTAT_WINDOWS_SCRIPT", script)
+        .env("ZDIRSTAT_BINARY", env!("CARGO_BIN_EXE_zdirstat"))
+        .env("ZDIRSTAT_FIXTURE", temp.path())
+        .env("ZDIRSTAT_TARGET", &target)
+        .env("ZDIRSTAT_OLD", &old)
+        .env("ZDIRSTAT_PROFILE", &profile)
+        .env("ZDIRSTAT_LEGACY", &legacy)
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("not overwritten"));
+    for database in [
+        old.join("index.sqlite3"),
+        target.join("index.sqlite3"),
+        temp.path().join("profile-target/index.sqlite3"),
+    ] {
+        let index = Index::open_existing(database).unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("from-programdata"))
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn embedded_windows_manager_is_self_contained() {
     let temp = tempfile::tempdir().unwrap();
     let embedded = temp.path().join("service.ps1");

@@ -126,6 +126,99 @@ fn standalone_server_and_indexer_expose_root_and_database_options() {
 }
 
 #[test]
+fn index_migration_preserves_source_and_refuses_busy_or_existing_destinations() {
+    use std::{fs, ops::ControlFlow};
+    use zdirstat::{api::WriterLease, index::Index};
+
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let source = temporary.path().join("old-state");
+    let target = temporary.path().join("new-state");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&target).unwrap();
+    fs::write(root.join("kept"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let source_db = source.join("index.sqlite3");
+    let index = Index::open(&source_db).unwrap();
+    index
+        .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+        .unwrap();
+    drop(index);
+    // Keep a committed change in WAL so the copied database must include it.
+    let wal = rusqlite::Connection::open(&source_db).unwrap();
+    wal.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE migration_marker (value TEXT); INSERT INTO migration_marker VALUES ('from-wal');").unwrap();
+    let migrate = |config: Option<&std::path::Path>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+        command
+            .args(["service", "__migrate-index", "--source-data"])
+            .arg(&source)
+            .arg("--target-data")
+            .arg(&target)
+            .env("OTEL_SDK_DISABLED", "true");
+        if let Some(config) = config {
+            command.arg("--source-config").arg(config);
+        }
+        command.output().unwrap()
+    };
+    let (lease, _) = WriterLease::acquire_for_index(&source, &source_db).unwrap();
+    assert!(!migrate(None).status.success());
+    assert!(!target.join("index.sqlite3").exists());
+    drop(lease);
+    let custom = temporary.path().join("custom.toml");
+    fs::write(&custom, "[daemon]\nindex_file = 'custom.sqlite'\n").unwrap();
+    assert!(!migrate(Some(&custom)).status.success());
+    assert!(!target.join("index.sqlite3").exists());
+    let output = migrate(None);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for database in [&source_db, &target.join("index.sqlite3")] {
+        let index = Index::open_existing(database).unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("kept"))
+                .unwrap()
+                .is_some()
+        );
+        let connection = rusqlite::Connection::open(database).unwrap();
+        let marker: String = connection
+            .query_row("SELECT value FROM migration_marker", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(marker, "from-wal");
+    }
+    assert!(!migrate(None).status.success());
+    assert!(source_db.exists());
+
+    let invalid_source = temporary.path().join("invalid-state");
+    let unused_target = temporary.path().join("unused-state");
+    fs::create_dir(&invalid_source).unwrap();
+    fs::create_dir(&unused_target).unwrap();
+    fs::write(invalid_source.join("index.sqlite3"), b"not a database").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .args(["service", "__migrate-index", "--source-data"])
+        .arg(&invalid_source)
+        .arg("--target-data")
+        .arg(&unused_target)
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!unused_target.join("index.sqlite3").exists());
+    assert!(fs::read_dir(&unused_target).unwrap().all(|item| {
+        !item
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".index-migration-")
+    }));
+}
+
+#[test]
 fn argument_errors_are_logged_without_argument_values() {
     let temp = tempfile::tempdir().unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_zdirstat"))

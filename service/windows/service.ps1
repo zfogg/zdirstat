@@ -65,6 +65,34 @@ function Assert-RegularFile([string] $Path) {
     }
 }
 
+function Copy-SystemIndexIfNeeded([string] $Binary, [string] $Target, [string] $ProgramDataState, [string] $ProgramDataConfig, [string] $ProfileData, [string] $Config, [string] $LegacyData, [string] $LegacyConfig) {
+    $candidates = @(@{ Data = $ProgramDataState; Config = $ProgramDataConfig; Protected = $true })
+    if ($ProfileData) { $candidates += @{ Data = $ProfileData; Config = $Config; Protected = $false } }
+    $candidates += @{ Data = $LegacyData; Config = $LegacyConfig; Protected = $true }
+    foreach ($candidate in $candidates) {
+        $oldIndex = Join-Path $candidate.Data 'index.sqlite3'
+        if (!(Test-Path -LiteralPath $oldIndex -PathType Leaf)) { continue }
+        Assert-RegularFile $oldIndex
+        if ($candidate.Protected) {
+            Assert-AdminOnlyInstallPath $candidate.Data
+            Assert-AdminOnlyInstallPath $oldIndex $true
+        }
+        if (Test-Path -LiteralPath (Join-Path $Target 'index.sqlite3')) {
+            Write-Warning "An existing index remains at '$($candidate.Data)'; the destination index was not overwritten."
+            return
+        }
+        $migration = @('service', '__migrate-index', '--source-data', $candidate.Data, '--target-data', $Target)
+        if (Test-Path -LiteralPath $candidate.Config -PathType Leaf) {
+            Assert-RegularFile $candidate.Config
+            if ($candidate.Protected) { Assert-AdminOnlyInstallPath $candidate.Config $true }
+            $migration += @('--source-config', $candidate.Config)
+        }
+        & $Binary @migration
+        if ($LASTEXITCODE -ne 0) { throw "Could not migrate the existing index at '$($candidate.Data)'; the original was retained." }
+        return
+    }
+}
+
 function Get-BinaryHash([string] $Path) {
     $file = [IO.File]::OpenRead($Path)
     $algorithm = [Security.Cryptography.SHA256]::Create()
@@ -280,6 +308,9 @@ try {
     $legacyExecutable = Join-Path (Join-Path $legacyHome 'bin') 'zdirstat.exe'
     $legacyConfigDirectory = Join-Path $legacyHome 'config'
     $legacyData = Join-Path $legacyHome 'state'
+    $programDataHome = Join-Path (Join-Path (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'zdirstat') 'service') $name
+    $programDataState = Join-Path $programDataHome 'state'
+    $programDataConfig = Join-Path (Join-Path $programDataHome 'config') 'config.toml'
     $program = if ($stage) { Join-Path (Absolute-Path $stage) 'bin' } else { Join-Path $base 'bin' }
     if ($options.ContainsKey('InstallDir')) {
         if ($scope -ne 'system') { throw '-InstallDir applies only to system scope.' }
@@ -359,8 +390,6 @@ try {
             if ($scope -eq 'system' -and !$stage) {
                 Assert-AdminOnlyInstallPath $systemProfile
                 if (Test-Path -LiteralPath $data) { Assert-AdminOnlyInstallPath $data }
-                Ensure-Directory $logDirectory
-                Assert-AdminOnlyInstallPath $logDirectory
             }
             Assert-WritableDirectory $program
             if ($scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))) {
@@ -368,22 +397,12 @@ try {
                 if (Test-Path -LiteralPath $executable -PathType Leaf) { Assert-AdminOnlyInstallPath $executable $true }
             }
             Ensure-Directory $configDirectory
-            if (!$stage -and $scope -eq 'system' -and $name -eq 'zdirstat' -and
-                !(Test-Path -LiteralPath $data) -and (Test-Path -LiteralPath (Join-Path $profileData 'index.sqlite3') -PathType Leaf)) {
-                & $source daemon stopped --data-dir $profileData 2>$null | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw "The previous index at '$profileData' is still in use." }
+            if (!$stage -and $scope -eq 'system') {
                 Ensure-Directory $data
-                foreach ($filename in @('index.sqlite3', 'index.sqlite3-wal', 'index.sqlite3-shm')) {
-                    $oldFile = Join-Path $profileData $filename
-                    if (Test-Path -LiteralPath $oldFile -PathType Leaf) {
-                        Assert-RegularFile $oldFile
-                        $newFile = Join-Path $data $filename
-                        [IO.File]::Copy($oldFile, $newFile)
-                        if ((Get-BinaryHash $oldFile) -cne (Get-BinaryHash $newFile)) { throw "Could not verify migrated index file '$oldFile'." }
-                    }
-                }
-            }
-            if (!$stage -and (Test-Path -LiteralPath $legacyData -PathType Container) -and !(Test-Path -LiteralPath $data)) {
+                Assert-AdminOnlyInstallPath $data
+                $profileCandidate = if ($name -eq 'zdirstat') { $profileData } else { '' }
+                Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $config $legacyData (Join-Path $legacyConfigDirectory 'config.toml')
+            } elseif (!$stage -and (Test-Path -LiteralPath $legacyData -PathType Container) -and !(Test-Path -LiteralPath $data)) {
                 if (($scope -eq 'system' -and (Find-Service)) -or ($scope -eq 'user' -and (Find-Task))) {
                     throw 'Uninstall the existing service before migrating its state to the new locations.'
                 }
@@ -397,8 +416,21 @@ try {
                 Ensure-Directory $data
                 Get-ChildItem -LiteralPath $legacyData -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $data -Recurse -Force }
             } else { Ensure-Directory $data }
-            if (!$stage -and !(Test-Path -LiteralPath $config) -and (Test-Path -LiteralPath (Join-Path $legacyConfigDirectory 'config.toml') -PathType Leaf)) {
-                [IO.File]::Copy((Join-Path $legacyConfigDirectory 'config.toml'), $config)
+            # Creating the log directory also creates its state-directory
+            # parent. Do it only after checking for old state to migrate.
+            if ($scope -eq 'system' -and !$stage) {
+                Assert-AdminOnlyInstallPath $data
+                Ensure-Directory $logDirectory
+                Assert-AdminOnlyInstallPath $logDirectory
+            }
+            if (!$stage -and !(Test-Path -LiteralPath $config)) {
+                if ($scope -eq 'system' -and (Test-Path -LiteralPath $programDataConfig -PathType Leaf)) {
+                    Assert-RegularFile $programDataConfig
+                    Assert-AdminOnlyInstallPath $programDataConfig $true
+                    [IO.File]::Copy($programDataConfig, $config)
+                } elseif (Test-Path -LiteralPath (Join-Path $legacyConfigDirectory 'config.toml') -PathType Leaf) {
+                    [IO.File]::Copy((Join-Path $legacyConfigDirectory 'config.toml'), $config)
+                }
             }
             Assert-RegularFile $config
             Assert-RegularFile $executable

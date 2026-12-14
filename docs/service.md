@@ -29,6 +29,13 @@ On Windows the system executable defaults to
 checks its ownership and write permissions before copying the executable.
 System state is under the protected LocalSystem profile at
 `%WINDIR%\System32\config\systemprofile\AppData\Local\zdirstat`.
+When reinstalling an older Windows system service, the installer checks the
+previous ProgramData, user-profile, and legacy service locations for an index.
+The unscoped user-profile location applies only to the default instance.
+If the destination has no index, it holds the writer leases and copies a
+consistent SQLite snapshot, including committed WAL data; the original stays
+in place. An existing destination is never overwritten and is reported along
+with the retained old index. A custom `index_file` requires explicit migration.
 System service logs are under its `logs` subdirectory; user-service logs remain
 under `%TEMP%\zdirstat`. Service logs record process CPU use every five seconds,
 rotate at 4 MiB with one previous copy, and prune old service logs when their

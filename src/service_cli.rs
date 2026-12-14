@@ -80,6 +80,27 @@ pub fn command() -> Command {
                     .action(ArgAction::SetTrue),
             ),
     );
+    command = command.subcommand(
+        Command::new("__migrate-index")
+            .hide(true)
+            .arg(
+                Arg::new("source-data")
+                    .long("source-data")
+                    .required(true)
+                    .value_parser(PathBufValueParser::new()),
+            )
+            .arg(
+                Arg::new("target-data")
+                    .long("target-data")
+                    .required(true)
+                    .value_parser(PathBufValueParser::new()),
+            )
+            .arg(
+                Arg::new("source-config")
+                    .long("source-config")
+                    .value_parser(PathBufValueParser::new()),
+            ),
+    );
     command
 }
 
@@ -104,6 +125,98 @@ struct InstallConfig {
 struct InstallDaemon {
     roots: Vec<PathBuf>,
     ntfs_mft: Option<bool>,
+    index_file: Option<PathBuf>,
+}
+
+fn migrate_index(options: &ArgMatches) -> RunResult {
+    use rusqlite::{
+        Connection, OpenFlags,
+        backup::{Backup, StepResult},
+    };
+    use zdirstat::api::WriterLease;
+
+    let source = options.get_one::<PathBuf>("source-data").unwrap();
+    let target = options.get_one::<PathBuf>("target-data").unwrap();
+    if !source.is_absolute() || !target.is_absolute() {
+        return Err("index migration requires absolute state directories".into());
+    }
+    if let Some(path) = options.get_one::<PathBuf>("source-config") {
+        let text = std::fs::read_to_string(path)?;
+        let config: InstallConfig = toml_edit::de::from_str(&text)
+            .map_err(|_| format!("invalid existing service config at {path:?}"))?;
+        if config.daemon.index_file.is_some() {
+            return Err(
+                "existing service uses a custom index_file; preserve it and migrate it explicitly"
+                    .into(),
+            );
+        }
+    }
+    let database = source.join("index.sqlite3");
+    let metadata = std::fs::symlink_metadata(&database)?;
+    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+        return Err("existing index must be a regular file".into());
+    }
+    std::fs::create_dir_all(target)?;
+    if dunce::canonicalize(source)? == dunce::canonicalize(target)? {
+        return Err("source and destination state directories are the same".into());
+    }
+    let destination = target.join("index.sqlite3");
+    if destination.exists() {
+        return Err(format!(
+            "destination index {destination:?} already exists; neither index was changed"
+        )
+        .into());
+    }
+    let (_source_lease, database) = WriterLease::acquire_for_index(source, &database)?;
+    let _target_lease = WriterLease::acquire(target)?;
+    if destination.exists() {
+        return Err(format!(
+            "destination index {destination:?} already exists; neither index was changed"
+        )
+        .into());
+    }
+    let source_db = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".index-migration-")
+        .tempfile_in(target)?;
+    {
+        let mut copy = Connection::open(temporary.path())?;
+        {
+            let backup = Backup::new(&source_db, &mut copy)?;
+            let mut busy_since = None;
+            loop {
+                match backup.step(128)? {
+                    StepResult::Done => break,
+                    StepResult::More => {
+                        busy_since = None;
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    StepResult::Busy | StepResult::Locked => {
+                        let since = busy_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= std::time::Duration::from_secs(5) {
+                            return Err("the source index remained busy during migration".into());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    _ => return Err("unexpected index migration state".into()),
+                }
+            }
+        }
+        let mode: String = copy.query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("delete") {
+            return Err("could not finalize the copied index".into());
+        }
+    }
+    zdirstat::index::Index::open_existing(temporary.path())?;
+    temporary.as_file().sync_all()?;
+    temporary
+        .persist_noclobber(&destination)
+        .map_err(|error| error.error)?;
+    println!(
+        "Copied the existing index into {}; original retained.",
+        target.display()
+    );
+    Ok(())
 }
 
 fn validate_install_config(options: &ArgMatches) -> RunResult {
@@ -162,6 +275,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     };
     if verb == "__validate-install-config" {
         return validate_install_config(options);
+    }
+    if verb == "__migrate-index" {
+        return migrate_index(options);
     }
     if !matches!(verb, "install" | "start" | "stop" | "restart" | "uninstall") {
         return crate::daemon_cli::run(matches);
