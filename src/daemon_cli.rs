@@ -1038,7 +1038,12 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
         let privileged_log = shutdown.is_windows_managed(false);
         #[cfg(not(windows))]
         let privileged_log = false;
-        let _log = service::redirect_logs(&log_dir, privileged_log)?;
+        let _log = service::redirect_logs(&log_dir, privileged_log).map_err(|error| {
+            format!(
+                "could not open service logs in {}: {error}",
+                log_dir.display()
+            )
+        })?;
         #[cfg(windows)]
         let _cpu_limit = if shutdown.is_windows_managed(managed_user) {
             let limit = service::limit_cpu()?;

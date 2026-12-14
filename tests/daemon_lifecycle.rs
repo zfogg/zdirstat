@@ -374,6 +374,30 @@ fn foreground_service_indexes_and_serves_a_configured_root() {
 }
 
 #[test]
+fn foreground_service_reports_log_directory_creation_failure() {
+    let fixture = Fixture::new();
+    let log_path = fixture.directory.join("not-a-log-directory");
+    fs::write(&log_path, b"existing file").unwrap();
+    let output = Command::new(BINARY)
+        .arg("service")
+        .arg("--config")
+        .arg(&fixture.config)
+        .arg("--data-dir")
+        .arg(&fixture.data)
+        .arg("--log-dir")
+        .arg(&log_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("could not open service logs"), "{error}");
+    assert!(error.contains("not-a-log-directory"), "{error}");
+    assert_eq!(fs::read(&log_path).unwrap(), b"existing file");
+}
+
+#[test]
 fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     let fixture = Fixture::new();
     let endpoint = format!("http://127.0.0.1:{}", fixture.port);
