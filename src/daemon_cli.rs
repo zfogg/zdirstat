@@ -471,19 +471,20 @@ pub(super) async fn classify_managed_root(
     use api::direct_supervisor::{DirectCandidate, DirectCandidateState, DirectSupervisorStatus};
     let fallback = |message: String| {
         eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
+        api.progress(api::Progress {
+            root: root.clone(),
+            phase: RefreshPhase::Queued,
+            observed: 0,
+            issues: 0,
+            message: Some("Using filesystem walk".into()),
+        });
         let admitted = if on_demand {
             walk.add_root_on_demand(root.clone())
         } else {
             walk.add_root(root.clone())
         };
         match admitted {
-            Ok(_) => api.progress(api::Progress {
-                root: root.clone(),
-                phase: RefreshPhase::Queued,
-                observed: 0,
-                issues: 0,
-                message: Some("Using filesystem walk".into()),
-            }),
+            Ok(_) => {}
             Err(error) => api.progress(api::Progress {
                 root: root.clone(),
                 phase: RefreshPhase::Failed,

@@ -66,6 +66,24 @@ impl IndexerControl for IndexerBridgeControl {
     }
 }
 
+async fn forward_direct_progress(
+    mut updates: tokio::sync::watch::Receiver<
+        std::collections::BTreeMap<PathBuf, Arc<api::Progress>>,
+    >,
+    output: tokio::sync::watch::Sender<Option<api::Progress>>,
+) {
+    while updates.changed().await.is_ok() {
+        let current: Vec<_> = updates
+            .borrow_and_update()
+            .values()
+            .map(|progress| (**progress).clone())
+            .collect();
+        for progress in current {
+            output.send_replace(Some(progress));
+        }
+    }
+}
+
 pub fn command() -> Command {
     Command::new("index")
         .arg(crate::ntfs_flag(true))
@@ -236,6 +254,10 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     crate::api_cli::runtime()?.block_on(async {
         let (previews, receiver) = zdirstat::api::bridge::PreviewPublisher::channel();
         let (progress, progress_receiver) = tokio::sync::watch::channel(None);
+        let direct_progress = tokio::spawn(forward_direct_progress(
+            direct_api.subscribe_progress(),
+            progress.clone(),
+        ));
         let bridge = zdirstat::api::bridge::endpoint::listen_with_progress(
             &database,
             lease,
@@ -244,6 +266,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
             Some(progress_receiver),
         )?;
         let commit_api = direct_api.clone();
+        let progress_api = direct_api.clone();
         let indexer = Runtime::start_revisions_with_preview(
             index,
             settings,
@@ -259,13 +282,13 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                 } else {
                     zdirstat::api::RefreshPhase::Complete
                 };
-                progress.send_replace(Some(zdirstat::api::Progress {
+                progress_api.progress(zdirstat::api::Progress {
                     root: status.root,
                     phase,
                     observed: status.observed,
                     issues: status.issues,
                     message: status.error,
-                }));
+                });
             },
             move |preview| {
                 previews.publish(preview);
@@ -300,6 +323,8 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                 task.abort();
             }
         }
+        direct_progress.abort();
+        let _ = direct_progress.await;
         drop(indexer);
         drop(bridge);
         drop(internal_paths);
@@ -311,6 +336,39 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_progress_reaches_the_bridge_and_completes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let walk = RefreshHandle::new(vec![root.clone()]).unwrap();
+        let api = Api::new(
+            Index::open(root.join("index.sqlite")).unwrap(),
+            Arc::new(crate::daemon_cli::ManagedRefresh(walk)),
+        )
+        .unwrap();
+        let (output, mut received) = tokio::sync::watch::channel(None);
+        let forward = tokio::spawn(forward_direct_progress(api.subscribe_progress(), output));
+        for phase in [api::RefreshPhase::Scanning, api::RefreshPhase::Complete] {
+            api.progress(api::Progress {
+                root: root.clone(),
+                phase,
+                observed: 7,
+                issues: 0,
+                message: None,
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(2), received.changed())
+                .await
+                .unwrap()
+                .unwrap();
+            let current = received.borrow_and_update().clone().unwrap();
+            assert_eq!(current.root, root);
+            assert_eq!(current.phase, phase);
+            assert_eq!(current.observed, 7);
+        }
+        forward.abort();
+        let _ = forward.await;
+    }
 
     #[test]
     fn bridge_only_exposes_direct_sources_for_configured_roots() {

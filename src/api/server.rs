@@ -534,6 +534,12 @@ impl Api {
         }
     }
 
+    /// Observe coalesced per-root progress without advancing the index.
+    #[doc(hidden)]
+    pub fn subscribe_progress(&self) -> watch::Receiver<BTreeMap<PathBuf, Arc<Progress>>> {
+        self.inner.progress.subscribe()
+    }
+
     /// Publish a bounded ephemeral frame without advancing the committed watermark.
     pub fn preview(&self, preview: crate::daemon::Preview) {
         use crate::daemon::Preview;
