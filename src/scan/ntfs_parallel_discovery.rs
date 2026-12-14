@@ -24,7 +24,10 @@ struct Task {
 }
 
 enum Message {
-    Children(Vec<(Job, bool)>),
+    Children {
+        worker: usize,
+        children: Vec<(Job, bool)>,
+    },
     Done(usize),
     Failed(io::Error),
 }
@@ -34,12 +37,11 @@ fn interrupted() -> io::Error {
 }
 
 fn accept_name(
-    names: &mut HashMap<(u64, Vec<u16>), u64>,
-    parent: u64,
+    names: &mut HashMap<Vec<u16>, u64>,
     name: &[u16],
     reference: u64,
 ) -> io::Result<bool> {
-    let key = (parent, name.to_vec());
+    let key = name.to_vec();
     names.try_reserve(1).map_err(io::Error::other)?;
     match names.entry(key) {
         std::collections::hash_map::Entry::Vacant(slot) => {
@@ -102,7 +104,11 @@ where
             let mut active = 0usize;
             let mut jobs = Vec::new();
             let mut directories = HashSet::from([root_reference]);
-            let mut names = HashMap::new();
+            // Each worker has at most one directory in flight, and its Done
+            // message follows all of that directory's child batches. Directory
+            // references are globally unique, so names can be cleared on Done.
+            let mut names: Vec<HashMap<Vec<u16>, u64>> =
+                (0..workers).map(|_| HashMap::new()).collect();
             loop {
                 while !pending.is_empty() && !idle.is_empty() {
                     let id = idle.pop().unwrap();
@@ -122,13 +128,13 @@ where
                     Message::Failed(error) => return Err(error),
                     Message::Done(id) => {
                         active -= 1;
+                        names[id].clear();
                         idle.push(id);
                     }
-                    Message::Children(children) => {
+                    Message::Children { worker, children } => {
                         for (job, descend) in children {
                             if !accept_name(
-                                &mut names,
-                                job.parent_reference,
+                                &mut names[worker],
                                 &job.child.name,
                                 job.child.reference,
                             )? {
@@ -170,11 +176,12 @@ mod tests {
     #[test]
     fn duplicate_names_are_scoped_to_parent_and_verify_reference() {
         let mut names = HashMap::new();
-        assert!(accept_name(&mut names, 1, &[120], 7).unwrap());
-        assert!(!accept_name(&mut names, 1, &[120], 7).unwrap());
-        assert!(accept_name(&mut names, 1, &[120], 8).is_err());
-        assert!(accept_name(&mut names, 2, &[120], 8).unwrap());
-        assert!(accept_name(&mut names, 1, &[121], 7).unwrap());
+        assert!(accept_name(&mut names, &[120], 7).unwrap());
+        assert!(!accept_name(&mut names, &[120], 7).unwrap());
+        assert!(accept_name(&mut names, &[120], 8).is_err());
+        names.clear();
+        assert!(accept_name(&mut names, &[120], 8).unwrap());
+        assert!(accept_name(&mut names, &[121], 7).unwrap());
     }
 }
 
@@ -259,7 +266,7 @@ where
                     };
                     batch.push((job, descend));
                     if batch.len() == BATCH_SIZE {
-                        messages.send(Message::Children(std::mem::take(&mut batch))).map_err(|_| interrupted())?;
+                        messages.send(Message::Children { worker: id, children: std::mem::take(&mut batch) }).map_err(|_| interrupted())?;
                         batch.try_reserve_exact(BATCH_SIZE).map_err(io::Error::other)?;
                     }
                     Ok(())
@@ -283,7 +290,10 @@ where
         }
         if !batch.is_empty() {
             messages
-                .send(Message::Children(batch))
+                .send(Message::Children {
+                    worker: id,
+                    children: batch,
+                })
                 .map_err(|_| interrupted())?;
         }
         messages
