@@ -148,7 +148,9 @@ impl DirectPreview {
         entries: &[IndexedEntry],
         directories: &[super::direct_mft::DirectoryProgress],
     ) -> io::Result<()> {
-        if entries.len() > 512 || directories.len() > 512 {
+        if entries.len() > super::direct_live::MAX_BATCH_ITEMS
+            || directories.len() > super::direct_live::MAX_DIRECTORY_UPDATES
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "direct preview batch exceeds its limit",
@@ -428,6 +430,28 @@ mod tests {
                 .iter()
                 .any(|issue| issue.message.contains("provisional"))
         );
+    }
+
+    #[test]
+    fn preview_accepts_large_bounded_live_batches() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let mut preview = DirectPreview::new(root.clone(), root.clone()).unwrap();
+        let entries: Vec<_> = (2..1026)
+            .map(|id| entry(id, 1, root.join(format!("file-{id}")), EntryKind::File))
+            .collect();
+        preview.ingest(&entries, &[]).unwrap();
+        assert!(preview.publish().unwrap());
+        assert_eq!(preview.files(), 1024);
+        let read = crate::index::Index::read_existing(preview.database()).unwrap();
+        assert!(
+            read.by_path(&root, &root.join("file-1025"))
+                .unwrap()
+                .is_some()
+        );
+        drop(read);
+        let oversized = vec![entries[0].clone(); super::super::direct_live::MAX_BATCH_ITEMS + 1];
+        assert!(preview.ingest(&oversized, &[]).is_err());
     }
 
     #[test]

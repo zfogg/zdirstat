@@ -12,7 +12,8 @@ use tokio::sync::{broadcast, watch};
 use super::direct_mft::{DirectRequestSender, DirectoryProgress};
 use crate::{flow::ThrottledBatch, index::IndexedEntry};
 
-const MAX_BATCH_ITEMS: usize = 512;
+pub(super) const MAX_BATCH_ITEMS: usize = 8192;
+pub(super) const MAX_DIRECTORY_UPDATES: usize = 512;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORK: usize = 256;
 const MAX_CHILDREN: usize = 64;
@@ -243,7 +244,7 @@ async fn pump(
             tokio::time::sleep_until(next_publication).await;
             // Recheck immediately before publication: results buffered while a
             // generation changes must never be presented as current.
-            let directories = request(source.directory_updates(MAX_BATCH_ITEMS)).await?;
+            let directories = request(source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
             request(source.verify()).await?;
             *sequence = sequence
                 .checked_add(1)
@@ -266,7 +267,7 @@ async fn pump(
         }
         if finished {
             tokio::time::sleep_until(next_publication).await;
-            let directories = request(source.directory_updates(MAX_BATCH_ITEMS)).await?;
+            let directories = request(source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
             request(source.verify()).await?;
             if directories.is_empty() {
                 return Ok(());
@@ -299,7 +300,8 @@ async fn pump(
                         tokio::time::sleep(delay).await;
                         continue;
                     }
-                    let directories = request(source.directory_updates(MAX_BATCH_ITEMS)).await?;
+                    let directories =
+                        request(source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
                     if directories.is_empty() {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     } else {
@@ -428,6 +430,76 @@ mod tests {
                 },
             }])
         }
+    }
+
+    #[tokio::test]
+    async fn live_batches_coalesce_more_than_512_entries_in_order() {
+        struct Many {
+            next: u64,
+        }
+        impl DirectQuery for Many {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                limit: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                if self.next == 1026 {
+                    return Ok(None);
+                }
+                let end = (self.next + limit as u64).min(1026);
+                let batch = (self.next..end).map(entry).collect();
+                self.next = end;
+                Ok(Some(batch))
+            }
+            fn lookup(&self, _: u64) -> io::Result<Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(&mut Many { next: 2 }, requests);
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut receiver) = DirectLiveHub::start(source.clone());
+        let mut ids = Vec::new();
+        let mut largest = 0;
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event.as_ref() {
+                DirectLiveEvent::Batch { entries, .. } => {
+                    assert!(entries.len() <= MAX_BATCH_ITEMS);
+                    assert!(serde_json::to_vec(entries).unwrap().len() <= MAX_BATCH_BYTES + 2);
+                    largest = largest.max(entries.len());
+                    ids.extend(entries.iter().map(|entry| entry.entry.id.0));
+                }
+                DirectLiveEvent::Finished { .. } => break,
+                DirectLiveEvent::Invalidated { .. } => panic!("unexpected invalidation"),
+            }
+        }
+        assert!(largest > 512, "largest batch: {largest}");
+        assert_eq!(ids, (2..1026).collect::<Vec<_>>());
+        source.shutdown();
+        worker.join().unwrap().unwrap();
     }
 
     #[tokio::test]
