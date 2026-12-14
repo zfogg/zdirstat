@@ -2825,6 +2825,160 @@ mod tests {
         drop(runtime);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resumed_managed_preview_reaches_a_websocket_client_before_commit() {
+        use crate::api::{self, StreamEvent};
+        struct NoRoots;
+        impl api::Refresh for NoRoots {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> api::RefreshReply {
+                api::RefreshReply::Busy
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old.txt"), b"old").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let private = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        let index = Index::open(private.database().parent().unwrap().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let base = index.read().unwrap().watermark();
+        std::fs::write(root.join("new.txt"), b"new").unwrap();
+        let api = api::Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        let bound = api::ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = bound.addresses()[0];
+        let server = tokio::spawn(bound.serve(std::future::pending()));
+        let client = api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let mut stream = client.subscribe_preview(base).await.unwrap();
+        assert!(matches!(
+            stream.recv().await.unwrap(),
+            StreamEvent::Ready { .. }
+        ));
+        let (release, wait) = mpsc::sync_channel::<()>(1);
+        let wait = Mutex::new(wait);
+        let blocked = std::sync::atomic::AtomicBool::new(false);
+        let preview_api = api.clone();
+        let publish_api = api.clone();
+        let observed_root = root.clone();
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                ntfs_mft: false,
+                resumable_initial_walk: true,
+                observations_per_second: NonZeroU32::new(4).unwrap(),
+                ..Settings::default()
+            },
+            handle,
+            move |revisions| {
+                publish_api.publish_revisions(revisions)?;
+                Ok(())
+            },
+            |_| {},
+            move |event| {
+                let has_new = match &event {
+                    Preview::Paged(page) => page
+                        .directory(None, None, None, 10)
+                        .unwrap()
+                        .unwrap()
+                        .children
+                        .iter()
+                        .any(|entry| entry.entry.path == observed_root.join("new.txt")),
+                    _ => false,
+                };
+                preview_api.preview(event);
+                if has_new && !blocked.swap(true, Ordering::SeqCst) {
+                    let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(8));
+                }
+            },
+        )
+        .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                if let StreamEvent::Preview {
+                    instance,
+                    root: source,
+                    generation,
+                    paged: Some(page),
+                    ..
+                } = stream.recv().await.unwrap()
+                    && source == root
+                    && page.files_sized > 0
+                {
+                    let request = api::PreviewDirectoryRequest {
+                        instance,
+                        root: source,
+                        generation,
+                        epoch: page.epoch,
+                        revision: page.revision,
+                        directory: None,
+                        after: None,
+                        before: None,
+                        limit: 10,
+                    };
+                    if let Ok(view) = client.preview_directory(&request).await
+                        && view
+                            .page
+                            .children
+                            .iter()
+                            .any(|entry| entry.entry.path == root.join("new.txt"))
+                    {
+                        break (request, view);
+                    }
+                }
+            }
+        })
+        .await
+        .expect("resumed preview did not reach the WebSocket client");
+        assert!(
+            request
+                .1
+                .page
+                .children
+                .iter()
+                .any(|entry| entry.entry.path == root.join("old.txt"))
+        );
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("new.txt"))
+                .unwrap()
+                .is_none()
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                if let StreamEvent::Commit { commit } = stream.recv().await.unwrap()
+                    && commit.roots.iter().any(|delta| delta.root == root && delta.entries.iter().any(|entry|
+                        matches!(entry, crate::index::EntryDelta::Upsert(value) if value.entry.path == root.join("new.txt"))))
+                {
+                    break;
+                }
+            }
+        }).await.expect("committed file did not reach the WebSocket client");
+        tokio::time::timeout(Duration::from_secs(6), async {
+            while client.preview_directory(&request.0).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("completed preview remained readable");
+        drop(runtime);
+        server.abort();
+    }
+
     #[test]
     fn pacing_stops_even_when_a_permit_is_immediately_available() {
         use super::*;
