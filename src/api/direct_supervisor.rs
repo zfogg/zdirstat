@@ -112,6 +112,7 @@ impl DirectCandidate {
             startup_entries_per_window,
             startup_window,
             estimate_initial_rate,
+            None,
         )?;
         Ok(Self {
             root,
@@ -293,6 +294,7 @@ impl DirectCandidate {
                     .lock()
                     .map_err(|_| io::Error::other("direct MFT traversal history unavailable"))?;
                 let estimate = history.estimate_next(settings.estimate_initial_rate);
+                let hints = history.latest.take_change_hints();
                 let worker = super::direct_mft::spawn_observed_scoped_mft_with_policy(
                     worker_root.clone(),
                     settings.max_directories,
@@ -300,6 +302,7 @@ impl DirectCandidate {
                     settings.startup_entries_per_window,
                     settings.startup_window,
                     estimate,
+                    hints,
                 )?;
                 history.latest = worker.0.clone();
                 Ok(worker)

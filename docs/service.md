@@ -95,6 +95,11 @@ starts a traversal promptly; subsequent change-triggered traversals start at
 most once per ten minutes. During that wait the previous generation is invalid,
 and an explicit refresh can request a new one immediately. Direct-MFT change
 handling still rescans the root rather than only the changed paths.
+When bounded watcher hints are available, the replacement traversal visits
+affected directory branches first. Ambiguous, out-of-scope, or oversized
+change sets fall back to the normal traversal order. Reported change paths are
+kept in memory only; the protected temporary frontier stores directory
+priorities. Neither establishes filesystem continuity.
 
 Use absolute scan roots and grant the service identity directory listing,
 traversal, and metadata access. On Windows TOML single quotes work for roots

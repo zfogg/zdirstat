@@ -1476,6 +1476,7 @@ pub struct TemporaryFrontier {
     // Keep the protected directory alive until after the database closes.
     _directory: crate::index::preview::PreviewDirectory,
     writes_since_space_check: usize,
+    priorities: std::collections::HashSet<PathBuf>,
 }
 
 fn require_temporary_space(directory: &std::path::Path) -> io::Result<()> {
@@ -1494,19 +1495,25 @@ fn temporary_sqlite_error(error: rusqlite::Error) -> io::Error {
 
 impl TemporaryFrontier {
     pub fn new() -> io::Result<Self> {
+        Self::with_hints(None)
+    }
+
+    fn with_hints(hints: Option<super::direct_changes::ChangeHints>) -> io::Result<Self> {
         let directory = crate::index::preview::PreviewDirectory::create(None)?;
         require_temporary_space(directory.path())?;
         let connection = rusqlite::Connection::open(directory.path().join("frontier.sqlite"))
             .map_err(temporary_sqlite_error)?;
         connection.execute_batch(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
-             CREATE TABLE directories (sequence INTEGER PRIMARY KEY, reference BLOB NOT NULL UNIQUE, entry_id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, pending INTEGER NOT NULL);\
-             CREATE INDEX pending_directories ON directories(pending, sequence);"
+             CREATE TABLE directories (sequence INTEGER PRIMARY KEY, reference BLOB NOT NULL UNIQUE, entry_id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, pending INTEGER NOT NULL, priority INTEGER NOT NULL);\
+             CREATE INDEX pending_directories ON directories(pending, priority, sequence);"
         ).map_err(temporary_sqlite_error)?;
         Ok(Self {
             connection,
             _directory: directory,
             writes_since_space_check: 0,
+            priorities: hints
+                .map_or_else(std::collections::HashSet::new, |hints| hints.directories),
         })
     }
 }
@@ -1526,13 +1533,14 @@ impl DirectoryFrontier for TemporaryFrontier {
                 "invalid or oversized MFT directory path",
             ));
         }
+        let priority = i64::from(!self.priorities.contains(dunce::simplified(&directory.path)));
         let path = serde_json::to_vec(&crate::api::RootRequest {
             root: directory.path,
         })
         .map_err(io::Error::other)?;
         let inserted = self.connection.execute(
-            "INSERT OR IGNORE INTO directories(reference, entry_id, path, pending) VALUES (?1, ?2, ?3, 1)",
-            rusqlite::params![directory.reference.to_be_bytes().as_slice(), directory.id.to_be_bytes().as_slice(), path],
+            "INSERT OR IGNORE INTO directories(reference, entry_id, path, pending, priority) VALUES (?1, ?2, ?3, 1, ?4)",
+            rusqlite::params![directory.reference.to_be_bytes().as_slice(), directory.id.to_be_bytes().as_slice(), path, priority],
         ).map_err(temporary_sqlite_error)?;
         if inserted != 1 {
             return Err(io::Error::new(
@@ -1548,7 +1556,7 @@ impl DirectoryFrontier for TemporaryFrontier {
         use rusqlite::OptionalExtension;
         type FrontierRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
         let row: Option<FrontierRow> = self.connection.query_row(
-            "SELECT sequence, reference, entry_id, path FROM directories WHERE pending=1 ORDER BY sequence LIMIT 1",
+            "SELECT sequence, reference, entry_id, path FROM directories WHERE pending=1 ORDER BY priority, sequence LIMIT 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         ).optional().map_err(temporary_sqlite_error)?;
@@ -2728,6 +2736,9 @@ struct DirectStartupState {
     scan_rate: std::sync::atomic::AtomicU32,
     traversal_finished: std::sync::atomic::AtomicBool,
     change_observed: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    pending_changes:
+        std::sync::Mutex<Option<std::sync::Arc<super::direct_changes::PendingChanges>>>,
+    priority_hints: std::sync::Mutex<Option<super::direct_changes::ChangeHints>>,
 }
 
 struct DirectStartupCompletion {
@@ -3087,6 +3098,10 @@ impl DirectRequestSender {
             == 2
     }
 
+    pub(super) fn take_change_hints(&self) -> Option<super::direct_changes::ChangeHints> {
+        self.startup.pending_changes.lock().ok()?.take()?.take()
+    }
+
     pub(super) fn mark_waiting_for_changes(&self) {
         self.startup
             .phase
@@ -3322,6 +3337,8 @@ pub fn direct_request_channel(
         scan_rate: std::sync::atomic::AtomicU32::new(0),
         traversal_finished: std::sync::atomic::AtomicBool::new(false),
         change_observed: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+        pending_changes: std::sync::Mutex::new(None),
+        priority_hints: std::sync::Mutex::new(None),
     });
     Ok((
         DirectRequestSender {
@@ -3517,17 +3534,19 @@ pub fn spawn_observed_scoped_mft(
         startup_entries_per_window,
         startup_window,
         false,
+        None,
     )
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub(crate) fn spawn_observed_scoped_mft_with_policy(
+pub(super) fn spawn_observed_scoped_mft_with_policy(
     root: PathBuf,
     max_directories: usize,
     stream_capacity: usize,
     startup_entries_per_window: usize,
     startup_window: std::time::Duration,
     estimate_initial_rate: bool,
+    priority_hints: Option<super::direct_changes::ChangeHints>,
 ) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
     StartupRootFlow::new(
         &std::sync::atomic::AtomicBool::new(false),
@@ -3540,6 +3559,11 @@ pub(crate) fn spawn_observed_scoped_mft_with_policy(
         .fill(&mut instance)
         .map_err(|_| io::Error::other("could not initialize observed MFT generation"))?;
     let (sender, requests) = direct_request_channel(16)?;
+    *sender
+        .startup
+        .priority_hints
+        .lock()
+        .map_err(|_| io::Error::other("direct MFT priority hints unavailable"))? = priority_hints;
     let per_second = (startup_entries_per_window as u128)
         .saturating_mul(1_000_000_000)
         .div_ceil(startup_window.as_nanos())
@@ -3634,10 +3658,24 @@ where
     let metadata = VerifiedObservation::new(mft, index, volume, &verify_volume)?;
     // Create our private frontier before starting the watcher, so its own
     // temporary files cannot race registration and invalidate the scan.
-    let frontier = TemporaryFrontier::new()?;
+    let hints = requests
+        .startup
+        .priority_hints
+        .lock()
+        .map_err(|_| io::Error::other("direct MFT priority hints unavailable"))?
+        .take();
+    let frontier = TemporaryFrontier::with_hints(hints)?;
+    let pending = std::sync::Arc::new(super::direct_changes::PendingChanges::new(root));
+    *requests
+        .startup
+        .pending_changes
+        .lock()
+        .map_err(|_| io::Error::other("direct MFT change collection unavailable"))? =
+        Some(pending.clone());
     let _watch = super::direct_changes::ProvisionalChangeWatch::open_with_change_flag(
         root,
         Some(requests.startup.change_observed.clone()),
+        Some(pending),
     )?;
     let signal = _watch.signal();
     let baseline = signal.generation()?;
@@ -5054,6 +5092,95 @@ mod tests {
         let new_id = cache.intern(&restarted, b).unwrap();
         assert!(new_id > c_id);
         assert!(cache.resolve(&restarted, b_id).is_err());
+    }
+
+    #[test]
+    fn changed_branch_is_prioritized_without_skipping_other_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let target = root.join("changed");
+        let hints = super::super::direct_changes::ChangeHints {
+            directories: std::collections::HashSet::from([root.clone(), target.clone()]),
+        };
+        let mut queue = TemporaryFrontier::with_hints(Some(hints)).unwrap();
+        queue
+            .enqueue(DirectoryNode {
+                reference: 1,
+                id: 1,
+                path: root.clone(),
+            })
+            .unwrap();
+        assert_eq!(queue.dequeue().unwrap().unwrap().path, root);
+        queue
+            .enqueue(DirectoryNode {
+                reference: 2,
+                id: 2,
+                path: root.join("other"),
+            })
+            .unwrap();
+        queue
+            .enqueue(DirectoryNode {
+                reference: 3,
+                id: 3,
+                path: target.clone(),
+            })
+            .unwrap();
+        queue
+            .enqueue(DirectoryNode {
+                reference: 4,
+                id: 4,
+                path: root.join("later"),
+            })
+            .unwrap();
+        assert_eq!(queue.dequeue().unwrap().unwrap().path, target);
+        assert_eq!(queue.dequeue().unwrap().unwrap().path, root.join("other"));
+        assert_eq!(queue.dequeue().unwrap().unwrap().path, root.join("later"));
+        assert!(queue.dequeue().unwrap().is_none());
+    }
+
+    #[test]
+    fn watcher_change_hints_prioritize_the_changed_branch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let target = root.join("changed");
+        std::fs::create_dir(&target).unwrap();
+        let pending = std::sync::Arc::new(super::super::direct_changes::PendingChanges::new(&root));
+        let (sender, _requests) = direct_request_channel(1).unwrap();
+        *sender.startup.pending_changes.lock().unwrap() = Some(pending.clone());
+        let watch = super::super::direct_changes::ProvisionalChangeWatch::open_with_change_flag(
+            &root,
+            None,
+            Some(pending.clone()),
+        )
+        .unwrap();
+        std::fs::write(target.join("item"), b"data").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while watch.generation().unwrap() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watch did not report the change"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        drop(watch);
+        let mut queue = TemporaryFrontier::with_hints(sender.take_change_hints()).unwrap();
+        assert!(sender.take_change_hints().is_none());
+        queue
+            .enqueue(DirectoryNode {
+                reference: 1,
+                id: 1,
+                path: root.join("other"),
+            })
+            .unwrap();
+        queue
+            .enqueue(DirectoryNode {
+                reference: 2,
+                id: 2,
+                path: target.clone(),
+            })
+            .unwrap();
+        assert_eq!(queue.dequeue().unwrap().unwrap().path, target);
+        assert_eq!(queue.dequeue().unwrap().unwrap().path, root.join("other"));
     }
 
     #[test]

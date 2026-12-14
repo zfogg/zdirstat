@@ -11,13 +11,98 @@ use notify::{
     event::{AccessKind, AccessMode, MetadataKind, ModifyKind},
 };
 use std::{
+    collections::HashSet,
     io,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
 };
+
+const MAX_PRIORITY_PATHS: usize = 8192;
+const MAX_PRIORITY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bounded hints for ordering a replacement traversal. These are never proof
+/// of completeness and never remove the need to traverse the remaining root.
+#[derive(Default)]
+pub(super) struct ChangeHints {
+    pub(super) directories: HashSet<PathBuf>,
+}
+
+pub(super) struct PendingChanges {
+    root: PathBuf,
+    state: Mutex<Option<(HashSet<PathBuf>, usize)>>,
+}
+
+impl PendingChanges {
+    pub(super) fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_owned(),
+            state: Mutex::new(Some((HashSet::new(), 0))),
+        }
+    }
+
+    fn invalidate(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            *state = None;
+        }
+    }
+
+    fn record(&self, event: &Event) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        let Some((paths, bytes)) = state.as_mut() else {
+            return;
+        };
+        if event.paths.is_empty()
+            || matches!(event.kind, EventKind::Any | EventKind::Other)
+            || (matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
+                && event.paths.len() != 2)
+        {
+            *state = None;
+            return;
+        }
+        let root = dunce::simplified(&self.root);
+        for path in &event.paths {
+            let path = dunce::simplified(path);
+            if !path.is_absolute()
+                || !path.starts_with(root)
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                *state = None;
+                return;
+            }
+            for ancestor in path.ancestors().take_while(|path| path.starts_with(root)) {
+                if paths.contains(ancestor) {
+                    continue;
+                }
+                let size = ancestor.as_os_str().len().saturating_mul(2);
+                if paths.len() >= MAX_PRIORITY_PATHS
+                    || size > MAX_PRIORITY_BYTES.saturating_sub(*bytes)
+                {
+                    *state = None;
+                    return;
+                }
+                paths.insert(ancestor.to_owned());
+                *bytes += size;
+            }
+        }
+    }
+
+    pub(super) fn take(&self) -> Option<ChangeHints> {
+        let pending = self.state.lock().ok()?.take();
+        if pending.is_none() {
+            eprintln!(
+                "zdirstat: direct MFT change hints are incomplete or exceed their limit; using the normal traversal order"
+            );
+        }
+        pending.map(|(directories, _)| ChangeHints { directories })
+    }
+}
 
 #[derive(Default)]
 struct State {
@@ -25,6 +110,7 @@ struct State {
     failed: AtomicBool,
     // 0: no relevant change, 1: observed change, 2: watcher failure.
     changed: Option<Arc<AtomicU8>>,
+    pending: Option<Arc<PendingChanges>>,
 }
 
 impl State {
@@ -32,6 +118,9 @@ impl State {
         let event = match event {
             Ok(event) if !event.need_rescan() => event,
             _ => {
+                if let Some(pending) = &self.pending {
+                    pending.invalidate();
+                }
                 if let Some(changed) = &self.changed {
                     changed.store(2, Ordering::Release);
                 }
@@ -67,6 +156,9 @@ impl State {
         if let Some(changed) = &self.changed {
             let _ = changed.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
         }
+        if let Some(pending) = &self.pending {
+            pending.record(&event);
+        }
         if self
             .generation
             .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
@@ -74,6 +166,9 @@ impl State {
             })
             .is_err()
         {
+            if let Some(pending) = &self.pending {
+                pending.invalidate();
+            }
             if let Some(changed) = &self.changed {
                 changed.store(2, Ordering::Release);
             }
@@ -139,12 +234,13 @@ impl Drop for ProvisionalChangeWatch {
 
 impl ProvisionalChangeWatch {
     pub fn open(root: &Path) -> io::Result<Self> {
-        Self::open_with_change_flag(root, None)
+        Self::open_with_change_flag(root, None, None)
     }
 
     pub(super) fn open_with_change_flag(
         root: &Path,
         changed: Option<Arc<AtomicU8>>,
+        pending: Option<Arc<PendingChanges>>,
     ) -> io::Result<Self> {
         if !root.is_absolute()
             || root
@@ -159,6 +255,7 @@ impl ProvisionalChangeWatch {
         }
         let state = Arc::new(State {
             changed,
+            pending,
             ..State::default()
         });
         let callback = state.clone();
@@ -186,6 +283,63 @@ impl ProvisionalChangeWatch {
 mod tests {
     use super::*;
     use notify::event::CreateKind;
+
+    #[test]
+    fn priority_hints_are_bounded_scoped_and_include_ancestors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let pending = PendingChanges::new(&root);
+        let path = root.join("a").join("b").join("file");
+        pending.record(&Event::new(EventKind::Create(CreateKind::File)).add_path(path.clone()));
+        let hints = pending.take().unwrap();
+        assert!(hints.directories.contains(&root));
+        assert!(hints.directories.contains(&root.join("a")));
+        assert!(hints.directories.contains(&root.join("a").join("b")));
+        assert!(hints.directories.contains(&path));
+        let moved = PendingChanges::new(&root);
+        moved.record(
+            &Event::new(EventKind::Modify(ModifyKind::Name(
+                notify::event::RenameMode::Both,
+            )))
+            .add_path(root.join("old").join("item"))
+            .add_path(root.join("new").join("item")),
+        );
+        let hints = moved.take().unwrap();
+        assert!(hints.directories.contains(&root.join("old")));
+        assert!(hints.directories.contains(&root.join("new")));
+        let outside = PendingChanges::new(&root);
+        outside.record(
+            &Event::new(EventKind::Create(CreateKind::File))
+                .add_path(root.parent().unwrap().to_owned()),
+        );
+        assert!(outside.take().is_none());
+        let unpaired = PendingChanges::new(&root);
+        unpaired.record(
+            &Event::new(EventKind::Modify(ModifyKind::Name(
+                notify::event::RenameMode::From,
+            )))
+            .add_path(root.join("old")),
+        );
+        assert!(unpaired.take().is_none());
+        let pending = Arc::new(PendingChanges::new(&root));
+        let state = State {
+            pending: Some(pending.clone()),
+            ..State::default()
+        };
+        state.record(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("item"))
+        ));
+        state.record(Err(notify::Error::generic("lost events")));
+        assert!(pending.take().is_none());
+        let oversized = PendingChanges::new(&root);
+        for index in 0..=MAX_PRIORITY_PATHS {
+            oversized.record(
+                &Event::new(EventKind::Create(CreateKind::File))
+                    .add_path(root.join(index.to_string())),
+            );
+        }
+        assert!(oversized.take().is_none());
+    }
 
     #[test]
     fn change_flag_distinguishes_changes_from_reads_and_watcher_failure() {
@@ -223,6 +377,7 @@ mod tests {
             generation: AtomicU64::new(u64::MAX),
             failed: AtomicBool::new(false),
             changed: None,
+            pending: None,
         };
         overflow.record(Ok(Event::new(EventKind::Create(CreateKind::File))));
         assert!(overflow.generation().is_err());
