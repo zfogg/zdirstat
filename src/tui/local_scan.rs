@@ -323,15 +323,46 @@ impl LocalScanFeed {
                         }
                     };
                     let base = handle.id;
+                    let mut subscription = client.subscribe_direct_mft(&handle.root, &handle.instance).await.map_err(|error| error.to_string())?;
+                    let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(2);
+                    tokio::spawn(async move {
+                        loop {
+                            let event = subscription.recv().await;
+                            let terminal = event.is_err() || matches!(event, Ok(crate::api::direct_live::DirectLiveEvent::Finished { .. }));
+                            if live_tx.send(event).await.is_err() || terminal { break; }
+                        }
+                    });
                     let mut source = DirectMftPageSource::new(client.clone(), handle, 256).map_err(|error| error.to_string())?;
                     updates.send_modify(|state| {
                         state.progress = LoadingProgress { kind: LoadingKind::RemoteMftDirectory, completed: 0, total: None };
                     });
                     let desired = || requested.lock().map(|value| value.directory.unwrap_or(base)).map_err(|_| "direct MFT navigation state is unavailable".to_owned());
                     let mut finished = false;
+                    let mut stream_finished = false;
+                    let mut queued = None;
                     let mut next_verify = tokio::time::Instant::now() + Duration::from_millis(500);
                     loop {
                         if cancelled.load(Ordering::Acquire) { return Ok(()); }
+                        let event = queued.take().or_else(|| live_rx.try_recv().ok());
+                        if let Some(event) = event {
+                            match event.map_err(|error: crate::api::Error| error.to_string())? {
+                                crate::api::direct_live::DirectLiveEvent::Batch { entries, .. } => {
+                                    if let Some(snapshot) = source.apply_live(entries).await.map_err(|error| error.to_string())? {
+                                        let current = source.directory_id();
+                                        let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
+                                        updates.send_modify(|state| {
+                                            state.snapshot = Some(Arc::new(snapshot));
+                                            state.progress = LoadingProgress { kind: LoadingKind::RemoteMftDirectory, completed: count, total: finished.then_some(count) };
+                                            state.problem = None;
+                                        });
+                                    }
+                                }
+                                crate::api::direct_live::DirectLiveEvent::Finished { .. } => stream_finished = true,
+                                crate::api::direct_live::DirectLiveEvent::Invalidated { .. } => return Err("direct MFT stream invalidated".into()),
+                            }
+                        } else if !stream_finished && live_rx.is_closed() {
+                            return Err("direct MFT stream disconnected".into());
+                        }
                         let target = desired()?;
                         if target != source.directory_id() {
                             source = source.navigate_to(target).map_err(|error| error.to_string())?.ok_or_else(|| "direct MFT navigation did not change".to_owned())?;
@@ -361,7 +392,7 @@ impl LocalScanFeed {
                             }
                             continue;
                         }
-                        enum Step { Page(Result<Option<crate::api::source::DirectSnapshotPage>, crate::api::Error>), Navigate, Stop }
+                        enum Step { Page(Result<Option<crate::api::source::DirectSnapshotPage>, crate::api::Error>), Navigate, Stop, StreamFailed(String) }
                         let current = source.directory_id();
                         let step = {
                             let next = source.next_snapshot();
@@ -369,6 +400,13 @@ impl LocalScanFeed {
                             loop {
                                 tokio::select! {
                                     page = &mut next => break Step::Page(page),
+                                    event = live_rx.recv(), if !stream_finished && queued.is_none() => {
+                                        match event {
+                                            Some(Ok(event)) => queued = Some(Ok(event)),
+                                            Some(Err(error)) => break Step::StreamFailed(error.to_string()),
+                                            None => break Step::StreamFailed("direct MFT stream disconnected".into()),
+                                        }
+                                    }
                                     _ = tokio::time::sleep(Duration::from_millis(50)) => {
                                         if cancelled.load(Ordering::Acquire) { break Step::Stop; }
                                         if desired()? != current { break Step::Navigate; }
@@ -378,6 +416,7 @@ impl LocalScanFeed {
                         };
                         match step {
                             Step::Stop => return Ok(()),
+                            Step::StreamFailed(error) => return Err(error),
                             Step::Navigate => {
                                 let target = desired()?;
                                 source = if target == current { source.restart() } else { source.navigate_to(target).and_then(|next| next.ok_or_else(|| crate::api::Error::Protocol("direct MFT navigation did not change".into()))) }.map_err(|error| error.to_string())?;
@@ -1180,6 +1219,7 @@ mod tests {
             entered: Arc<AtomicBool>,
             root_calls: Arc<AtomicUsize>,
             valid: Arc<AtomicBool>,
+            scanned: bool,
         }
         impl DirectQuery for Fake {
             fn verify(&self) -> io::Result<()> {
@@ -1249,7 +1289,35 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
-                Ok(None)
+                if self.scanned {
+                    return Ok(None);
+                }
+                self.scanned = true;
+                Ok(Some(vec![
+                    ObservedLink {
+                        id: 2,
+                        parent_id: 1,
+                        link: LinkIdentity {
+                            parent: 1,
+                            reference: 2,
+                            name: "sub".into(),
+                        },
+                        observation: crate::scan::Observation {
+                            path: self.root.join("sub"),
+                            kind: EntryKind::Directory,
+                            object: None,
+                            links: Some(1),
+                            bytes: ByteSizes {
+                                apparent: Bytes::Known(3),
+                                allocated: Bytes::Known(4),
+                            },
+                            observed_at: SystemTime::UNIX_EPOCH,
+                            modified_at: None,
+                            created_at: None,
+                        },
+                    }
+                    .into_provisional_indexed(),
+                ]))
             }
             fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
                 Err(io::Error::from(io::ErrorKind::NotFound))
@@ -1279,6 +1347,7 @@ mod tests {
                     entered: worker_entered,
                     root_calls: worker_calls,
                     valid: worker_valid,
+                    scanned: false,
                 },
                 requests,
             );

@@ -370,4 +370,5 @@ future filesystem changes will be observed. The server bounds each batch and dis
 clients rather than silently dropping observations. `Client::subscribe_direct_mft` validates the
 instance, batch sequence, scope and provisional coverage; callers must still buffer and reconcile
 the initial snapshot. This experimental endpoint is not yet wired to the production service or
-the CLI/TUI.
+production CLI/TUI entry points. The experimental TUI adapter consumes this stream while paging;
+it clears its provisional view if the stream fails.

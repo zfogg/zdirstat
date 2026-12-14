@@ -181,6 +181,47 @@ impl DirectMftPageSource {
             .await
     }
 
+    /// Merge observations for the visible directory. Paging may later return
+    /// the same links; matching identities are reconciled without double
+    /// counting, while conflicting identities invalidate the view.
+    pub async fn apply_live(
+        &mut self,
+        entries: Vec<crate::index::IndexedEntry>,
+    ) -> Result<Option<Snapshot>, Error> {
+        if self.failed.is_some() {
+            return Err(Error::Protocol(
+                "direct MFT page source must be restarted".into(),
+            ));
+        }
+        let incoming: Vec<_> = entries
+            .into_iter()
+            .filter(|entry| entry.entry.parent == Some(self.current.id))
+            .collect();
+        if incoming.is_empty() {
+            return Ok(None);
+        }
+        if let Some(deadline) = self.next_materialize
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep_until(deadline).await;
+        }
+        let result = self
+            .accumulated
+            .accept_live(incoming)
+            .and_then(|snapshot| self.with_ancestors(snapshot));
+        match result {
+            Ok(snapshot) => {
+                self.next_materialize =
+                    Some(tokio::time::Instant::now() + Duration::from_millis(500));
+                Ok(Some(snapshot))
+            }
+            Err(error) => {
+                self.failed = Some(DirectSourceFailure::Invalid);
+                Err(error)
+            }
+        }
+    }
+
     fn inherit_deadline(&self, mut next: Self) -> Self {
         next.next_materialize = self.next_materialize;
         next
@@ -456,6 +497,7 @@ struct DirectPageAccumulator {
     directory_id: crate::snapshot::EntryId,
     entries: std::collections::BTreeMap<crate::snapshot::EntryId, crate::index::IndexedEntry>,
     paths: std::collections::HashSet<PathBuf>,
+    live_ids: std::collections::HashSet<crate::snapshot::EntryId>,
     path_bytes: usize,
     max_entries: usize,
     max_path_bytes: usize,
@@ -479,6 +521,7 @@ impl DirectPageAccumulator {
             directory_id,
             entries: Default::default(),
             paths: Default::default(),
+            live_ids: Default::default(),
             path_bytes: 0,
             max_entries,
             max_path_bytes,
@@ -486,28 +529,63 @@ impl DirectPageAccumulator {
     }
 
     fn accept(&mut self, incoming: Vec<crate::index::IndexedEntry>) -> Result<Snapshot, Error> {
+        self.merge(incoming, false)
+    }
+
+    fn accept_live(
+        &mut self,
+        incoming: Vec<crate::index::IndexedEntry>,
+    ) -> Result<Snapshot, Error> {
+        self.merge(incoming, true)
+    }
+
+    fn merge(
+        &mut self,
+        incoming: Vec<crate::index::IndexedEntry>,
+        live: bool,
+    ) -> Result<Snapshot, Error> {
+        let mut fresh = Vec::new();
+        let mut replacements = std::collections::BTreeMap::new();
+        let mut ids = std::collections::HashSet::with_capacity(incoming.len());
+        let mut paths = std::collections::HashSet::with_capacity(incoming.len());
+        for child in incoming {
+            let entry = &child.entry;
+            if !ids.insert(entry.id) || !paths.insert(entry.path.clone()) {
+                return Err(Error::Protocol("duplicate direct MFT batch entry".into()));
+            }
+            if let Some(existing) = self.entries.get(&entry.id) {
+                let old = &existing.entry;
+                if old.path != entry.path
+                    || old.parent != entry.parent
+                    || old.kind != entry.kind
+                    || old.object != entry.object
+                    || (!live && !self.live_ids.contains(&entry.id))
+                {
+                    return Err(Error::Protocol("conflicting direct MFT entry".into()));
+                }
+                if !live {
+                    replacements.insert(entry.id, child);
+                }
+            } else {
+                if self.paths.contains(&entry.path) {
+                    return Err(Error::Protocol("conflicting direct MFT path".into()));
+                }
+                fresh.push(child);
+            }
+        }
         let count = self
             .entries
             .len()
-            .checked_add(incoming.len())
+            .checked_add(fresh.len())
             .ok_or_else(|| Error::Protocol("direct MFT view entry limit exceeded".into()))?;
         if count > self.max_entries {
             return Err(Error::Protocol(
                 "direct MFT view entry limit exceeded".into(),
             ));
         }
-        let mut ids = std::collections::HashSet::with_capacity(incoming.len());
-        let mut paths = std::collections::HashSet::with_capacity(incoming.len());
         let mut path_bytes = self.path_bytes;
-        for child in &incoming {
+        for child in &fresh {
             let entry = &child.entry;
-            if self.entries.contains_key(&entry.id)
-                || self.paths.contains(&entry.path)
-                || !ids.insert(entry.id)
-                || !paths.insert(&entry.path)
-            {
-                return Err(Error::Protocol("duplicate direct MFT page entry".into()));
-            }
             // Paths are retained in both the entry and lookup set; four bytes
             // per native unit is conservative on the supported platforms.
             path_bytes = path_bytes
@@ -526,11 +604,23 @@ impl DirectPageAccumulator {
             self.directory_id,
             self.entries
                 .values()
-                .cloned()
-                .chain(incoming.iter().cloned())
+                .map(|existing| {
+                    replacements
+                        .get(&existing.entry.id)
+                        .unwrap_or(existing)
+                        .clone()
+                })
+                .chain(fresh.iter().cloned())
                 .collect(),
         )?;
-        for child in incoming {
+        for (id, child) in replacements {
+            self.live_ids.remove(&id);
+            self.entries.insert(id, child);
+        }
+        for child in fresh {
+            if live {
+                self.live_ids.insert(child.entry.id);
+            }
             self.paths.insert(child.entry.path.clone());
             self.entries.insert(child.entry.id, child);
         }
@@ -706,6 +796,59 @@ mod direct_page_tests {
         third.entry.path = directory.path().join("three");
         assert!(accumulator.accept(vec![third]).is_err());
         assert_eq!(accumulator.entries.len(), 2);
+    }
+
+    #[test]
+    fn live_and_page_overlap_is_deduplicated_but_conflicts_are_rejected() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut accumulator =
+            DirectPageAccumulator::new(directory.path().to_owned(), EntryId(1), 2, 1_000_000)
+                .unwrap();
+        let item = child(directory.path());
+        let live = accumulator.accept_live(vec![item.clone()]).unwrap();
+        assert_eq!(live.root().descendants.files, 1);
+        let page = accumulator.accept(vec![item.clone()]).unwrap();
+        assert_eq!(page.root().descendants.files, 1);
+        assert!(accumulator.accept(vec![item.clone()]).is_err());
+        assert_eq!(
+            accumulator
+                .accept_live(vec![item.clone()])
+                .unwrap()
+                .root()
+                .descendants
+                .files,
+            1
+        );
+        let mut conflict = item;
+        conflict.entry.path = directory.path().join("other");
+        assert!(accumulator.accept_live(vec![conflict]).is_err());
+        assert_eq!(accumulator.entries.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn live_observations_respect_the_shared_materialization_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let client = Client::new("http://127.0.0.1:8118", None, None).unwrap();
+        let handle = super::super::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root.clone(),
+            instance: "a".repeat(32),
+            id: EntryId(1),
+        };
+        let mut source =
+            DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap();
+        let item = child(&root);
+        let snapshot = source
+            .apply_live(vec![item.clone()])
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.root().descendants.files, 1);
+        let start = tokio::time::Instant::now();
+        let snapshot = source.apply_live(vec![item]).await.unwrap().unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(450));
+        assert_eq!(snapshot.root().descendants.files, 1);
     }
 
     #[test]
