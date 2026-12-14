@@ -577,6 +577,45 @@ async fn retire_legacy_for_direct(
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn fallback_to_walk(
+    root: &Path,
+    api: &Api,
+    walk: &RefreshHandle,
+    on_demand: bool,
+    stop: &tokio::sync::watch::Receiver<bool>,
+    message: &str,
+) {
+    if *stop.borrow() {
+        return;
+    }
+    eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
+    api.progress(api::Progress {
+        root: root.to_owned(),
+        phase: RefreshPhase::Queued,
+        observed: 0,
+        issues: 0,
+        message: Some("Using filesystem walk".into()),
+        loading: None,
+    });
+    let admitted = if on_demand {
+        walk.add_root_on_demand(root.to_owned())
+    } else {
+        walk.add_root(root.to_owned())
+    };
+    match admitted {
+        Ok(_) => {}
+        Err(error) => api.progress(api::Progress {
+            root: root.to_owned(),
+            phase: RefreshPhase::Failed,
+            observed: 0,
+            issues: 1,
+            message: Some(error.to_string()),
+            loading: None,
+        }),
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 pub(super) async fn classify_managed_root(
     root: PathBuf,
     legacy: Option<(PathBuf, zdirstat::index::Revision)>,
@@ -588,36 +627,8 @@ pub(super) async fn classify_managed_root(
 ) {
     use api::direct_supervisor::{DirectCandidate, DirectCandidateState};
     let fallback_stop = stop.clone();
-    let fallback = |message: String| {
-        if *fallback_stop.borrow() {
-            return;
-        }
-        eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
-        api.progress(api::Progress {
-            root: root.clone(),
-            phase: RefreshPhase::Queued,
-            observed: 0,
-            issues: 0,
-            message: Some("Using filesystem walk".into()),
-            loading: None,
-        });
-        let admitted = if on_demand {
-            walk.add_root_on_demand(root.clone())
-        } else {
-            walk.add_root(root.clone())
-        };
-        match admitted {
-            Ok(_) => {}
-            Err(error) => api.progress(api::Progress {
-                root: root.clone(),
-                phase: RefreshPhase::Failed,
-                observed: 0,
-                issues: 1,
-                message: Some(error.to_string()),
-                loading: None,
-            }),
-        }
-    };
+    let fallback =
+        |message: String| fallback_to_walk(&root, &api, &walk, on_demand, &fallback_stop, &message);
     let mut candidate = match DirectCandidate::observed(
         root.clone(),
         1_000_000,
@@ -1201,11 +1212,16 @@ mod tests {
             direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
         };
 
-        struct Source(Arc<AtomicBool>);
+        struct Source(Arc<AtomicBool>, bool);
         impl DirectQuery for Source {
             fn verify(&self) -> io::Result<()> {
                 if self.0.load(Ordering::Acquire) {
                     Ok(())
+                } else if self.1 {
+                    Err(io::Error::new(
+                        io::ErrorKind::StorageFull,
+                        "temporary reserve exhausted",
+                    ))
                 } else {
                     Err(io::Error::other("device unavailable"))
                 }
@@ -1236,96 +1252,107 @@ mod tests {
             }
         }
 
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        std::fs::create_dir(&root).unwrap();
-        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
-        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
-        let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
-        let valid = Arc::new(AtomicBool::new(true));
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let supervisor =
-            api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
-                let valid = valid.clone();
-                let attempts = attempts.clone();
-                move || {
-                    if attempts.fetch_add(1, Ordering::AcqRel) != 0 {
-                        return Err(io::Error::other("device unavailable"));
-                    }
+        for storage_full in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+            let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+            let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
+            let valid = Arc::new(AtomicBool::new(true));
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let supervisor =
+                api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
                     let valid = valid.clone();
-                    api::direct_mft::spawn_direct_worker(2, move |requests| {
-                        api::direct_mft::serve_direct_requests(&mut Source(valid), requests);
-                        Ok(())
-                    })
+                    let attempts = attempts.clone();
+                    move || {
+                        if attempts.fetch_add(1, Ordering::AcqRel) != 0 {
+                            return Err(io::Error::other("device unavailable"));
+                        }
+                        let valid = valid.clone();
+                        api::direct_mft::spawn_direct_worker(2, move |requests| {
+                            api::direct_mft::serve_direct_requests(
+                                &mut Source(valid, storage_full),
+                                requests,
+                            );
+                            Ok(())
+                        })
+                    }
+                });
+            let mut status = supervisor.subscribe();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if matches!(
+                        *status.borrow_and_update(),
+                        api::direct_supervisor::DirectSupervisorStatus::Ready { .. }
+                    ) {
+                        break;
+                    }
+                    status.changed().await.unwrap();
                 }
-            });
-        let mut status = supervisor.subscribe();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if matches!(
-                    *status.borrow_and_update(),
-                    api::direct_supervisor::DirectSupervisorStatus::Ready { .. }
-                ) {
-                    break;
-                }
-                status.changed().await.unwrap();
-            }
-        })
-        .await
-        .unwrap();
-        let (_stop, mut stopped) = tokio::sync::watch::channel(false);
-        let monitor_api = api.clone();
-        let monitor_root = root.clone();
-        let monitor = tokio::spawn(async move {
-            super::monitor_managed_direct(
-                supervisor,
-                &monitor_root,
-                &monitor_api,
-                &mut stopped,
-                Duration::from_millis(10),
-            )
+            })
             .await
-        });
-        let client = api::Client::in_process(api.clone());
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let status = client.status().await.unwrap();
-                if let Some(progress) = status
-                    .progress
-                    .iter()
-                    .find(|progress| progress.root == root)
-                {
-                    assert_eq!(progress.phase, api::RefreshPhase::Queued);
-                    assert!(
-                        progress
-                            .message
-                            .as_deref()
-                            .unwrap()
-                            .contains("completion is not established")
-                    );
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        valid.store(false, Ordering::Release);
-        let message = tokio::time::timeout(Duration::from_secs(3), monitor)
-            .await
-            .unwrap()
-            .unwrap()
             .unwrap();
-        assert!(message.contains("recovery did not succeed"));
-        assert!(
-            api::Client::in_process(api)
-                .direct_mft_roots()
+            let (_stop, mut stopped) = tokio::sync::watch::channel(false);
+            let monitor_api = api.clone();
+            let monitor_root = root.clone();
+            let monitor = tokio::spawn(async move {
+                super::monitor_managed_direct(
+                    supervisor,
+                    &monitor_root,
+                    &monitor_api,
+                    &mut stopped,
+                    Duration::from_millis(10),
+                )
+                .await
+            });
+            let client = api::Client::in_process(api.clone());
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    let status = client.status().await.unwrap();
+                    if let Some(progress) = status
+                        .progress
+                        .iter()
+                        .find(|progress| progress.root == root)
+                    {
+                        assert_eq!(progress.phase, api::RefreshPhase::Queued);
+                        assert!(
+                            progress
+                                .message
+                                .as_deref()
+                                .unwrap()
+                                .contains("completion is not established")
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            valid.store(false, Ordering::Release);
+            let message = tokio::time::timeout(Duration::from_secs(3), monitor)
                 .await
                 .unwrap()
-                .is_empty()
-        );
-        walk.add_root(root.clone()).unwrap();
-        assert_eq!(walk.roots(), vec![root]);
+                .unwrap()
+                .unwrap();
+            if storage_full {
+                assert!(message.contains("temporary storage is full"));
+                assert_eq!(attempts.load(Ordering::Acquire), 1);
+            } else {
+                assert!(message.contains("recovery did not succeed"));
+            }
+            assert!(
+                api::Client::in_process(api.clone())
+                    .direct_mft_roots()
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            super::fallback_to_walk(&root, &api, &walk, false, &stopped, &message);
+            assert_eq!(walk.roots(), vec![root]);
+        }
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
