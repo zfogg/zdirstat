@@ -558,6 +558,10 @@ impl ChildStreamWorker {
         self.cancelled.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    #[allow(
+        dead_code,
+        reason = "used by the continuity-backed native stream factory"
+    )]
     fn report_failure(&self, error: io::Error) {
         if !self.credit_held.load(std::sync::atomic::Ordering::Acquire)
             && (matches!(

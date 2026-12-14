@@ -187,6 +187,10 @@ impl<R: Read + Seek> DirectoryIndex<R> {
     /// The credit callback runs before every raw index read, including reads
     /// that yield no key or the end marker. `skipped` and `finished` consume
     /// those credits; a child callback consumes the credit for a keyed entry.
+    #[allow(
+        dead_code,
+        reason = "used by the continuity-backed native stream factory"
+    )]
     pub(crate) fn visit_children_with_credits(
         &mut self,
         parent: u64,
