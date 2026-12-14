@@ -140,6 +140,7 @@ struct InitialPreview<'a, F: Fn(Preview)> {
     next: Instant,
     published: bool,
     seeded: bool,
+    root_observed: bool,
 }
 
 impl<F: Fn(Preview)> InitialPreview<'_, F> {
@@ -147,6 +148,8 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
         let Some(builder) = &mut self.builder else {
             return;
         };
+        let observes_root =
+            matches!(&event, ScanEvent::Observed(observation) if observation.path == self.root);
         let result = match event {
             ScanEvent::DirectoryFinished {
                 path,
@@ -156,6 +159,8 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
         };
         if let Err(error) = result {
             self.fail(error);
+        } else if observes_root {
+            self.root_observed = true;
         }
     }
 
@@ -178,7 +183,7 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
     }
 
     fn publish_if_due(&mut self) {
-        if Instant::now() < self.next {
+        if !self.root_observed || Instant::now() < self.next {
             return;
         }
         let Some(builder) = &mut self.builder else {
@@ -390,6 +395,7 @@ fn run_with_observer(
         next: Instant::now(),
         published: false,
         seeded: !fresh,
+        root_observed: !fresh,
     };
     #[cfg(windows)]
     let estimated_pacer = if settings.estimate_initial_walk_rate {
@@ -455,6 +461,7 @@ fn run_with_observer(
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => {
                 live.remove(&directory);
+                live.publish_if_due();
                 let mut changes = vec![Change::Remove {
                     path: directory.clone(),
                     at: SystemTime::now(),
@@ -476,6 +483,7 @@ fn run_with_observer(
                     path: &directory,
                     coverage: Coverage::Unobserved,
                 });
+                live.publish_if_due();
                 mark_stale(index, sender, root, &directory, shared)?;
                 checkpoint.defer_directory(&directory)?;
                 continue;
@@ -497,6 +505,7 @@ fn run_with_observer(
                 path: &directory,
                 coverage: Coverage::Unobserved,
             });
+            live.publish_if_due();
             mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
             continue;
@@ -545,9 +554,7 @@ fn run_with_observer(
                     path: &directory,
                     coverage: Coverage::Unobserved,
                 });
-                if directory == root {
-                    live.publish_if_due();
-                }
+                live.publish_if_due();
                 drop(read);
                 mark_stale(index, sender, root, &directory, shared)?;
                 checkpoint.defer_directory(&directory)?;
@@ -715,6 +722,7 @@ fn run_with_observer(
                 path: &directory,
                 coverage: Coverage::Unobserved,
             });
+            live.publish_if_due();
             mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
             continue;
@@ -734,6 +742,7 @@ fn run_with_observer(
                 path: &directory,
                 coverage: Coverage::Unobserved,
             });
+            live.publish_if_due();
             status.issues += 1;
             examples.observe(&directory, "changed during scan", status, report);
             mark_stale(index, sender, root, &directory, shared)?;
@@ -761,8 +770,10 @@ fn run_with_observer(
                     at: SystemTime::now(),
                 });
             }
+            live.publish_if_due();
             commit(sender, root, &mut changes, shared)?;
         }
+        live.publish_if_due();
         completed_changes.extend(pending_puts);
         completed_changes.push(Change::Put {
             observation: after,
@@ -872,6 +883,112 @@ mod tests {
     }
 
     #[test]
+    fn resumed_preview_publishes_removed_entry_before_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("removed"), b"old").unwrap();
+        let handle = super::super::RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let file = root.join("removed");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let root_object = observe_file(&root).unwrap().0.object;
+        let root_reads = std::cell::Cell::new(0);
+        let observer = |path: &Path| {
+            if path == root {
+                root_reads.set(root_reads.get() + 1);
+                if root_reads.get() == 2 {
+                    std::thread::sleep(Duration::from_millis(550));
+                }
+            }
+            observe_file(path)
+        };
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+            ..Settings::default()
+        };
+        let pacer = Pacer::new(settings.observations_per_second);
+        let (sender, receiver) = mpsc::sync_channel::<CommitRequest>(2);
+        let saw_before_commit = std::cell::Cell::new(false);
+        std::thread::scope(|scope| {
+            let writer_index = &index;
+            scope.spawn(move || {
+                while let Ok(request) = receiver.recv() {
+                    let result = writer_index
+                        .read()
+                        .and_then(|read| read.root_revision(&request.root))
+                        .and_then(|revision| {
+                            writer_index.commit_revision(&[Update::changes(
+                                request.root,
+                                revision,
+                                request.changes,
+                            )])
+                        })
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
+                    request.reply.send(result).unwrap();
+                }
+            });
+            let mut status = Progress {
+                root: root.clone(),
+                path: root.clone(),
+                active: true,
+                committing: false,
+                observed: 0,
+                issues: 0,
+                last_completed: None,
+                error: None,
+                issue_examples: None,
+                loading: None,
+            };
+            let publish = |event: Preview| {
+                if let Preview::Paged(page) = event {
+                    let page = page.directory(None, None, None, 10).unwrap().unwrap();
+                    let absent_from_preview =
+                        page.children.iter().all(|entry| entry.entry.path != file);
+                    let present_in_index = index
+                        .read()
+                        .unwrap()
+                        .by_path(&root, &file)
+                        .unwrap()
+                        .is_some();
+                    if absent_from_preview && present_in_index {
+                        saw_before_commit.set(true);
+                    }
+                }
+            };
+            run_with_observer(
+                (&index, &root, root_object),
+                (&handle.0, &pacer, &pacer, &sender, &settings),
+                &mut status,
+                &|_| {},
+                (&publish, true),
+                &observer,
+            )
+            .unwrap();
+            drop(sender);
+        });
+        assert!(
+            saw_before_commit.get(),
+            "removal was not previewed before its commit"
+        );
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
     fn preview_storage_failure_is_reported_without_stopping_index() {
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
@@ -889,6 +1006,7 @@ mod tests {
             next: Instant::now(),
             published: false,
             seeded: true,
+            root_observed: true,
         };
         live.fail(io::Error::new(
             io::ErrorKind::StorageFull,
@@ -899,6 +1017,38 @@ mod tests {
             if message.contains("insufficient preview space"))
         );
         assert_eq!(index.read().unwrap().watermark(), crate::index::Revision(0));
+    }
+
+    #[test]
+    fn fresh_preview_waits_for_its_root_observation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let builder = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let publish = |preview| {
+            sender.send(preview).unwrap();
+        };
+        let mut live = InitialPreview {
+            builder: Some(builder),
+            index: &index,
+            publish: &publish,
+            root: &root,
+            generation: 1,
+            next: Instant::now(),
+            published: false,
+            seeded: false,
+            root_observed: false,
+        };
+        live.publish_if_due();
+        assert!(receiver.try_recv().is_err());
+        let (observation, _) = observe_file(&root).unwrap();
+        live.accept(ScanEvent::Observed(&observation));
+        live.publish_if_due();
+        let Preview::Paged(page) = receiver.recv().unwrap() else {
+            panic!("expected paged root")
+        };
+        assert!(page.directory(None, None, None, 10).unwrap().is_some());
     }
 
     #[test]
