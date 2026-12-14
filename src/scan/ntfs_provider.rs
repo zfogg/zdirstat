@@ -66,16 +66,64 @@ fn volume_for(root: &Path) -> Result<Volume, MftError> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) trait RootVerificationFlow {
+    fn cancelled(&self) -> bool;
+    fn credit(&self) -> io::Result<()>;
+    fn inspected(&self, child: bool) -> io::Result<()>;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn verify_scoped_root<R: io::Read + io::Seek>(
     index: &mut super::ntfs_index::DirectoryIndex<R>,
     root: &Path,
     mount: &Path,
     expected: u64,
     root_object: ObjectId,
-    mut progress: impl FnMut() -> ControlFlow<()>,
+    progress: impl FnMut() -> ControlFlow<()>,
+) -> io::Result<()> {
+    struct ScanFlow<F>(std::cell::RefCell<F>);
+    impl<F: FnMut() -> ControlFlow<()>> RootVerificationFlow for ScanFlow<F> {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn credit(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn inspected(&self, child: bool) -> io::Result<()> {
+            if child && (self.0.borrow_mut())().is_break() {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS root verification cancelled",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    verify_scoped_root_with_flow(
+        index,
+        root,
+        mount,
+        expected,
+        root_object,
+        &ScanFlow(std::cell::RefCell::new(progress)),
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_scoped_root_with_flow<R: io::Read + io::Seek>(
+    index: &mut super::ntfs_index::DirectoryIndex<R>,
+    root: &Path,
+    mount: &Path,
+    expected: u64,
+    root_object: ObjectId,
+    flow: &impl RootVerificationFlow,
 ) -> io::Result<()> {
     use super::ntfs_index::{Namespace, Visit};
     use std::{os::unix::fs::MetadataExt, path::Component};
+    if flow.cancelled() {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
     let canonical_root = std::fs::canonicalize(root)?;
     let mount = std::fs::canonicalize(mount)?;
     let metadata = std::fs::metadata(&mount)?;
@@ -104,13 +152,16 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
             .collect();
         let mut matched = None;
         let mut ambiguous = false;
-        let mut cancelled = false;
-        let status = index.visit_children(
+        let mut report_error = None;
+        let status = index.visit_children_with_credits(
             reference,
-            || false,
+            || flow.cancelled(),
+            || flow.credit(),
+            || flow.inspected(false),
+            || flow.inspected(false),
             |child| {
-                if progress().is_break() {
-                    cancelled = true;
+                if let Err(error) = flow.inspected(true) {
+                    report_error = Some(error);
                     return ControlFlow::Break(());
                 }
                 if child.namespace != Namespace::Dos && child.directory && child.name == name {
@@ -122,11 +173,8 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
                 ControlFlow::Continue(())
             },
         )?;
-        if cancelled {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "NTFS root verification cancelled",
-            ));
+        if let Some(error) = report_error {
+            return Err(error);
         }
         if status != Visit::Complete || ambiguous {
             return Err(io::Error::other("ambiguous NTFS scoped root"));
@@ -206,10 +254,7 @@ impl PinnedScopedIndex {
         self.reference
     }
 
-    /// Every independently opened worker verifies the complete root reference
-    /// and resolves the native path against its pinned directory index again.
-    /// This verification currently traverses ancestor directories without a
-    /// work budget or cancellation; do not expose it as a bounded live query.
+    /// Open an index without a work budget for initial source setup.
     pub(crate) fn open_index(
         &self,
     ) -> io::Result<
@@ -217,7 +262,35 @@ impl PinnedScopedIndex {
             super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
         >,
     > {
+        struct Immediate;
+        impl RootVerificationFlow for Immediate {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn credit(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn inspected(&self, _child: bool) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        self.open_index_with_flow(&Immediate)
+    }
+
+    /// Revalidate the root for this worker, charging every ancestor-index
+    /// entry and end marker to the caller's cancellable work flow.
+    pub(crate) fn open_index_with_flow(
+        &self,
+        flow: &impl RootVerificationFlow,
+    ) -> io::Result<
+        super::ntfs_index::DirectoryIndex<
+            super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
+        >,
+    > {
         use std::os::fd::AsRawFd;
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         let prefix = if cfg!(target_os = "linux") {
             "/proc/self/fd"
         } else {
@@ -236,13 +309,13 @@ impl PinnedScopedIndex {
             return Err(io::Error::other("NTFS worker root changed"));
         }
         let mut index = super::ntfs_index::DirectoryIndex::new(self.reader.pinned_reader()?)?;
-        verify_scoped_root(
+        verify_scoped_root_with_flow(
             &mut index,
             &self.root,
             &self.mount,
             self.reference,
             self.object,
-            || ControlFlow::Continue(()),
+            flow,
         )?;
         if native::observe(&self.root)?.0.object != Some(self.object) {
             return Err(io::Error::other(
@@ -522,6 +595,55 @@ mod scoped_identity_tests {
         source.reference = expected;
         source.object.volume = source.object.volume.wrapping_add(1);
         assert!(source.open_index().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn scoped_worker_charges_ancestor_entries_and_honors_cancellation() {
+        use std::cell::Cell;
+        struct Budget {
+            credits: Cell<usize>,
+            inspected: Cell<usize>,
+            limit: usize,
+        }
+        impl RootVerificationFlow for Budget {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn credit(&self) -> io::Result<()> {
+                let count = self.credits.get();
+                if count == self.limit {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                self.credits.set(count + 1);
+                Ok(())
+            }
+            fn inspected(&self, _child: bool) -> io::Result<()> {
+                self.inspected.set(self.inspected.get() + 1);
+                Ok(())
+            }
+        }
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let source = PinnedScopedIndex::open(&mount.join("sample")).unwrap();
+        let limited = Budget {
+            credits: Cell::new(0),
+            inspected: Cell::new(0),
+            limit: 1,
+        };
+        assert_eq!(
+            source.open_index_with_flow(&limited).err().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(limited.credits.get(), 1);
+        assert_eq!(limited.inspected.get(), 1);
+        let complete = Budget {
+            credits: Cell::new(0),
+            inspected: Cell::new(0),
+            limit: 10_000,
+        };
+        source.open_index_with_flow(&complete).unwrap();
+        assert!(complete.inspected.get() > 1);
+        assert_eq!(complete.credits.get(), complete.inspected.get());
     }
 
     #[test]

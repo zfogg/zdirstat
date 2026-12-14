@@ -655,7 +655,10 @@ impl<F, R> NativeChildStreamFactory<F, R> {
 
 impl<F, R> ChildStreamFactory for NativeChildStreamFactory<F, R>
 where
-    F: Fn() -> io::Result<crate::scan::ntfs_index::DirectoryIndex<R>> + Send + Sync + 'static,
+    F: Fn(&ChildStreamWorker) -> io::Result<crate::scan::ntfs_index::DirectoryIndex<R>>
+        + Send
+        + Sync
+        + 'static,
     R: io::Read + io::Seek + 'static,
 {
     type Stream = ChannelChildStream;
@@ -666,7 +669,7 @@ where
         std::thread::Builder::new()
             .name("zdirstat-mft-directory".into())
             .spawn(move || {
-                let mut index = match open() {
+                let mut index = match open(&worker) {
                     Ok(index) => index,
                     Err(error) => {
                         worker.report_failure(error);
@@ -815,7 +818,21 @@ pub(crate) fn pinned_scoped_directory_source(
     source: std::sync::Arc<crate::scan::PinnedScopedIndex>,
     capacity: usize,
 ) -> io::Result<impl DirectorySource> {
-    let factory = NativeChildStreamFactory::new(move || source.open_index());
+    struct WorkerFlow<'a>(&'a ChildStreamWorker);
+    impl crate::scan::RootVerificationFlow for WorkerFlow<'_> {
+        fn cancelled(&self) -> bool {
+            self.0.is_cancelled()
+        }
+        fn credit(&self) -> io::Result<()> {
+            self.0.wait_for_credit()
+        }
+        fn inspected(&self, _child: bool) -> io::Result<()> {
+            self.0.report(ChildStreamItem::Skipped)
+        }
+    }
+    let factory = NativeChildStreamFactory::new(move |worker: &ChildStreamWorker| {
+        source.open_index_with_flow(&WorkerFlow(worker))
+    });
     StreamDirectorySource::new(factory, capacity)
 }
 
@@ -3111,7 +3128,7 @@ mod tests {
 
     #[test]
     fn native_child_stream_reports_opener_failure_after_credit() {
-        let factory = NativeChildStreamFactory::new(|| {
+        let factory = NativeChildStreamFactory::new(|_| {
             crate::scan::ntfs_index::DirectoryIndex::new(io::Cursor::new(vec![0; 4096]))
         });
         let mut stream = factory.open(1).unwrap();
@@ -3201,7 +3218,7 @@ mod tests {
         expected.sort();
         expected.dedup();
         let factory =
-            NativeChildStreamFactory::new(move || DirectoryIndex::new(File::open(&image)?));
+            NativeChildStreamFactory::new(move |_| DirectoryIndex::new(File::open(&image)?));
         let source = StreamDirectorySource::new(factory, 1).unwrap();
         let mut position = None;
         let mut actual = Vec::new();
@@ -3283,7 +3300,7 @@ mod tests {
                 "pinned stream did not finish"
             );
             let page = source
-                .page(root, position.as_ref(), 8, 8, &mut || {
+                .page(root, position.as_ref(), 1, 1, &mut || {
                     ControlFlow::Continue(())
                 })
                 .unwrap();
