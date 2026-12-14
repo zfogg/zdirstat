@@ -23,6 +23,40 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(12);
 
+#[test]
+fn preview_burst_coalesces_and_fences_cleared_generations() {
+    let (_temp, _root, _index, snapshot) = indexed_tree();
+    let data = SnapshotData::from_snapshot(snapshot, None, Vec::new());
+    let start = time::Instant::now();
+    let interval = crate::flow::presentation_batch_interval(Duration::from_millis(8));
+    let mut batch = PreviewBatch::new(start);
+    let mut published = Vec::new();
+    for tick in 0..120_u64 {
+        let now = start + Duration::from_nanos(tick * 1_000_000_000 / 120);
+        assert!(batch.push(tick, Revision(1), data.clone()));
+        if let Some(preview) = batch.take_ready(now, interval) {
+            published.push(preview.generation);
+        }
+    }
+    assert_eq!(published, vec![0, 60]);
+    assert_eq!(
+        batch
+            .take_ready(start + Duration::from_secs(1), interval)
+            .unwrap()
+            .generation,
+        119
+    );
+    assert!(batch.push(120, Revision(1), data.clone()));
+    assert!(!batch.clear(119, false));
+    assert!(batch.clear(120, false));
+    assert!(batch.pending.is_none());
+    // A scan fallback may restart the same generation after a clear.
+    assert!(batch.push(120, Revision(1), data.clone()));
+    batch.close_current();
+    assert!(!batch.push(120, Revision(1), data.clone()));
+    assert!(batch.push(121, Revision(2), data));
+}
+
 #[tokio::test]
 async fn paged_feed_requests_first_scan_when_no_index_exists() {
     let temp = tempfile::tempdir().unwrap();

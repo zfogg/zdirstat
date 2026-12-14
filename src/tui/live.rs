@@ -27,6 +27,78 @@ mod metrics;
 
 const RETRY: Duration = Duration::from_millis(500);
 
+struct PendingPreview {
+    generation: u64,
+    base: Revision,
+    data: crate::api::SnapshotData,
+}
+
+/// One bounded latest-value slot. Clears discard buffered data immediately;
+/// a later snapshot in the same generation is allowed after scan fallback.
+struct PreviewBatch {
+    latest: Option<u64>,
+    closed: Option<u64>,
+    pending: Option<PendingPreview>,
+    next: time::Instant,
+}
+
+impl PreviewBatch {
+    fn new(now: time::Instant) -> Self {
+        Self {
+            latest: None,
+            closed: None,
+            pending: None,
+            next: now,
+        }
+    }
+
+    fn accepts(&self, generation: u64) -> bool {
+        self.latest.is_none_or(|latest| generation >= latest)
+            && self.closed.is_none_or(|closed| generation > closed)
+    }
+
+    fn push(&mut self, generation: u64, base: Revision, data: crate::api::SnapshotData) -> bool {
+        if !self.accepts(generation) {
+            return false;
+        }
+        self.latest = Some(generation);
+        self.pending = Some(PendingPreview {
+            generation,
+            base,
+            data,
+        });
+        true
+    }
+
+    fn clear(&mut self, generation: u64, terminal: bool) -> bool {
+        if !self.accepts(generation) {
+            return false;
+        }
+        self.latest = Some(generation);
+        self.pending = None;
+        if terminal {
+            self.closed = Some(generation);
+        }
+        true
+    }
+
+    fn close_current(&mut self) {
+        self.pending = None;
+        if let Some(generation) = self.latest {
+            self.closed = Some(generation);
+        }
+    }
+
+    fn take_ready(&mut self, now: time::Instant, interval: Duration) -> Option<PendingPreview> {
+        if now < self.next {
+            return None;
+        }
+        let pending = self.pending.take()?;
+        self.next = now + interval;
+        Some(pending)
+    }
+}
+
 #[derive(Clone, Default)]
 pub(super) struct LiveView {
     pub snapshot: Option<Arc<Snapshot>>,
@@ -199,6 +271,7 @@ async fn follow(
             }
         };
         let mut replay_to = replica.revision;
+        let mut preview_batch = PreviewBatch::new(time::Instant::now());
         state.refresh_problem = None;
         let refresh = async {
             loop {
@@ -248,6 +321,12 @@ async fn follow(
                         replica.publish(&mut state, &updates);
                         observe_view(&state, &replica, &mut first_snapshot);
                     }
+                    _ = time::sleep_until(preview_batch.next), if preview_batch.pending.is_some() => {
+                        let pending = preview_batch.take_ready(time::Instant::now(), interval).expect("ready preview");
+                        replica.preview(&mut state, &root, &root, pending.generation, pending.base, Some(pending.data));
+                        replica.publish(&mut state, &updates);
+                        observe_view(&state, &replica, &mut first_snapshot);
+                    }
                     result = &mut event => break result,
                 }
             };
@@ -270,6 +349,7 @@ async fn follow(
                     {
                         state.refresh_problem = None;
                         state.preview = None;
+                        preview_batch.close_current();
                     }
                 }
                 Ok(StreamEvent::Preview {
@@ -281,30 +361,42 @@ async fn follow(
                     problem,
                     ..
                 }) => {
-                    replica.preview(
-                        &mut state,
-                        &root,
-                        &preview_root,
-                        generation,
-                        base,
-                        snapshot.map(|data| *data),
-                    );
-                    if preview_root == root
-                        && replica.revision == base
-                        && !replica.dirty
-                        && let Some(problem) = problem
-                    {
-                        if state
-                            .preview
-                            .as_ref()
-                            .is_some_and(|(current, _)| *current <= generation)
+                    if preview_root == root && replica.revision == base && !replica.dirty {
+                        let mut clear_visible = snapshot.is_none() || problem.is_some();
+                        let accepted = if let Some(problem) = problem {
+                            if preview_batch.clear(generation, true) {
+                                state.refresh_problem = Some(problem);
+                                true
+                            } else {
+                                false
+                            }
+                        } else if let Some(data) = snapshot {
+                            if data.entries.len() > MAX_SNAPSHOT_ENTRIES as usize {
+                                clear_visible = true;
+                                if preview_batch.clear(generation, true) {
+                                    state.refresh_problem =
+                                        Some("Live scan preview exceeds its entry limit".into());
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                preview_batch.push(generation, base, *data)
+                            }
+                        } else {
+                            preview_batch.clear(generation, false)
+                        };
+                        if accepted
+                            && state.preview.as_ref().is_some_and(|(current, _)| {
+                                *current < generation || (clear_visible && *current == generation)
+                            })
                         {
                             state.preview = None;
                         }
-                        state.refresh_problem = Some(problem);
                     }
                 }
                 Ok(StreamEvent::Commit { commit }) => {
+                    preview_batch.close_current();
                     if initial_only && commit.roots.iter().any(|delta| delta.root == root) {
                         state.snapshot = None;
                         state.preview = None;
