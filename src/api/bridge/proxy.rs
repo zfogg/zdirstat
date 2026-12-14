@@ -744,6 +744,8 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
     let (restart_sender, mut restarts) = async_mpsc::channel::<RemoteRestartRequest>(32);
     let mut pending = FuturesUnordered::new();
     let mut restarting = std::collections::BTreeSet::new();
+    let mut recovery_tasks = FuturesUnordered::new();
+    let mut recovering = BTreeMap::<PathBuf, (String, Arc<std::sync::atomic::AtomicBool>)>::new();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -790,6 +792,17 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
                 let _ = request.reply.send(result);
                 continue;
             }
+            Some((root, instance, owner, result)) = recovery_tasks.next(), if !recovery_tasks.is_empty() => {
+                let result: io::Result<String> = result;
+                recovering.remove(&root);
+                let current = proxy.session.read().ok().and_then(|value| value.clone());
+                if result.is_ok() && current == owner
+                    && recoveries.get(&root).is_some_and(|(generation, _)| *generation == instance)
+                {
+                    recoveries.remove(&root);
+                }
+                continue;
+            }
         }
         let session = proxy
             .session
@@ -812,6 +825,14 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
                 .iter()
                 .any(|source| source.root == *root && source.instance == *instance)
         });
+        for (root, (instance, cancelled)) in &recovering {
+            if !sources
+                .iter()
+                .any(|source| source.root == *root && source.instance == *instance)
+            {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
         let stale: Vec<_> = registrations
             .roots
             .iter()
@@ -834,6 +855,7 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
         for source in sources {
             if source.startup.phase != DirectStartupPhase::Ready
                 || source.startup.continuity == DirectContinuity::Unknown
+                || recovering.contains_key(&source.root)
                 || registrations.roots.contains_key(&source.root)
                 || registrations
                     .api
@@ -871,12 +893,27 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
                         },
                     };
                     if let Some(token) = recovery
-                        && proxy
-                            .restart_direct(&database, &source.root, &source.instance, &token)
-                            .await
-                            .is_ok()
+                        && recovering.len() < 32
                     {
-                        recoveries.remove(&source.root);
+                        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                        recovering.insert(
+                            source.root.clone(),
+                            (source.instance.clone(), cancelled.clone()),
+                        );
+                        let proxy = proxy.clone();
+                        let database = database.clone();
+                        let owner = session.clone();
+                        recovery_tasks.push(async move {
+                            let result = tokio::select! {
+                                result = proxy.restart_direct(&database, &source.root, &source.instance, &token) => result,
+                                _ = async {
+                                    while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                    }
+                                } => Err(io::Error::new(io::ErrorKind::Interrupted, "direct recovery generation changed")),
+                            };
+                            (source.root, source.instance, owner, result)
+                        });
                     }
                     continue;
                 }
@@ -1669,8 +1706,8 @@ mod tests {
             }
         }
         let temp = tempfile::tempdir().unwrap();
-        let slow = temp.path().join("slow");
-        let fast = temp.path().join("fast");
+        let slow = temp.path().join("a-slow");
+        let fast = temp.path().join("z-fast");
         std::fs::create_dir(&slow).unwrap();
         std::fs::create_dir(&fast).unwrap();
         let slow = dunce::canonicalize(slow).unwrap();
@@ -1714,7 +1751,11 @@ mod tests {
         let api =
             crate::api::Api::new(crate::index::Index::open(&database).unwrap(), proxy.clone())
                 .unwrap();
-        let monitor = tokio::spawn(supervise_remote_direct(proxy, database, api.clone()));
+        let monitor = tokio::spawn(supervise_remote_direct(
+            proxy,
+            database.clone(),
+            api.clone(),
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
             while api.bridge_direct_source(&slow).is_none()
                 || api.bridge_direct_source(&fast).is_none()
@@ -1750,6 +1791,26 @@ mod tests {
                 .unwrap()
                 .is_err()
         );
+        monitor.abort();
+        let _ = monitor.await;
+        entered.store(false, Ordering::Release);
+        let stream = super::super::endpoint::connect(&database).await.unwrap();
+        let (proxy, commands) = channel_discovered(Vec::new);
+        let actor = tokio::spawn(run(stream, commands, |_| {}));
+        let api =
+            crate::api::Api::new(crate::index::Index::open(&database).unwrap(), proxy.clone())
+                .unwrap();
+        let monitor = tokio::spawn(supervise_remote_direct(proxy, database, api.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !entered.load(Ordering::Acquire) || api.bridge_direct_source(&fast).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(api.bridge_direct_source(&slow).is_none());
+        actor.abort();
+        let _ = actor.await;
         monitor.abort();
         let _ = monitor.await;
         for (sender, worker) in workers {
