@@ -1623,6 +1623,7 @@ async fn direct_roots(
                 root: root.clone(),
                 instance: backend.instance.clone(),
                 provisional: true,
+                startup: backend.sender.startup_status(),
             })
             .collect(),
     ))
@@ -2849,6 +2850,51 @@ mod tests {
         api.preview(crate::daemon::Preview::Clear { generation: 4 });
         assert!(client.preview_directory(&request).await.is_err());
         assert_eq!(index.read().unwrap().watermark(), Revision(0));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    async fn direct_root_reports_startup_progress_without_waiting_for_pages() {
+        use crate::api::direct_mft::{self, DirectStartupPhase};
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = mount.join("sample");
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let (sender, worker) = direct_mft::spawn_pinned_scoped_mft(
+            root.clone(),
+            || Err(io::Error::other("checkpoint must not be needed")),
+            128,
+            1,
+            1,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        api.attach_direct(root.clone(), sender.clone()).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let roots = client.direct_mft_roots().await.unwrap();
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].startup.phase, DirectStartupPhase::Starting);
+            if roots[0].startup.entries_inspected > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "startup progress missing"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            matches!(client.resolve_direct_mft_directory(&root, 10).await, Err(crate::api::Error::DirectStarting { entries_inspected }) if entries_inspected > 0)
+        );
+        assert!(api.detach_direct(&root).unwrap());
+        assert_eq!(
+            worker.join().unwrap().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
     }
 
     #[tokio::test]

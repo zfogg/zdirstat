@@ -63,6 +63,10 @@ pub enum Error {
     Transport(#[from] io::Error),
     #[error("API operation timed out")]
     Timeout,
+    #[error("direct MFT root is starting ({entries_inspected} index entries checked)")]
+    DirectStarting { entries_inspected: u64 },
+    #[error("direct MFT root is unavailable")]
+    DirectUnavailable,
     #[error("post-mutation reconciliation: {0}")]
     Reconcile(String),
     #[error("post-mutation reconciliation is still running")]
@@ -360,6 +364,18 @@ impl Client {
         let Some((root, mapped, _)) = selected else {
             return Ok(None);
         };
+        match root.startup.phase {
+            super::direct_mft::DirectStartupPhase::Starting => {
+                return Err(Error::DirectStarting {
+                    entries_inspected: root.startup.entries_inspected,
+                });
+            }
+            super::direct_mft::DirectStartupPhase::Failed
+            | super::direct_mft::DirectStartupPhase::Stopped => {
+                return Err(Error::DirectUnavailable);
+            }
+            super::direct_mft::DirectStartupPhase::Ready => {}
+        }
         let relative = mapped
             .strip_prefix(&root.root)
             .map_err(|_| Error::Protocol("invalid direct MFT scope".into()))?;

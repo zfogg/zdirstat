@@ -2402,6 +2402,62 @@ pub struct DirectRoot {
     pub root: PathBuf,
     pub instance: String,
     pub provisional: bool,
+    #[serde(default)]
+    pub startup: DirectStartupStatus,
+}
+
+/// Progress counts NTFS index entries checked during root verification, not
+/// files discovered. A total is unavailable until verification completes.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DirectStartupStatus {
+    pub phase: DirectStartupPhase,
+    pub entries_inspected: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectStartupPhase {
+    Starting,
+    #[default]
+    Ready,
+    Failed,
+    Stopped,
+}
+
+const DIRECT_STARTING: u8 = 0;
+const DIRECT_READY: u8 = 1;
+const DIRECT_FAILED: u8 = 2;
+const DIRECT_STOPPED: u8 = 3;
+
+struct DirectStartupState {
+    phase: std::sync::atomic::AtomicU8,
+    entries_inspected: std::sync::atomic::AtomicU64,
+}
+
+struct DirectStartupCompletion {
+    startup: std::sync::Arc<DirectStartupState>,
+    stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    succeeded: bool,
+}
+
+impl Drop for DirectStartupCompletion {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let terminal = if self.succeeded {
+            DIRECT_STOPPED
+        } else {
+            DIRECT_FAILED
+        };
+        let _ = self
+            .startup
+            .phase
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |phase| {
+                (phase != DIRECT_STOPPED).then_some(terminal)
+            });
+    }
 }
 
 /// A direct query source may live on its own worker thread; raw volume handles
@@ -2628,20 +2684,45 @@ pub enum DirectRequest {
 pub struct DirectRequestSender {
     sender: std::sync::mpsc::SyncSender<DirectRequest>,
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    startup: std::sync::Arc<DirectStartupState>,
 }
 
 pub struct DirectRequests {
     receiver: std::sync::mpsc::Receiver<DirectRequest>,
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    startup: std::sync::Arc<DirectStartupState>,
 }
 
 impl DirectRequests {
     pub fn try_recv(&self) -> Result<DirectRequest, std::sync::mpsc::TryRecvError> {
         self.receiver.try_recv()
     }
+
+    fn mark_ready(&self) {
+        use std::sync::atomic::Ordering;
+        let _ = self.startup.phase.compare_exchange(
+            DIRECT_STARTING,
+            DIRECT_READY,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 impl DirectRequestSender {
+    pub fn startup_status(&self) -> DirectStartupStatus {
+        use std::sync::atomic::Ordering;
+        let phase = match self.startup.phase.load(Ordering::Acquire) {
+            DIRECT_STARTING => DirectStartupPhase::Starting,
+            DIRECT_READY => DirectStartupPhase::Ready,
+            DIRECT_FAILED => DirectStartupPhase::Failed,
+            _ => DirectStartupPhase::Stopped,
+        };
+        DirectStartupStatus {
+            phase,
+            entries_inspected: self.startup.entries_inspected.load(Ordering::Relaxed),
+        }
+    }
     pub fn try_send(&self, request: DirectRequest) -> io::Result<()> {
         if self.stopped.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::new(
@@ -2678,6 +2759,25 @@ impl DirectRequestSender {
                 "invalid direct MFT request",
             ));
         }
+        match self
+            .startup
+            .phase
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            DIRECT_STARTING => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "direct MFT root is starting",
+                ));
+            }
+            DIRECT_FAILED | DIRECT_STOPPED => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "direct MFT worker stopped",
+                ));
+            }
+            _ => {}
+        }
         self.sender.try_send(request).map_err(|error| match error {
             std::sync::mpsc::TrySendError::Full(_) => io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -2692,6 +2792,9 @@ impl DirectRequestSender {
     pub fn shutdown(&self) {
         self.stopped
             .store(true, std::sync::atomic::Ordering::Release);
+        self.startup
+            .phase
+            .store(DIRECT_STOPPED, std::sync::atomic::Ordering::Release);
     }
 
     pub async fn page(
@@ -2777,12 +2880,21 @@ pub fn direct_request_channel(
     }
     let (sender, receiver) = std::sync::mpsc::sync_channel(capacity);
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let startup = std::sync::Arc::new(DirectStartupState {
+        phase: std::sync::atomic::AtomicU8::new(DIRECT_READY),
+        entries_inspected: std::sync::atomic::AtomicU64::new(0),
+    });
     Ok((
         DirectRequestSender {
             sender,
             stopped: stopped.clone(),
+            startup: startup.clone(),
         },
-        DirectRequests { receiver, stopped },
+        DirectRequests {
+            receiver,
+            stopped,
+            startup,
+        },
     ))
 }
 
@@ -2798,7 +2910,16 @@ where
     let (sender, requests) = direct_request_channel(capacity)?;
     let thread = std::thread::Builder::new()
         .name("zdirstat-direct-mft".into())
-        .spawn(move || factory(requests))?;
+        .spawn(move || {
+            let mut completion = DirectStartupCompletion {
+                startup: requests.startup.clone(),
+                stopped: requests.stopped.clone(),
+                succeeded: false,
+            };
+            let result = factory(requests);
+            completion.succeeded = result.is_ok();
+            result
+        })?;
     Ok((sender, thread))
 }
 
@@ -2807,6 +2928,7 @@ where
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 struct StartupRootFlow<'a> {
     stopped: &'a std::sync::atomic::AtomicBool,
+    progress: Option<&'a std::sync::atomic::AtomicU64>,
     per_window: usize,
     window: std::time::Duration,
     state: std::cell::Cell<(std::time::Instant, usize)>,
@@ -2827,6 +2949,7 @@ impl<'a> StartupRootFlow<'a> {
         }
         Ok(Self {
             stopped,
+            progress: None,
             per_window,
             window,
             state: std::cell::Cell::new((std::time::Instant::now(), 0)),
@@ -2863,6 +2986,13 @@ impl crate::scan::RootVerificationFlow for StartupRootFlow<'_> {
     }
 
     fn inspected(&self, _child: bool) -> io::Result<()> {
+        if let Some(progress) = self.progress {
+            let _ = progress.try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |value| Some(value.saturating_add(1)),
+            );
+        }
         Ok(())
     }
 }
@@ -2888,21 +3018,41 @@ where
         startup_entries_per_window,
         startup_window,
     )?;
-    spawn_direct_worker(16, move |requests| {
-        let stopped = requests.stopped.clone();
-        let flow = StartupRootFlow::new(&stopped, startup_entries_per_window, startup_window)?;
-        let source = std::sync::Arc::new(crate::scan::PinnedScopedIndex::open_with_flow(
-            &root, &flow,
-        )?);
-        serve_pinned_scoped_mft(
-            source,
-            checkpoint,
-            &flow,
-            max_directories,
-            stream_capacity,
-            requests,
-        )
-    })
+    let (sender, requests) = direct_request_channel(16)?;
+    sender
+        .startup
+        .phase
+        .store(DIRECT_STARTING, std::sync::atomic::Ordering::Release);
+    let startup = sender.startup.clone();
+    let thread = std::thread::Builder::new()
+        .name("zdirstat-direct-mft".into())
+        .spawn(move || {
+            let stopped = requests.stopped.clone();
+            let mut completion = DirectStartupCompletion {
+                startup: startup.clone(),
+                stopped: stopped.clone(),
+                succeeded: false,
+            };
+            let result = (|| {
+                let mut flow =
+                    StartupRootFlow::new(&stopped, startup_entries_per_window, startup_window)?;
+                flow.progress = Some(&startup.entries_inspected);
+                let source = std::sync::Arc::new(crate::scan::PinnedScopedIndex::open_with_flow(
+                    &root, &flow,
+                )?);
+                serve_pinned_scoped_mft(
+                    source,
+                    checkpoint,
+                    &flow,
+                    max_directories,
+                    stream_capacity,
+                    requests,
+                )
+            })();
+            completion.succeeded = result.is_ok();
+            result
+        })?;
+    Ok((sender, thread))
 }
 
 /// Assemble one native query session on the thread that owns its MFT readers.
@@ -2950,6 +3100,7 @@ where
         TemporaryFrontier::new()?,
         max_directories,
     )?;
+    requests.mark_ready();
     serve_direct_requests(&mut query, requests);
     Ok(())
 }
@@ -3561,11 +3712,28 @@ mod tests {
             std::time::Duration::from_secs(60),
         )
         .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while sender.startup_status().entries_inspected == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "startup did not report progress"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Starting);
+        let (reply, _) = direct_reply_channel();
+        assert_eq!(
+            sender
+                .try_send(DirectRequest::Updates { limit: 1, reply })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
         let start = std::time::Instant::now();
         sender.shutdown();
         let error = thread.join().unwrap().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Stopped);
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
@@ -3594,6 +3762,14 @@ mod tests {
         let mut cursor = None;
         let mut entries = Vec::new();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while sender.startup_status().phase == DirectStartupPhase::Starting {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pinned startup did not finish"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Ready);
         loop {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -4627,6 +4803,109 @@ mod tests {
         drop(receiver);
         assert_eq!(
             sender.try_send(request(1)).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn direct_startup_rejects_work_until_ready_and_does_not_revive_after_shutdown() {
+        use std::sync::atomic::Ordering;
+        let (sender, requests) = direct_request_channel(1).unwrap();
+        sender
+            .startup
+            .phase
+            .store(DIRECT_STARTING, Ordering::Release);
+        sender.startup.entries_inspected.store(7, Ordering::Release);
+        let (reply, _) = direct_reply_channel();
+        assert_eq!(
+            sender
+                .try_send(DirectRequest::Updates { limit: 1, reply })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            sender.startup_status(),
+            DirectStartupStatus {
+                phase: DirectStartupPhase::Starting,
+                entries_inspected: 7
+            }
+        );
+        requests.mark_ready();
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Ready);
+        sender.shutdown();
+        requests.mark_ready();
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Stopped);
+    }
+
+    #[test]
+    fn older_direct_root_advertisements_default_to_ready() {
+        let root = DirectRoot {
+            root: tempfile::tempdir().unwrap().path().to_path_buf(),
+            instance: "a".repeat(32),
+            provisional: true,
+            startup: DirectStartupStatus {
+                phase: DirectStartupPhase::Starting,
+                entries_inspected: 7,
+            },
+        };
+        let mut json = serde_json::to_value(root).unwrap();
+        json.as_object_mut().unwrap().remove("startup");
+        let decoded: DirectRoot = serde_json::from_value(json).unwrap();
+        assert_eq!(decoded.startup, DirectStartupStatus::default());
+    }
+
+    #[test]
+    fn panicking_startup_is_marked_failed_without_overwriting_shutdown() {
+        use std::sync::atomic::Ordering;
+        let (sender, _) = direct_request_channel(1).unwrap();
+        sender
+            .startup
+            .phase
+            .store(DIRECT_STARTING, Ordering::Release);
+        let completion = DirectStartupCompletion {
+            startup: sender.startup.clone(),
+            stopped: sender.stopped.clone(),
+            succeeded: false,
+        };
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _completion = completion;
+                panic!("injected startup panic");
+            })
+            .is_err()
+        );
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Failed);
+        sender.shutdown();
+        drop(DirectStartupCompletion {
+            startup: sender.startup.clone(),
+            stopped: sender.stopped.clone(),
+            succeeded: false,
+        });
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Stopped);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn pinned_startup_failure_is_reported_without_pending_requests() {
+        let root = tempfile::tempdir().unwrap().path().join("missing");
+        let (sender, thread) = spawn_pinned_scoped_mft(
+            root,
+            || Err(io::Error::other("unavailable")),
+            8,
+            1,
+            1,
+            std::time::Duration::from_millis(1),
+        )
+        .unwrap();
+        assert!(thread.join().unwrap().is_err());
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Failed);
+        let (reply, _) = direct_reply_channel();
+        assert_eq!(
+            sender
+                .try_send(DirectRequest::Updates { limit: 1, reply })
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::BrokenPipe
         );
     }
