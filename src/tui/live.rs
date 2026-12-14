@@ -472,17 +472,35 @@ async fn follow(
                     }
                 }
                 Ok(StreamEvent::Commit { commit }) => {
-                    preview_batch.close_current();
                     pending_page = None;
                     latest_page = None;
                     paged_tasks.abort_all();
-                    if initial_only && commit.roots.iter().any(|delta| delta.root == root) {
+                    if initial_only {
+                        if replica.revision.0.checked_add(1) != Some(commit.revision.0) {
+                            disconnected(
+                                &mut state,
+                                &updates,
+                                &mut disconnected_at,
+                                Recovery::StreamGap,
+                                "Stream gap. Reloading the indexed snapshot…".into(),
+                            );
+                            needs_snapshot = true;
+                            break;
+                        }
+                        // The paged committed view takes over independently.
+                        // Until then, keep accepting provisional frames based
+                        // on each newly committed watermark without retaining
+                        // an ever-growing in-memory replica.
+                        replica.revision = commit.revision;
+                        preview_batch = PreviewBatch::new(time::Instant::now());
                         state.snapshot = None;
                         state.preview = None;
                         state.revision = None;
-                        updates.send_replace(state);
-                        return std::future::pending().await;
+                        state.catching_up = replica.revision.0 < replay_to.0;
+                        updates.send_replace(state.clone());
+                        continue;
                     }
+                    preview_batch.close_current();
                     // A preview is based on the global watermark, so any commit
                     // invalidates it, including one for another configured root.
                     if state.preview.take().is_some() {

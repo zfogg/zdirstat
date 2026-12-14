@@ -23,6 +23,89 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(12);
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn managed_initial_walk_reaches_live_feed_before_file_commit() {
+    use crate::daemon::{Preview, RefreshHandle, Runtime, Settings};
+    use std::num::NonZeroU32;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let handle = RefreshHandle::new(vec![root]).unwrap();
+    let root = handle.roots()[0].clone();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let api = Api::new(index.clone(), Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut feed = LiveFeed::start_initial(
+        client,
+        root.clone(),
+        root.clone(),
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    until(&mut feed, |view| view.connected).await;
+
+    let (release, wait) = std::sync::mpsc::sync_channel::<()>(1);
+    let wait = Mutex::new(wait);
+    let blocked = AtomicBool::new(false);
+    let preview_api = api.clone();
+    let publish_api = api.clone();
+    let file = root.join("file");
+    let observed_file = file.clone();
+    let runtime = Runtime::start_revisions_with_preview(
+        index.clone(),
+        Settings { roots: vec![root.clone()], ntfs_mft: false, resumable_initial_walk: true,
+            observations_per_second: NonZeroU32::new(1).unwrap(), ..Settings::default() },
+        handle,
+        move |revisions| { publish_api.publish_revisions(revisions)?; Ok(()) },
+        |_| {},
+        move |event| {
+            let has_file = matches!(&event, Preview::Paged(page) if page.directory(None, None, None, 10).unwrap().is_some_and(|page| page.children.iter().any(|entry| entry.entry.path == observed_file)));
+            preview_api.preview(event);
+            if has_file && !blocked.swap(true, Ordering::SeqCst) {
+                let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(8));
+            }
+        },
+    ).unwrap();
+    let view = until(&mut feed, |view| {
+        view.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.entries().any(|entry| entry.path == file))
+    })
+    .await;
+    assert!(view.revision.is_none());
+    assert!(
+        index
+            .read()
+            .unwrap()
+            .by_path(&root, &file)
+            .unwrap()
+            .is_none()
+    );
+    release.send(()).unwrap();
+    drop(runtime);
+    drop(feed);
+    server.abort();
+}
+
 #[tokio::test]
 async fn initial_live_feed_renders_paged_scan_updates_and_clears_them() {
     let temp = tempfile::tempdir().unwrap();
