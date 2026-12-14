@@ -285,6 +285,28 @@ mod paged_host_races {
         assert!(live.snapshot.is_none());
     }
 
+    #[test]
+    fn initial_preview_handoff_keeps_the_selected_nested_root() {
+        let committed = snapshot(true);
+        let provisional = Arc::new(committed.subtree(EntryId(2)).unwrap());
+        let mut map = app(provisional.clone());
+        map.revision = None;
+        let mut app = Some(map);
+        let mut workspace = Workspace {
+            initial_preview_feed: true,
+            ..Workspace::default()
+        };
+        let mut live = LiveView {
+            snapshot: Some(provisional),
+            ..LiveView::default()
+        };
+        let next = view(frame(&committed, EntryId(2), 7));
+        finish_initial_preview(&mut workspace, &mut app, &mut live, &next);
+        let map = app.unwrap();
+        assert_eq!(map.state.root(), EntryId(2));
+        assert_eq!(map.revision, Some(Revision(7)));
+    }
+
     fn wait_until(mut condition: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !condition() {
@@ -9087,6 +9109,7 @@ fn direct_partial_snapshot_and_loading_progress_reach_terminal() {
         snapshot: Some(placeholder.clone()),
         paged_ready: None,
         remote_revision: None,
+        remote_follow: None,
         authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::RemoteMftDirectory,
@@ -9185,6 +9208,7 @@ fn invalidated_paged_preview_is_cleared_before_replacement_renders() {
         snapshot: Some(placeholder.clone()),
         paged_ready: None,
         remote_revision: None,
+        remote_follow: None,
         authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,
@@ -9306,6 +9330,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         snapshot: None,
         paged_ready: None,
         remote_revision: None,
+        remote_follow: None,
         authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,
@@ -9519,6 +9544,7 @@ fn local_preview_renders_before_actions_are_enabled() {
         snapshot: None,
         paged_ready: None,
         remote_revision: None,
+        remote_follow: None,
         authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,

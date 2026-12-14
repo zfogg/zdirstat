@@ -187,11 +187,19 @@ pub(super) struct LocalScanView {
     pub snapshot: Option<Arc<Snapshot>>,
     pub paged_ready: Option<PagedLocalReady>,
     pub remote_revision: Option<crate::index::Revision>,
+    pub remote_follow: Option<RemoteFollow>,
     pub authority: Option<LocalScanAuthority>,
     pub progress: LoadingProgress,
     pub active: bool,
     pub following: bool,
     pub problem: Option<String>,
+}
+
+#[derive(Clone)]
+pub(super) struct RemoteFollow {
+    pub root: PathBuf,
+    pub directory: EntryId,
+    pub revision: Option<crate::index::Revision>,
 }
 
 #[derive(Clone)]
@@ -305,6 +313,7 @@ impl LocalScanView {
         epoch: &mut Option<u64>,
         descriptor: crate::api::PreviewDescriptor,
         page: Option<crate::api::PreviewDirectoryPage>,
+        scope: Option<&std::path::Path>,
     ) {
         if *epoch != Some(descriptor.epoch) {
             self.clear_remote_preview(placeholder);
@@ -316,7 +325,15 @@ impl LocalScanView {
         if let Some(page) = page
             && let Ok(snapshot) = provisional_page_snapshot(page)
         {
-            self.snapshot = Some(Arc::new(snapshot));
+            let scoped = scope.and_then(|scope| {
+                snapshot
+                    .entries()
+                    .find(|entry| entry.path == scope)
+                    .and_then(|entry| snapshot.subtree(entry.id))
+            });
+            if scope.is_none() || scoped.is_some() {
+                self.snapshot = Some(Arc::new(scoped.unwrap_or(snapshot)));
+            }
         }
         self.problem = None;
     }
@@ -441,6 +458,7 @@ impl LocalScanFeed {
             snapshot: Some(placeholder.clone()),
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::RemoteMftRoot,
@@ -672,6 +690,7 @@ impl LocalScanFeed {
             snapshot: Some(placeholder.clone()),
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::RemoteMftRoot,
@@ -685,6 +704,10 @@ impl LocalScanFeed {
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
+        let remote_directory = Arc::new(Mutex::new(crate::api::PreviewBrowse::default()));
+        let remote_page = Arc::new(Mutex::new(None));
+        let fallback_directory = Arc::clone(&remote_directory);
+        let fallback_page = Arc::clone(&remote_page);
         thread::Builder::new().name("zdirstat-direct-refresh".into()).spawn(move || {
             let mut state = updates.borrow().clone();
             let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -775,6 +798,20 @@ impl LocalScanFeed {
                 state.problem = Some(if retry { format!("Reconnecting: {error}") } else { error.to_string() });
                 updates.send_replace(state.clone());
                 if !retry { return; }
+                if runtime.block_on(async { tokio::time::timeout(Duration::from_secs(5), client.configured_refresh_scope(&requested)).await }).ok().and_then(Result::ok).flatten().is_some() {
+                    match Self::start_remote_refresh_shared(client.clone(), requested.clone(), Arc::clone(&fallback_directory), Arc::clone(&fallback_page)) {
+                        Ok(mut fallback) => {
+                            while !cancelled.load(Ordering::Acquire) {
+                                let (latest, closed) = fallback.poll();
+                                if let Some(latest) = latest { updates.send_replace(latest); }
+                                if closed { break; }
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                        Err(error) => { state.active = false; state.problem = Some(error.to_string()); updates.send_replace(state); }
+                    }
+                    return;
+                }
                 let deadline = Instant::now() + backoff;
                 while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
@@ -788,18 +825,33 @@ impl LocalScanFeed {
         Ok(Self {
             view,
             stop,
-            remote_directory: None,
-            remote_page: None,
+            remote_directory: Some(remote_directory),
+            remote_page: Some(remote_page),
         })
     }
 
     /// Show only the observations from one admitted remote refresh.
     pub fn start_remote_refresh(client: crate::api::Client, root: PathBuf) -> io::Result<Self> {
+        Self::start_remote_refresh_shared(
+            client,
+            root,
+            Arc::new(Mutex::new(crate::api::PreviewBrowse::default())),
+            Arc::new(Mutex::new(None)),
+        )
+    }
+
+    fn start_remote_refresh_shared(
+        client: crate::api::Client,
+        root: PathBuf,
+        remote_directory: Arc<Mutex<crate::api::PreviewBrowse>>,
+        remote_page: Arc<Mutex<Option<crate::api::PreviewDirectoryPage>>>,
+    ) -> io::Result<Self> {
         let placeholder = Self::placeholder(&root)?;
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::RemoteIndex,
@@ -813,10 +865,8 @@ impl LocalScanFeed {
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = stop.clone();
-        let remote_directory = Arc::new(Mutex::new(crate::api::PreviewBrowse::default()));
         let requested_directory = remote_directory.clone();
         let selected_directory = remote_directory.clone();
-        let remote_page = Arc::new(Mutex::new(None::<crate::api::PreviewDirectoryPage>));
         let published_page = remote_page.clone();
         thread::Builder::new().name("zdirstat-remote-refresh".into()).spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
@@ -826,10 +876,17 @@ impl LocalScanFeed {
                     return;
                 }
             };
+            let selected_scope = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(5), client.configured_refresh_scope(&root)).await });
+            let (refresh_root, selected_scope) = match selected_scope {
+                Ok(Ok(Some(value))) => value,
+                Ok(Ok(None)) => { updates.send_modify(|state| { state.active = false; state.problem = Some("requested directory is outside configured refresh roots".into()); }); return; }
+                Ok(Err(error)) => { updates.send_modify(|state| { state.active = false; state.problem = Some(error.to_string()); }); return; }
+                Err(_) => { updates.send_modify(|state| { state.active = false; state.problem = Some("timed out resolving the configured refresh root".into()); }); return; }
+            };
             let mut preview_epoch = None;
             let result = runtime.block_on(async {
                 tokio::select! {
-                    result = crate::api::stream_forced_refresh_browsing(&client, &root, requested_directory, |update| {
+                    result = crate::api::stream_forced_refresh_browsing(&client, &refresh_root, requested_directory, &selected_scope, |update| {
                         if matches!(&update, crate::api::ForcedRefreshUpdate::Committed { .. }) {
                             return;
                         }
@@ -842,7 +899,8 @@ impl LocalScanFeed {
                                 state.progress.kind = LoadingKind::Files;
                                 state.progress.completed = files as u64;
                                 state.progress.total = None;
-                                state.snapshot = Some(Arc::new(snapshot));
+                                let scoped = snapshot.entries().find(|entry| entry.path == selected_scope).and_then(|entry| snapshot.subtree(entry.id));
+                                state.snapshot = Some(scoped.map(Arc::new).unwrap_or_else(|| placeholder.clone()));
                                 state.problem = None;
                             }
                             crate::api::ForcedRefreshUpdate::Clear => {
@@ -889,7 +947,7 @@ impl LocalScanFeed {
                                 if directory_changed {
                                     state.clear_remote_preview(&placeholder);
                                 }
-                                state.apply_remote_page(&placeholder, &mut preview_epoch, paged, page);
+                                state.apply_remote_page(&placeholder, &mut preview_epoch, paged, page, Some(&selected_scope));
                                 if directory_changed {
                                     state.problem = Some("Scan preview directory changed; returning to root".into());
                                 }
@@ -908,28 +966,44 @@ impl LocalScanFeed {
                 }
             });
             if let Some(result) = result {
+                let resolved = match &result {
+                    Ok(crate::api::ForcedRefreshResult::Paged { root: finished_root, watermark }) if finished_root == &refresh_root => {
+                        runtime.block_on(async {
+                            tokio::select! {
+                                result = client.resolve_directory_scope(&refresh_root, &selected_scope, *watermark, 4096) => result,
+                                _ = async { while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; } } => Err(crate::api::Error::Cancelled),
+                            }
+                        })
+                            .map_err(|error| error.to_string())
+                            .and_then(|id| id.ok_or_else(|| "requested directory was not observed during the refresh".to_owned()))
+                    }
+                    Ok(crate::api::ForcedRefreshResult::Snapshot { snapshot, .. }) => snapshot.entries()
+                        .find(|entry| entry.path == selected_scope && entry.kind == EntryKind::Directory).map(|entry| entry.id)
+                        .ok_or_else(|| "requested directory was not observed during the refresh".to_owned()),
+                    _ => Err("completed refresh returned a different root".to_owned()),
+                };
                 updates.send_modify(|state| {
                     state.active = false;
-                    match result {
-                        Ok(crate::api::ForcedRefreshResult::Snapshot(snapshot)) if !snapshot.entries().any(|entry| entry.stale) => {
-                            state.snapshot = Some(Arc::new(snapshot));
-                            state.problem = None;
+                    match (result, resolved) {
+                        (Ok(crate::api::ForcedRefreshResult::Snapshot { snapshot, watermark }), Ok(directory)) => {
+                            let scoped = snapshot.subtree(directory);
+                            if let Some(scoped) = scoped.filter(|snapshot| !snapshot.entries().any(|entry| entry.stale)) {
+                                state.snapshot = Some(Arc::new(scoped));
+                                state.remote_revision = Some(watermark);
+                                state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory, revision: Some(watermark) });
+                                state.problem = None;
+                            } else {
+                                state.snapshot = Some(placeholder.clone());
+                                state.problem = Some("refresh retained stale entries; a refreshed-only view is unavailable".into());
+                            }
                         }
-                        Ok(crate::api::ForcedRefreshResult::Snapshot(_)) => {
-                            state.snapshot = Some(placeholder.clone());
-                            state.problem = Some("refresh retained stale entries; a refreshed-only view is unavailable".into());
-                        }
-                        Ok(crate::api::ForcedRefreshResult::Paged { root: finished_root, watermark })
-                            if dunce::simplified(&finished_root) == dunce::simplified(&root) => {
+                        (Ok(crate::api::ForcedRefreshResult::Paged { watermark, .. }), Ok(directory)) => {
                             state.snapshot = Some(placeholder.clone());
                             state.remote_revision = Some(watermark);
+                            state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory, revision: Some(watermark) });
                             state.problem = None;
                         }
-                        Ok(crate::api::ForcedRefreshResult::Paged { .. }) => {
-                            state.snapshot = Some(placeholder.clone());
-                            state.problem = Some("completed refresh returned a different root".into());
-                        }
-                        Err(error) => {
+                        (Err(error), _) | (_, Err(error)) => {
                             state.snapshot = Some(placeholder.clone());
                             state.problem = Some(error);
                         }
@@ -988,6 +1062,7 @@ impl LocalScanFeed {
             snapshot: None,
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
@@ -1225,6 +1300,7 @@ impl LocalScanFeed {
             snapshot: Some(placeholder.clone()),
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
@@ -1448,6 +1524,7 @@ impl LocalScanFeed {
             snapshot: None,
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: tracker.progress(),
             active: true,
@@ -2284,6 +2361,7 @@ mod tests {
             snapshot: Some(old_snapshot.clone()),
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
@@ -2302,7 +2380,7 @@ mod tests {
             files_found: 3,
             discovery_complete: false,
         };
-        view.apply_remote_page(&placeholder, &mut epoch, descriptor, None);
+        view.apply_remote_page(&placeholder, &mut epoch, descriptor, None, None);
         assert!(Arc::ptr_eq(view.snapshot.as_ref().unwrap(), &placeholder));
         assert_eq!(epoch, Some(8));
         assert_eq!(view.progress.completed, 2);
@@ -2364,6 +2442,7 @@ mod tests {
             snapshot: Some(Arc::new(snapshot)),
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
@@ -2398,6 +2477,7 @@ mod tests {
             snapshot: None,
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
@@ -2425,6 +2505,7 @@ mod tests {
             snapshot: Some(provisional),
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
@@ -2447,6 +2528,7 @@ mod tests {
             snapshot: None,
             paged_ready: None,
             remote_revision: None,
+            remote_follow: None,
             authority: None,
             progress: tracker.progress(),
             active: true,
@@ -2557,7 +2639,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("old"), b"old").unwrap();
+        std::fs::create_dir(root.join("selected")).unwrap();
+        std::fs::write(root.join("selected/old"), b"old").unwrap();
+        std::fs::write(root.join("outside"), b"outside").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
         let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -2565,13 +2649,13 @@ mod tests {
         let base = index.read().unwrap().watermark();
         let old_snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
         assert!(base > Revision(0));
-        std::fs::remove_file(root.join("old")).unwrap();
-        std::fs::write(root.join("fresh"), b"fresh").unwrap();
+        std::fs::remove_file(root.join("selected/old")).unwrap();
+        std::fs::write(root.join("selected/fresh"), b"fresh").unwrap();
         let pending = Arc::new(Pending {
             root: root.clone(),
             completion: Mutex::new(None),
         });
-        let api = Api::new(index, pending.clone()).unwrap();
+        let api = Api::new(index.clone(), pending.clone()).unwrap();
         let listener = ListenerConfig {
             port: 0,
             ..Default::default()
@@ -2579,14 +2663,14 @@ mod tests {
         .bind(api.clone())
         .await
         .unwrap();
-        let address = listener
+        let address = *listener
             .addresses()
             .iter()
             .find(|address| address.is_ipv4())
             .unwrap();
         let client = Client::new(&format!("http://{address}"), None, None).unwrap();
         let server = tokio::spawn(listener.serve(std::future::pending()));
-        let mut feed = LocalScanFeed::start_remote_refresh(client, root.clone()).unwrap();
+        let mut feed = LocalScanFeed::start_remote_refresh(client, root.join("selected")).unwrap();
         assert!(
             !feed
                 .view
@@ -2636,6 +2720,18 @@ mod tests {
                         .entries()
                         .any(|entry| entry.path.ends_with("fresh"))
                 }) {
+                    assert_eq!(
+                        state.snapshot.as_ref().unwrap().root().path,
+                        root.join("selected")
+                    );
+                    assert!(
+                        !state
+                            .snapshot
+                            .as_ref()
+                            .unwrap()
+                            .entries()
+                            .any(|entry| entry.path.ends_with("outside"))
+                    );
                     assert!(
                         !state
                             .snapshot
@@ -2675,6 +2771,53 @@ mod tests {
                 if feed.view.changed().await.is_err() {
                     continue;
                 }
+            }
+        })
+        .await
+        .unwrap();
+        drop(feed);
+        let mut feed = LocalScanFeed::start_direct_refresh(
+            Client::new(&format!("http://{address}"), None, None).unwrap(),
+            root.join("selected"),
+        )
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while pending.completion.lock().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        api.publish_revisions(&[revision]).unwrap();
+        pending
+            .completion
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(Ok(()))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = feed.view.borrow_and_update().clone();
+                if !state.active {
+                    assert!(state.problem.is_none(), "{:?}", state.problem);
+                    let follow = state.remote_follow.unwrap();
+                    assert_eq!(follow.root, root);
+                    assert_eq!(follow.revision, Some(revision));
+                    let snapshot = state.snapshot.unwrap();
+                    assert_eq!(snapshot.root().path, root.join("selected"));
+                    assert_eq!(snapshot.root().id, follow.directory);
+                    assert!(
+                        !snapshot
+                            .entries()
+                            .any(|entry| entry.path.ends_with("outside"))
+                    );
+                    break;
+                }
+                feed.view.changed().await.unwrap();
             }
         })
         .await

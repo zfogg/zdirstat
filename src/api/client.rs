@@ -637,6 +637,104 @@ impl Client {
         self.post("/v1/directory", request, false).await
     }
 
+    /// Resolve a directory at one committed watermark, without materializing
+    /// the surrounding indexed tree.
+    pub async fn resolve_directory_scope(
+        &self,
+        root: &Path,
+        scope: &Path,
+        watermark: Revision,
+        max_pages: usize,
+    ) -> Result<Option<crate::snapshot::EntryId>, Error> {
+        use std::path::Component;
+        if !root.is_absolute()
+            || !(1..=1_000_000).contains(&max_pages)
+            || scope
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(protocol("invalid indexed scope or page budget"));
+        }
+        let relative = scope
+            .strip_prefix(root)
+            .map_err(|_| protocol("indexed scope is outside its root"))?;
+        if relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(protocol("invalid indexed scope"));
+        }
+        let mut parent = root.to_owned();
+        let mut parent_id = None;
+        let mut remaining = max_pages;
+        let mut components = relative.components();
+        loop {
+            let child = components.next().map(|part| parent.join(part.as_os_str()));
+            if child.is_none() && parent_id.is_some() {
+                return Ok(parent_id);
+            }
+            let mut after = None;
+            let found = loop {
+                if remaining == 0 {
+                    return Err(protocol("indexed scope page budget exhausted"));
+                }
+                remaining -= 1;
+                let request = super::DirectoryRequest {
+                    root: root.to_owned(),
+                    directory: parent_id,
+                    after,
+                    before: None,
+                    limit: super::MAX_QUERY_PAGE,
+                    watermark: Some(watermark),
+                };
+                let page = self.directory(&request).await?;
+                let dir = &page.directory.entry;
+                if page.watermark != watermark
+                    || dir.path != parent
+                    || dir.kind != crate::snapshot::EntryKind::Directory
+                    || parent_id.is_some_and(|id| dir.id != id)
+                    || (parent_id.is_none() && dir.parent.is_some())
+                    || page.children.len() > request.limit as usize
+                    || !page
+                        .children
+                        .windows(2)
+                        .all(|pair| pair[0].entry.id < pair[1].entry.id)
+                    || page.children.iter().any(|entry| {
+                        entry.entry.parent != Some(dir.id)
+                            || entry.entry.path.parent() != Some(parent.as_path())
+                            || after.is_some_and(|id| entry.entry.id <= id)
+                    })
+                    || page.next.is_some_and(|id| {
+                        page.children.last().map(|entry| entry.entry.id) != Some(id)
+                    })
+                {
+                    return Err(protocol("invalid indexed scope page"));
+                }
+                let Some(child) = &child else {
+                    return Ok(Some(dir.id));
+                };
+                if let Some(entry) = page
+                    .children
+                    .iter()
+                    .find(|entry| &entry.entry.path == child)
+                {
+                    if entry.entry.kind != crate::snapshot::EntryKind::Directory {
+                        return Ok(None);
+                    }
+                    break Some(entry.entry.id);
+                }
+                match page.next {
+                    Some(next) if after.is_none_or(|old| next > old) => after = Some(next),
+                    Some(_) => return Err(protocol("indexed scope cursor did not advance")),
+                    None => break None,
+                }
+            };
+            let Some(id) = found else { return Ok(None) };
+            parent_id = Some(id);
+            parent = child.expect("a child was selected");
+        }
+    }
+
     /// Read one non-authoritative page from the current scan attempt.
     pub async fn preview_directory(
         &self,

@@ -9,6 +9,12 @@ use super::{Client, ForceRefreshState, StreamEvent};
 use crate::{index::Revision, snapshot::Snapshot};
 
 const PREVIEW_PAGE_INTERVAL: Duration = Duration::from_millis(500);
+type PreviewPageTask = (
+    super::PreviewDirectoryRequest,
+    PreviewBrowse,
+    Revision,
+    Result<Option<super::PreviewDirectoryPage>, super::Error>,
+);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PreviewBrowse {
@@ -225,7 +231,10 @@ mod preview_throttle_tests {
 
 /// A completed refresh can be too large to materialize as one snapshot.
 pub enum ForcedRefreshResult {
-    Snapshot(Snapshot),
+    Snapshot {
+        snapshot: Snapshot,
+        watermark: Revision,
+    },
     Paged {
         root: std::path::PathBuf,
         watermark: Revision,
@@ -269,8 +278,8 @@ pub async fn stream_forced_refresh(
     requested: &Path,
     publish: impl FnMut(ForcedRefreshUpdate),
 ) -> Result<Snapshot, String> {
-    match stream_forced_refresh_inner(client, requested, publish, false, None).await? {
-        ForcedRefreshResult::Snapshot(snapshot) => Ok(snapshot),
+    match stream_forced_refresh_inner(client, requested, publish, false, None, None).await? {
+        ForcedRefreshResult::Snapshot { snapshot, .. } => Ok(snapshot),
         ForcedRefreshResult::Paged { .. } => Err("refreshed index requires a paged view".into()),
     }
 }
@@ -282,16 +291,25 @@ pub async fn stream_forced_refresh_paged(
     requested: &Path,
     publish: impl FnMut(ForcedRefreshUpdate),
 ) -> Result<ForcedRefreshResult, String> {
-    stream_forced_refresh_inner(client, requested, publish, true, None).await
+    stream_forced_refresh_inner(client, requested, publish, true, None, None).await
 }
 
 pub(crate) async fn stream_forced_refresh_browsing(
     client: &Client,
     requested: &Path,
     directory: Arc<Mutex<PreviewBrowse>>,
+    scope: &Path,
     publish: impl FnMut(ForcedRefreshUpdate),
 ) -> Result<ForcedRefreshResult, String> {
-    stream_forced_refresh_inner(client, requested, publish, true, Some(directory)).await
+    stream_forced_refresh_inner(
+        client,
+        requested,
+        publish,
+        true,
+        Some(directory),
+        Some(scope),
+    )
+    .await
 }
 
 async fn stream_forced_refresh_inner(
@@ -300,6 +318,7 @@ async fn stream_forced_refresh_inner(
     mut publish: impl FnMut(ForcedRefreshUpdate),
     allow_paged: bool,
     directory: Option<Arc<Mutex<PreviewBrowse>>>,
+    scope: Option<&Path>,
 ) -> Result<ForcedRefreshResult, String> {
     let mut cursor = client
         .status()
@@ -322,23 +341,20 @@ async fn stream_forced_refresh_inner(
     let mut latest_base: Option<Revision> = None;
     let mut pending_preview: Option<StreamEvent> = None;
     let mut requested_directory: Option<PreviewBrowse> = None;
-    let mut page_tasks: tokio::task::JoinSet<(
-        super::PreviewDirectoryRequest,
-        Revision,
-        Option<super::PreviewDirectoryPage>,
-    )> = tokio::task::JoinSet::new();
+    let mut page_tasks: tokio::task::JoinSet<PreviewPageTask> = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
             result = page_tasks.join_next(), if !page_tasks.is_empty() => {
-                if let Some(Ok((request, base, page))) = result
+                if let Some(Ok((request, browse, base, page))) = result
                     && preview_page_current(base, request.epoch, latest_base, latest_preview.as_ref())
                     && let Some(latest) = latest_preview.as_ref()
-                    && matches_browse_request(directory.as_deref(), PreviewBrowse {
-                        directory: request.directory, after: request.after, before: request.before,
-                    })
+                    && matches_browse_request(directory.as_deref(), browse)
                 {
-                    let browse = PreviewBrowse { directory: request.directory, after: request.after, before: request.before };
-                    if let Some(page) = page.filter(|page| super::bridge::proxy::valid_preview_page(&request, page)) {
+                    if let Err(super::Error::Protocol(message)) = &page {
+                        publish(ForcedRefreshUpdate::Clear);
+                        return Err(message.clone());
+                    }
+                    if let Some(page) = page.ok().flatten().filter(|page| super::bridge::proxy::valid_preview_page(&request, page)) {
                         let mut descriptor = latest.clone();
                         descriptor.revision = request.revision;
                         publish(ForcedRefreshUpdate::Paged {
@@ -380,10 +396,10 @@ async fn stream_forced_refresh_inner(
                         limit: super::MAX_QUERY_PAGE,
                     };
                     let client = client.clone();
+                    let scope = scope.map(Path::to_path_buf);
                     page_tasks.spawn(async move {
-                        let page = tokio::time::timeout(Duration::from_secs(5), client.preview_directory(&request))
-                            .await.ok().and_then(Result::ok);
-                        (request, base, page)
+                        let (request, page) = scoped_preview_page(&client, request, scope.as_deref()).await;
+                        (request, browse, base, page)
                     });
                 }
                 let status = client.force_refresh_status(&ticket).await.map_err(|error| {
@@ -444,7 +460,7 @@ async fn stream_forced_refresh_inner(
                             publish(ForcedRefreshUpdate::Clear);
                             return Err("completed refresh returned a different root".into());
                         }
-                        return Ok(ForcedRefreshResult::Snapshot(snapshot));
+                        return Ok(ForcedRefreshResult::Snapshot { snapshot, watermark: response.watermark });
                     }
                 }
             }
@@ -499,10 +515,10 @@ async fn stream_forced_refresh_inner(
                                 && admit_preview_page(&mut last_preview_page, paged.epoch, Instant::now()) {
                                 requested_directory = Some(browse);
                                 let client = client.clone();
+                                let scope = scope.map(Path::to_path_buf);
                                 page_tasks.spawn(async move {
-                                    let page = tokio::time::timeout(Duration::from_secs(5), client.preview_directory(&request))
-                                        .await.ok().and_then(Result::ok);
-                                    (request, base, page)
+                                    let (request, page) = scoped_preview_page(&client, request, scope.as_deref()).await;
+                                    (request, browse, base, page)
                                 });
                             }
                             publish(ForcedRefreshUpdate::Paged { instance, root, generation, descriptor: paged, page: None, page_request: None });
@@ -554,6 +570,38 @@ async fn stream_forced_refresh_inner(
             }
         }
     }
+}
+
+pub(super) async fn scoped_preview_page(
+    client: &Client,
+    mut request: super::PreviewDirectoryRequest,
+    scope: Option<&Path>,
+) -> (
+    super::PreviewDirectoryRequest,
+    Result<Option<super::PreviewDirectoryPage>, super::Error>,
+) {
+    let page = tokio::time::timeout(Duration::from_secs(5), async {
+        if let Some(scope) = scope.filter(|scope| *scope != request.root) {
+            if request.directory.is_none() {
+                request.directory = client.resolve_preview_scope(&request, scope, 4096).await?;
+                if request.directory.is_none() {
+                    return Ok(None);
+                }
+            }
+            let page = client.preview_directory(&request).await?;
+            if !page.page.directory.entry.path.starts_with(scope) {
+                return Err(super::Error::Protocol(
+                    "preview directory escaped the requested scope".into(),
+                ));
+            }
+            Ok(Some(page))
+        } else {
+            client.preview_directory(&request).await.map(Some)
+        }
+    })
+    .await
+    .unwrap_or(Err(super::Error::Timeout));
+    (request, page)
 }
 
 async fn verify_fresh_pages(

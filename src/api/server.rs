@@ -3452,6 +3452,18 @@ mod tests {
         assert_eq!(page.page.directory.entry.path, root);
         assert_eq!(page.ancestors.len(), 1);
         let scope = root.join("selected").join("nested");
+        let (scoped_request, scoped_page) = super::super::forced_refresh::scoped_preview_page(
+            &client,
+            request.clone(),
+            Some(&scope),
+        )
+        .await;
+        let scoped_page = scoped_page.unwrap().unwrap();
+        assert_eq!(scoped_page.page.directory.entry.path, scope);
+        assert!(super::super::bridge::proxy::valid_preview_page(
+            &scoped_request,
+            &scoped_page
+        ));
         assert!(
             client
                 .resolve_preview_scope(&request, &scope, 1)
@@ -3501,6 +3513,58 @@ mod tests {
                 .is_err()
         );
         assert_eq!(index.read().unwrap().watermark(), Revision(0));
+    }
+
+    #[tokio::test]
+    async fn committed_scope_resolution_is_watermark_fenced() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("selected/nested")).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[update]).unwrap();
+        let watermark = index.read().unwrap().watermark();
+        let client = super::super::Client::in_process(Api::new(index, Arc::new(NoRoots)).unwrap());
+        let scope = root.join("selected/nested");
+        let id = client
+            .resolve_directory_scope(&root, &scope, watermark, 3)
+            .await
+            .unwrap()
+            .unwrap();
+        let page = client
+            .directory(&super::super::DirectoryRequest {
+                root: root.clone(),
+                directory: Some(id),
+                after: None,
+                before: None,
+                limit: 1,
+                watermark: Some(watermark),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.directory.entry.path, scope);
+        assert!(
+            client
+                .resolve_directory_scope(&root, &scope, watermark, 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            client
+                .resolve_directory_scope(&root, &root.join("missing"), watermark, 2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            client
+                .resolve_directory_scope(&root, &scope, Revision(watermark.0 + 1), 3)
+                .await
+                .is_err()
+        );
     }
 
     #[cfg(target_os = "linux")]

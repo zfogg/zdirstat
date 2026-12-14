@@ -2336,7 +2336,7 @@ pub fn run_remote_refresh(
             let workspace = Workspace {
                 client: Some(client),
                 local_scan: Some(feed),
-                force_follow_root: (!direct).then_some(root),
+                force_follow_root: Some(root),
                 file_message: direct.then(|| {
                     "Direct MFT data is provisional; notifications can be delayed or missed".into()
                 }),
@@ -5293,31 +5293,39 @@ where
             }
             if local_scan_state.as_ref().is_some_and(|state| {
                 !state.active && state.problem.is_none() && state.snapshot.is_some()
-            }) && let Some(root) = workspace.force_follow_root.take()
+            }) && let Some(follow) = local_scan_state
+                .as_ref()
+                .and_then(|state| state.remote_follow.clone())
+                && workspace.force_follow_root.take().is_some()
                 && let Some(client) = workspace.client.clone()
             {
                 let request = crate::api::DirectoryRequest {
-                    root: root.clone(),
-                    directory: None,
+                    root: follow.root.clone(),
+                    directory: Some(follow.directory),
                     after: None,
                     before: None,
                     limit: 256,
                     watermark: None,
                 };
-                let revision = local_scan_state
-                    .as_ref()
-                    .and_then(|state| state.remote_revision);
+                let revision = follow.revision;
+                if workspace.file_message.as_deref()
+                    == Some(
+                        "Direct MFT data is provisional; notifications can be delayed or missed",
+                    )
+                {
+                    workspace.file_message = None;
+                }
                 let waiting_for_pinned_page = revision.is_some();
                 workspace.paged = Some(if let Some(revision) = revision {
                     PagedFeed::start_read_only_pinned(
                         client,
                         request,
-                        Some(root),
+                        Some(follow.root),
                         interval,
                         revision,
                     )?
                 } else {
-                    PagedFeed::start_read_only(client, request, Some(root), interval)?
+                    PagedFeed::start_read_only(client, request, Some(follow.root), interval)?
                 });
                 workspace.initial_preview_feed = true;
                 if !waiting_for_pinned_page && let Some(map) = app.as_mut() {
