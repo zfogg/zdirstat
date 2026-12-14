@@ -1432,6 +1432,15 @@ impl PagedFeed {
         Self::start_mode(client, request, canonical, interval, true)
     }
 
+    pub fn start_live(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, request, canonical, interval, true)
+    }
+
     pub fn start_read_only(
         client: Client,
         request: DirectoryRequest,
@@ -1840,7 +1849,8 @@ pub(super) async fn follow(
                 let first_scan = error.downcast_ref::<crate::api::Error>().is_some_and(|error| {
                     matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "first_scan")
                 });
-                if first_scan
+                if request_refresh
+                    && first_scan
                     && admitted_root.as_ref() != Some(&admission_root)
                     && let Ok(
                         RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh,

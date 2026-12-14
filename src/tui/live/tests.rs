@@ -78,6 +78,64 @@ async fn paged_feed_requests_first_scan_when_no_index_exists() {
     server.abort();
 }
 
+#[tokio::test]
+async fn read_only_paged_feed_never_admits_a_missing_root_scan() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingRefresh {
+        root: PathBuf,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountingRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            RefreshReply::Busy
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        index,
+        Arc::new(CountingRefresh {
+            root: root.clone(),
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
+    let mut feed = crate::tui::paged_live::PagedFeed::start_read_only(
+        Client::in_process(api),
+        crate::api::DirectoryRequest {
+            root,
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
+        None,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if feed.view.borrow_and_update().problem.is_some() {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("missing read-only root should report a problem");
+    drop(feed);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
 #[test]
 fn preview_is_uncommitted_and_reset_is_generation_fenced() {
     let (_temp, root, _index, snapshot) = indexed_tree();

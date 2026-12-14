@@ -2739,21 +2739,31 @@ fn run_indexed_inner(
             } else {
                 None
             };
-            let feed = PagedFeed::start_read_only(
-                client.clone(),
-                crate::api::DirectoryRequest {
-                    root,
-                    directory: initial_directory
-                        .as_ref()
-                        .map(|initial| initial.directory.id),
-                    after: None,
-                    before: None,
-                    limit: 256,
-                    watermark: None,
-                },
-                Some(canonical),
-                frame_interval(fps),
-            )?;
+            let request = crate::api::DirectoryRequest {
+                root,
+                directory: initial_directory
+                    .as_ref()
+                    .map(|initial| initial.directory.id),
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            };
+            let feed = if initial_directory.is_some() {
+                PagedFeed::start_read_only(
+                    client.clone(),
+                    request,
+                    Some(canonical),
+                    frame_interval(fps),
+                )?
+            } else {
+                PagedFeed::start_live(
+                    client.clone(),
+                    request,
+                    Some(canonical),
+                    frame_interval(fps),
+                )?
+            };
             let workspace = Workspace {
                 client: Some(client),
                 initial_preview_feed: initial.is_some(),
