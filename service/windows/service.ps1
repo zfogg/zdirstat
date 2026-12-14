@@ -58,6 +58,11 @@ function Find-ConfigRoot([string[]] $Candidates, [string] $Scope, [string] $Name
     return $Candidates[0]
 }
 
+function Get-ProgramDirectory([string] $Base, [string] $Name) {
+    if ($Name -eq 'zdirstat') { return Join-Path $Base 'bin' }
+    return Join-Path (Join-Path (Join-Path $Base 'instances') $Name) 'bin'
+}
+
 function Assert-RegularFile([string] $Path) {
     if ((Test-Path -LiteralPath $Path) -and
         ((Get-Item -LiteralPath $Path -Force).Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory))) {
@@ -311,7 +316,7 @@ try {
     $programDataHome = Join-Path (Join-Path (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'zdirstat') 'service') $name
     $programDataState = Join-Path $programDataHome 'state'
     $programDataConfig = Join-Path (Join-Path $programDataHome 'config') 'config.toml'
-    $program = if ($stage) { Join-Path (Absolute-Path $stage) 'bin' } else { Join-Path $base 'bin' }
+    $program = if ($stage) { Join-Path (Absolute-Path $stage) 'bin' } else { Get-ProgramDirectory $base $name }
     if ($options.ContainsKey('InstallDir')) {
         if ($scope -ne 'system') { throw '-InstallDir applies only to system scope.' }
         $program = Absolute-Path $options['InstallDir']

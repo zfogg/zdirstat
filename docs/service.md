@@ -225,6 +225,9 @@ zdirstat --server http://127.0.0.1:8118 'C:\Scan Fixture'
 ```
 
 Use `--name=NAME` or `-Name NAME` on every operation for a named instance.
+New named Windows instances install their executables under
+`zdirstat\instances\NAME\bin`; the default instance remains in `zdirstat\bin`.
+Existing registrations continue to use their recorded executable paths.
 `--stage=DIR` or `-Stage DIR` renders an inspectable install in an absolute
 directory without registering a system job or requesting elevation. Stop keeps
 the installation and data. Restart waits for shutdown and the index lease to

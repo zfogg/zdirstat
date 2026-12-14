@@ -279,6 +279,39 @@ fn windows_compatibility_entry_point_forwards_arguments_and_exit_status() {
 
 #[cfg(windows)]
 #[test]
+fn windows_named_instances_use_distinct_program_directories() {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_WINDOWS_SCRIPT, [ref]$tokens, [ref]$errors)
+if ($errors.Count -ne 0) { throw 'Could not parse service script' }
+$function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-ProgramDirectory' }, $true)
+if (!$function) { throw 'Program directory function missing' }
+Invoke-Expression $function.Extent.Text
+$base = 'C:\fixture\zdirstat'
+$default = Get-ProgramDirectory $base 'zdirstat'
+$first = Get-ProgramDirectory $base 'first'
+$second = Get-ProgramDirectory $base 'second'
+if ($default -ne 'C:\fixture\zdirstat\bin') { throw "Unexpected default path $default" }
+if ($first -ne 'C:\fixture\zdirstat\instances\first\bin' -or $second -ne 'C:\fixture\zdirstat\instances\second\bin') { throw 'Named instance paths are not isolated' }
+if ($default -eq $first -or $first -eq $second) { throw 'Instances share a binary directory' }
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", check])
+        .env("ZDIRSTAT_WINDOWS_SCRIPT", script)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_config_selection_preserves_existing_service_settings() {
     let temporary = tempfile::tempdir().unwrap();
     let script =
