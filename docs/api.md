@@ -9,6 +9,11 @@ zdirstat --server 127.0.0.1 --indexed /path/to/tree
 
 Use `server --index` to run the indexer alongside the listener. Without `--index`, the server opens an existing database without acquiring a writer lease and follows committed updates from its writer; it cannot request scans itself. Use `--index-file PATH` to select the database. Provisional scan frames are currently available only when the indexer and server run together.
 
+With `server --index --scan-method mft`, supported roots use the provisional
+direct-MFT source. If it cannot be established, the server uses the walk
+indexer on demand. The separate `index` process currently uses walk for an MFT
+request because the separate-process direct-MFT transport is not implemented.
+
 Use `--root` repeatedly to allow refreshes of several directories. The working directory is the default
 refresh root. The foreground process scans on demand. A cached open renders the committed snapshot
 and asks the server to catch up. An open without a cached snapshot waits for the first committed scan.

@@ -903,6 +903,128 @@ async fn first_scan_streams_bounded_preview_without_advancing_revision() {
 }
 
 #[tokio::test]
+async fn standalone_mft_index_reports_walk_fallback() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let database = fixture.path().join("state").join("index.sqlite3");
+    let mut indexer = binary(fixture.path())
+        .args(["index", "--scan-method", "mft", "--root"])
+        .arg(&root)
+        .arg("--data-dir")
+        .arg(fixture.path().join("state"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if Index::read_existing(&database)
+                .ok()
+                .and_then(|read| read.snapshot(&root).ok().flatten())
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    indexer.kill().unwrap();
+    let output = indexer.wait_with_output().unwrap();
+    finished.expect("standalone walk fallback did not finish");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("standalone direct MFT indexing is unavailable; using filesystem walk")
+    );
+}
+
+#[tokio::test]
+async fn foreground_mft_server_selects_direct_or_walk_without_duplicate_indexing() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tree");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("visible"), b"data").unwrap();
+    let root = fs::canonicalize(root).unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(temp.path())
+            .args([
+                "server",
+                "--index",
+                "--scan-method",
+                "mft",
+                "--port",
+                "0",
+                "--data-dir",
+            ])
+            .arg(temp.path().join("data"))
+            .arg("--root")
+            .arg(&root),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let direct = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let direct = client.direct_mft_roots().await.unwrap();
+            if direct.iter().any(|item| {
+                item.startup.phase == zdirstat::api::direct_mft::DirectStartupPhase::Ready
+            }) {
+                break true;
+            }
+            let status = client.status().await.unwrap();
+            if status
+                .progress
+                .iter()
+                .any(|item| item.message.as_deref() == Some("Using filesystem walk"))
+            {
+                assert!(status.roots.iter().all(|item| item.revision.0 == 0));
+                break false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("neither direct source nor walk fallback became ready");
+    if direct {
+        assert!(client.snapshot(&root).await.unwrap().snapshot.is_none());
+    } else {
+        assert!(client.direct_mft_roots().await.unwrap().is_empty());
+        client.refresh(&root).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if client
+                    .status()
+                    .await
+                    .unwrap()
+                    .roots
+                    .iter()
+                    .any(|item| item.revision.0 > 0)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("requested walk did not finish");
+        let snapshot = client
+            .snapshot(&root)
+            .await
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .into_snapshot()
+            .unwrap();
+        assert!(
+            snapshot
+                .entries()
+                .any(|entry| entry.path.ends_with("visible"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn foreground_binary_and_indexed_clients_share_committed_state() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();

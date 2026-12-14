@@ -276,9 +276,9 @@ impl Refresh for ManagedRefresh {
 
 /// Advertise configured roots while walk roots are admitted independently
 /// after backend classification. Direct roots do not accept index mutations.
-struct ClassifiedRefresh {
-    roots: Vec<PathBuf>,
-    walk: ManagedRefresh,
+pub(super) struct ClassifiedRefresh {
+    pub(super) roots: Vec<PathBuf>,
+    pub(super) walk: ManagedRefresh,
 }
 
 impl Refresh for ClassifiedRefresh {
@@ -388,7 +388,7 @@ fn asynchronous() -> io::Result<tokio::runtime::Runtime> {
 
 /// Select only a disjoint root or one uniquely matching indexed root. An
 /// unresolved alias or overlapping indexed scope must stay on the walk path.
-fn legacy_direct_candidate(root: &Path, indexed: &[PathBuf]) -> Option<Option<PathBuf>> {
+pub(super) fn legacy_direct_candidate(root: &Path, indexed: &[PathBuf]) -> Option<Option<PathBuf>> {
     let root = dunce::canonicalize(root).ok()?;
     let mut exact = None;
     for existing in indexed {
@@ -459,18 +459,24 @@ async fn retire_legacy_for_direct(
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-async fn classify_managed_root(
+pub(super) async fn classify_managed_root(
     root: PathBuf,
     legacy: Option<(PathBuf, zdirstat::index::Revision)>,
     api: Api,
     walk: RefreshHandle,
     observations_per_second: usize,
+    on_demand: bool,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     use api::direct_supervisor::{DirectCandidate, DirectCandidateState, DirectSupervisorStatus};
     let fallback = |message: String| {
         eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
-        match walk.add_root(root.clone()) {
+        let admitted = if on_demand {
+            walk.add_root_on_demand(root.clone())
+        } else {
+            walk.add_root(root.clone())
+        };
+        match admitted {
             Ok(_) => api.progress(api::Progress {
                 root: root.clone(),
                 phase: RefreshPhase::Queued,
@@ -717,9 +723,10 @@ async fn serve(
         }
     }
     let refresh = RefreshHandle::new(walk_roots)?;
-    if classify {
-        settings.ntfs_mft = false;
-    }
+    // The persistent index is the walk backend. An MFT request is handled by
+    // the direct source above; if that source cannot be used, fall back to
+    // walk rather than persisting a second copy of MFT file records.
+    settings.ntfs_mft = false;
     let refresh_api: Arc<dyn Refresh> = if classify {
         Arc::new(ClassifiedRefresh {
             roots: configured.clone(),
@@ -780,6 +787,7 @@ async fn serve(
                 api.clone(),
                 refresh.clone(),
                 rate,
+                false,
                 stopped.clone(),
             )));
         }
@@ -959,7 +967,8 @@ mod tests {
         let api =
             zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        super::classify_managed_root(root.clone(), None, api, walk.clone(), 100, stopped).await;
+        super::classify_managed_root(root.clone(), None, api, walk.clone(), 100, false, stopped)
+            .await;
         assert_eq!(walk.roots(), vec![root]);
     }
 
@@ -988,6 +997,7 @@ mod tests {
             api,
             walk.clone(),
             100,
+            false,
             stopped,
         )
         .await;

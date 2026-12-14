@@ -109,11 +109,15 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let lease = Arc::new(lease);
     let index = Index::open(&database)?;
     let roots = vec![root.clone()];
+    if matches
+        .get_one::<String>("scan-method")
+        .is_some_and(|value| value == "mft")
+    {
+        eprintln!("standalone direct MFT indexing is unavailable; using filesystem walk");
+    }
     let settings = Settings {
         roots: roots.clone(),
-        ntfs_mft: matches
-            .get_one::<String>("scan-method")
-            .is_some_and(|value| value == "mft"),
+        ntfs_mft: false,
         state_directory: Some(data.clone()),
         index_file: Some(database.clone()),
         ..Settings::default()

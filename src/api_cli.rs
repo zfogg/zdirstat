@@ -206,9 +206,57 @@ pub(super) fn server(
         })?
     };
     let start_revision = index.read()?.watermark();
-    let refresh = runs_indexer
-        .then(|| RefreshHandle::new_on_demand(roots.clone()))
-        .transpose()?;
+    let wants_direct = runs_indexer
+        && matches
+            .get_one::<String>("scan-method")
+            .is_some_and(|v| v == "mft")
+        && cfg!(any(windows, target_os = "linux", target_os = "macos"));
+    let internal_paths = if wants_direct {
+        match zdirstat::daemon::ServiceInternalPaths::register(
+            &data_dir,
+            &crate::process_log::directory(),
+            &database,
+            &roots,
+        ) {
+            Ok(paths) => paths,
+            Err(error) => {
+                eprintln!("direct MFT unavailable: cannot protect server paths: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let classify = wants_direct && internal_paths.is_some();
+    let mut candidates = Vec::new();
+    let configured = if classify {
+        RefreshHandle::new_on_demand(roots.clone())?.roots()
+    } else {
+        roots.clone()
+    };
+    let mut walk_roots = Vec::new();
+    if classify {
+        let read = index.read()?;
+        let indexed = read.roots()?;
+        for root in &configured {
+            match crate::daemon_cli::legacy_direct_candidate(root, &indexed) {
+                Some(legacy) => {
+                    let legacy = legacy
+                        .map(|path| read.root_revision(&path).map(|revision| (path, revision)))
+                        .transpose()?;
+                    candidates.push((root.clone(), legacy));
+                }
+                None => walk_roots.push(root.clone()),
+            }
+        }
+    } else {
+        walk_roots.clone_from(&roots);
+    }
+    let refresh = if runs_indexer {
+        Some(RefreshHandle::new_on_demand(walk_roots)?)
+    } else {
+        None
+    };
     let bridge = if runs_indexer {
         None
     } else {
@@ -221,6 +269,10 @@ pub(super) fn server(
         }))
     };
     let refresh_api: Arc<dyn api::Refresh> = match &refresh {
+        Some(handle) if classify => Arc::new(crate::daemon_cli::ClassifiedRefresh {
+            roots: configured,
+            walk: crate::daemon_cli::ManagedRefresh(handle.clone()),
+        }),
         Some(handle) => Arc::new(crate::daemon_cli::ManagedRefresh(handle.clone())),
         None => bridge.as_ref().expect("standalone bridge").0.clone(),
     };
@@ -280,20 +332,23 @@ pub(super) fn server(
         let commit_api = api.clone();
         let progress_api = api.clone();
         let preview_api = api.clone();
+        let (classification_stop, stopped) = tokio::sync::watch::channel(false);
+        let mut classifications = Vec::new();
         let worker = if let Some(refresh) = refresh {
             let settings = WatchSettings {
                 roots,
-                ntfs_mft: matches
-                    .get_one::<String>("scan-method")
-                    .is_some_and(|v| v == "mft"),
+                // Direct MFT is classified separately; the durable writer is
+                // always the native walk fallback.
+                ntfs_mft: false,
                 state_directory: Some(dunce::canonicalize(&data_dir)?),
                 index_file: Some(database.clone()),
                 ..WatchSettings::default()
             };
-            Some(WatchRuntime::start_revisions_with_preview(
+            let rate = settings.observations_per_second.get() as usize;
+            let worker = WatchRuntime::start_revisions_with_preview(
                 index.clone(),
                 settings,
-                refresh,
+                refresh.clone(),
                 move |revisions| Ok(commit_api.publish_revisions(revisions)?),
                 move |progress| {
                     let phase = if progress.committing {
@@ -314,7 +369,16 @@ pub(super) fn server(
                     });
                 },
                 move |preview| preview_api.preview(preview),
-            )?)
+            )?;
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if classify {
+                for (root, legacy) in candidates {
+                    classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
+                        root, legacy, api.clone(), refresh.clone(), rate, true, stopped.clone(),
+                    )));
+                }
+            }
+            Some(worker)
         } else {
             None
         };
@@ -349,6 +413,10 @@ pub(super) fn server(
             println!("zdirstat API listening at {}://{address}", bound.scheme());
         }
         let result = bound.serve(async move { interrupt.wait().await }).await;
+        classification_stop.send_replace(true);
+        for mut task in classifications {
+            if tokio::time::timeout(Duration::from_secs(5), &mut task).await.is_err() { task.abort(); }
+        }
         if let Some(publisher) = publisher {
             publisher.abort();
         }
@@ -357,6 +425,7 @@ pub(super) fn server(
             let _ = thread.join();
         }
         drop(worker);
+        drop(internal_paths);
         drop(lease);
         Ok(result?)
     })

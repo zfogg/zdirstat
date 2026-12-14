@@ -69,7 +69,7 @@ also be overridden with `zdirstat daemon --scan-method walk|mft` or
 watching its roots and performs its first scan when a client requests one.
 On restart it reconciles any previously indexed roots to catch offline changes.
 
-For a managed daemon, an MFT request probes each root separately. A supported,
+For a managed daemon or foreground `server --index`, an MFT request probes each root separately. A supported,
 accessible root without overlapping legacy index data uses the provisional
 direct-MFT source; unavailable or unsupported roots use the walk indexer.
 Slow probes remain pending rather than triggering a second indexer. Direct
@@ -81,6 +81,10 @@ the transition. Ambiguous or overlapping indexed roots remain on walk.
 Retirement rewrites retained history in one transaction, during which other
 index writes wait. Stopping the daemon cancels and rolls back an unfinished
 retirement.
+
+The separate `zdirstat index` process currently uses the walk backend even when
+MFT is requested; it reports that fallback. Direct MFT queries across the
+separate-process bridge are not yet available.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports

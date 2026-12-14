@@ -421,7 +421,7 @@ impl RefreshHandle {
             .roots
             .lock()
             .map_err(|_| io::Error::other("refresh roots lock unavailable"))?;
-        if roots.contains_key(&guard) {
+        if roots.keys().any(|root| dunce::simplified(root) == guard) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "cannot retire an active walk root",
@@ -461,13 +461,27 @@ impl RefreshHandle {
     /// Add a newly classified walk root to the running writer. Existing roots
     /// are unchanged and a new root starts with a full reconciliation.
     pub fn add_root(&self, root: PathBuf) -> io::Result<bool> {
+        self.add_root_with_mode(root, false)
+    }
+
+    /// Admit a foreground root without scheduling its first walk until asked.
+    pub fn add_root_on_demand(&self, root: PathBuf) -> io::Result<bool> {
+        self.add_root_with_mode(root, true)
+    }
+
+    fn add_root_with_mode(&self, root: PathBuf, on_demand: bool) -> io::Result<bool> {
         if !root.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "daemon root must be absolute",
             ));
         }
-        let root = match dunce::canonicalize(&root) {
+        let resolved = if on_demand {
+            std::fs::canonicalize(&root)
+        } else {
+            dunce::canonicalize(&root)
+        };
+        let root = match resolved {
             Ok(root) if root.is_dir() => root,
             Ok(_) => {
                 return Err(io::Error::new(
@@ -505,7 +519,7 @@ impl RefreshHandle {
             .lock()
             .map_err(|_| io::Error::other("retirement queue unavailable"))?
             .active
-            .contains(&root)
+            .contains(dunce::simplified(&root))
         {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -521,13 +535,17 @@ impl RefreshHandle {
                 pending: BTreeSet::new(),
                 retries: BTreeMap::new(),
                 ready_at: now,
-                reconcile_at: now,
+                reconcile_at: if on_demand {
+                    now + Duration::from_secs(365 * 24 * 3600)
+                } else {
+                    now
+                },
                 active: false,
                 last_completed: None,
                 queued_reconcile: None,
                 active_reconcile: None,
                 request_parent: None,
-                on_demand: false,
+                on_demand,
             },
         );
         drop(roots);
