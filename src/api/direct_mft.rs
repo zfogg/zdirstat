@@ -2851,6 +2851,40 @@ where
     Ok(())
 }
 
+/// Join the pinned Unix volume, scoped directory stream, and metadata reader
+/// on the MFT-owning thread. The caller must supply a checkpoint that proves
+/// continuity for this exact volume; this adapter does not create that proof.
+/// Initial root verification is not yet charged to a client work budget.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn serve_pinned_scoped_mft<C>(
+    source: std::sync::Arc<crate::scan::PinnedScopedIndex>,
+    checkpoint: C,
+    max_directories: usize,
+    stream_capacity: usize,
+    requests: DirectRequests,
+) -> io::Result<()>
+where
+    C: Fn() -> io::Result<Checkpoint>,
+{
+    let volume = source.open_verified_volume()?;
+    let mft = volume.raw_mft().map_err(io::Error::other)?;
+    let index = source.open_index()?;
+    let directories = pinned_scoped_directory_source(source.clone(), stream_capacity)?;
+    serve_native_mft(
+        source.root_path(),
+        source.root_reference(),
+        source.native_volume(),
+        &mft,
+        index,
+        directories,
+        checkpoint,
+        || source.verify_pinned_root(&mft),
+        max_directories,
+        requests,
+    )
+}
+
 pub type DirectReplySender<T> = tokio::sync::oneshot::Sender<io::Result<T>>;
 pub type DirectReplyReceiver<T> = tokio::sync::oneshot::Receiver<io::Result<T>>;
 
@@ -3358,6 +3392,85 @@ mod tests {
         }
         assert!(names.iter().any(|name| name == "hello.txt"));
         assert!(names.iter().any(|name| name == "sub"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn pinned_service_rejects_missing_continuity_proof() {
+        let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let source = std::sync::Arc::new(
+            crate::scan::PinnedScopedIndex::open(&mount.join("sample")).unwrap(),
+        );
+        let (_sender, requests) = direct_request_channel(1).unwrap();
+        let error = serve_pinned_scoped_mft(
+            source,
+            || {
+                Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no continuity proof",
+                ))
+            },
+            128,
+            1,
+            requests,
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    async fn pinned_service_queries_fixture_metadata_with_test_checkpoint() {
+        let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let source = std::sync::Arc::new(
+            crate::scan::PinnedScopedIndex::open(&mount.join("sample")).unwrap(),
+        );
+        // This synthetic checkpoint is for the disposable fixture only; it is
+        // not evidence of continuity on a live NTFS volume.
+        let checkpoint = Checkpoint {
+            instance: [1; 16],
+            volume: [2; 16],
+            journal: 1,
+            generation: 1,
+        };
+        let (sender, thread) = spawn_direct_worker(4, move |requests| {
+            serve_pinned_scoped_mft(source, || Ok(checkpoint.clone()), 128, 1, requests)
+        })
+        .unwrap();
+        let mut cursor = None;
+        let mut entries = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pinned query did not finish"
+            );
+            let page = sender.page(1, cursor, 16, 16).await.unwrap();
+            entries.extend(page.entries);
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        assert!(entries.iter().any(|entry| {
+            entry
+                .entry
+                .path
+                .file_name()
+                .is_some_and(|name| name == "hello.txt")
+        }));
+        assert!(entries.iter().any(|entry| {
+            entry
+                .entry
+                .path
+                .file_name()
+                .is_some_and(|name| name == "sub")
+        }));
+        sender.shutdown();
+        thread.join().unwrap().unwrap();
     }
 
     #[test]

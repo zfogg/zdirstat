@@ -254,6 +254,47 @@ impl PinnedScopedIndex {
         self.reference
     }
 
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn native_volume(&self) -> u64 {
+        self.object.volume
+    }
+
+    /// Reopen the device through its retained descriptor and check the full
+    /// root reference against the native root before returning the MFT source.
+    /// This does not establish a consistent point-in-time view of a live MFT.
+    pub(crate) fn open_verified_volume(&self) -> io::Result<Volume> {
+        use std::os::fd::AsRawFd;
+        let prefix = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        let volume = Volume::from_device_path(format!("{prefix}/{}", self.anchor.as_raw_fd()))
+            .map_err(io::Error::other)?;
+        let raw = volume.raw_mft().map_err(io::Error::other)?;
+        self.verify_pinned_root(&raw)?;
+        drop(raw);
+        Ok(volume)
+    }
+
+    /// `raw` must come from this source's `open_verified_volume`; it remains
+    /// tied to that retained descriptor for its entire lifetime.
+    pub(crate) fn verify_pinned_root(&self, raw: &ntfs_mft::RawMft<'_>) -> io::Result<()> {
+        let entry = raw
+            .read_record((self.object.file as u64) & 0x0000_ffff_ffff_ffff)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS worker root is unavailable"))?;
+        if entry.file_reference.get() != self.reference
+            || native::observe(&self.root)?.0.object != Some(self.object)
+        {
+            return Err(io::Error::other("NTFS worker root changed"));
+        }
+        Ok(())
+    }
+
     /// Open an index without a work budget for initial source setup.
     pub(crate) fn open_index(
         &self,
@@ -287,27 +328,10 @@ impl PinnedScopedIndex {
             super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
         >,
     > {
-        use std::os::fd::AsRawFd;
         if flow.cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
-        let prefix = if cfg!(target_os = "linux") {
-            "/proc/self/fd"
-        } else {
-            "/dev/fd"
-        };
-        let volume = Volume::from_device_path(format!("{prefix}/{}", self.anchor.as_raw_fd()))
-            .map_err(io::Error::other)?;
-        let raw = volume.raw_mft().map_err(io::Error::other)?;
-        let entry = raw
-            .read_record((self.object.file as u64) & 0x0000_ffff_ffff_ffff)
-            .map_err(io::Error::other)?
-            .ok_or_else(|| io::Error::other("NTFS worker root is unavailable"))?;
-        if entry.file_reference.get() != self.reference
-            || native::observe(&self.root)?.0.object != Some(self.object)
-        {
-            return Err(io::Error::other("NTFS worker root changed"));
-        }
+        self.open_verified_volume()?;
         let mut index = super::ntfs_index::DirectoryIndex::new(self.reader.pinned_reader()?)?;
         verify_scoped_root_with_flow(
             &mut index,
