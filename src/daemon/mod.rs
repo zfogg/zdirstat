@@ -1445,7 +1445,13 @@ fn work(
                             &mut retries,
                             progress,
                             preview,
-                            (inspect_root, settings.ntfs_mft, preview_enabled, generation),
+                            (
+                                inspect_root,
+                                settings.ntfs_mft,
+                                preview_enabled,
+                                generation,
+                                PREVIEW_ENTRY_LIMIT,
+                            ),
                         ),
                         Err(error) => Err(error),
                     };
@@ -1826,9 +1832,10 @@ fn refresh(
         bool,
         bool,
         Option<u64>,
+        usize,
     ),
 ) -> Result<Update, Error> {
-    let (inspect, ntfs_mft, preview_enabled, forced_generation) = options;
+    let (inspect, ntfs_mft, preview_enabled, forced_generation, preview_limit) = options;
     let read = index.read()?;
     let previous = read.by_path(&status.root, &status.root)?;
     let first_scan = previous.is_none();
@@ -1892,12 +1899,12 @@ fn refresh(
                 .descendants
                 .files
                 .saturating_add(entry.entry.descendants.directories)
-                < PREVIEW_ENTRY_LIMIT as u64
+                < preview_limit as u64
         }) {
         read.snapshot(&status.root)
             .ok()
             .flatten()
-            .filter(|snapshot| snapshot.entries().len() <= PREVIEW_ENTRY_LIMIT)
+            .filter(|snapshot| snapshot.entries().len() <= preview_limit)
     } else {
         None
     };
@@ -1913,14 +1920,14 @@ fn refresh(
         if !preview_enabled || subtree.is_some() {
             None
         } else if forced_generation.is_some() {
-            Some(ProgressiveSnapshot::new(PREVIEW_ENTRY_LIMIT))
+            Some(ProgressiveSnapshot::new(preview_limit))
         } else if let Some(previous) = &preview_previous {
             Some(ProgressiveSnapshot::with_previous(
-                PREVIEW_ENTRY_LIMIT,
+                preview_limit,
                 previous.clone(),
             ))
         } else {
-            first_scan.then(|| ProgressiveSnapshot::new(PREVIEW_ENTRY_LIMIT))
+            first_scan.then(|| ProgressiveSnapshot::new(preview_limit))
         }
     };
     let mut builder = new_builder();
@@ -3242,7 +3249,7 @@ mod tests {
             &mut retries,
             &|_| {},
             &preview,
-            (inspect_root, true, true, Some(43)),
+            (inspect_root, true, true, Some(43), PREVIEW_ENTRY_LIMIT),
         );
         assert!(result.is_err());
         let events = events.lock().unwrap();
@@ -3259,6 +3266,92 @@ mod tests {
         assert_eq!(read.watermark(), before);
         assert!(read.snapshot(&root).unwrap().is_none());
     }
+    #[test]
+    fn forced_refresh_switches_to_paged_preview_without_old_entries() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old"), b"old").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+        let previous = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[previous]).unwrap();
+        std::fs::remove_file(root.join("old")).unwrap();
+        for number in 0..8 {
+            std::fs::write(root.join(format!("fresh-{number}")), b"new").unwrap();
+        }
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            loading: None,
+        };
+        let events = Mutex::new(Vec::new());
+        let preview = |event: Preview| match event {
+            Preview::Snapshot { snapshot, .. } => {
+                assert!(
+                    snapshot
+                        .entries()
+                        .all(|entry| entry.path != root.join("old"))
+                );
+                events
+                    .lock()
+                    .unwrap()
+                    .push(("snapshot", snapshot.entries().len()));
+            }
+            Preview::Paged(page) => {
+                let page = page.directory(None, None, None, 50).unwrap().unwrap();
+                assert!(
+                    page.children
+                        .iter()
+                        .all(|entry| entry.entry.path != root.join("old"))
+                );
+                events.lock().unwrap().push(("paged", page.children.len()));
+            }
+            Preview::Clear { .. } => events.lock().unwrap().push(("clear", 0)),
+            Preview::Failed { message, .. } => panic!("preview failed: {message}"),
+            Preview::RemotePaged { .. } => panic!("unexpected remote preview"),
+        };
+        let update = refresh(
+            &index,
+            &Pacer::new(NonZeroU32::new(100_000).unwrap()),
+            &handle.0,
+            &mut status,
+            &mut BTreeSet::new(),
+            &|_| {},
+            &preview,
+            (inspect_root, false, true, Some(42), 3),
+        )
+        .unwrap();
+        let events = events.lock().unwrap();
+        let snapshot = events
+            .iter()
+            .position(|(kind, _)| *kind == "snapshot")
+            .expect("initial in-memory preview");
+        let paged = events
+            .iter()
+            .position(|(kind, _)| *kind == "paged")
+            .expect("paged preview after the limit");
+        assert!(snapshot < paged);
+        assert!(events[paged].1 >= 3);
+        assert_eq!(events.last(), Some(&("clear", 0)));
+        drop(events);
+        index.commit_revision(&[update]).unwrap();
+        let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+        assert_eq!(snapshot.entries().len(), 9);
+        assert!(
+            snapshot
+                .entries()
+                .all(|entry| entry.path != root.join("old"))
+        );
+    }
+
     #[test]
     fn failed_refresh_clears_preview_and_does_not_commit() {
         use super::*;
@@ -3297,7 +3390,7 @@ mod tests {
             &mut retries,
             &|_| {},
             &preview,
-            (inspect_root, false, true, Some(42)),
+            (inspect_root, false, true, Some(42), PREVIEW_ENTRY_LIMIT),
         );
         assert!(result.is_err());
         let events = events.lock().unwrap();
@@ -3653,6 +3746,7 @@ mod tests {
                 false,
                 false,
                 None,
+                PREVIEW_ENTRY_LIMIT,
             ),
         )
         .unwrap();
@@ -3681,7 +3775,7 @@ mod tests {
             &mut BTreeSet::new(),
             &|_| {},
             &|_| {},
-            (inspect_root, false, false, None),
+            (inspect_root, false, false, None, PREVIEW_ENTRY_LIMIT),
         )
         .unwrap();
         index.commit(&[update]).unwrap();
@@ -3710,7 +3804,7 @@ mod tests {
             &mut BTreeSet::new(),
             &|_| {},
             &|_| {},
-            (inspect_root, false, false, None),
+            (inspect_root, false, false, None, PREVIEW_ENTRY_LIMIT),
         )
         .unwrap();
         index.commit(&[update]).unwrap();
