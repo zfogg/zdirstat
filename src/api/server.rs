@@ -3409,23 +3409,24 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
     if let Some(start) = start {
         let _ = start.send(());
     }
+    let mut pending = match direct_initial_events(&mut receiver, initial_status) {
+        Ok(pending) => pending,
+        Err(()) => {
+            direct_stream_resnapshot(&mut socket, &request.instance).await?;
+            return Ok(());
+        }
+    };
     let mut sent_finished = false;
-    if let Some(event) =
-        initial_status.filter(|event| matches!(event.as_ref(), DirectLiveEvent::Finished { .. }))
-    {
-        let frame = serde_json::json!({"instance":request.instance, "event":event.as_ref()});
-        send(
-            &mut socket,
-            Message::Text(serde_json::to_string(&frame)?.into()),
-        )
-        .await?;
-        sent_finished = true;
-    }
     let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
     let mut next_ping = Instant::now() + HEARTBEAT;
     loop {
         tokio::select! {
-            event = receiver.recv() => match event {
+            event = async {
+                match pending.pop_front() {
+                    Some(event) => Ok(event),
+                    None => receiver.recv().await,
+                }
+            } => match event {
                 Ok(event) => {
                     if !current() {
                         direct_stream_resnapshot(&mut socket, &request.instance).await?;
@@ -3465,6 +3466,42 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
                 Some(Ok(Message::Pong(_))) => {},
                 _ => return Ok(()),
             }
+        }
+    }
+}
+
+// A Finished watch value is published after all batches, but before its
+// matching broadcast event. Drain the subscriber's already-queued batches
+// first; otherwise a late subscriber can receive Finished before a batch.
+fn direct_initial_events(
+    receiver: &mut tokio::sync::broadcast::Receiver<Arc<super::direct_live::DirectLiveEvent>>,
+    status: Option<Arc<super::direct_live::DirectLiveEvent>>,
+) -> Result<std::collections::VecDeque<Arc<super::direct_live::DirectLiveEvent>>, ()> {
+    use super::direct_live::DirectLiveEvent;
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut pending = std::collections::VecDeque::new();
+    let Some(finished) =
+        status.filter(|event| matches!(event.as_ref(), DirectLiveEvent::Finished { .. }))
+    else {
+        return Ok(pending);
+    };
+    loop {
+        match receiver.try_recv() {
+            Ok(event) => {
+                let terminal = matches!(
+                    event.as_ref(),
+                    DirectLiveEvent::Finished { .. } | DirectLiveEvent::Invalidated { .. }
+                );
+                pending.push_back(event);
+                if terminal {
+                    return Ok(pending);
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                pending.push_back(finished);
+                return Ok(pending);
+            }
+            Err(TryRecvError::Lagged(_) | TryRecvError::Closed) => return Err(()),
         }
     }
 }
@@ -3874,6 +3911,52 @@ mod tests {
         assert!(pending.is_some());
         expire_direct_reservation(&mut pending, now + DIRECT_RESERVATION_TIME);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn direct_late_join_drains_batches_before_finished_and_rejects_lag() {
+        use super::super::direct_live::DirectLiveEvent;
+        let (sender, mut receiver) = tokio::sync::broadcast::channel(2);
+        sender
+            .send(Arc::new(DirectLiveEvent::Batch {
+                sequence: 1,
+                entries: Vec::new(),
+                directories: Vec::new(),
+            }))
+            .unwrap();
+        let finished = Arc::new(DirectLiveEvent::Finished { sequence: 1 });
+        let mut events = direct_initial_events(&mut receiver, Some(finished.clone())).unwrap();
+        assert!(matches!(
+            events.pop_front().as_deref(),
+            Some(DirectLiveEvent::Batch { sequence: 1, .. })
+        ));
+        assert!(matches!(
+            events.pop_front().as_deref(),
+            Some(DirectLiveEvent::Finished { sequence: 1 })
+        ));
+        assert!(events.is_empty());
+        let mut late = sender.subscribe();
+        let mut events = direct_initial_events(&mut late, Some(finished)).unwrap();
+        assert!(matches!(
+            events.pop_front().as_deref(),
+            Some(DirectLiveEvent::Finished { sequence: 1 })
+        ));
+        for sequence in 2..=4 {
+            sender
+                .send(Arc::new(DirectLiveEvent::Batch {
+                    sequence,
+                    entries: Vec::new(),
+                    directories: Vec::new(),
+                }))
+                .unwrap();
+        }
+        assert!(
+            direct_initial_events(
+                &mut receiver,
+                Some(Arc::new(DirectLiveEvent::Finished { sequence: 4 }))
+            )
+            .is_err()
+        );
     }
 
     #[test]
