@@ -3,7 +3,10 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     io,
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -13,7 +16,9 @@ use notify::{
 };
 use ntfs_reader::{Journal, JournalOptions, Reason, Volume};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW,
 };
 
 const MAX_RENAMES: usize = 4096;
@@ -24,6 +29,7 @@ pub(super) struct JournalWatch {
     device: PathBuf,
     mount: PathBuf,
     root: PathBuf,
+    root_volume: Option<u64>,
     events: Events,
 }
 
@@ -53,6 +59,21 @@ impl Events {
         })
     }
 
+    fn may_probe_outside(reason: Reason) -> bool {
+        let data = Reason::DATA_OVERWRITE
+            | Reason::DATA_EXTEND
+            | Reason::DATA_TRUNCATION
+            | Reason::BASIC_INFO_CHANGE
+            | Reason::NAMED_DATA_OVERWRITE
+            | Reason::NAMED_DATA_EXTEND
+            | Reason::NAMED_DATA_TRUNCATION;
+        reason.intersects(data) && reason.bits() & !(data | Reason::CLOSE).bits() == 0
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scope, journal fields and verification are independent"
+    )]
     fn translate_scoped(
         &mut self,
         root: &Path,
@@ -61,6 +82,7 @@ impl Events {
         attributes: u32,
         path: Option<PathBuf>,
         excluded: &impl Fn(&Path) -> bool,
+        single_link: &impl Fn(&Path, u128) -> bool,
     ) -> io::Result<Option<Event>> {
         // Keep internal database and log writes from triggering the
         // conservative outside-file reconciliation below.
@@ -68,6 +90,12 @@ impl Events {
             return Ok(None);
         }
         if self.outside_scope(root, path.as_deref(), reason, id) {
+            if attributes & 0x10 == 0
+                && Self::may_probe_outside(reason)
+                && path.as_deref().is_some_and(|path| single_link(path, id))
+            {
+                return Ok(None);
+            }
             return Ok(Self::outside_file_fallback(root, attributes));
         }
         self.translate(reason, id, attributes, path)
@@ -216,13 +244,40 @@ impl JournalWatch {
         let device = PathBuf::from(OsString::from_wide(&guid[..end]));
         let volume = Volume::new(&device).map_err(io::Error::other)?;
         let journal = Journal::new(volume, JournalOptions::default()).map_err(io::Error::other)?;
+        let root_volume = crate::scan::observe_file(root)
+            .ok()
+            .filter(|(_, issues)| issues.is_empty())
+            .and_then(|(entry, _)| entry.object.map(|object| object.volume));
         Ok(Self {
             journal,
             device,
             mount: mount_path,
             root: root.to_owned(),
+            root_volume,
             events: Events::default(),
         })
+    }
+
+    fn verified_single_link(path: &Path, expected_id: u128, volume: Option<u64>) -> bool {
+        let Some(volume) = volume else { return false };
+        let Ok(file) = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        else {
+            return false;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        metadata.is_file()
+            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && metadata.number_of_links() == Some(1)
+            && crate::scan::file_identity(&file)
+                .ok()
+                .flatten()
+                .is_some_and(|object| object.volume == volume && object.file == expected_id)
     }
 
     fn path(&self, record: &ntfs_reader::UsnRecord) -> Option<PathBuf> {
@@ -272,6 +327,7 @@ impl JournalWatch {
                     record.file_attributes,
                     path,
                     &excluded,
+                    &|path, id| Self::verified_single_link(path, id, self.root_volume),
                 )? {
                     visit(event);
                 }
@@ -460,7 +516,15 @@ mod tests {
             Reason::FILE_DELETE,
         ] {
             let fallback = events
-                .translate_scoped(root, reason, 1, 0, Some(outside.clone()), &excluded)
+                .translate_scoped(
+                    root,
+                    reason,
+                    1,
+                    0,
+                    Some(outside.clone()),
+                    &excluded,
+                    &|_, _| false,
+                )
                 .unwrap()
                 .unwrap();
             assert_eq!(fallback.paths, [root.to_owned()]);
@@ -477,7 +541,8 @@ mod tests {
                     1,
                     0,
                     Some(internal.clone()),
-                    &excluded
+                    &excluded,
+                    &|_, _| panic!("excluded paths must not be probed")
                 )
                 .unwrap()
                 .is_none()
@@ -490,22 +555,109 @@ mod tests {
                     1,
                     0x10,
                     Some(outside.clone()),
-                    &excluded
+                    &excluded,
+                    &|_, _| false
                 )
                 .unwrap()
                 .is_none()
         );
         assert!(
             events
-                .translate_scoped(root, Reason::CLOSE, 1, 0, Some(outside), &excluded)
+                .translate_scoped(
+                    root,
+                    Reason::CLOSE,
+                    1,
+                    0,
+                    Some(outside.clone()),
+                    &excluded,
+                    &|_, _| false
+                )
                 .unwrap()
                 .is_none()
         );
         assert!(
             events
-                .translate_scoped(root, Reason::DATA_OVERWRITE, 1, 0, None, &excluded)
+                .translate_scoped(
+                    root,
+                    Reason::DATA_OVERWRITE,
+                    1,
+                    0,
+                    None,
+                    &excluded,
+                    &|_, _| false
+                )
                 .is_err()
         );
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::DATA_OVERWRITE,
+                    1,
+                    0,
+                    Some(outside.clone()),
+                    &excluded,
+                    &|_, _| true
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::HARD_LINK_CHANGE | Reason::DATA_OVERWRITE,
+                    1,
+                    0,
+                    Some(outside),
+                    &excluded,
+                    &|_, _| true
+                )
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn single_link_probe_checks_identity_volume_and_link_count() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("file");
+        std::fs::write(&path, b"data").unwrap();
+        let (entry, issues) = crate::scan::observe_file(&path).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        let object = entry.object.unwrap();
+        assert!(JournalWatch::verified_single_link(
+            &path,
+            object.file,
+            Some(object.volume)
+        ));
+        assert!(!JournalWatch::verified_single_link(
+            &path,
+            object.file.wrapping_add(1),
+            Some(object.volume)
+        ));
+        assert!(!JournalWatch::verified_single_link(
+            &path,
+            object.file,
+            None
+        ));
+        assert!(!JournalWatch::verified_single_link(
+            &path,
+            object.file,
+            Some(object.volume.wrapping_add(1))
+        ));
+        std::fs::hard_link(&path, fixture.path().join("second-name")).unwrap();
+        assert!(!JournalWatch::verified_single_link(
+            &path,
+            object.file,
+            Some(object.volume)
+        ));
+        std::fs::remove_file(path).unwrap();
+        assert!(!JournalWatch::verified_single_link(
+            &fixture.path().join("file"),
+            object.file,
+            Some(object.volume)
+        ));
     }
 
     #[test]

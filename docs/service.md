@@ -263,9 +263,10 @@ can refresh without scanning siblings when their indexed ancestry is stable.
 Managed walk-indexed roots use the native watcher. The indexing runtime also
 supports the Windows USN journal when its MFT preference is enabled and the
 journal is accessible; a gap, unresolvable event, or queue overflow schedules
-reconciliation. The journal covers the whole volume, so a file change outside
-a narrower root also reconciles that root: the file may have a hard link inside
-it. This can increase work on a busy volume. Direct-MFT roots use the
+reconciliation. The journal covers the whole volume. For outside file changes,
+the watcher checks file identity, volume, and link count when possible; it
+reconciles a narrower root if an inside hard link cannot be ruled out. This can
+increase work on a busy volume. Direct-MFT roots use the
 provisional notifications described above.
 Move notifications reconcile both affected
 branches in one update when possible.
