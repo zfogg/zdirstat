@@ -2126,9 +2126,9 @@ fn refresh(
     let new_builder = |paged_available: bool| {
         if !preview_enabled || subtree.is_some() {
             None
-        } else if forced_generation.is_some() && paged_available {
-            // Forced refreshes must stream fresh data without first building a
-            // large in-memory frame that can exceed the bridge message limit.
+        } else if (forced_generation.is_some() || first_scan) && paged_available {
+            // Fresh scans can stream without first building a large in-memory
+            // frame that can exceed the bridge message limit.
             None
         } else if forced_generation.is_some() {
             Some(ProgressiveSnapshot::new(preview_limit))
@@ -3872,6 +3872,63 @@ mod tests {
         assert_eq!(read.watermark(), before);
         assert!(read.snapshot(&root).unwrap().is_none());
     }
+    #[test]
+    fn initial_walk_starts_with_a_usable_paged_preview() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            loading: None,
+        };
+        let events = Mutex::new(Vec::new());
+        let preview = |event: Preview| {
+            match &event {
+                Preview::Paged(page) => {
+                    let page = page
+                        .directory(None, None, None, 50)
+                        .unwrap()
+                        .expect("root page must exist");
+                    assert_eq!(page.directory.entry.path, root);
+                }
+                Preview::Snapshot { .. } => panic!("initial scan should use bounded pages"),
+                _ => {}
+            }
+            events.lock().unwrap().push(event);
+        };
+        refresh(
+            &index,
+            &Pacer::new(NonZeroU32::new(100_000).unwrap()),
+            &handle.0,
+            &mut status,
+            &mut BTreeSet::new(),
+            &|_| {},
+            &preview,
+            false,
+            (inspect_root, false, true, None, 3),
+        )
+        .unwrap();
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Preview::Paged(_)))
+        );
+        assert!(matches!(events.last(), Some(Preview::Clear { .. })));
+    }
+
     #[test]
     fn forced_refresh_starts_with_paged_preview_without_old_entries() {
         let fixture = tempfile::tempdir().unwrap();
