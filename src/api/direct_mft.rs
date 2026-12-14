@@ -1706,13 +1706,12 @@ pub struct ObservedDirectoryPage<P> {
 /// directory state is retained. Files with unresolved hard-link attribution
 /// contribute to counts but not byte lower bounds.
 pub struct ProvisionalTotals {
-    directories: HashMap<u64, ProvisionalDirectory>,
+    store: TotalsStore,
     max_directories: usize,
+    directory_count: usize,
     next_sequence: u64,
     failed: bool,
     checkpoint: Checkpoint,
-    dirty: HashSet<u64>,
-    pending: VecDeque<u64>,
 }
 
 /// A partial directory summary suitable for a batched live update.
@@ -1723,13 +1722,115 @@ pub struct DirectoryProgress {
     pub subtree_bytes: crate::snapshot::ByteSizes,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct ProvisionalDirectory {
     parent: Option<u64>,
     files: u64,
     directories: u64,
     apparent: Option<u64>,
     allocated: Option<u64>,
+}
+
+enum TotalsStore {
+    Memory {
+        directories: HashMap<u64, ProvisionalDirectory>,
+        dirty: HashSet<u64>,
+        pending: VecDeque<u64>,
+    },
+    Temporary {
+        connection: rusqlite::Connection,
+        _directory: crate::index::preview::PreviewDirectory,
+    },
+}
+
+impl TotalsStore {
+    fn get(&self, id: u64) -> io::Result<Option<ProvisionalDirectory>> {
+        use rusqlite::OptionalExtension;
+        match self {
+            Self::Memory { directories, .. } => Ok(directories.get(&id).copied()),
+            Self::Temporary { connection, .. } => {
+                let bytes: Option<Vec<u8>> = connection
+                    .query_row(
+                        "SELECT value FROM totals WHERE id=?1",
+                        [id.to_be_bytes().as_slice()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(io::Error::other)?;
+                bytes
+                    .map(|value| serde_json::from_slice(&value).map_err(io::Error::other))
+                    .transpose()
+            }
+        }
+    }
+
+    fn put(&mut self, id: u64, value: ProvisionalDirectory) -> io::Result<()> {
+        match self {
+            Self::Memory {
+                directories,
+                dirty,
+                pending,
+            } => {
+                directories.insert(id, value);
+                if dirty.insert(id) {
+                    pending.push_back(id);
+                }
+            }
+            Self::Temporary { connection, .. } => {
+                let value = serde_json::to_vec(&value).map_err(io::Error::other)?;
+                connection.execute("INSERT INTO totals(id,value) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value", rusqlite::params![id.to_be_bytes().as_slice(), value]).map_err(io::Error::other)?;
+                connection
+                    .execute(
+                        "INSERT OR IGNORE INTO pending(id) VALUES(?1)",
+                        [id.to_be_bytes().as_slice()],
+                    )
+                    .map_err(io::Error::other)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self) -> io::Result<Option<u64>> {
+        use rusqlite::OptionalExtension;
+        match self {
+            Self::Memory { dirty, pending, .. } => {
+                let id = pending.pop_front();
+                if let Some(id) = id {
+                    dirty.remove(&id);
+                }
+                Ok(id)
+            }
+            Self::Temporary { connection, .. } => {
+                let row: Option<(i64, Vec<u8>)> = connection
+                    .query_row(
+                        "SELECT sequence,id FROM pending ORDER BY sequence LIMIT 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(io::Error::other)?;
+                let Some((sequence, bytes)) = row else {
+                    return Ok(None);
+                };
+                let bytes: [u8; 8] = bytes.try_into().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid temporary aggregate ID")
+                })?;
+                connection
+                    .execute("DELETE FROM pending WHERE sequence=?1", [sequence])
+                    .map_err(io::Error::other)?;
+                Ok(Some(u64::from_be_bytes(bytes)))
+            }
+        }
+    }
+
+    fn has_pending(&self) -> io::Result<bool> {
+        match self {
+            Self::Memory { pending, .. } => Ok(!pending.is_empty()),
+            Self::Temporary { connection, .. } => connection
+                .query_row("SELECT EXISTS(SELECT 1 FROM pending)", [], |row| row.get(0))
+                .map_err(io::Error::other),
+        }
+    }
 }
 
 impl ProvisionalTotals {
@@ -1748,13 +1849,53 @@ impl ProvisionalTotals {
             allocated: None,
         };
         Ok(Self {
-            directories: HashMap::from([(1, root)]),
+            store: TotalsStore::Memory {
+                directories: HashMap::from([(1, root)]),
+                dirty: HashSet::from([1]),
+                pending: VecDeque::from([1]),
+            },
             max_directories,
+            directory_count: 1,
             next_sequence: 1,
             failed: false,
             checkpoint,
-            dirty: HashSet::from([1]),
-            pending: VecDeque::from([1]),
+        })
+    }
+
+    /// Keep only directory aggregates in protected temporary storage; file
+    /// observations remain sourced from the MFT and are never persisted here.
+    fn temporary(checkpoint: Checkpoint) -> io::Result<Self> {
+        let directory = crate::index::preview::PreviewDirectory::create(None)?;
+        let connection = rusqlite::Connection::open(directory.path().join("totals.sqlite"))
+            .map_err(io::Error::other)?;
+        connection
+            .execute_batch(
+                "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
+             CREATE TABLE totals(id BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;\
+             CREATE TABLE pending(sequence INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE);",
+            )
+            .map_err(io::Error::other)?;
+        let mut store = TotalsStore::Temporary {
+            connection,
+            _directory: directory,
+        };
+        store.put(
+            1,
+            ProvisionalDirectory {
+                parent: None,
+                files: 0,
+                directories: 0,
+                apparent: None,
+                allocated: None,
+            },
+        )?;
+        Ok(Self {
+            store,
+            max_directories: usize::MAX,
+            directory_count: 1,
+            next_sequence: 1,
+            failed: false,
+            checkpoint,
         })
     }
 
@@ -1781,13 +1922,13 @@ impl ProvisionalTotals {
         }
         let is_directory = item.observation.kind == EntryKind::Directory;
         let is_file = item.observation.kind == EntryKind::File;
-        if is_directory && self.directories.contains_key(&item.id) {
+        if is_directory && self.store.get(item.id)?.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "duplicate MFT aggregate directory ID",
             ));
         }
-        if is_directory && self.directories.len() >= self.max_directories {
+        if is_directory && self.directory_count >= self.max_directories {
             return Err(io::Error::new(
                 io::ErrorKind::OutOfMemory,
                 format!(
@@ -1813,7 +1954,7 @@ impl ProvisionalTotals {
                     "MFT aggregate ancestry exceeds its bound",
                 ));
             }
-            let directory = self.directories.get(&id).ok_or_else(|| {
+            let directory = self.store.get(id)?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "MFT aggregate parent missing")
             })?;
             directory
@@ -1838,7 +1979,10 @@ impl ProvisionalTotals {
             parent = directory.parent;
         }
         for id in chain {
-            let directory = self.directories.get_mut(&id).expect("validated directory");
+            let mut directory = self
+                .store
+                .get(id)?
+                .ok_or_else(|| io::Error::other("MFT aggregate directory disappeared"))?;
             directory.files += u64::from(is_file);
             directory.directories += u64::from(is_directory);
             if let Some(value) = apparent {
@@ -1847,12 +1991,10 @@ impl ProvisionalTotals {
             if let Some(value) = allocated {
                 directory.allocated = Some(directory.allocated.unwrap_or(0) + value);
             }
-            if self.dirty.insert(id) {
-                self.pending.push_back(id);
-            }
+            self.store.put(id, directory)?;
         }
         if is_directory {
-            self.directories.insert(
+            self.store.put(
                 item.id,
                 ProvisionalDirectory {
                     parent: Some(item.parent_id),
@@ -1861,10 +2003,11 @@ impl ProvisionalTotals {
                     apparent: None,
                     allocated: None,
                 },
-            );
-            if self.dirty.insert(item.id) {
-                self.pending.push_back(item.id);
-            }
+            )?;
+            self.directory_count = self
+                .directory_count
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("MFT aggregate directory count overflow"))?;
         }
         self.next_sequence += 1;
         Ok(())
@@ -1883,7 +2026,7 @@ impl ProvisionalTotals {
             ));
         }
         let value = |n: Option<u64>| n.map_or(Bytes::Unknown, Bytes::Partial);
-        let result = self.directories.get(&id).map(|directory| {
+        let result = self.store.get(id)?.map(|directory| {
             (
                 Counts {
                     files: directory.files,
@@ -1953,12 +2096,11 @@ impl ProvisionalTotals {
             return Err(io::Error::other("MFT aggregate must be restarted"));
         }
         let result = (|| {
-            let mut updates = Vec::with_capacity(limit.min(self.pending.len()));
+            let mut updates = Vec::with_capacity(limit);
             while updates.len() < limit {
-                let Some(id) = self.pending.pop_front() else {
+                let Some(id) = self.store.pop()? else {
                     break;
                 };
-                self.dirty.remove(&id);
                 let (descendants, subtree_bytes) = self
                     .get(source, id)?
                     .ok_or_else(|| io::Error::other("MFT aggregate directory disappeared"))?;
@@ -2574,7 +2716,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         source: S,
         root: DirectoryNode,
         frontier: Q,
-        max_directories: usize,
+        _max_directories: usize,
     ) -> io::Result<Self> {
         let checkpoint = source.checkpoint()?;
         if checkpoint.continuity == DirectContinuity::Unknown {
@@ -2602,7 +2744,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 MAX_IDENTITIES,
                 MAX_IDENTITY_NAME_BYTES,
             )?,
-            totals: ProvisionalTotals::new(checkpoint.clone(), max_directories)?,
+            totals: ProvisionalTotals::temporary(checkpoint.clone())?,
             cursors: CursorStore::new(checkpoint, 1024)?,
             update_gate,
             source,
@@ -2704,7 +2846,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             return Ok(Vec::new());
         }
         let updates = self.totals.drain_updates(&self.source, limit)?;
-        if !self.totals.pending.is_empty() {
+        if self.totals.store.has_pending()? {
             self.update_gate.changed();
         }
         Ok(updates)
@@ -5094,6 +5236,39 @@ mod tests {
         let (child_counts, child_bytes) = totals.get(&source, 2).unwrap().unwrap();
         assert_eq!((child_counts.files, child_counts.directories), (2, 0));
         assert_eq!(child_bytes.apparent, Bytes::Partial(7));
+
+        let mut temporary = ProvisionalTotals::temporary(source.checkpoint().unwrap()).unwrap();
+        for (sequence, item) in [
+            make(2, 1, EntryKind::Directory, None, Bytes::Unknown),
+            make(3, 2, EntryKind::File, Some(1), Bytes::Known(7)),
+            make(4, 2, EntryKind::File, Some(2), Bytes::Known(100)),
+        ]
+        .iter()
+        .enumerate()
+        {
+            temporary.apply(sequence as u64 + 1, item).unwrap();
+        }
+        assert_eq!(
+            temporary.get(&source, 1).unwrap(),
+            totals.get(&source, 1).unwrap()
+        );
+        assert_eq!(
+            temporary.get(&source, 2).unwrap(),
+            totals.get(&source, 2).unwrap()
+        );
+        assert_eq!(
+            temporary.drain_updates(&source, 1).unwrap(),
+            totals.drain_updates(&source, 1).unwrap()
+        );
+        assert_eq!(
+            temporary.drain_updates(&source, 4).unwrap(),
+            totals.drain_updates(&source, 4).unwrap()
+        );
+        assert!(!temporary.store.has_pending().unwrap());
+        temporary
+            .apply(4, &make(5, 2, EntryKind::File, Some(1), Bytes::Known(3)))
+            .unwrap();
+        assert_eq!(temporary.drain_updates(&source, 4).unwrap().len(), 2);
 
         let mut bounded = ProvisionalTotals::new(source.checkpoint().unwrap(), 1).unwrap();
         let error = bounded
