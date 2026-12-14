@@ -436,6 +436,63 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE pointing to a disposable NTFS image"]
+    fn windows_overlapped_image_readers_match_on_pinned_source() {
+        use crate::volume::VolumeSource;
+        use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
+        let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x40000000)
+            .open(&image)
+            .unwrap();
+        let volume = Volume::mock(
+            HANDLE(file.into_raw_handle()),
+            VolumeSource::MountPoint(image.into()),
+        );
+        let mft = volume.raw_mft().unwrap();
+        let expected: Vec<_> = (0..mft.record_count().min(512))
+            .filter_map(|number| {
+                mft.read_record(number).ok().flatten().map(|entry| {
+                    (
+                        number,
+                        entry.file_reference,
+                        entry.is_directory,
+                        entry.real_size,
+                    )
+                })
+            })
+            .collect();
+        assert!(expected.iter().any(|entry| entry.0 == 5));
+        assert!(expected.len() > 10);
+        let source = volume.pinned_source().unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                let source = source.clone();
+                let expected = &expected;
+                scope.spawn(move || {
+                    let volume = source.open().unwrap();
+                    let mft = volume.raw_mft().unwrap();
+                    let reader = mft
+                        .byte_reader_with_buffer_size(buffer_bytes(16 * 1024))
+                        .unwrap();
+                    let options = crate::MftStreamOptions::new(mft.file_record_size()).unwrap();
+                    let mut stream = crate::MftStream::from_reader(reader, options).unwrap();
+                    for _ in 0..4 {
+                        for &(number, reference, directory, size) in expected.iter().rev() {
+                            let record = stream.read_record(number).unwrap();
+                            assert_eq!(record.entry.file_reference, reference);
+                            assert_eq!(record.entry.is_directory, directory);
+                            assert_eq!(record.entry.real_size, size);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn positional_readers_keep_independent_cursors_and_own_their_files() {
