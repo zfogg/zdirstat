@@ -537,6 +537,37 @@ async fn separate_server_clears_indexer_root_authority_on_disconnect() {
     .await
     .expect("disconnected indexer root stayed configured");
     assert!(client.snapshot(&root).await.unwrap().snapshot.is_some());
+
+    let _restarted = Server(
+        binary(fixture.path())
+            .args(["index", "--scan-method", "walk", "--root"])
+            .arg(&root)
+            .arg("--data-dir")
+            .arg(&data)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let status = client.status().await.unwrap();
+            if status
+                .roots
+                .iter()
+                .any(|entry| entry.root == root && entry.configured == Some(true))
+                && status
+                    .progress
+                    .iter()
+                    .any(|entry| entry.root == root && entry.observed > 0)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("reconnected indexer did not restore root progress");
 }
 
 #[tokio::test]

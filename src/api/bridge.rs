@@ -1692,15 +1692,6 @@ mod tests {
         let (_previews, receiver) = PreviewPublisher::channel();
         let (progress, progress_receiver) =
             tokio::sync::watch::channel(std::collections::BTreeMap::new());
-        let (mut client, server) = tokio::io::duplex(4096);
-        let worker = tokio::spawn(serve_indexer_with_progress(
-            server,
-            control,
-            "e".repeat(32),
-            receiver,
-            Some(progress_receiver),
-        ));
-        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
         let item = super::super::Progress {
             root: "/fixture".into(),
             phase: super::super::RefreshPhase::Scanning,
@@ -1720,6 +1711,17 @@ mod tests {
             roots.insert(item.root.clone(), std::sync::Arc::new(item));
             roots.insert(second.root.clone(), std::sync::Arc::new(second));
         });
+        // A late-joining server must receive the existing snapshot without a
+        // further scan event or filesystem change.
+        let (mut client, server) = tokio::io::duplex(4096);
+        let worker = tokio::spawn(serve_indexer_with_progress(
+            server,
+            control,
+            "e".repeat(32),
+            receiver,
+            Some(progress_receiver),
+        ));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
         let event = read_frame_async::<Response>(&mut client).await.unwrap();
         assert!(
             matches!(event.message, Response::Event { event } if matches!(&*event, StreamEvent::Progress { roots } if roots.len() == 2 && roots.iter().any(|root| root.observed == 7 && root.loading == Some(crate::loading::LoadingProgress { kind: crate::loading::LoadingKind::Files, completed: 2, total: Some(5) })) && roots.iter().any(|root| root.observed == 11)))
