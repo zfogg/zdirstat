@@ -72,6 +72,19 @@ pub(crate) trait RootVerificationFlow {
     fn inspected(&self, child: bool) -> io::Result<()>;
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+impl RootVerificationFlow for () {
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn credit(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn inspected(&self, _child: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn verify_scoped_root<R: io::Read + io::Seek>(
     index: &mut super::ntfs_index::DirectoryIndex<R>,
@@ -206,8 +219,20 @@ pub(crate) struct PinnedScopedIndex {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
 impl PinnedScopedIndex {
+    #[cfg(test)]
     pub(crate) fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_flow(root, &())
+    }
+
+    /// Open and verify a scoped source under the caller's startup work flow.
+    pub(crate) fn open_with_flow(
+        root: &Path,
+        flow: &impl RootVerificationFlow,
+    ) -> io::Result<Self> {
         use std::os::fd::AsRawFd;
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         let root = std::fs::canonicalize(root)?;
         let (observation, _) = native::observe(&root)?;
         if observation.kind != EntryKind::Directory {
@@ -246,7 +271,7 @@ impl PinnedScopedIndex {
             reader,
             anchor,
         };
-        source.open_index()?;
+        source.open_index_with_flow(flow)?;
         Ok(source)
     }
 
@@ -295,7 +320,8 @@ impl PinnedScopedIndex {
         Ok(())
     }
 
-    /// Open an index without a work budget for initial source setup.
+    /// Open an index without a work budget for fixture tests.
+    #[cfg(test)]
     pub(crate) fn open_index(
         &self,
     ) -> io::Result<
@@ -303,19 +329,7 @@ impl PinnedScopedIndex {
             super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
         >,
     > {
-        struct Immediate;
-        impl RootVerificationFlow for Immediate {
-            fn cancelled(&self) -> bool {
-                false
-            }
-            fn credit(&self) -> io::Result<()> {
-                Ok(())
-            }
-            fn inspected(&self, _child: bool) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        self.open_index_with_flow(&Immediate)
+        self.open_index_with_flow(&())
     }
 
     /// Revalidate the root for this worker, charging every ancestor-index
@@ -651,6 +665,20 @@ mod scoped_identity_tests {
             }
         }
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let initial = Budget {
+            credits: Cell::new(0),
+            inspected: Cell::new(0),
+            limit: 1,
+        };
+        assert_eq!(
+            PinnedScopedIndex::open_with_flow(&mount.join("sample"), &initial)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(initial.credits.get(), 1);
+        assert_eq!(initial.inspected.get(), 1);
         let source = PinnedScopedIndex::open(&mount.join("sample")).unwrap();
         let limited = Budget {
             credits: Cell::new(0),

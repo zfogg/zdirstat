@@ -2854,22 +2854,24 @@ where
 /// Join the pinned Unix volume, scoped directory stream, and metadata reader
 /// on the MFT-owning thread. The caller must supply a checkpoint that proves
 /// continuity for this exact volume; this adapter does not create that proof.
-/// Initial root verification is not yet charged to a client work budget.
+/// Startup root verification is charged to the supplied cancellable flow.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
-pub(crate) fn serve_pinned_scoped_mft<C>(
+pub(crate) fn serve_pinned_scoped_mft<C, F>(
     source: std::sync::Arc<crate::scan::PinnedScopedIndex>,
     checkpoint: C,
+    startup_flow: &F,
     max_directories: usize,
     stream_capacity: usize,
     requests: DirectRequests,
 ) -> io::Result<()>
 where
     C: Fn() -> io::Result<Checkpoint>,
+    F: crate::scan::RootVerificationFlow,
 {
     let volume = source.open_verified_volume()?;
     let mft = volume.raw_mft().map_err(io::Error::other)?;
-    let index = source.open_index()?;
+    let index = source.open_index_with_flow(startup_flow)?;
     let directories = pinned_scoped_directory_source(source.clone(), stream_capacity)?;
     serve_native_mft(
         source.root_path(),
@@ -3412,6 +3414,7 @@ mod tests {
                     "no continuity proof",
                 ))
             },
+            &(),
             128,
             1,
             requests,
@@ -3437,7 +3440,7 @@ mod tests {
             generation: 1,
         };
         let (sender, thread) = spawn_direct_worker(4, move |requests| {
-            serve_pinned_scoped_mft(source, || Ok(checkpoint.clone()), 128, 1, requests)
+            serve_pinned_scoped_mft(source, || Ok(checkpoint.clone()), &(), 128, 1, requests)
         })
         .unwrap();
         let mut cursor = None;
