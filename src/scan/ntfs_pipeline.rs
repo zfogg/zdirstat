@@ -852,21 +852,41 @@ mod tests {
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and ZDIRSTAT_NTFS_TEST_IMAGE"]
     fn parallel_batched_existing_image_snapshot_matches_walk() {
-        use super::super::{NativeSnapshotProvider, Scan, native};
-        use crate::snapshot::{Coverage, ObjectId};
         let root = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
         let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let (entries, _) = compare_image_snapshots(&root, &image);
+        assert!(entries >= 100_000);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_image_snapshot_accounts_nonempty_hard_links() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let first = root.path().join("first");
+        std::fs::write(&first, vec![1u8; 8193]).unwrap();
+        std::fs::hard_link(&first, root.path().join("alias")).unwrap();
+        std::fs::write(root.path().join("second"), vec![2u8; 512]).unwrap();
+        let (entries, apparent) = compare_image_snapshots(root.path(), &image);
+        assert_eq!(entries, 4);
+        assert_eq!(apparent, 8705);
+    }
+
+    fn compare_image_snapshots(root: &std::path::Path, image: &std::path::Path) -> (usize, u64) {
+        use super::super::{NativeSnapshotProvider, Scan, native};
+        use crate::snapshot::{Coverage, ObjectId};
         assert!(
             std::process::Command::new("sync")
                 .arg("-f")
-                .arg(&root)
+                .arg(root)
                 .status()
                 .unwrap()
                 .success()
         );
-        let volume = Volume::from_device_path(&image).unwrap();
+        let volume = Volume::from_device_path(image).unwrap();
         let mft = volume.raw_mft().unwrap();
-        let inode = std::fs::metadata(&root).unwrap().ino();
+        let inode = std::fs::metadata(root).unwrap().ino();
         let reference = mft
             .read_record(inode)
             .unwrap()
@@ -874,7 +894,7 @@ mod tests {
             .file_reference
             .get();
         let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
-        let (mut root_observation, issues) = native::observe(&root).unwrap();
+        let (mut root_observation, issues) = native::observe(root).unwrap();
         root_observation.object = Some(ObjectId {
             volume: 0,
             file: inode.into(),
@@ -884,15 +904,15 @@ mod tests {
         let mut callback = |_: super::super::ScanEvent<'_>| ControlFlow::Continue(());
         let mut scan = Scan::new(&mut callback);
         scan.add(None, root_observation, issues);
-        let mut parents = std::collections::HashMap::from([(root.clone(), 0usize)]);
+        let mut parents = std::collections::HashMap::from([(root.to_owned(), 0usize)]);
         run_scoped_batched(
             index,
-            &root,
+            root,
             reference,
             &volume,
             0,
             8,
-            &|| Volume::from_device_path(&image).map_err(io::Error::other),
+            &|| Volume::from_device_path(image).map_err(io::Error::other),
             |event| {
                 if let Event::Processed(ScanOutput::Vanished(path, error)) = &event {
                     panic!("unexpected vanished entry {path:?}: {error}");
@@ -921,7 +941,7 @@ mod tests {
         let mft_time = timer.elapsed();
         let timer = std::time::Instant::now();
         let walk_snapshot = NativeSnapshotProvider
-            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .scan(root, None, |_| ControlFlow::Continue(()))
             .unwrap();
         let walk_time = timer.elapsed();
         assert_eq!(mft_snapshot.entries().len(), walk_snapshot.entries().len());
@@ -935,16 +955,18 @@ mod tests {
             }
             _ => None,
         };
-        assert_eq!(
-            value(mft_snapshot.root().subtree_bytes.apparent),
-            value(walk_snapshot.root().subtree_bytes.apparent)
-        );
+        let mft_apparent = value(mft_snapshot.root().subtree_bytes.apparent)
+            .expect("MFT apparent total must be available");
+        let walk_apparent = value(walk_snapshot.root().subtree_bytes.apparent)
+            .expect("walk apparent total must be available");
+        assert_eq!(mft_apparent, walk_apparent);
         assert_eq!(mft_snapshot.root().coverage, Coverage::Partial);
         assert_eq!(walk_snapshot.root().coverage, Coverage::Complete);
         eprintln!(
-            "{} entries: scoped MFT snapshot {mft_time:?}, native walk snapshot {walk_time:?}; MFT coverage partial",
-            mft_snapshot.entries().len()
+            "{} entries, {mft_apparent} apparent file bytes: scoped MFT snapshot {mft_time:?}, native walk snapshot {walk_time:?}; MFT coverage partial",
+            mft_snapshot.entries().len(),
         );
+        (mft_snapshot.entries().len(), mft_apparent)
     }
 
     #[test]
