@@ -5405,6 +5405,55 @@ mod tests {
     }
 
     #[test]
+    fn query_session_reports_storage_exhaustion_to_its_supervisor() {
+        struct FullFrontier(MemoryFrontier);
+        impl DirectoryFrontier for FullFrontier {
+            fn enqueue(&mut self, directory: DirectoryNode) -> io::Result<()> {
+                self.0.enqueue(directory)
+            }
+            fn dequeue(&mut self) -> io::Result<Option<DirectoryNode>> {
+                Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected temporary storage exhaustion",
+                ))
+            }
+            fn lookup(&self, id: u64) -> io::Result<Option<DirectoryNode>> {
+                self.0.lookup(id)
+            }
+            fn lookup_reference(&self, reference: u64) -> io::Result<Option<DirectoryNode>> {
+                self.0.lookup_reference(reference)
+            }
+        }
+        let source = WithMetadata::new(
+            source(),
+            |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> { unreachable!() },
+            |_, _: &Path| Ok(()),
+        );
+        let mut session = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir(),
+            },
+            FullFrontier(MemoryFrontier::new(4).unwrap()),
+            4,
+        )
+        .unwrap();
+        assert!(DirectQuery::verify(&session).is_ok());
+        assert_eq!(
+            session
+                .scan_next(3, 1, || ControlFlow::Continue(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::StorageFull
+        );
+        let error = DirectQuery::verify(&session).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(error.to_string().contains("temporary storage exhaustion"));
+    }
+
+    #[test]
     fn query_session_pages_scans_and_rejects_a_stale_cursor() {
         use crate::snapshot::{ByteSizes, Bytes, EntryKind};
         let source = WithMetadata::new(
