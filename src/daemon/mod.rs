@@ -2205,6 +2205,8 @@ mod tests {
         )
         .unwrap();
         progress_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        std::fs::remove_file(root.join("0.txt")).unwrap();
+        std::fs::write(root.join("fresh.txt"), b"fresh").unwrap();
         let (completion, mut result) = tokio::sync::oneshot::channel();
         let generation = handle.force_refresh(&root, completion).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2224,6 +2226,21 @@ mod tests {
         }
         let events: Vec<_> = preview_rx.try_iter().collect();
         assert!(events.iter().any(|event| matches!(event, Preview::Snapshot { generation: actual, .. } if *actual == generation)));
+        for event in &events {
+            if let Preview::Snapshot {
+                generation: actual,
+                snapshot,
+                ..
+            } = event
+                && *actual == generation
+            {
+                assert!(
+                    !snapshot
+                        .entries()
+                        .any(|entry| entry.path == root.join("0.txt"))
+                );
+            }
+        }
         drop(runtime);
     }
 
