@@ -4717,6 +4717,116 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
+    fn direct_file_refresh_reads_ntfs_image() {
+        use crate::scan::ntfs_index::{DirectoryIndex, Namespace};
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let mut index = DirectoryIndex::new(std::fs::File::open(&image).unwrap()).unwrap();
+        let volume_root = index.root_reference().unwrap();
+        let mut sample = None;
+        index
+            .visit_children(
+                volume_root,
+                || false,
+                |child| {
+                    if child.directory
+                        && String::from_utf16(&child.name).ok().as_deref() == Some("sample")
+                    {
+                        sample = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let reference = sample.expect("sample directory missing");
+        let mut expected_files = std::collections::HashSet::new();
+        let mut expected_directories = std::collections::HashMap::new();
+        index
+            .visit_children(
+                reference,
+                || false,
+                |child| {
+                    if child.namespace != Namespace::Dos && !special_index_name(&child.name) {
+                        let name = String::from_utf16(&child.name).unwrap();
+                        if child.directory {
+                            expected_directories.insert(name, child.reference);
+                        } else {
+                            expected_files.insert(name);
+                        }
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        assert!(!expected_files.is_empty() && !expected_directories.is_empty());
+        let root = PathBuf::from("/sample");
+        let metadata = VerifiedObservation::new(&mft, index, 0, || Ok(())).unwrap();
+        let checkpoint = Checkpoint {
+            instance: [1; 16],
+            volume: [2; 16],
+            journal: 1,
+            generation: 1,
+            continuity: DirectContinuity::Fenced,
+        };
+        // This synthetic fence is valid only for the unmounted, unchanged test
+        // image; it does not establish live-volume identity or continuity.
+        let guarded = Guarded::new(
+            Raw(&mft),
+            || Ok(checkpoint.clone()),
+            |id, path: &Path| {
+                if id == reference && path == root {
+                    Ok(())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                }
+            },
+        );
+        let source = WithMetadata::new(
+            guarded,
+            |parent: &Path, link: &LinkIdentity| metadata.read(parent, link),
+            |id, path: &Path| {
+                if id == reference && path == root {
+                    Ok(())
+                } else {
+                    Err(io::Error::from(io::ErrorKind::PermissionDenied))
+                }
+            },
+        );
+        let mut frontier = MemoryFrontier::new(128).unwrap();
+        for (number, (name, child_reference)) in expected_directories.iter().enumerate() {
+            frontier
+                .enqueue(DirectoryNode {
+                    reference: *child_reference,
+                    id: number as u64 + 2,
+                    path: root.join(name),
+                })
+                .unwrap();
+        }
+        let mut refresh = DirectFileRefresh::new(
+            checkpoint.clone(),
+            DirectoryNode {
+                reference,
+                id: 1,
+                path: root.clone(),
+            },
+            expected_directories.len() as u64,
+        )
+        .unwrap();
+        let totals = loop {
+            if let Some(totals) = refresh
+                .step(&source, &frontier, 128, 32, || ControlFlow::Continue(()))
+                .unwrap()
+            {
+                break totals;
+            }
+        };
+        assert_eq!(totals.files, expected_files.len() as u64);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
     fn pinned_scoped_source_streams_from_verified_mount() {
         let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
