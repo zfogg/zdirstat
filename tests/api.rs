@@ -504,13 +504,12 @@ async fn separate_server_clears_indexer_root_authority_on_disconnect() {
     let client = Client::new(&endpoint, None, None).unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if client
-                .status()
-                .await
-                .unwrap()
+            let status = client.status().await.unwrap();
+            if status
                 .roots
                 .iter()
                 .any(|entry| entry.root == root && entry.configured == Some(true))
+                && status.progress.iter().any(|entry| entry.root == root)
             {
                 break;
             }
@@ -523,13 +522,12 @@ async fn separate_server_clears_indexer_root_authority_on_disconnect() {
     indexer.0.wait().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if client
-                .status()
-                .await
-                .unwrap()
+            let status = client.status().await.unwrap();
+            if status
                 .roots
                 .iter()
                 .any(|entry| entry.root == root && entry.configured == Some(false))
+                && !status.progress.iter().any(|entry| entry.root == root)
             {
                 break;
             }

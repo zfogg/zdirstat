@@ -286,6 +286,8 @@ pub(super) fn server(
             let disconnect_api = api.clone();
             let active = Arc::new(std::sync::Mutex::new(None));
             let disconnect_active = active.clone();
+            let progress_roots = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+            let disconnect_progress_roots = progress_roots.clone();
             let bridge_database = database.clone();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let thread = thread::spawn(move || {
@@ -299,7 +301,10 @@ pub(super) fn server(
                         _ = api::bridge::proxy::supervise(bridge_database, commands, move |event| {
                             use zdirstat::daemon::Preview;
                             match event {
-                                StreamEvent::Progress { roots } => for progress in roots { bridge_api.bridged_progress(progress); },
+                                StreamEvent::Progress { roots } => for progress in roots {
+                                    progress_roots.lock().expect("bridge progress lock").insert(progress.root.clone());
+                                    bridge_api.bridged_progress(progress);
+                                },
                                 StreamEvent::Preview { generation, base, root, snapshot, problem, paged, .. } => {
                                     let current = bridge_index.read().map(|read| read.watermark());
                                     if current.ok() != Some(base) { return; }
@@ -323,6 +328,8 @@ pub(super) fn server(
                                 _ => {}
                             }
                         }, move || {
+                            let roots: Vec<_> = std::mem::take(&mut *disconnect_progress_roots.lock().expect("bridge progress lock")).into_iter().collect();
+                            disconnect_api.clear_bridged_progress(&roots);
                             if let Some(generation) = disconnect_active.lock().expect("preview lock").take() {
                                 disconnect_api.preview(zdirstat::daemon::Preview::Clear { generation });
                             }

@@ -590,6 +590,36 @@ impl Api {
         }
     }
 
+    /// Forget statuses from a disconnected indexer without disturbing an
+    /// independently active direct traversal for the same root.
+    #[doc(hidden)]
+    pub fn clear_bridged_progress(&self, candidates: &[PathBuf]) {
+        let Ok(direct) = self.inner.direct.lock() else {
+            return;
+        };
+        let mut removable = Vec::new();
+        let mut live_guards = Vec::new();
+        for root in candidates.iter().collect::<BTreeSet<_>>() {
+            if let Some(backend) = direct.get(root) {
+                let Ok(live) = backend.live.lock() else {
+                    continue;
+                };
+                if live.as_ref().is_some_and(|hub| !hub.is_terminal()) {
+                    continue;
+                }
+                live_guards.push(live);
+            }
+            removable.push(root);
+        }
+        self.inner.progress.send_if_modified(|roots| {
+            let mut changed = false;
+            for root in removable {
+                changed |= roots.remove(root).is_some();
+            }
+            changed
+        });
+    }
+
     /// Observe coalesced per-root progress without advancing the index.
     #[doc(hidden)]
     pub fn subscribe_progress(&self) -> watch::Receiver<BTreeMap<PathBuf, Arc<Progress>>> {
@@ -4436,6 +4466,7 @@ mod tests {
             loading: None,
         };
         api.bridged_progress(old_bridge_progress.clone());
+        api.clear_bridged_progress(&[root.clone(), root.clone()]);
         let status = client.status().await.unwrap();
         let progress = status
             .progress
@@ -4517,6 +4548,16 @@ mod tests {
                 .message
                 .as_deref(),
             Some("old bridge snapshot")
+        );
+        api.clear_bridged_progress(std::slice::from_ref(&root));
+        assert!(
+            !client
+                .status()
+                .await
+                .unwrap()
+                .progress
+                .iter()
+                .any(|item| item.root == root)
         );
         valid.store(true, std::sync::atomic::Ordering::Release);
         let progress =
