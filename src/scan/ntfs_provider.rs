@@ -213,7 +213,7 @@ pub(crate) struct PinnedScopedIndex {
     object: ObjectId,
     reference: u64,
     reader: super::ntfs_volume::AlignedReader<std::fs::File>,
-    anchor: std::fs::File,
+    pinned: ntfs_mft::volume::PinnedVolumeSource,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -255,6 +255,7 @@ impl PinnedScopedIndex {
         };
         let pinned = Volume::from_device_path(format!("{prefix}/{}", anchor.as_raw_fd()))
             .map_err(io::Error::other)?;
+        let pinned_source = pinned.pinned_source().map_err(io::Error::other)?;
         let raw = pinned.raw_mft().map_err(io::Error::other)?;
         let record = (object.file as u64) & 0x0000_ffff_ffff_ffff;
         let reference = raw
@@ -269,7 +270,7 @@ impl PinnedScopedIndex {
             object,
             reference,
             reader,
-            anchor,
+            pinned: pinned_source,
         };
         source.open_index_with_flow(flow)?;
         Ok(source)
@@ -287,18 +288,11 @@ impl PinnedScopedIndex {
         self.object.volume
     }
 
-    /// Reopen the device through its retained descriptor and check the full
+    /// Duplicate the retained device and check the full
     /// root reference against the native root before returning the MFT source.
     /// This does not establish a consistent point-in-time view of a live MFT.
     pub(crate) fn open_verified_volume(&self) -> io::Result<Volume> {
-        use std::os::fd::AsRawFd;
-        let prefix = if cfg!(target_os = "linux") {
-            "/proc/self/fd"
-        } else {
-            "/dev/fd"
-        };
-        let volume = Volume::from_device_path(format!("{prefix}/{}", self.anchor.as_raw_fd()))
-            .map_err(io::Error::other)?;
+        let volume = self.pinned.open().map_err(io::Error::other)?;
         let raw = volume.raw_mft().map_err(io::Error::other)?;
         self.verify_pinned_root(&raw)?;
         drop(raw);
