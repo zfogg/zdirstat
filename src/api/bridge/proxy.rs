@@ -1943,7 +1943,23 @@ mod tests {
         })
         .await
         .unwrap();
-        let client = crate::api::Client::in_process(server_api.clone());
+        let listener = crate::api::ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(server_api.clone())
+        .await
+        .unwrap();
+        let address = *listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let (stop_listener, shutdown_listener) = tokio::sync::oneshot::channel();
+        let listener_task = tokio::spawn(listener.serve(async {
+            let _ = shutdown_listener.await;
+        }));
+        let client = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
         let ticket = client.restart_direct_mft(&root, &current).await.unwrap();
         let replacement = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
@@ -2005,6 +2021,8 @@ mod tests {
         assert!(scans.load(Ordering::Acquire) >= 2);
         assert!(index.read().unwrap().roots().unwrap().is_empty());
         drop(stream);
+        stop_listener.send(()).unwrap();
+        listener_task.await.unwrap().unwrap();
         server_api.stop();
         monitor.abort();
         actor.abort();
