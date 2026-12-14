@@ -247,6 +247,13 @@ install_files() {
             die "Existing configuration at $config differs from the requested root. Preserve it and update it explicitly before reinstalling."
         fi
     fi
+    # Replacing a Unix executable does not replace an already-running
+    # process. Stop the previous installation before updating its files so a
+    # subsequent start runs the new binary, and --start=false leaves it down.
+    if [ -z "$stage" ] && [ -e "$definition" ]; then
+        [ -x "$executable" ] || die "Existing service executable is unavailable: $executable. Restore it or remove the installation before reinstalling."
+        stop
+    fi
     tmp=$(mktemp "$program/.install.XXXXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
     cp -- "$binary" "$tmp"

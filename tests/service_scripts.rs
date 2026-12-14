@@ -127,7 +127,7 @@ fn mac_user_install_uses_background_for_new_and_preserves_existing_gui() {
             ("zdirstat-fixture", "#!/bin/sh\nexit 0\n"),
             (
                 "launchctl",
-                "#!/bin/sh\ncase \"$1:$2\" in print:gui/*/*|print:user/*/*) exit 1 ;; print:gui/*|print:user/*) exit 0 ;; enable:*) printf '%s\\n' \"$2\" >> \"$LAUNCH_LOG\"; exit 0 ;; *) exit 1 ;; esac\n",
+                "#!/bin/sh\ncase \"$1:$2\" in print:gui/*/*|print:user/*/*) exit 1 ;; print:gui/*|print:user/*) exit 0 ;; disable:*) exit 0 ;; enable:*) printf '%s\\n' \"$2\" >> \"$LAUNCH_LOG\"; exit 0 ;; *) exit 1 ;; esac\n",
             ),
         ] {
             let executable = fixture.path().join(name);
@@ -140,6 +140,12 @@ fn mac_user_install_uses_background_for_new_and_preserves_existing_gui() {
         if existing_gui {
             fs::create_dir_all(definition.parent().unwrap()).unwrap();
             fs::write(&definition, "existing GUI agent").unwrap();
+            let installed = fixture
+                .path()
+                .join("Library/Application Support/zdirstat/zdirstat-fixture/bin/zdirstat");
+            fs::create_dir_all(installed.parent().unwrap()).unwrap();
+            fs::write(&installed, "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
         }
         let mut paths = vec![fixture.path().to_owned()];
         paths.extend(std::env::split_paths(

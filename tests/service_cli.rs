@@ -155,7 +155,7 @@ fn user_install_without_start_registers_and_preserves_existing_config() {
     let systemctl = commands.join("systemctl");
     fs::write(
         &systemctl,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ZDIRSTAT_TEST_CALLS\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ZDIRSTAT_TEST_CALLS\"\nif [ \"$2\" = stop ] && [ \"${ZDIRSTAT_TEST_FAIL_STOP:-}\" = 1 ]; then exit 1; fi\n",
     )
     .unwrap();
     fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -163,20 +163,21 @@ fn user_install_without_start_registers_and_preserves_existing_config() {
         std::iter::once(commands).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let install = || {
+    let install = |selected_root: &std::path::Path, fail_stop: bool| {
         Command::new(env!("CARGO_BIN_EXE_zdirstat"))
             .args(["service", "install", "--user", "--start=false", "--root"])
-            .arg(&root)
+            .arg(selected_root)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_STATE_HOME", &state_home)
             .env("ZDIRSTAT_TEST_CALLS", &calls)
+            .env("ZDIRSTAT_TEST_FAIL_STOP", if fail_stop { "1" } else { "0" })
             .env("PATH", &path)
             .env("OTEL_SDK_DISABLED", "true")
             .output()
             .unwrap()
     };
-    let first = install();
+    let first = install(&root, false);
     assert!(
         first.status.success(),
         "{}",
@@ -186,7 +187,7 @@ fn user_install_without_start_registers_and_preserves_existing_config() {
     let original = fs::read_to_string(&config).unwrap();
     let custom = format!("{original}\n# User settings survive reinstall.\n");
     fs::write(&config, &custom).unwrap();
-    let second = install();
+    let second = install(&root, false);
     assert!(
         second.status.success(),
         "{}",
@@ -195,14 +196,26 @@ fn user_install_without_start_registers_and_preserves_existing_config() {
     assert_eq!(fs::read_to_string(config).unwrap(), custom);
     assert!(data_home.join("zdirstat/zdirstat/bin/zdirstat").is_file());
     assert!(config_home.join("systemd/user/zdirstat.service").is_file());
+    let other_root = temporary.path().join("other-root");
+    fs::create_dir(&other_root).unwrap();
+    let rejected = install(&other_root, false);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("roots differ"));
+    let executable = data_home.join("zdirstat/zdirstat/bin/zdirstat");
+    fs::write(&executable, b"old executable").unwrap();
+    let failed_stop = install(&root, true);
+    assert!(!failed_stop.status.success());
+    assert_eq!(fs::read(executable).unwrap(), b"old executable");
     let calls = fs::read_to_string(calls).unwrap();
     assert_eq!(
         calls.lines().collect::<Vec<_>>(),
         [
             "--user daemon-reload",
             "--user enable zdirstat.service",
+            "--user stop zdirstat.service",
             "--user daemon-reload",
             "--user enable zdirstat.service",
+            "--user stop zdirstat.service",
         ]
     );
 }
