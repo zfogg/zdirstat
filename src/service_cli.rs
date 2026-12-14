@@ -181,7 +181,11 @@ fn migrate_index(options: &ArgMatches) -> RunResult {
         .prefix(".index-migration-")
         .tempfile_in(target)?;
     let progress = std::sync::Arc::new(LoadingTracker::new(LoadingKind::IndexMigration));
-    let animation = TerminalLoading::start(progress.clone(), true, true);
+    let animation = TerminalLoading::start(
+        progress.clone(),
+        true,
+        zdirstat::util::terminal::supports_utf8(),
+    );
     {
         let mut copy = Connection::open(temporary.path())?;
         {

@@ -34,7 +34,9 @@ previous ProgramData, user-profile, and legacy service locations for an index.
 The unscoped user-profile location applies only to the default instance.
 If the destination has no index, it holds the writer leases and copies a
 consistent SQLite snapshot, including committed WAL data; the original stays
-in place. An existing destination is never overwritten and is reported along
+in place. An interactive terminal shows the copy's SQLite page progress;
+redirected output does not contain animation controls. An existing destination
+is never overwritten and is reported along
 with the retained old index. A custom `index_file` requires explicit migration.
 System service logs are under its `logs` subdirectory; user-service logs remain
 under `%TEMP%\zdirstat`. Service logs record process CPU use every five seconds,
@@ -50,7 +52,8 @@ into the chosen scope's installation directory and make it the persistent
 entry point. Use an absolute `--binary=PATH` or `-Binary PATH` if the built
 executable is outside PATH. Supply a seed TOML file with `--config=PATH` or
 `-Config PATH`, or edit the config path printed at installation. Subsequent
-installs preserve that config. The default configuration has no scan roots.
+installs preserve that config. The generated configuration contains the selected
+root, including the scope-dependent default when `--root` is omitted.
 
 ```toml
 [daemon]
