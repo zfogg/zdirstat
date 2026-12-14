@@ -66,24 +66,6 @@ impl IndexerControl for IndexerBridgeControl {
     }
 }
 
-async fn forward_direct_progress(
-    mut updates: tokio::sync::watch::Receiver<
-        std::collections::BTreeMap<PathBuf, Arc<api::Progress>>,
-    >,
-    output: tokio::sync::watch::Sender<Option<api::Progress>>,
-) {
-    while updates.changed().await.is_ok() {
-        let current: Vec<_> = updates
-            .borrow_and_update()
-            .values()
-            .map(|progress| (**progress).clone())
-            .collect();
-        for progress in current {
-            output.send_replace(Some(progress));
-        }
-    }
-}
-
 pub fn command() -> Command {
     Command::new("index")
         .arg(crate::ntfs_flag(true))
@@ -256,11 +238,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     };
     crate::api_cli::runtime()?.block_on(async {
         let (previews, receiver) = zdirstat::api::bridge::PreviewPublisher::channel();
-        let (progress, progress_receiver) = tokio::sync::watch::channel(None);
-        let direct_progress = tokio::spawn(forward_direct_progress(
-            direct_api.subscribe_progress(),
-            progress.clone(),
-        ));
+        let progress_receiver = direct_api.subscribe_progress();
         let bridge = zdirstat::api::bridge::endpoint::listen_with_progress(
             &database,
             lease,
@@ -327,8 +305,6 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                 task.abort();
             }
         }
-        direct_progress.abort();
-        let _ = direct_progress.await;
         drop(indexer);
         drop(bridge);
         drop(internal_paths);
@@ -351,8 +327,7 @@ mod tests {
             Arc::new(crate::daemon_cli::ManagedRefresh(walk)),
         )
         .unwrap();
-        let (output, mut received) = tokio::sync::watch::channel(None);
-        let forward = tokio::spawn(forward_direct_progress(api.subscribe_progress(), output));
+        let mut received = api.subscribe_progress();
         for phase in [api::RefreshPhase::Scanning, api::RefreshPhase::Complete] {
             api.progress(api::Progress {
                 root: root.clone(),
@@ -366,13 +341,11 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let current = received.borrow_and_update().clone().unwrap();
+            let current = received.borrow_and_update().get(&root).unwrap().clone();
             assert_eq!(current.root, root);
             assert_eq!(current.phase, phase);
             assert_eq!(current.observed, 7);
         }
-        forward.abort();
-        let _ = forward.await;
     }
 
     #[test]

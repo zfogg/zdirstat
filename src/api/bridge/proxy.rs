@@ -2013,7 +2013,8 @@ mod tests {
             pending: Mutex::new(None),
         });
         let (_publisher, previews) = super::super::PreviewPublisher::channel();
-        let (progress, progress_receiver) = tokio::sync::watch::channel(None);
+        let (progress, progress_receiver) =
+            tokio::sync::watch::channel(std::collections::BTreeMap::new());
         let _listener = super::super::endpoint::listen_with_progress(
             &database,
             Arc::new(lease),
@@ -2109,14 +2110,17 @@ mod tests {
             Some(&old_session),
         );
         entered.store(false, Ordering::Release);
-        progress.send_replace(Some(crate::api::Progress {
+        let bad_progress = crate::api::Progress {
             root: temp.path().join("unconfigured"),
             phase: crate::api::RefreshPhase::Scanning,
             observed: 0,
             issues: 0,
             message: None,
             loading: None,
-        }));
+        };
+        progress.send_modify(|roots| {
+            roots.insert(bad_progress.root.clone(), Arc::new(bad_progress));
+        });
         tokio::time::timeout(Duration::from_secs(3), async {
             while disconnects.load(Ordering::Acquire) == 0 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -2124,7 +2128,7 @@ mod tests {
         })
         .await
         .unwrap();
-        progress.send_replace(None);
+        progress.send_modify(|roots| roots.clear());
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let current = proxy.session.read().unwrap().clone();

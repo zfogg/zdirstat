@@ -613,7 +613,11 @@ pub async fn serve_indexer_with_progress<S>(
     control: std::sync::Arc<dyn IndexerControl>,
     instance: String,
     previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
-    progress: Option<tokio::sync::watch::Receiver<Option<super::Progress>>>,
+    progress: Option<
+        tokio::sync::watch::Receiver<
+            std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<super::Progress>>,
+        >,
+    >,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -634,7 +638,11 @@ async fn serve_indexer_with_leases<S>(
     control: std::sync::Arc<dyn IndexerControl>,
     instance: String,
     mut previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
-    mut progress: Option<tokio::sync::watch::Receiver<Option<super::Progress>>>,
+    mut progress: Option<
+        tokio::sync::watch::Receiver<
+            std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<super::Progress>>,
+        >,
+    >,
     leases: std::sync::Arc<scan_lease::ScanLeases>,
 ) -> io::Result<()>
 where
@@ -897,8 +905,11 @@ where
                     }
                 }, if !direct_only => {
                     if changed.is_err() { progress = None; }
-                    else if let Some(root) = progress.as_mut().and_then(|receiver| receiver.borrow_and_update().clone()) {
-                        send(&mut writer, 0, Response::Event { event: Box::new(StreamEvent::Progress { roots: vec![root] }) }).await?;
+                    else if let Some(snapshot) = progress.as_mut().map(|receiver| receiver.borrow_and_update().clone()) {
+                        let roots: Vec<_> = snapshot.values().map(|item| (**item).clone()).collect();
+                        if !roots.is_empty() {
+                            send(&mut writer, 0, Response::Event { event: Box::new(StreamEvent::Progress { roots }) }).await?;
+                        }
                     }
                 }
                 changed = previews.changed(), if !direct_only => {
@@ -1679,7 +1690,8 @@ mod tests {
     async fn indexer_session_forwards_progress() {
         let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
         let (_previews, receiver) = PreviewPublisher::channel();
-        let (progress, progress_receiver) = tokio::sync::watch::channel(None);
+        let (progress, progress_receiver) =
+            tokio::sync::watch::channel(std::collections::BTreeMap::new());
         let (mut client, server) = tokio::io::duplex(4096);
         let worker = tokio::spawn(serve_indexer_with_progress(
             server,
@@ -1689,7 +1701,7 @@ mod tests {
             Some(progress_receiver),
         ));
         let _ = read_frame_async::<Response>(&mut client).await.unwrap();
-        progress.send_replace(Some(super::super::Progress {
+        let item = super::super::Progress {
             root: "/fixture".into(),
             phase: super::super::RefreshPhase::Scanning,
             observed: 7,
@@ -1700,10 +1712,17 @@ mod tests {
                 completed: 2,
                 total: Some(5),
             }),
-        }));
+        };
+        let mut second = item.clone();
+        second.root = "/fixture-two".into();
+        second.observed = 11;
+        progress.send_modify(|roots| {
+            roots.insert(item.root.clone(), std::sync::Arc::new(item));
+            roots.insert(second.root.clone(), std::sync::Arc::new(second));
+        });
         let event = read_frame_async::<Response>(&mut client).await.unwrap();
         assert!(
-            matches!(event.message, Response::Event { event } if matches!(&*event, StreamEvent::Progress { roots } if roots.len() == 1 && roots[0].observed == 7 && roots[0].loading == Some(crate::loading::LoadingProgress { kind: crate::loading::LoadingKind::Files, completed: 2, total: Some(5) })))
+            matches!(event.message, Response::Event { event } if matches!(&*event, StreamEvent::Progress { roots } if roots.len() == 2 && roots.iter().any(|root| root.observed == 7 && root.loading == Some(crate::loading::LoadingProgress { kind: crate::loading::LoadingKind::Files, completed: 2, total: Some(5) })) && roots.iter().any(|root| root.observed == 11)))
         );
         worker.abort();
     }

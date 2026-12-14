@@ -66,7 +66,11 @@ pub fn listen_with_progress(
     lease: Arc<WriterLease>,
     control: Arc<dyn IndexerControl>,
     previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
-    progress: Option<tokio::sync::watch::Receiver<Option<crate::api::Progress>>>,
+    progress: Option<
+        tokio::sync::watch::Receiver<
+            std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<crate::api::Progress>>,
+        >,
+    >,
 ) -> io::Result<Listener> {
     let mut bytes = [0u8; 16];
     super::super::listener::tls_provider()
