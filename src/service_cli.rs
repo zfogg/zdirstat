@@ -134,6 +134,7 @@ fn migrate_index(options: &ArgMatches) -> RunResult {
         backup::{Backup, StepResult},
     };
     use zdirstat::api::WriterLease;
+    use zdirstat::loading::{LoadingKind, LoadingTracker, TerminalLoading};
 
     let source = options.get_one::<PathBuf>("source-data").unwrap();
     let target = options.get_one::<PathBuf>("target-data").unwrap();
@@ -179,13 +180,27 @@ fn migrate_index(options: &ArgMatches) -> RunResult {
     let temporary = tempfile::Builder::new()
         .prefix(".index-migration-")
         .tempfile_in(target)?;
+    let progress = std::sync::Arc::new(LoadingTracker::new(LoadingKind::IndexMigration));
+    let animation = TerminalLoading::start(progress.clone(), true, true);
     {
         let mut copy = Connection::open(temporary.path())?;
         {
             let backup = Backup::new(&source_db, &mut copy)?;
             let mut busy_since = None;
             loop {
-                match backup.step(128)? {
+                let state = backup.step(128)?;
+                let pages = backup.progress();
+                if let (Ok(total), Ok(remaining)) = (
+                    u64::try_from(pages.pagecount),
+                    u64::try_from(pages.remaining),
+                ) {
+                    progress.update(
+                        LoadingKind::IndexMigration,
+                        total.saturating_sub(remaining),
+                        (total > 0).then_some(total),
+                    );
+                }
+                match state {
                     StepResult::Done => break,
                     StepResult::More => {
                         busy_since = None;
@@ -212,6 +227,8 @@ fn migrate_index(options: &ArgMatches) -> RunResult {
     temporary
         .persist_noclobber(&destination)
         .map_err(|error| error.error)?;
+    progress.finish();
+    drop(animation);
     println!(
         "Copied the existing index into {}; original retained.",
         target.display()

@@ -175,6 +175,10 @@ fn index_migration_preserves_source_and_refuses_busy_or_existing_destinations() 
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert!(
+        !output.stderr.contains(&0x1b),
+        "redirected output contains terminal controls"
+    );
     for database in [&source_db, &target.join("index.sqlite3")] {
         let index = Index::open_existing(database).unwrap();
         assert!(

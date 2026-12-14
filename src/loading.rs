@@ -13,6 +13,7 @@ pub enum LoadingKind {
     Files,
     Mft,
     LocalIndex,
+    IndexMigration,
     RemoteIndex,
     RemoteMftRoot,
     RemoteMftDirectory,
@@ -23,6 +24,7 @@ impl LoadingKind {
             Self::Files => "Scanning files",
             Self::Mft => "Scanning MFT",
             Self::LocalIndex => "Loading index",
+            Self::IndexMigration => "Copying index",
             Self::RemoteIndex => "Loading index from server",
             Self::RemoteMftRoot => "Checking server MFT root entries",
             Self::RemoteMftDirectory => "Loading server MFT directory entries",
@@ -141,6 +143,7 @@ pub fn progress_line_for_width(
         LoadingKind::Files => "Scanning",
         LoadingKind::Mft => "MFT",
         LoadingKind::LocalIndex | LoadingKind::RemoteIndex => "Loading",
+        LoadingKind::IndexMigration => "Copying",
         LoadingKind::RemoteMftRoot | LoadingKind::RemoteMftDirectory => "MFT loading",
     };
     let total = progress
@@ -313,6 +316,17 @@ mod tests {
         assert!(narrow.contains("Scanning 42/123"));
         assert!(unicode_width::UnicodeWidthStr::width(narrow.as_str()) <= 24);
         assert_ne!(narrow, progress_line_for_width(progress, 1, true, 24));
+    }
+
+    #[test]
+    fn migration_progress_shows_pages_on_wide_and_narrow_terminals() {
+        let progress = LoadingProgress {
+            kind: LoadingKind::IndexMigration,
+            completed: 64,
+            total: Some(128),
+        };
+        assert!(progress_line_for_width(progress, 0, true, 80).contains("Copying index 64/128"));
+        assert!(progress_line_for_width(progress, 0, true, 19).contains("Copying 64/128"));
     }
 
     #[test]
