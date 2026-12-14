@@ -63,6 +63,8 @@ pub enum Error {
     Transport(#[from] io::Error),
     #[error("API operation timed out")]
     Timeout,
+    #[error("direct MFT loading was cancelled")]
+    Cancelled,
     #[error("direct MFT root is starting ({entries_inspected} index entries checked)")]
     DirectStarting { entries_inspected: u64 },
     #[error("direct MFT root is unavailable")]
@@ -430,6 +432,48 @@ impl Client {
             instance: root.instance,
             id,
         }))
+    }
+
+    /// Wait for a starting direct-MFT root while reporting its measured
+    /// verification work. Cancelling drops an in-flight request; no refresh
+    /// or server-side scan is started by this read-only operation.
+    pub async fn wait_for_direct_mft_directory(
+        &self,
+        path: &Path,
+        max_pages: usize,
+        reporter: &dyn crate::loading::LoadingProgressReporter,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<DirectDirectoryHandle>, Error> {
+        async fn wait_for_cancellation(cancelled: &mut impl FnMut() -> bool) {
+            loop {
+                if cancelled() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = wait_for_cancellation(&mut cancelled) => return Err(Error::Cancelled),
+                result = self.resolve_direct_mft_directory(path, max_pages) => result,
+            };
+            match result {
+                Err(Error::DirectStarting { entries_inspected }) => {
+                    reporter.report(crate::loading::LoadingProgress {
+                        kind: crate::loading::LoadingKind::RemoteMftRoot,
+                        completed: entries_inspected,
+                        total: None,
+                    });
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_cancellation(&mut cancelled) => return Err(Error::Cancelled),
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                    }
+                }
+                result => return result,
+            }
+        }
     }
 
     pub(crate) fn same_source(&self, other: &Self) -> bool {

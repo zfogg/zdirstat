@@ -2890,11 +2890,72 @@ mod tests {
         assert!(
             matches!(client.resolve_direct_mft_directory(&root, 10).await, Err(crate::api::Error::DirectStarting { entries_inspected }) if entries_inspected > 0)
         );
+        use crate::loading::{LoadingKind, LoadingSource, LoadingTracker};
+        let tracker = LoadingTracker::new(LoadingKind::RemoteIndex);
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        let wait = client.wait_for_direct_mft_directory(&root, 10, &tracker, || {
+            cancelled.load(std::sync::atomic::Ordering::Acquire)
+        });
+        let cancel = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        };
+        let (result, ()) = tokio::join!(wait, cancel);
+        assert!(matches!(result, Err(crate::api::Error::Cancelled)));
+        let progress = tracker.progress();
+        assert_eq!(progress.kind, LoadingKind::RemoteMftRoot);
+        assert!(progress.completed > 0);
+        assert_eq!(progress.total, None);
         assert!(api.detach_direct(&root).unwrap());
         assert_eq!(
             worker.join().unwrap().unwrap_err().kind(),
             io::ErrorKind::Interrupted
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    async fn direct_loading_reports_progress_and_finishes_when_fixture_is_ready() {
+        use crate::api::direct_mft::{self, Checkpoint};
+        use crate::loading::{LoadingKind, LoadingSource, LoadingTracker};
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = mount.join("sample");
+        let temp = tempfile::tempdir().unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        // The fixture-only checkpoint is not a live-volume continuity proof.
+        let checkpoint = Checkpoint {
+            instance: [1; 16],
+            volume: [2; 16],
+            journal: 1,
+            generation: 1,
+        };
+        let (sender, worker) = direct_mft::spawn_pinned_scoped_mft(
+            root.clone(),
+            move || Ok(checkpoint.clone()),
+            128,
+            1,
+            1,
+            Duration::from_millis(50),
+        )
+        .unwrap();
+        api.attach_direct(root.clone(), sender).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let tracker = LoadingTracker::new(LoadingKind::RemoteIndex);
+        let handle = tokio::time::timeout(
+            Duration::from_secs(10),
+            client.wait_for_direct_mft_directory(&root, 10, &tracker, || false),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(handle.root, root);
+        assert_eq!(tracker.progress().kind, LoadingKind::RemoteMftRoot);
+        assert_eq!(tracker.progress().total, None);
+        assert!(api.detach_direct(&root).unwrap());
+        worker.join().unwrap().unwrap();
     }
 
     #[tokio::test]

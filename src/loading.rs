@@ -17,6 +17,7 @@ pub enum LoadingKind {
     Mft,
     LocalIndex,
     RemoteIndex,
+    RemoteMftRoot,
 }
 impl LoadingKind {
     pub fn label(self) -> &'static str {
@@ -25,6 +26,7 @@ impl LoadingKind {
             Self::Mft => "Scanning MFT",
             Self::LocalIndex => "Loading index",
             Self::RemoteIndex => "Loading index from server",
+            Self::RemoteMftRoot => "Checking server MFT root entries",
         }
     }
 }
@@ -86,6 +88,11 @@ pub trait LoadingReporter: Send + Sync {
     fn finish(&self);
 }
 
+/// Reports an absolute phase/count when a producer cannot provide increments.
+pub trait LoadingProgressReporter: LoadingReporter {
+    fn report(&self, progress: LoadingProgress);
+}
+
 /// A source can load a snapshot and optionally emit provisional snapshots.
 pub trait SnapshotSource: Send {
     fn load(
@@ -135,6 +142,7 @@ impl LoadingSource for LoadingTracker {
                 1 => LoadingKind::Mft,
                 2 => LoadingKind::LocalIndex,
                 3 => LoadingKind::RemoteIndex,
+                4 => LoadingKind::RemoteMftRoot,
                 _ => LoadingKind::Files,
             },
             completed: self.completed.load(Ordering::Relaxed),
@@ -149,6 +157,12 @@ impl LoadingReporter for LoadingTracker {
     }
     fn finish(&self) {
         Self::finish(self);
+    }
+}
+
+impl LoadingProgressReporter for LoadingTracker {
+    fn report(&self, progress: LoadingProgress) {
+        self.update(progress.kind, progress.completed, progress.total);
     }
 }
 
@@ -265,6 +279,14 @@ mod tests {
                 false
             )
             .contains("12/?")
+        );
+        let remote_root = LoadingProgress {
+            kind: LoadingKind::RemoteMftRoot,
+            completed: 12,
+            total: None,
+        };
+        assert!(
+            progress_line(remote_root, 0, true).contains("Checking server MFT root entries 12/?")
         );
     }
 }
