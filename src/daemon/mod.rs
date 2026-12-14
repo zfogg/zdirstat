@@ -175,6 +175,7 @@ pub struct Progress {
     pub issues: u64,
     pub last_completed: Option<SystemTime>,
     pub error: Option<String>,
+    pub loading: Option<crate::loading::LoadingProgress>,
 }
 
 /// A temporary scan view. It is never an index revision or cleanup authority.
@@ -1800,6 +1801,7 @@ fn take_job(
             issues: 0,
             last_completed: state.last_completed,
             error: None,
+            loading: None,
         },
         state.request_parent.take().unwrap_or_default(),
         generation,
@@ -1901,6 +1903,7 @@ fn refresh(
     drop(read);
     status.path = scanned_path;
     let mut last_report = Instant::now();
+    let mut scan_counts = crate::loading::ScanCounts::default();
     let root = status.root.clone();
     let mut changed = false;
     let generation =
@@ -1955,6 +1958,9 @@ fn refresh(
     let update = index.prepare_scan_mode(&root, subtree, 1, ntfs_mft, |event| {
         if shared.stopping() {
             return ControlFlow::Break(());
+        }
+        if let Some(loading) = scan_counts.observe(&event) {
+            status.loading = Some(loading);
         }
         if let ScanEvent::Observed(observation) = &event
             && observation.path == root
@@ -2402,7 +2408,7 @@ mod tests {
             move |progress| {
                 if progress.active && progress.observed >= 8 && !paused.swap(true, Ordering::AcqRel)
                 {
-                    let _ = sender.send(());
+                    let _ = sender.send(progress.loading);
                     let _ = continue_scan
                         .lock()
                         .unwrap()
@@ -2412,7 +2418,17 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let loading = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .unwrap();
+        assert_eq!(loading.kind, crate::loading::LoadingKind::Files);
+        assert!(
+            loading.completed > 0
+                && loading
+                    .total
+                    .is_some_and(|total| total >= loading.completed)
+        );
         let read = index.read().unwrap();
         let visible = (0..20)
             .filter(|number| {
@@ -2940,6 +2956,7 @@ mod tests {
             issues: 0,
             last_completed: None,
             error: None,
+            loading: None,
         };
         let mut retries = BTreeSet::new();
         let events = std::sync::Mutex::new(Vec::new());
@@ -2994,6 +3011,7 @@ mod tests {
             issues: 0,
             last_completed: None,
             error: None,
+            loading: None,
         };
         let mut retries = BTreeSet::new();
         let events = std::sync::Mutex::new(Vec::new());
@@ -3283,6 +3301,7 @@ mod tests {
             issues: 0,
             last_completed: None,
             error: None,
+            loading: None,
         };
         let pacer = Pacer::new(NonZeroU32::new(100_000).unwrap());
         let update = refresh_file_change(&index.read().unwrap(), &mut status, &pacer, &handle.0)
@@ -3345,6 +3364,7 @@ mod tests {
             issues: 0,
             last_completed: None,
             error: None,
+            loading: None,
         };
         let mut retries = BTreeSet::new();
         let refresh_offline = refresh(

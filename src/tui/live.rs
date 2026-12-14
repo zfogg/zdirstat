@@ -527,7 +527,17 @@ fn disconnected(
 }
 
 impl LiveView {
+    #[cfg(test)]
     pub fn status(&self, displayed: Option<Revision>) -> String {
+        self.status_with_loading(displayed, 0, false)
+    }
+
+    pub(super) fn status_with_loading(
+        &self,
+        displayed: Option<Revision>,
+        frame: usize,
+        unicode: bool,
+    ) -> String {
         let caption = |status: &str| {
             displayed.map_or_else(
                 || status.into(),
@@ -559,6 +569,14 @@ impl LiveView {
                     } else {
                         "First scan"
                     };
+                    if let Some(loading) = progress.loading {
+                        return format!(
+                            "{} | {} | {} issues",
+                            caption(stage),
+                            crate::loading::progress_line(loading, frame, unicode),
+                            progress.issues
+                        );
+                    }
                     return format!(
                         "{} | {} observed | {} issues",
                         caption(stage),
@@ -594,6 +612,9 @@ impl LiveView {
 
 impl crate::loading::LoadingSource for LiveView {
     fn progress(&self) -> crate::loading::LoadingProgress {
+        if let Some(progress) = self.progress.as_ref().and_then(|progress| progress.loading) {
+            return progress;
+        }
         crate::loading::LoadingProgress {
             kind: crate::loading::LoadingKind::RemoteIndex,
             completed: self

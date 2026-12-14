@@ -2857,6 +2857,7 @@ fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {
                         observed: 0,
                         issues: 0,
                         message: None,
+                        loading: None,
                     }),
                 );
             }

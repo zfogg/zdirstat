@@ -111,11 +111,15 @@ fn follow_walk_fallback(
                     } else {
                         None
                     };
-                    state.progress = LoadingProgress {
-                        kind: LoadingKind::RemoteIndex,
-                        completed: progress,
-                        total: None,
-                    };
+                    state.progress = view
+                        .progress
+                        .as_ref()
+                        .and_then(|progress| progress.loading)
+                        .unwrap_or(LoadingProgress {
+                            kind: LoadingKind::RemoteIndex,
+                            completed: progress,
+                            total: None,
+                        });
                     state.active = snapshot.is_none()
                         || view.catching_up
                         || view.progress.as_ref().is_some_and(|progress| {

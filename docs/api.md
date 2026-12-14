@@ -173,7 +173,11 @@ branch reports in completion order, starting with the whole-root issues.
 
 `{"type":"progress","roots":[...]}` is a coalesced view of provisional refreshes. Progress
 does not change the resume watermark or imply a write committed. A connection starts with the
-current progress view. Reconnect from your last applied revision after disconnection. A
+current progress view. When available, a root's optional `loading` object has a `kind`,
+`completed` count and nullable `total`. `files` counts sized files over files discovered
+so far in the current pass; `mft` counts volume-wide records separately. A resumed managed
+walk starts a new pass count. Older peers may omit `loading`.
+Reconnect from your last applied revision after disconnection. A
 `resnapshot` event followed by close means the resume point is ahead, a journal revision is
 missing, replay is over 2,048 revisions behind, or the next commit exceeds 16 MiB in the journal
 or on the wire and bounded semantic replay is unavailable. Open a fresh

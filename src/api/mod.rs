@@ -176,6 +176,9 @@ pub struct Progress {
     pub observed: u64,
     pub issues: u64,
     pub message: Option<String>,
+    /// File or MFT progress when supplied by the indexer. Older peers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loading: Option<crate::loading::LoadingProgress>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

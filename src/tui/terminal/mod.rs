@@ -5337,7 +5337,16 @@ where
                 }
             }
         }
-        if local_scan_state.as_ref().is_some_and(|state| state.active)
+        let remote_loading = live_state.progress.as_ref().is_some_and(|progress| {
+            progress.loading.is_some()
+                && matches!(
+                    progress.phase,
+                    crate::api::RefreshPhase::Queued
+                        | crate::api::RefreshPhase::Scanning
+                        | crate::api::RefreshPhase::Committing
+                )
+        });
+        if (local_scan_state.as_ref().is_some_and(|state| state.active) || remote_loading)
             && Instant::now() >= next_scan_animation
         {
             dirty = true;
@@ -6921,7 +6930,7 @@ where
                         let cached_disconnect = live_state.problem.is_some() && app.is_some();
                         body = live_layout(area, cached_disconnect);
                         let displayed = app.as_ref().and_then(|map| map.revision);
-                        let mut status = live_state.status(displayed);
+                        let mut status = live_state.status_with_loading(displayed, scan_frame, options.glyphs == crate::map::Glyphs::Utf8);
                         if live_state.snapshot.is_none() && displayed.is_some() {
                             status.push_str(" | cached map is stale");
                         }

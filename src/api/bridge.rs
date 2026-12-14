@@ -1695,10 +1695,15 @@ mod tests {
             observed: 7,
             issues: 0,
             message: None,
+            loading: Some(crate::loading::LoadingProgress {
+                kind: crate::loading::LoadingKind::Files,
+                completed: 2,
+                total: Some(5),
+            }),
         }));
         let event = read_frame_async::<Response>(&mut client).await.unwrap();
         assert!(
-            matches!(event.message, Response::Event { event } if matches!(&*event, StreamEvent::Progress { roots } if roots.len() == 1 && roots[0].observed == 7))
+            matches!(event.message, Response::Event { event } if matches!(&*event, StreamEvent::Progress { roots } if roots.len() == 1 && roots[0].observed == 7 && roots[0].loading == Some(crate::loading::LoadingProgress { kind: crate::loading::LoadingKind::Files, completed: 2, total: Some(5) })))
         );
         worker.abort();
     }

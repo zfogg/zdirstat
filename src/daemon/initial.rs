@@ -123,6 +123,13 @@ pub(super) fn run(
     };
     let mut last_report = Instant::now();
     let mut last_flush = Instant::now();
+    let mut found = 0_u64;
+    let mut sized = 0_u64;
+    status.loading = Some(crate::loading::LoadingProgress {
+        kind: crate::loading::LoadingKind::Files,
+        completed: 0,
+        total: Some(0),
+    });
     let mut completed_changes = Vec::new();
     let mut completed_paths: Vec<PathBuf> = Vec::new();
     loop {
@@ -264,6 +271,15 @@ pub(super) fn run(
                 }
             };
             status.observed += 1;
+            if child.kind == EntryKind::File {
+                found = found.saturating_add(1);
+                sized = sized.saturating_add(1);
+                status.loading = Some(crate::loading::LoadingProgress {
+                    kind: crate::loading::LoadingKind::Files,
+                    completed: sized,
+                    total: Some(found),
+                });
+            }
             if !issues.is_empty() {
                 failed = true;
                 status.issues += issues.len() as u64;
@@ -454,7 +470,7 @@ mod tests {
                     .send(result.map(|_| ()).map_err(|error| error.to_string()))
                     .unwrap();
             });
-            mark_stale(&index, &sender, &root, &branch, &handle.0).unwrap();
+            mark_stale(index, &sender, &root, &branch, &handle.0).unwrap();
         });
         let read = index.read().unwrap();
         assert!(

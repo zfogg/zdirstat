@@ -7,7 +7,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LoadingKind {
     Files,
     Mft,
@@ -29,11 +30,55 @@ impl LoadingKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LoadingProgress {
     pub kind: LoadingKind,
     pub completed: u64,
     pub total: Option<u64>,
+}
+
+/// Tracks file discovery separately from volume-wide MFT record progress.
+#[derive(Default)]
+pub struct ScanCounts {
+    found: u64,
+    sized: u64,
+}
+
+impl ScanCounts {
+    pub fn observe(&mut self, event: &crate::scan::ScanEvent<'_>) -> Option<LoadingProgress> {
+        use crate::{scan::ScanEvent, snapshot::EntryKind};
+        match event {
+            ScanEvent::MftProgress {
+                processed, total, ..
+            } => Some(LoadingProgress {
+                kind: LoadingKind::Mft,
+                completed: *processed,
+                total: Some(*total),
+            }),
+            ScanEvent::Fallback => {
+                *self = Self::default();
+                Some(self.files())
+            }
+            ScanEvent::Started(_) | ScanEvent::DiscoveryFinished => Some(self.files()),
+            ScanEvent::FileFound => {
+                self.found = self.found.saturating_add(1);
+                Some(self.files())
+            }
+            ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
+                self.sized = self.sized.saturating_add(1);
+                Some(self.files())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn files(&self) -> LoadingProgress {
+        LoadingProgress {
+            kind: LoadingKind::Files,
+            completed: self.sized,
+            total: Some(self.found.max(self.sized)),
+        }
+    }
 }
 
 /// Render one bounded animation frame for CLI and TUI progress surfaces.
@@ -221,6 +266,68 @@ impl Drop for TerminalLoading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_counts_separate_mft_records_files_and_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"data").unwrap();
+        let observation = crate::scan::observe_file(&file).unwrap().0;
+        let mut counts = ScanCounts::default();
+        let records = counts
+            .observe(&crate::scan::ScanEvent::MftProgress {
+                processed: 20,
+                total: 100,
+                verifying: false,
+            })
+            .unwrap();
+        assert_eq!(
+            (records.kind, records.completed, records.total),
+            (LoadingKind::Mft, 20, Some(100))
+        );
+        let found = counts.observe(&crate::scan::ScanEvent::FileFound).unwrap();
+        assert_eq!(
+            (found.kind, found.completed, found.total),
+            (LoadingKind::Files, 0, Some(1))
+        );
+        let sized = counts
+            .observe(&crate::scan::ScanEvent::Observed(&observation))
+            .unwrap();
+        assert_eq!((sized.completed, sized.total), (1, Some(1)));
+        let reset = counts.observe(&crate::scan::ScanEvent::Fallback).unwrap();
+        assert_eq!((reset.completed, reset.total), (0, Some(0)));
+    }
+
+    #[test]
+    fn older_progress_messages_decode_without_loading_counts() {
+        let progress = crate::api::Progress {
+            root: std::env::temp_dir(),
+            phase: crate::api::RefreshPhase::Scanning,
+            observed: 2,
+            issues: 0,
+            message: None,
+            loading: None,
+        };
+        let old = serde_json::to_value(&progress).unwrap();
+        assert!(old.get("loading").is_none());
+        assert_eq!(
+            serde_json::from_value::<crate::api::Progress>(old).unwrap(),
+            progress
+        );
+        let current = crate::api::Progress {
+            loading: Some(LoadingProgress {
+                kind: LoadingKind::Files,
+                completed: 1,
+                total: Some(2),
+            }),
+            ..progress
+        };
+        assert_eq!(
+            serde_json::from_str::<crate::api::Progress>(&serde_json::to_string(&current).unwrap())
+                .unwrap(),
+            current
+        );
+    }
 
     #[test]
     fn concurrent_phase_changes_produce_consistent_progress_snapshots() {

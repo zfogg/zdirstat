@@ -1924,6 +1924,7 @@ mod tests {
             observed: 0,
             issues: 0,
             message: None,
+            loading: None,
         }));
         tokio::time::timeout(Duration::from_secs(3), async {
             while disconnects.load(Ordering::Acquire) == 0 {

@@ -478,6 +478,7 @@ pub(super) async fn classify_managed_root(
             observed: 0,
             issues: 0,
             message: Some("Using filesystem walk".into()),
+            loading: None,
         });
         let admitted = if on_demand {
             walk.add_root_on_demand(root.clone())
@@ -492,6 +493,7 @@ pub(super) async fn classify_managed_root(
                 observed: 0,
                 issues: 1,
                 message: Some(error.to_string()),
+                loading: None,
             }),
         }
     };
@@ -530,6 +532,7 @@ pub(super) async fn classify_managed_root(
                     observed: 0,
                     issues: 1,
                     message: Some(error.to_string()),
+                    loading: None,
                 });
                 return;
             }
@@ -553,6 +556,11 @@ pub(super) async fn classify_managed_root(
                     observed,
                     issues: 0,
                     message: Some("Checking direct MFT root".into()),
+                    loading: Some(zdirstat::loading::LoadingProgress {
+                        kind: zdirstat::loading::LoadingKind::RemoteMftRoot,
+                        completed: observed,
+                        total: None,
+                    }),
                 });
             }
             DirectCandidateState::Failed { message } => {
@@ -579,6 +587,7 @@ pub(super) async fn classify_managed_root(
             observed: 0,
             issues: 0,
             message: Some("Retiring the duplicate indexed root".into()),
+            loading: None,
         });
         let Some(sender) = candidate.sender() else {
             drop(registration.take());
@@ -636,6 +645,7 @@ pub(super) async fn classify_managed_root(
                     message: Some(
                         "Direct MFT ready; data is provisional and changes may be missed".into(),
                     ),
+                    loading: None,
                 });
             }
             DirectSupervisorStatus::Recovering { message } => {
@@ -645,6 +655,7 @@ pub(super) async fn classify_managed_root(
                     observed: 0,
                     issues: 1,
                     message: Some(format!("Restarting direct MFT: {message}")),
+                    loading: None,
                 });
             }
             DirectSupervisorStatus::Stopped => {
@@ -754,6 +765,7 @@ async fn serve(
             observed: 0,
             issues: 0,
             message: None,
+            loading: None,
         });
     }
     let bound = listener.bind(api.clone()).await.map_err(|error| {
@@ -783,6 +795,7 @@ async fn serve(
                 observed: progress.observed,
                 issues: progress.issues,
                 message: progress.error,
+                loading: progress.loading,
             });
         },
         move |preview| preview_api.preview(preview),

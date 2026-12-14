@@ -371,6 +371,7 @@ pub(super) fn server(
                         observed: progress.observed,
                         issues: progress.issues,
                         message: progress.error,
+                        loading: progress.loading,
                     });
                 },
                 move |preview| preview_api.preview(preview),
@@ -959,11 +960,14 @@ async fn first_snapshot(
                             {
                                 deadline = Instant::now() + idle_timeout;
                                 if let Some(tracker) = tracker {
-                                    tracker.update(
-                                        zdirstat::loading::LoadingKind::RemoteIndex,
-                                        progress.observed,
-                                        None,
+                                    let loading = progress.loading.unwrap_or(
+                                        zdirstat::loading::LoadingProgress {
+                                            kind: zdirstat::loading::LoadingKind::RemoteIndex,
+                                            completed: progress.observed,
+                                            total: None,
+                                        },
                                     );
+                                    tracker.update(loading.kind, loading.completed, loading.total);
                                 }
                                 last_progress = Some(progress);
                             }
@@ -1047,6 +1051,7 @@ mod tests {
                 observed: 3,
                 issues: 0,
                 message: None,
+                loading: None,
             }],
         })
         .unwrap();

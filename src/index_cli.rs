@@ -288,6 +288,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                     observed: status.observed,
                     issues: status.issues,
                     message: status.error,
+                    loading: status.loading,
                 });
             },
             move |preview| {
@@ -356,6 +357,7 @@ mod tests {
                 observed: 7,
                 issues: 0,
                 message: None,
+                loading: None,
             });
             tokio::time::timeout(std::time::Duration::from_secs(2), received.changed())
                 .await

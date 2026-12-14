@@ -181,6 +181,7 @@ impl ForegroundWorker {
             observed: 0,
             issues: 0,
             message: None,
+            loading: None,
         };
         let result = self.scan(index, writer, api, &mut progress, path);
         progress.phase = if result.is_ok() {
@@ -216,6 +217,7 @@ impl ForegroundWorker {
             ));
         }
         let mut last_report = Instant::now();
+        let mut counts = crate::loading::ScanCounts::default();
         let root = progress.root.clone();
         let mut subtree = None;
         if let Some(path) = path {
@@ -236,6 +238,9 @@ impl ForegroundWorker {
         let update = index.prepare_scan(&root, subtree, 1, |event| {
             if self.runtime.stop.load(Ordering::Relaxed) {
                 return ControlFlow::Break(());
+            }
+            if let Some(loading) = counts.observe(&event) {
+                progress.loading = Some(loading);
             }
             match event {
                 ScanEvent::Observed(_) => progress.observed += 1,

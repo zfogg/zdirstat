@@ -24,6 +24,73 @@ use crate::{
 const WAIT: Duration = Duration::from_secs(12);
 
 #[tokio::test]
+async fn websocket_progress_preserves_file_and_mft_counts() {
+    use crate::loading::{LoadingKind, LoadingProgress, LoadingSource};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let api = Api::new(index, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut feed = LiveFeed::start_initial(
+        client,
+        root.clone(),
+        root.clone(),
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    until(&mut feed, |view| view.connected).await;
+    for loading in [
+        LoadingProgress {
+            kind: LoadingKind::Mft,
+            completed: 7,
+            total: Some(100),
+        },
+        LoadingProgress {
+            kind: LoadingKind::Files,
+            completed: 2,
+            total: Some(5),
+        },
+    ] {
+        api.progress(Progress {
+            root: root.clone(),
+            phase: RefreshPhase::Scanning,
+            observed: 9,
+            issues: 0,
+            message: None,
+            loading: Some(loading),
+        });
+        let view = until(&mut feed, |view| {
+            view.progress
+                .as_ref()
+                .is_some_and(|progress| progress.loading == Some(loading))
+        })
+        .await;
+        assert_eq!(LoadingSource::progress(&view), loading);
+        let first = view.status_with_loading(None, 0, true);
+        let second = view.status_with_loading(None, 1, true);
+        assert!(first.contains(&format!("{}/{}", loading.completed, loading.total.unwrap())));
+        assert_ne!(first, second);
+    }
+    drop(feed);
+    server.abort();
+}
+
+#[tokio::test]
 async fn websocket_preview_burst_materializes_at_most_twice_per_second() {
     use crate::snapshot::LocalSnapshotProvider;
     let temp = tempfile::tempdir().unwrap();
