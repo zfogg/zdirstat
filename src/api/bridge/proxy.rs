@@ -1699,6 +1699,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_bridge_forced_refresh_preserves_first_fresh_batch() {
+        shared_bridge_forced_refresh_first_batch(false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_bridge_forced_refresh_streams_directory_only_batch() {
+        shared_bridge_forced_refresh_first_batch(true).await;
+    }
+
+    async fn shared_bridge_forced_refresh_first_batch(directory_only: bool) {
         use crate::api::direct_mft::{
             self, DirectQuery, DirectRestartState, DirectoryProgress, QueryPage,
         };
@@ -1709,6 +1718,8 @@ mod tests {
         struct Source {
             root: PathBuf,
             emitted: bool,
+            directory_only: bool,
+            directory_sent: bool,
             scans: Arc<AtomicUsize>,
         }
         impl DirectQuery for Source {
@@ -1736,6 +1747,9 @@ mod tests {
                 }
                 self.emitted = true;
                 self.scans.fetch_add(1, Ordering::AcqRel);
+                if self.directory_only {
+                    return Ok(Some(Vec::new()));
+                }
                 Ok(Some(vec![
                     direct_mft::ObservedLink {
                         id: 2,
@@ -1766,7 +1780,21 @@ mod tests {
                 unreachable!()
             }
             fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
-                Ok(Vec::new())
+                if !self.directory_only || !self.emitted || self.directory_sent {
+                    return Ok(Vec::new());
+                }
+                self.directory_sent = true;
+                Ok(vec![DirectoryProgress {
+                    id: crate::snapshot::EntryId(1),
+                    descendants: crate::snapshot::Counts {
+                        files: 1,
+                        directories: 0,
+                    },
+                    subtree_bytes: crate::snapshot::ByteSizes {
+                        apparent: crate::snapshot::Bytes::Partial(1),
+                        allocated: crate::snapshot::Bytes::Unknown,
+                    },
+                }])
             }
         }
         struct Control {
@@ -1844,6 +1872,8 @@ mod tests {
                             &mut Source {
                                 root,
                                 emitted: false,
+                                directory_only,
+                                directory_sent: false,
                                 scans,
                             },
                             requests,
@@ -1921,9 +1951,15 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            matches!(batch, crate::api::direct_live::DirectLiveEvent::Batch { sequence: 1, entries, .. } if entries.len() == 1 && entries[0].entry.path == root.join("fresh"))
-        );
+        if directory_only {
+            assert!(
+                matches!(batch, crate::api::direct_live::DirectLiveEvent::Batch { sequence: 1, entries, directories } if entries.is_empty() && directories.len() == 1 && directories[0].id == crate::snapshot::EntryId(1))
+            );
+        } else {
+            assert!(
+                matches!(batch, crate::api::direct_live::DirectLiveEvent::Batch { sequence: 1, entries, .. } if entries.len() == 1 && entries[0].entry.path == root.join("fresh"))
+            );
+        }
         assert!(scans.load(Ordering::Acquire) >= 2);
         assert!(index.read().unwrap().roots().unwrap().is_empty());
         drop(stream);

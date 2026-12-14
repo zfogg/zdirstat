@@ -212,7 +212,7 @@ mod tests {
         let path = temp.path().join("open-file");
         let mut file = std::fs::File::create(&path).unwrap();
         let watch = ProvisionalChangeWatch::open(temp.path()).unwrap();
-        for byte in [b'a', b'b'] {
+        for byte in *b"ab" {
             let before = watch.generation().unwrap();
             file.write_all(&[byte]).unwrap();
             file.sync_all().unwrap();

@@ -518,7 +518,7 @@ mod tests {
                 if matches!(
                     hub.terminal.borrow().as_deref(),
                     Some(DirectLiveEvent::Finished { .. })
-                ) && hub.events.len() == 0
+                ) && hub.events.is_empty()
                 {
                     break;
                 }
