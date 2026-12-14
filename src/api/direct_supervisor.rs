@@ -147,6 +147,33 @@ impl DirectCandidate {
         }
     }
 
+    /// Verify a ready candidate before removing its legacy walk index.
+    /// A source with unknown continuity is not eligible for the handoff.
+    pub async fn verify_for_migration(&mut self) -> io::Result<()> {
+        fn ready(candidate: &mut DirectCandidate) -> bool {
+            candidate.state() == DirectCandidateState::Ready
+                && candidate.startup_status().is_some_and(|status| {
+                    status.continuity == super::direct_mft::DirectContinuity::Observed
+                })
+        }
+        if !ready(self) {
+            return Err(io::Error::other(
+                "direct MFT candidate is not ready with observed continuity",
+            ));
+        }
+        self.sender
+            .as_ref()
+            .ok_or_else(|| io::Error::other("direct MFT candidate stopped"))?
+            .verify()
+            .await?;
+        if !ready(self) {
+            return Err(io::Error::other(
+                "direct MFT candidate changed during verification",
+            ));
+        }
+        Ok(())
+    }
+
     /// Transfer a ready worker to its supervisor without reopening the volume.
     pub fn take_ready(&mut self) -> Option<DirectWorker> {
         if self.state() != DirectCandidateState::Ready {
@@ -622,6 +649,42 @@ mod tests {
     struct Fake {
         generation: usize,
         first_valid: Arc<AtomicBool>,
+    }
+
+    #[tokio::test]
+    async fn migration_requires_ready_observed_and_verified_source() {
+        let valid = Arc::new(AtomicBool::new(true));
+        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, {
+            let valid = valid.clone();
+            move |requests| {
+                api::direct_mft::serve_direct_requests(
+                    &mut Fake {
+                        generation: 0,
+                        first_valid: valid,
+                    },
+                    requests,
+                );
+                Ok(())
+            }
+        })
+        .unwrap();
+        let mut candidate = DirectCandidate {
+            root: PathBuf::from("root"),
+            settings: None,
+            sender: Some(sender.clone()),
+            worker: Some(worker),
+            failure: None,
+        };
+        assert!(candidate.verify_for_migration().await.is_err());
+        sender.mark_test_observed();
+        candidate.verify_for_migration().await.unwrap();
+        valid.store(false, Ordering::Release);
+        assert!(candidate.verify_for_migration().await.is_err());
+        sender.shutdown();
+        assert!(candidate.verify_for_migration().await.is_err());
+        let worker = candidate.worker.take().unwrap();
+        drop(candidate);
+        worker.join().unwrap().unwrap();
     }
     impl DirectQuery for Fake {
         fn verify(&self) -> io::Result<()> {

@@ -564,6 +564,15 @@ pub(super) async fn classify_managed_root(
         }
     }
     if let Some((legacy_root, expected)) = legacy {
+        let checked = tokio::select! {
+            _ = stop.changed() => return,
+            result = tokio::time::timeout(Duration::from_secs(5), candidate.verify_for_migration()) => result,
+        };
+        if !matches!(checked, Ok(Ok(()))) {
+            drop(registration.take());
+            fallback("direct MFT candidate could not be verified for migration".into());
+            return;
+        }
         api.progress(api::Progress {
             root: root.clone(),
             phase: RefreshPhase::Committing,
