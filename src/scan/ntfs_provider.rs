@@ -142,6 +142,115 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
     Ok(())
 }
 
+/// Pinned directory-index source for the direct service. The caller still
+/// needs a continuity fence before describing its results as a live snapshot.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) struct PinnedScopedIndex {
+    root: PathBuf,
+    mount: PathBuf,
+    object: ObjectId,
+    reference: u64,
+    reader: super::ntfs_volume::AlignedReader<std::fs::File>,
+    anchor: std::fs::File,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+impl PinnedScopedIndex {
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        let root = std::fs::canonicalize(root)?;
+        let (observation, _) = native::observe(&root)?;
+        if observation.kind != EntryKind::Directory {
+            return Err(io::Error::other("NTFS scan root is not a directory"));
+        }
+        let object = observation
+            .object
+            .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+        let volume = volume_for(&root).map_err(io::Error::other)?;
+        let mount = volume
+            .mount_point()
+            .ok_or_else(|| io::Error::other("missing NTFS mount root"))?
+            .to_owned();
+        let reader = super::ntfs_volume::open(&volume)?;
+        let anchor = reader.pin_device()?;
+        let prefix = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        let pinned = Volume::from_device_path(format!("{prefix}/{}", anchor.as_raw_fd()))
+            .map_err(io::Error::other)?;
+        let raw = pinned.raw_mft().map_err(io::Error::other)?;
+        let record = (object.file as u64) & 0x0000_ffff_ffff_ffff;
+        let reference = raw
+            .read_record(record)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS root is unavailable"))?
+            .file_reference
+            .get();
+        let source = Self {
+            root,
+            mount,
+            object,
+            reference,
+            reader,
+            anchor,
+        };
+        source.open_index()?;
+        Ok(source)
+    }
+
+    pub(crate) fn root_reference(&self) -> u64 {
+        self.reference
+    }
+
+    /// Every independently opened worker verifies the complete root reference
+    /// and resolves the native path against its pinned directory index again.
+    pub(crate) fn open_index(
+        &self,
+    ) -> io::Result<
+        super::ntfs_index::DirectoryIndex<
+            super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
+        >,
+    > {
+        use std::os::fd::AsRawFd;
+        let prefix = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        let volume = Volume::from_device_path(format!("{prefix}/{}", self.anchor.as_raw_fd()))
+            .map_err(io::Error::other)?;
+        let raw = volume.raw_mft().map_err(io::Error::other)?;
+        let entry = raw
+            .read_record((self.object.file as u64) & 0x0000_ffff_ffff_ffff)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS worker root is unavailable"))?;
+        if entry.file_reference.get() != self.reference
+            || native::observe(&self.root)?.0.object != Some(self.object)
+        {
+            return Err(io::Error::other("NTFS worker root changed"));
+        }
+        let mut index = super::ntfs_index::DirectoryIndex::new(self.reader.pinned_reader()?)?;
+        verify_scoped_root(
+            &mut index,
+            &self.root,
+            &self.mount,
+            self.reference,
+            self.object,
+            || ControlFlow::Continue(()),
+        )?;
+        if native::observe(&self.root)?.0.object != Some(self.object) {
+            return Err(io::Error::other(
+                "NTFS worker root changed during verification",
+            ));
+        }
+        Ok(index)
+    }
+}
+
 fn present_complete(state: MftFieldState) -> bool {
     matches!(state, MftFieldState::Present { complete: true })
 }
@@ -392,6 +501,23 @@ mod tests {
 mod scoped_identity_tests {
     use super::*;
     use std::{io::BufReader, os::unix::fs::MetadataExt};
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn pinned_scoped_workers_verify_the_full_root_reference() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let mut source = PinnedScopedIndex::open(&mount.join("sample")).unwrap();
+        let expected = source.root_reference();
+        let mut first = source.open_index().unwrap();
+        let mut second = source.open_index().unwrap();
+        assert_eq!(
+            first.root_reference().unwrap(),
+            second.root_reference().unwrap()
+        );
+        assert_ne!(expected, 0);
+        source.reference ^= 1 << 48;
+        assert!(source.open_index().is_err());
+    }
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
