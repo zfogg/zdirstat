@@ -69,15 +69,14 @@ impl IssueExamples {
         &mut self,
         path: &Path,
         reason: impl std::fmt::Display,
-        status: &Progress,
+        status: &mut Progress,
         report: &impl Fn(Progress),
     ) {
         let previous = self.0.len();
         self.add(path, reason);
         if self.0.len() != previous {
-            let mut update = status.clone();
-            update.issue_examples = self.progress_summary();
-            report(update);
+            status.issue_examples = self.progress_summary();
+            report(status.clone());
         }
     }
 }
@@ -828,6 +827,40 @@ mod tests {
         assert!(message.contains("remain incomplete"));
         assert!(message.contains("changed during scan"));
         assert!(!message.contains("unreadable"));
+    }
+
+    #[test]
+    fn issue_examples_survive_a_later_unrelated_failure_in_api_status() {
+        let root = PathBuf::from("root");
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 1,
+            issues: 1,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            loading: None,
+        };
+        let mut examples = IssueExamples::default();
+        examples.observe(
+            &root.join("unreadable"),
+            "PermissionDenied",
+            &mut status,
+            &|_| {},
+        );
+        status.active = false;
+        status.error = Some("index writer stopped".into());
+        let api: crate::api::Progress = status.clone().into();
+        assert_eq!(api.phase, crate::api::RefreshPhase::Failed);
+        let message = api.message.unwrap();
+        assert!(message.contains("index writer stopped"));
+        assert!(message.contains("unreadable") && message.contains("PermissionDenied"));
+        status.error = Some(examples.failure().to_string());
+        let message = crate::api::Progress::from(status).message.unwrap();
+        assert_eq!(message.matches("PermissionDenied").count(), 1);
     }
 
     #[test]

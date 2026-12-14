@@ -192,12 +192,23 @@ impl From<crate::daemon::Progress> for Progress {
         } else {
             RefreshPhase::Complete
         };
+        let message = match (progress.error, progress.issue_examples) {
+            (Some(error), Some(examples)) => {
+                let details = examples.strip_prefix("Scan issues: ").unwrap_or(&examples);
+                if details.is_empty() || error.contains(details) {
+                    Some(error)
+                } else {
+                    Some(format!("{error}. {examples}"))
+                }
+            }
+            (error, examples) => error.or(examples),
+        };
         Self {
             root: progress.root,
             phase,
             observed: progress.observed,
             issues: progress.issues,
-            message: progress.error.or(progress.issue_examples),
+            message,
             loading: progress.loading,
         }
     }
