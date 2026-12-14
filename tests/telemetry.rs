@@ -382,14 +382,21 @@ fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
         String::from_utf8_lossy(&output.stderr)
     );
     let requests = collector.finish();
+    let root_text = root.path().to_string_lossy();
     for body in requests.values().flatten() {
         assert!(
             !body
                 .windows(PRIVATE.len())
                 .any(|bytes| bytes == PRIVATE.as_bytes())
         );
+        assert!(
+            !body
+                .windows(root_text.len())
+                .any(|bytes| bytes == root_text.as_bytes())
+        );
     }
-    let mut attempts = false;
+    let mut provider = None;
+    let mut fallback_provider = None;
     let mut duration = false;
     for body in &requests["/v1/metrics"] {
         for metric in ExportMetricsServiceRequest::decode(&body[..])
@@ -403,20 +410,30 @@ fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
                 let Some(metric::Data::Sum(sum)) = metric.data else {
                     panic!("attempts must be a counter")
                 };
-                assert!(sum.data_points.iter().any(|point| {
-                    matches!(
-                        attribute(&point.attributes, "scan.provider"),
-                        Some("ntfs-mft" | "windows-directory" | "walk")
-                    ) && attribute(&point.attributes, "scan.outcome") == Some("success")
-                }));
-                attempts = true;
+                provider = sum.data_points.iter().find_map(|point| {
+                    let provider = attribute(&point.attributes, "scan.provider")?;
+                    (matches!(provider, "ntfs-mft" | "windows-directory" | "walk")
+                        && attribute(&point.attributes, "scan.outcome") == Some("success"))
+                    .then(|| provider.to_owned())
+                });
+            } else if metric.name == "zdirstat.scan.ntfs.fallbacks" {
+                let Some(metric::Data::Sum(sum)) = metric.data else {
+                    panic!("fallbacks must be a counter")
+                };
+                fallback_provider = sum.data_points.iter().find_map(|point| {
+                    attribute(&point.attributes, "scan.provider").map(str::to_owned)
+                });
             } else if metric.name == "zdirstat.scan.ntfs.duration" {
                 assert_eq!(metric.unit, "s");
                 duration = true;
             }
         }
     }
-    assert!(attempts && duration);
+    let provider = provider.expect("successful provider metric");
+    assert!(duration);
+    if provider != "ntfs-mft" {
+        assert_eq!(fallback_provider.as_deref(), Some(provider.as_str()));
+    }
 }
 
 #[test]
