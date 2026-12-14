@@ -321,6 +321,59 @@ fn foreground_service_starts_without_a_config_using_the_user_home() {
 }
 
 #[test]
+fn foreground_service_indexes_and_serves_a_configured_root() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("visible"), b"data").unwrap();
+    let mut process = Process(
+        Command::new(BINARY)
+            .arg("service")
+            .arg("--config")
+            .arg(&fixture.config)
+            .arg("--data-dir")
+            .arg(&fixture.data)
+            .arg("--log-dir")
+            .arg(fixture.directory.join("logs"))
+            .env_remove("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let endpoint = format!("http://127.0.0.1:{}", fixture.port);
+    let client = Client::new(&endpoint, None, None).unwrap();
+    wait_for_pid(&client, process.0.id());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    until("the service to index its configured root", || {
+        runtime
+            .block_on(client.snapshot(&fixture.root))
+            .ok()
+            .and_then(|response| response.snapshot)
+            .and_then(|snapshot| snapshot.into_snapshot().ok())
+            .is_some_and(|snapshot| {
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path.ends_with("visible"))
+            })
+    });
+    let output = Command::new(BINARY)
+        .args(["service", "request-stop", "--data-dir"])
+        .arg(&fixture.data)
+        .output()
+        .unwrap();
+    expect_success(output);
+    until("the foreground service to stop", || {
+        process
+            .0
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+}
+
+#[test]
 fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
     let fixture = Fixture::new();
     let endpoint = format!("http://127.0.0.1:{}", fixture.port);
