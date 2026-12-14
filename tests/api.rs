@@ -645,6 +645,147 @@ async fn foreground_and_standalone_walk_resume_interrupted_scans() {
 }
 
 #[tokio::test]
+async fn separate_server_receives_and_clears_multiple_bridge_roots() {
+    use zdirstat::{
+        api::{
+            WriterLease,
+            bridge::{IndexerControl, PreviewPublisher, endpoint},
+        },
+        snapshot::LocalSnapshotProvider,
+    };
+    struct TwoRoots(Vec<PathBuf>);
+    impl IndexerControl for TwoRoots {
+        fn roots(&self) -> Vec<PathBuf> {
+            self.0.clone()
+        }
+        fn refresh(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Busy
+        }
+        fn force(&self, _: &Path, _: zdirstat::api::ReconcileCompletion) -> Option<u64> {
+            None
+        }
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    let roots: Vec<_> = ["first", "second"]
+        .into_iter()
+        .map(|name| {
+            let root = fixture.path().join(name);
+            fs::create_dir(&root).unwrap();
+            dunce::canonicalize(root).unwrap()
+        })
+        .collect();
+    let database = fixture.path().join("state").join("index.sqlite3");
+    let (lease, database) =
+        WriterLease::acquire_for_index(database.parent().unwrap(), &database).unwrap();
+    drop(Index::open(&database).unwrap());
+    let (publisher, receiver) = PreviewPublisher::channel();
+    for (index, root) in roots.iter().enumerate() {
+        let snapshot = zdirstat::scan::NativeSnapshotProvider.open(root).unwrap();
+        publisher.publish(zdirstat::daemon::Preview::Snapshot {
+            generation: index as u64 + 1,
+            base: Revision(0),
+            root: root.clone(),
+            snapshot,
+        });
+    }
+    let bridge = endpoint::listen(
+        &database,
+        Arc::new(lease),
+        Arc::new(TwoRoots(roots.clone())),
+        receiver,
+    )
+    .unwrap();
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--index-file"])
+            .arg(&database),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut stream = client.subscribe_preview(Revision(0)).await.unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while seen.len() < 2 {
+            if let StreamEvent::Preview {
+                generation,
+                root,
+                snapshot: Some(_),
+                ..
+            } = stream.recv().await.unwrap()
+                && roots.contains(&root)
+            {
+                seen.insert(generation);
+            }
+        }
+    })
+    .await
+    .expect("server did not relay both root previews");
+    assert_eq!(seen, std::collections::BTreeSet::from([1, 2]));
+    publisher.publish(zdirstat::daemon::Preview::Clear { generation: 1 });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let StreamEvent::Preview {
+                generation: 1,
+                root,
+                snapshot: None,
+                paged: None,
+                problem: None,
+                ..
+            } = stream.recv().await.unwrap()
+                && root == roots[0]
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("server did not relay the first root's clear");
+    publisher.publish(zdirstat::daemon::Preview::Snapshot {
+        generation: 3,
+        base: Revision(0),
+        root: roots[0].clone(),
+        snapshot: zdirstat::scan::NativeSnapshotProvider
+            .open(&roots[0])
+            .unwrap(),
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if matches!(
+                stream.recv().await.unwrap(),
+                StreamEvent::Preview {
+                    generation: 3,
+                    snapshot: Some(_),
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("replacement preview did not arrive");
+    drop(bridge);
+    let mut cleared = std::collections::BTreeSet::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cleared.len() < 2 {
+            if let StreamEvent::Preview {
+                generation,
+                snapshot: None,
+                paged: None,
+                problem: None,
+                ..
+            } = stream.recv().await.unwrap()
+                && [2, 3].contains(&generation)
+            {
+                cleared.insert(generation);
+            }
+        }
+    })
+    .await
+    .expect("bridge disconnect did not clear both active roots");
+    assert_eq!(cleared, std::collections::BTreeSet::from([2, 3]));
+}
+
+#[tokio::test]
 async fn standalone_indexer_and_server_share_a_custom_database() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");
