@@ -1071,67 +1071,10 @@ fn dispatch(
                 .flatten()
                 .map(|path| std::path::absolute(local_input::expand_home(path)?))
                 .collect::<std::io::Result<Vec<_>>>()?;
-            if let Ok(initial) = api_cli::resolve_remote_directory(&client, &root) {
-                return tui::run_indexed_paged_live_appearance(
-                    client,
-                    initial,
-                    local_files,
-                    cleanup_root,
-                    cleanup_roots,
-                    map_options,
-                    TerminalMapSource::new(output_palette),
-                    config,
-                    config_cli::scope(options),
-                    output_palette,
-                    fps,
-                    appearance,
-                );
-            }
-            match api_cli::unindexed_remote_source(&client, &root) {
-                Ok(Some((source, desired)))
-                    if dunce::simplified(&source) != dunce::simplified(&desired) =>
-                {
-                    return tui::run_indexed_pending_path_appearance(
-                        client,
-                        source,
-                        desired,
-                        local_files,
-                        cleanup_root,
-                        cleanup_roots,
-                        map_options,
-                        TerminalMapSource::new(output_palette),
-                        config,
-                        config_cli::scope(options),
-                        output_palette,
-                        fps,
-                        appearance,
-                    );
-                }
-                Ok(None) => {
-                    // The first scan may have committed between lookup and status.
-                    if let Ok(initial) = api_cli::resolve_remote_directory(&client, &root) {
-                        return tui::run_indexed_paged_live_appearance(
-                            client,
-                            initial,
-                            local_files,
-                            cleanup_root,
-                            cleanup_roots,
-                            map_options,
-                            TerminalMapSource::new(output_palette),
-                            config,
-                            config_cli::scope(options),
-                            output_palette,
-                            fps,
-                            appearance,
-                        );
-                    }
-                }
-                _ => {}
-            }
-            tui::run_indexed_appearance_with_cleanup_roots(
+            let discovery_client = client.clone();
+            let discovery_root = root.clone();
+            tui::run_indexed_discover_appearance(
                 client,
-                root,
-                canonical,
                 local_files,
                 cleanup_root,
                 cleanup_roots,
@@ -1142,6 +1085,24 @@ fn dispatch(
                 output_palette,
                 fps,
                 appearance,
+                move || {
+                    if let Ok(initial) =
+                        api_cli::resolve_remote_directory(&discovery_client, &discovery_root)
+                    {
+                        return tui::IndexedStartup::Existing(initial);
+                    }
+                    if let Ok(Some((source, desired))) =
+                        api_cli::unindexed_remote_source(&discovery_client, &discovery_root)
+                    {
+                        return tui::IndexedStartup::FirstScan { source, desired };
+                    }
+                    if let Ok(initial) =
+                        api_cli::resolve_remote_directory(&discovery_client, &discovery_root)
+                    {
+                        return tui::IndexedStartup::Existing(initial);
+                    }
+                    tui::IndexedStartup::Direct { root, canonical }
+                },
             )
         })();
         return finish(result, appearance);

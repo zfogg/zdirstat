@@ -455,27 +455,15 @@ mod paged_host_races {
         let client = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
         let server = tokio::spawn(listener.serve(std::future::pending()));
         let scanner = std::thread::spawn(move || worker.run(index, api));
-        let initial = LiveFeed::start_initial(
-            client.clone(),
-            root.clone(),
-            root.clone(),
-            Duration::from_millis(16),
-        )
-        .unwrap();
-        let feed = PagedFeed::start_live(
-            client.clone(),
-            DirectoryRequest {
-                root,
-                directory: None,
-                after: None,
-                before: None,
-                limit: 256,
-                watermark: None,
-            },
-            None,
-            Duration::from_millis(16),
-        )
-        .unwrap();
+        let (release_discovery, discovery_gate) = mpsc::channel();
+        let desired = branch.clone();
+        let discovery = Job::start(move || {
+            discovery_gate.recv().unwrap();
+            IndexedStartup::FirstScan {
+                source: root,
+                desired,
+            }
+        });
         let (events, input) = mpsc::channel();
         let (observations, output) = mpsc::channel();
         let palette = TerminalPalette {
@@ -486,11 +474,8 @@ mod paged_host_races {
         let ui = std::thread::spawn(move || {
             let workspace = Workspace {
                 client: Some(client),
-                feed: Some(initial),
-                initial_preview_feed: true,
-                initial_pending_path: Some(branch),
+                initial_discovery: Some(discovery.unwrap()),
                 page_loading: true,
-                paged: Some(feed),
                 observer: Some(observations),
                 ..Workspace::default()
             };
@@ -513,6 +498,11 @@ mod paged_host_races {
         let observed = tokio::task::spawn_blocking(move || {
             let deadline = Instant::now() + Duration::from_secs(20);
             let mut last = None;
+            // The event loop must produce an observation while discovery is blocked.
+            output
+                .recv_timeout(Duration::from_secs(5))
+                .expect("UI stalled during service discovery");
+            release_discovery.send(()).unwrap();
             let reached = loop {
                 match output.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(state)

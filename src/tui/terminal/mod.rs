@@ -104,6 +104,7 @@ struct Workspace {
     client: Option<Client>,
     feed: Option<LiveFeed>,
     initial_preview_feed: bool,
+    initial_discovery: Option<Job<IndexedStartup>>,
     initial_local_directory: Option<crate::api::LocalDirectory>,
     initial_pending_path: Option<PathBuf>,
     initial_path_job: Option<InitialPathJob>,
@@ -1148,6 +1149,13 @@ struct TreeSearchJob {
     request: SearchFetch,
     cancel: Arc<AtomicBool>,
     job: Job<Result<SearchResult, TreeWorkError>>,
+}
+
+/// Result of discovering the source and optional browse directory for a live launch.
+pub enum IndexedStartup {
+    Existing(crate::api::LocalDirectory),
+    FirstScan { source: PathBuf, desired: PathBuf },
+    Direct { root: PathBuf, canonical: PathBuf },
 }
 
 struct InitialPathJob {
@@ -2801,23 +2809,12 @@ fn run_indexed_inner(
     fps: NonZeroU16,
     automatic: bool,
 ) -> Result<(), FrameError> {
-    if (local_file_root.is_some()
-        || local_cleanup_root.is_some()
-        || !trusted_cleanup_roots.is_empty())
-        && !client.local_endpoint()
-    {
-        return Err("local file actions require a loopback indexed endpoint".into());
-    }
-    let mut authorized_paths = trusted_cleanup_roots;
-    if let Some(root) = &local_cleanup_root
-        && !authorized_paths.contains(root)
-    {
-        authorized_paths.push(root.clone());
-    }
-    let trusted_cleanup_roots = authorized_paths
-        .iter()
-        .map(|root| crate::cleanup::NativeCleanupRoot::capture(root))
-        .collect::<io::Result<Vec<_>>>()?;
+    let trusted_cleanup_roots = indexed_authorities(
+        &client,
+        &local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_roots,
+    )?;
     let vim = config.open(scope.clone())?.vim_bindings()?;
     let name = if initial_directory.is_some() {
         "indexed view".to_owned()
@@ -2879,6 +2876,85 @@ fn run_indexed_inner(
                 file_message: waiting_for_path
                     .then(|| "Waiting to open the requested indexed directory...".into()),
                 paged: Some(feed),
+                local_file_root,
+                trusted_cleanup_roots,
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                None,
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, Some(renderer), palette)),
+                vim,
+                fps,
+            )
+        },
+    )
+}
+
+fn indexed_authorities(
+    client: &Client,
+    local_file_root: &Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    mut authorized_paths: Vec<PathBuf>,
+) -> Result<Vec<crate::cleanup::NativeCleanupRoot>, FrameError> {
+    if (local_file_root.is_some() || local_cleanup_root.is_some() || !authorized_paths.is_empty())
+        && !client.local_endpoint()
+    {
+        return Err("local file actions require a loopback indexed endpoint".into());
+    }
+    if let Some(root) = local_cleanup_root
+        && !authorized_paths.contains(&root)
+    {
+        authorized_paths.push(root);
+    }
+    Ok(authorized_paths
+        .iter()
+        .map(|root| crate::cleanup::NativeCleanupRoot::capture(root))
+        .collect::<io::Result<Vec<_>>>()?)
+}
+
+/// Open the terminal immediately while a bounded worker discovers the live source.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed launch settings and discovery worker"
+)]
+pub fn run_indexed_discover_appearance(
+    client: Client,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_roots: Vec<PathBuf>,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+    discover: impl FnOnce() -> IndexedStartup + Send + 'static,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    let trusted_cleanup_roots = indexed_authorities(
+        &client,
+        &local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_roots,
+    )?;
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    let discovery = Job::start(discover)?;
+    with_terminal_appearance(
+        "indexed view",
+        "indexed_map",
+        options.mouse,
+        appearance.eligible(),
+        |terminal, session| {
+            let workspace = Workspace {
+                client: Some(client),
+                initial_discovery: Some(discovery),
+                page_loading: true,
+                file_message: Some("Connecting to the indexed service...".into()),
                 local_file_root,
                 trusted_cleanup_roots,
                 ..Workspace::default()
@@ -4250,6 +4326,69 @@ fn poll_refresh_probe<R: FrameSource>(
     Ok(())
 }
 
+fn poll_initial_discovery(
+    workspace: &mut Workspace,
+    interval: Duration,
+    dirty: &mut bool,
+) -> Result<(), FrameError> {
+    let Some(job) = &workspace.initial_discovery else {
+        return Ok(());
+    };
+    let Some(startup) = job.poll()? else {
+        return Ok(());
+    };
+    workspace.initial_discovery = None;
+    let client = workspace.client.clone().expect("indexed discovery client");
+    let (root, canonical, initial, pending) = match startup {
+        IndexedStartup::Existing(initial) => (
+            initial.source.path.clone(),
+            initial.source.path.clone(),
+            Some(initial),
+            None,
+        ),
+        IndexedStartup::FirstScan { source, desired } => {
+            let pending =
+                (dunce::simplified(&source) != dunce::simplified(&desired)).then_some(desired);
+            (source.clone(), source, None, pending)
+        }
+        IndexedStartup::Direct { root, canonical } => (root, canonical, None, None),
+    };
+    let live = if initial.is_none() {
+        Some(LiveFeed::start_initial(
+            client.clone(),
+            root.clone(),
+            canonical.clone(),
+            interval,
+        )?)
+    } else {
+        None
+    };
+    let request = crate::api::DirectoryRequest {
+        root,
+        directory: initial.as_ref().map(|v| v.directory.id),
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    workspace.paged = Some(PagedFeed::start_live(
+        client,
+        request,
+        Some(canonical),
+        interval,
+    )?);
+    workspace.initial_preview_feed = live.is_some();
+    workspace.feed = live;
+    workspace.initial_local_directory = initial;
+    workspace.page_loading = pending.is_some();
+    workspace.initial_pending_path = pending;
+    workspace.file_message = workspace
+        .page_loading
+        .then(|| "Waiting to open the requested indexed directory...".into());
+    *dirty = true;
+    Ok(())
+}
+
 // Resolve a child requested before the service had its first committed page.
 // The background lookup is pinned to the displayed global revision; the page
 // installation repeats the source and directory identity checks.
@@ -5424,7 +5563,10 @@ where
                 }
             }
         }
-        if local_scan_state.as_ref().is_some_and(|state| state.active)
+        if (local_scan_state.as_ref().is_some_and(|state| state.active)
+            || workspace
+                .as_ref()
+                .is_some_and(|w| w.initial_discovery.is_some()))
             && Instant::now() >= next_scan_animation
         {
             dirty = true;
@@ -5928,6 +6070,7 @@ where
             poll_page_seek(workspace, &mut app, &mut live_state, &mut dirty)?;
         }
         if let Some(workspace) = &mut workspace {
+            poll_initial_discovery(workspace, frame_interval(fps), &mut dirty)?;
             poll_initial_path(workspace, &app, &mut dirty)?;
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
@@ -6987,6 +7130,12 @@ where
                         .as_ref()
                         .and_then(|_| workspace.client.as_ref().map(Client::endpoint))
                 })
+                .or_else(|| {
+                    workspace
+                        .initial_discovery
+                        .as_ref()
+                        .and_then(|_| workspace.client.as_ref().map(Client::endpoint))
+                })
         });
         let now = Instant::now();
         if dirty {
@@ -7251,7 +7400,7 @@ where
                         }
                         Ok(())
                     } else if let Some(endpoint) = &endpoint {
-                        let hint = format!("{endpoint}\nStart the installed zdirstat daemon or run zdirstat server.\nq / Esc Close  ? Help");
+                        let hint = if workspace.as_ref().is_some_and(|w| w.initial_discovery.is_some()) { format!("Connecting to {endpoint} {}\nq / Esc Close  ? Help", ["|", "/", "-", "\\"][scan_frame % 4]) } else { format!("{endpoint}\nStart the installed zdirstat daemon or run zdirstat server.\nq / Esc Close  ? Help") };
                         let key_style = palette.expect("workspace palette").shortcut_ratatui();
                         let lines = hint.lines().map(|line| line.colorize_shortcuts(&waiting_input, Context::Map, key_style)).collect::<Vec<_>>();
                         frame.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }), body);
