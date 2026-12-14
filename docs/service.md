@@ -110,6 +110,9 @@ such as `'C:\Scan Fixture'`. Roots can overlap and each receives its own
 accounting and revision. An unavailable root with an existing snapshot retains
 its last-known entries. During an initial walk, incomplete child observations
 also retain existing metadata as stale until a complete retry succeeds.
+Repeated failed initial walks retry with exponential backoff, beginning at the
+smaller of the reconciliation interval or 30 seconds and capped at ten minutes.
+An explicit refresh can start sooner.
 Configuration, index state, and service identity are
 specific to the selected scope and instance.
 

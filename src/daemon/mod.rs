@@ -233,6 +233,7 @@ struct RootState {
     request_parent: Option<Context>,
     on_demand: bool,
     managed_initial_pending: bool,
+    initial_retry_attempts: u32,
     managed_change_gate: Option<Instant>,
     managed_batch: BTreeSet<PathBuf>,
 }
@@ -246,6 +247,19 @@ struct ReconcileRequest {
 }
 
 impl RootState {
+    fn initial_retry_delay(&mut self, base: Duration) -> Duration {
+        let limit = Duration::from_secs(600);
+        let mut delay = base.min(limit);
+        for _ in 0..self.initial_retry_attempts.min(64) {
+            delay = delay.saturating_mul(2).min(limit);
+            if delay == limit {
+                break;
+            }
+        }
+        self.initial_retry_attempts = self.initial_retry_attempts.saturating_add(1);
+        delay
+    }
+
     fn finish_managed(&mut self, root_scan: bool, now: Instant) {
         if root_scan {
             let first = self.managed_initial_pending;
@@ -402,6 +416,7 @@ impl RefreshHandle {
                     request_parent: None,
                     on_demand,
                     managed_initial_pending: false,
+                    initial_retry_attempts: 0,
                     managed_change_gate: None,
                     managed_batch: BTreeSet::new(),
                 };
@@ -591,6 +606,7 @@ impl RefreshHandle {
                 request_parent: None,
                 on_demand,
                 managed_initial_pending: self.0.managed_walk.load(Ordering::Acquire),
+                initial_retry_attempts: 0,
                 managed_change_gate: None,
                 managed_batch: BTreeSet::new(),
             },
@@ -1745,10 +1761,24 @@ fn finish_scan(
         {
             state.finish_managed(status.path == status.root, now);
         }
+        let base_retry = settings.reconcile_interval.min(Duration::from_secs(30));
+        let initial_failure = settings.resumable_initial_walk
+            && !settings.ntfs_mft
+            && state.managed_initial_pending
+            && status.path == status.root
+            && status.error.is_some();
+        let retry_delay = if initial_failure {
+            state.initial_retry_delay(base_retry)
+        } else {
+            if !state.managed_initial_pending {
+                state.initial_retry_attempts = 0;
+            }
+            base_retry
+        };
         if status.path == status.root && state.queued_reconcile.is_none() {
-            state.reconcile_at = now + settings.reconcile_interval;
+            state.reconcile_at = now + settings.reconcile_interval.max(retry_delay);
         }
-        let retry_at = now + settings.reconcile_interval.min(Duration::from_secs(30));
+        let retry_at = now + retry_delay;
         for path in retries {
             state.retry(&status.root, path, retry_at);
         }
@@ -2377,6 +2407,116 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn initial_failures_back_off_and_success_resets_retry_delay() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let publication = Publication::Revisions(Box::new(|_| Ok(())));
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            reconcile_interval: Duration::from_secs(30),
+            ..Settings::default()
+        };
+        let status = || Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            loading: None,
+        };
+        handle
+            .0
+            .roots
+            .lock()
+            .unwrap()
+            .get_mut(&root)
+            .unwrap()
+            .managed_initial_pending = true;
+        for seconds in [30, 60, 120, 240, 480, 600, 600] {
+            handle
+                .0
+                .roots
+                .lock()
+                .unwrap()
+                .get_mut(&root)
+                .unwrap()
+                .retries
+                .clear();
+            let before = Instant::now();
+            finish_scan(
+                ScanOutcome {
+                    status: status(),
+                    retries: BTreeSet::new(),
+                    update: Err(Error::Invalid("incomplete fixture")),
+                },
+                &settings,
+                &handle.0,
+                &mut writer,
+                &publication,
+                &|_| {},
+            );
+            let after = Instant::now();
+            let states = handle.0.roots.lock().unwrap();
+            let state = states.get(&root).unwrap();
+            let deadline = *state.retries.get(&root).unwrap();
+            assert!(deadline >= before + Duration::from_secs(seconds));
+            assert!(deadline <= after + Duration::from_secs(seconds));
+            assert!(state.reconcile_at >= deadline);
+        }
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        let generation = handle.force_refresh(&root, completion).unwrap();
+        let (_, _, selected) =
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
+        assert_eq!(
+            selected,
+            Some(generation),
+            "explicit refresh bypasses retry backoff"
+        );
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.active = false;
+            drop(state.active_reconcile.take());
+        }
+        handle
+            .0
+            .roots
+            .lock()
+            .unwrap()
+            .get_mut(&root)
+            .unwrap()
+            .retries
+            .clear();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        finish_scan(
+            ScanOutcome {
+                status: status(),
+                retries: BTreeSet::new(),
+                update: Ok(Update::changes(root.clone(), revision, Vec::new())),
+            },
+            &settings,
+            &handle.0,
+            &mut writer,
+            &publication,
+            &|_| {},
+        );
+        let states = handle.0.roots.lock().unwrap();
+        let state = states.get(&root).unwrap();
+        assert!(!state.managed_initial_pending);
+        assert_eq!(state.initial_retry_attempts, 0);
+    }
+
     #[test]
     fn managed_batch_excludes_events_arriving_while_it_runs() {
         use super::*;
