@@ -1781,13 +1781,19 @@ impl ProvisionalTotals {
         }
         let is_directory = item.observation.kind == EntryKind::Directory;
         let is_file = item.observation.kind == EntryKind::File;
-        if is_directory
-            && (self.directories.len() >= self.max_directories
-                || self.directories.contains_key(&item.id))
-        {
+        if is_directory && self.directories.contains_key(&item.id) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "MFT aggregate directory limit or duplicate ID",
+                "duplicate MFT aggregate directory ID",
+            ));
+        }
+        if is_directory && self.directories.len() >= self.max_directories {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                format!(
+                    "MFT aggregate directory limit ({}) reached",
+                    self.max_directories
+                ),
             ));
         }
         let contribution = |value| match value {
@@ -5088,6 +5094,14 @@ mod tests {
         let (child_counts, child_bytes) = totals.get(&source, 2).unwrap().unwrap();
         assert_eq!((child_counts.files, child_counts.directories), (2, 0));
         assert_eq!(child_bytes.apparent, Bytes::Partial(7));
+
+        let mut bounded = ProvisionalTotals::new(source.checkpoint().unwrap(), 1).unwrap();
+        let error = bounded
+            .apply(1, &make(2, 1, EntryKind::Directory, None, Bytes::Unknown))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert!(error.to_string().contains("directory limit (1)"));
+        assert!(bounded.get(&source, 1).is_err());
     }
 
     #[test]

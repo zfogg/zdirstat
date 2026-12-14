@@ -124,6 +124,11 @@ or its backing device cannot be accessed, the indexer reports the reason and
 uses walk. A running direct source retries transient failures; if recovery
 continues to fail for at least 15 seconds, it detaches the direct source and
 returns the root to the walk indexer.
+The provisional direct-MFT aggregate currently holds at most one million
+directories per root, including the root itself. Reaching this bound
+invalidates the provisional scan and records the reason in the service log;
+it is not a complete result. The directory traversal frontier itself uses
+temporary disk storage, but the aggregate limit still applies.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports

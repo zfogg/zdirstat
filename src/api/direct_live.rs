@@ -104,6 +104,9 @@ async fn run(
 ) {
     let mut sequence = 0u64;
     let result = pump(&source, &events, &mut sequence).await;
+    if let Err(error) = &result {
+        eprintln!("direct MFT live scan failed; invalidating provisional results: {error}");
+    }
     if result.is_ok() {
         let event = Arc::new(DirectLiveEvent::Finished { sequence });
         terminal.send_replace(Some(event.clone()));
