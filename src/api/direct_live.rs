@@ -173,6 +173,7 @@ async fn run(
         eprintln!("direct MFT live scan failed; invalidating provisional results: {error}");
     }
     if result.is_ok() {
+        source.mark_traversal_finished();
         let event = Arc::new(DirectLiveEvent::Finished { sequence });
         if let Some(observer) = &observer {
             observer(&event);
@@ -554,6 +555,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
+        assert!(!source.traversal_finished());
         let (_hub, mut receiver) = DirectLiveHub::start(source.clone());
         let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
             .await
@@ -570,6 +572,7 @@ mod tests {
                 .as_ref(),
             DirectLiveEvent::Finished { .. }
         ));
+        assert!(source.traversal_finished());
         source.shutdown();
         worker.join().unwrap().unwrap();
     }

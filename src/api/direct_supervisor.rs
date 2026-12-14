@@ -45,6 +45,20 @@ struct ObservedSettings {
     estimate_initial_rate: bool,
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+struct InitialTraversalHistory {
+    finished: bool,
+    latest: DirectRequestSender,
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+impl InitialTraversalHistory {
+    fn estimate_next(&mut self, enabled: bool) -> bool {
+        self.finished |= self.latest.traversal_finished();
+        enabled && !self.finished
+    }
+}
+
 impl DirectCandidate {
     pub fn root(&self) -> &std::path::Path {
         &self.root
@@ -258,6 +272,10 @@ impl DirectCandidate {
             ));
         }
         let worker_root = root.clone();
+        let history = std::sync::Mutex::new(InitialTraversalHistory {
+            finished: false,
+            latest: initial.0.clone(),
+        });
         let initial = std::sync::Mutex::new(Some(initial));
         Ok(DirectSupervisor::start_inner(
             api,
@@ -271,14 +289,20 @@ impl DirectCandidate {
                 {
                     return Ok(worker);
                 }
-                super::direct_mft::spawn_observed_scoped_mft_with_policy(
+                let mut history = history
+                    .lock()
+                    .map_err(|_| io::Error::other("direct MFT traversal history unavailable"))?;
+                let estimate = history.estimate_next(settings.estimate_initial_rate);
+                let worker = super::direct_mft::spawn_observed_scoped_mft_with_policy(
                     worker_root.clone(),
                     settings.max_directories,
                     settings.stream_capacity,
                     settings.startup_entries_per_window,
                     settings.startup_window,
-                    settings.estimate_initial_rate,
-                )
+                    estimate,
+                )?;
+                history.latest = worker.0.clone();
+                Ok(worker)
             },
         ))
     }
@@ -678,6 +702,26 @@ mod tests {
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn initial_pacing_survives_failed_generations_but_ends_after_completion() {
+        let (first, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let mut history = InitialTraversalHistory {
+            finished: false,
+            latest: first,
+        };
+        assert!(history.estimate_next(true));
+        assert!(!history.estimate_next(false));
+        let (second, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        history.latest = second.clone();
+        assert!(history.estimate_next(true));
+        second.mark_traversal_finished();
+        assert!(!history.estimate_next(true));
+        let (third, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        history.latest = third;
+        assert!(!history.estimate_next(true));
+    }
 
     struct NoRoots;
     impl api::Refresh for NoRoots {

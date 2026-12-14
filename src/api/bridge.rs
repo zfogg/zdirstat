@@ -1875,6 +1875,7 @@ mod tests {
         else {
             panic!("scan claim failed")
         };
+        assert!(!sender.traversal_finished());
         for (id, instance, operation, success) in [
             (1, "b".repeat(32), DirectOperation::Verify, true),
             (2, "b".repeat(32), DirectOperation::Lookup { id: 1 }, true),
@@ -1925,6 +1926,7 @@ mod tests {
                     || matches!(response.message, Response::Direct { result: None, error: Some(_) } if !success)
             );
         }
+        assert!(sender.traversal_finished());
         valid.store(false, Ordering::Release);
         write_frame_async(
             &mut client,

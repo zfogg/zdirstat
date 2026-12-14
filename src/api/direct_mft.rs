@@ -2715,6 +2715,7 @@ struct DirectStartupState {
     entries_inspected: std::sync::atomic::AtomicU64,
     continuity: std::sync::atomic::AtomicU8,
     scan_rate: std::sync::atomic::AtomicU32,
+    traversal_finished: std::sync::atomic::AtomicBool,
 }
 
 struct DirectStartupCompletion {
@@ -3048,6 +3049,18 @@ impl DirectRequests {
 }
 
 impl DirectRequestSender {
+    pub(super) fn mark_traversal_finished(&self) {
+        self.startup
+            .traversal_finished
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn traversal_finished(&self) -> bool {
+        self.startup
+            .traversal_finished
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// A verified bridge source is provisional even if its remote endpoint
     /// advertises stronger continuity; transport alone does not prove it.
     pub(super) fn mark_proxy_observed(&self) {
@@ -3252,6 +3265,7 @@ pub fn direct_request_channel(
         entries_inspected: std::sync::atomic::AtomicU64::new(0),
         continuity: std::sync::atomic::AtomicU8::new(0),
         scan_rate: std::sync::atomic::AtomicU32::new(0),
+        traversal_finished: std::sync::atomic::AtomicBool::new(false),
     });
     Ok((
         DirectRequestSender {
@@ -3771,6 +3785,17 @@ pub fn serve_direct_requests(query: &mut dyn DirectQuery, requests: DirectReques
                         }
                     })
                 };
+                if result.as_ref().is_ok_and(Option::is_none)
+                    && !cancelled.load(Ordering::Acquire)
+                    && !requests.stopped.load(Ordering::Acquire)
+                    && !reply.is_closed()
+                    && query.verify().is_ok()
+                {
+                    requests
+                        .startup
+                        .traversal_finished
+                        .store(true, Ordering::Release);
+                }
                 let _ = reply.send(result);
             }
             DirectRequest::Updates { limit, reply } => {
@@ -5858,8 +5883,15 @@ mod tests {
 
     #[tokio::test]
     async fn direct_worker_serves_async_pages_and_stops_with_live_handles() {
-        struct Stub;
+        struct Stub(bool);
         impl DirectQuery for Stub {
+            fn verify(&self) -> io::Result<()> {
+                if self.0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("stale generation"))
+                }
+            }
             fn page(
                 &mut self,
                 directory_id: u64,
@@ -5890,7 +5922,7 @@ mod tests {
             }
         }
         let (sender, receiver) = direct_request_channel(1).unwrap();
-        let worker = std::thread::spawn(move || serve_direct_requests(&mut Stub, receiver));
+        let worker = std::thread::spawn(move || serve_direct_requests(&mut Stub(true), receiver));
         let page = sender.page(1, None, 1, 1).await.unwrap();
         assert!(page.entries.is_empty());
         sender
@@ -5898,6 +5930,7 @@ mod tests {
             .scan_rate
             .store(2, std::sync::atomic::Ordering::Release);
         assert!(sender.scan_next(1, 1).await.unwrap().is_none());
+        assert!(sender.traversal_finished());
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(20), sender.scan_next(1, 1))
                 .await
@@ -5923,6 +5956,12 @@ mod tests {
             retained.page(1, None, 1, 1).await.err().unwrap().kind(),
             io::ErrorKind::BrokenPipe
         );
+        worker.join().unwrap();
+        let (unverified, receiver) = direct_request_channel(1).unwrap();
+        let worker = std::thread::spawn(move || serve_direct_requests(&mut Stub(false), receiver));
+        assert!(unverified.scan_next(1, 1).await.unwrap().is_none());
+        assert!(!unverified.traversal_finished());
+        unverified.shutdown();
         worker.join().unwrap();
     }
 }

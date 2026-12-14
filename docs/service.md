@@ -86,8 +86,10 @@ service keeps the default rate. An
 explicit `observations_per_second` or `ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND`
 always takes precedence. Subsequent walk updates retain the ordinary rate and
 batching policy. The direct MFT backend uses the same estimate for its
-background traversals, without persisting a duplicate per-file index. Its live
-results remain provisional, and changes can require another traversal.
+initial background traversal, without persisting a duplicate per-file index.
+After that traversal completes, later traversals in the same service process
+use the normal rate. Its live results remain provisional, and changes can
+require another traversal.
 
 Use absolute scan roots and grant the service identity directory listing,
 traversal, and metadata access. On Windows TOML single quotes work for roots
