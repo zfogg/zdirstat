@@ -768,6 +768,65 @@ mod tests {
         assert!(!value.names_complete());
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with an NTFS image"]
+    fn windows_image_compact_collection_matches_single_worker() {
+        use std::ops::ControlFlow;
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_fixture_image(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft.read_record(5).unwrap().unwrap().file_reference.get();
+        let source = volume.pinned_source().unwrap();
+        let serial = mft.volume_serial();
+        let started = std::time::Instant::now();
+        let sequential = collect(&volume, &mft, serial, |_, _| ControlFlow::Continue(())).unwrap();
+        let single_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let parallel = collect_parallel(
+            &mft,
+            serial,
+            8,
+            &|| source.open().map_err(io::Error::other),
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let parallel_time = started.elapsed();
+        assert_eq!(sequential.unaccounted, parallel.unaccounted);
+        assert_eq!(sequential.unknown_bitmap, parallel.unknown_bitmap);
+        let root = Path::new(r"C:\zdirstat-image-fixture");
+        let convert = |records: &Records| {
+            let mut entries: Vec<_> = records
+                .paths_under(reference, root)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    let observation =
+                        records.bases[path.record_index].observation_owned(path.path, serial);
+                    (
+                        observation.path,
+                        observation.kind,
+                        observation.object,
+                        observation.bytes,
+                        observation.links,
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let single = convert(&sequential);
+        let multiple = convert(&parallel);
+        if let Some(minimum) = std::env::var_os("ZDIRSTAT_NTFS_MIN_ENTRIES") {
+            assert!(single.len() >= minimum.to_string_lossy().parse::<usize>().unwrap());
+        }
+        assert_eq!(single, multiple);
+        eprintln!(
+            "{} compact image paths: one worker {single_time:?}, eight workers {parallel_time:?}",
+            single.len()
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and ZDIRSTAT_NTFS_TEST_IMAGE"]
