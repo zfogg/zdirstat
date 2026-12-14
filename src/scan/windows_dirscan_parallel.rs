@@ -30,6 +30,13 @@ fn interrupted() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "filesystem scan cancelled")
 }
 
+fn verify_directory(entry: &Entry) -> io::Result<()> {
+    match entry.object {
+        Some(expected) => DirectoryReader::verify_path(&entry.path, expected),
+        None => check_directory(entry),
+    }
+}
+
 fn worker(
     id: usize,
     jobs: mpsc::Receiver<Job>,
@@ -110,7 +117,7 @@ fn publish_directory<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
     } = result;
     let Job { parent, mut node } = job;
     let path = node.entry.path.clone();
-    let initial = failure.or_else(|| check_directory(&node.entry).err());
+    let initial = failure.or_else(|| verify_directory(&node.entry).err());
     if let Some(error) = initial {
         node.entry.stale = error.kind() != io::ErrorKind::PermissionDenied;
         node.entry.coverage = Coverage::Unobserved;
@@ -166,7 +173,7 @@ fn publish_directory<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
         }
         scan.add(Some(parent), child, Vec::new());
     }
-    if let Err(error) = check_directory(&node.entry) {
+    if let Err(error) = verify_directory(&node.entry) {
         scan.nodes.truncate(first_child);
         scan.directories.truncate(queued);
         node.entry.stale = true;

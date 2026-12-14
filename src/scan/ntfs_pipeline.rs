@@ -67,12 +67,16 @@ pub(super) enum ScanOutput {
 }
 
 #[cfg(any(windows, test))]
-fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<Vec<u64>> {
+fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<(Vec<u64>, Vec<usize>)> {
     const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
     ordered.sort_unstable_by_key(|(reference, _)| reference & RECORD_MASK);
     let mut references = Vec::new();
+    let mut offsets = Vec::new();
     references
         .try_reserve(ordered.len())
+        .map_err(io::Error::other)?;
+    offsets
+        .try_reserve(ordered.len().saturating_add(1))
         .map_err(io::Error::other)?;
     for (index, &(reference, _)) in ordered.iter().enumerate() {
         if index > 0 && ordered[index - 1].0 & RECORD_MASK == reference & RECORD_MASK {
@@ -83,9 +87,11 @@ fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<Vec<u64>> {
             }
         } else {
             references.push(reference);
+            offsets.push(index);
         }
     }
-    Ok(references)
+    offsets.push(ordered.len());
+    Ok((references, offsets))
 }
 
 /// Discover a scoped tree first, then read its distinct MFT slots in order.
@@ -164,7 +170,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
         }
         ordered.push((job.child.reference, position));
     }
-    let references = ordered_slots(&mut ordered)?;
+    let (references, offsets) = ordered_slots(&mut ordered)?;
     let mut processed = 0usize;
     let mut extended_index = None;
     super::ntfs_parallel_records::visit(
@@ -172,11 +178,9 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
         volume_id,
         workers,
         open_verified,
-        |reference, record| {
-            const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
-            let slot = reference & RECORD_MASK;
-            let first = ordered.partition_point(|item| item.0 & RECORD_MASK < slot);
-            let end = ordered.partition_point(|item| item.0 & RECORD_MASK <= slot);
+        |ordinal, reference, record| {
+            let first = offsets[ordinal];
+            let end = offsets[ordinal + 1];
             if first == end || ordered[first].0 != reference {
                 return Err(io::Error::other(
                     "NTFS record order changed during verification",
@@ -586,7 +590,10 @@ mod suppression_tests {
         let a = (2u64 << 48) | 30;
         let b = (3u64 << 48) | 25;
         let mut ordered = vec![(a, 0), (b, 1), (a, 2)];
-        assert_eq!(ordered_slots(&mut ordered).unwrap(), vec![b, a]);
+        assert_eq!(
+            ordered_slots(&mut ordered).unwrap(),
+            (vec![b, a], vec![0, 1, 3])
+        );
         assert_eq!(ordered[0], (b, 1));
         assert!(ordered[1..].iter().all(|item| item.0 == a));
         let mut changed = vec![(a, 0), ((4u64 << 48) | 30, 1)];
@@ -741,7 +748,8 @@ mod tests {
                 DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
             let mut found = Vec::new();
             let start = std::time::Instant::now();
-            run_scoped_batched(
+            let discovery = std::cell::Cell::new(std::time::Duration::ZERO);
+            run_scoped_batched_with(
                 index,
                 root.path(),
                 reference,
@@ -755,17 +763,217 @@ mod tests {
                     }
                     ControlFlow::Continue(())
                 },
+                || {
+                    discovery.set(start.elapsed());
+                    Ok(())
+                },
             )
             .unwrap();
             let elapsed = start.elapsed();
             found.sort_by(|a, b| a.0.cmp(&b.0));
-            (found, elapsed)
+            (found, elapsed, discovery.get())
         };
-        let (single, single_time) = scan(1);
-        let (parallel, parallel_time) = scan(8);
+        let (single, single_time, single_discovery) = scan(1);
+        let (parallel, parallel_time, parallel_discovery) = scan(8);
         assert_eq!(single.len(), 8192);
         assert_eq!(single, parallel);
-        eprintln!("8192 image files: one worker {single_time:?}, eight workers {parallel_time:?}");
+        eprintln!(
+            "8192 image files: one worker {single_time:?} (discovery {single_discovery:?}), eight workers {parallel_time:?} (discovery {parallel_discovery:?})"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_existing_image_matches_single_worker() {
+        let root = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        assert!(
+            std::process::Command::new("sync")
+                .arg("-f")
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(&root).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let scan = |workers| {
+            let index =
+                DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+            let mut found = Vec::new();
+            let start = std::time::Instant::now();
+            let discovery = std::cell::Cell::new(std::time::Duration::ZERO);
+            run_scoped_batched_with(
+                index,
+                &root,
+                reference,
+                &volume,
+                0,
+                workers,
+                &|| Volume::from_device_path(&image).map_err(io::Error::other),
+                |event| {
+                    if let Event::Processed(ScanOutput::Observation(observation)) = event {
+                        found.push((observation.path, observation.object, observation.bytes));
+                    }
+                    ControlFlow::Continue(())
+                },
+                || {
+                    discovery.set(start.elapsed());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            (found, elapsed, discovery.get())
+        };
+        let (single, single_time, single_discovery) = scan(1);
+        let (parallel, parallel_time, parallel_discovery) = scan(8);
+        assert!(single.len() >= 100_000);
+        assert_eq!(single, parallel);
+        let bulk_start = std::time::Instant::now();
+        let records =
+            super::super::ntfs_compact::collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(()))
+                .unwrap();
+        let paths = records.paths_under(reference, &root).unwrap();
+        let mut bulk = Vec::new();
+        for path in paths.into_iter().skip(1) {
+            let observation = records.bases[path.record_index].observation_owned(path.path, 0);
+            bulk.push((observation.path, observation.object, observation.bytes));
+        }
+        let bulk_time = bulk_start.elapsed();
+        bulk.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(single, bulk);
+        eprintln!(
+            "{} image entries: one worker {single_time:?} (discovery {single_discovery:?}), eight workers {parallel_time:?} (discovery {parallel_discovery:?}), bulk {bulk_time:?}",
+            single.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_existing_image_snapshot_matches_walk() {
+        let root = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let (entries, _) = compare_image_snapshots(&root, &image);
+        assert!(entries >= 100_000);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_image_snapshot_accounts_nonempty_hard_links() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let first = root.path().join("first");
+        std::fs::write(&first, vec![1u8; 8193]).unwrap();
+        std::fs::hard_link(&first, root.path().join("alias")).unwrap();
+        std::fs::write(root.path().join("second"), vec![2u8; 512]).unwrap();
+        let (entries, apparent) = compare_image_snapshots(root.path(), &image);
+        assert_eq!(entries, 4);
+        assert_eq!(apparent, 8705);
+    }
+
+    fn compare_image_snapshots(root: &std::path::Path, image: &std::path::Path) -> (usize, u64) {
+        use super::super::{NativeSnapshotProvider, Scan, native};
+        use crate::snapshot::{Coverage, ObjectId};
+        assert!(
+            std::process::Command::new("sync")
+                .arg("-f")
+                .arg(root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = Volume::from_device_path(image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let inode = std::fs::metadata(root).unwrap().ino();
+        let reference = mft
+            .read_record(inode)
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let (mut root_observation, issues) = native::observe(root).unwrap();
+        root_observation.object = Some(ObjectId {
+            volume: 0,
+            file: inode.into(),
+        });
+        let started = std::time::SystemTime::now();
+        let timer = std::time::Instant::now();
+        let mut callback = |_: super::super::ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut callback);
+        scan.add(None, root_observation, issues);
+        let mut parents = std::collections::HashMap::from([(root.to_owned(), 0usize)]);
+        run_scoped_batched(
+            index,
+            root,
+            reference,
+            &volume,
+            0,
+            8,
+            &|| Volume::from_device_path(image).map_err(io::Error::other),
+            |event| {
+                if let Event::Processed(ScanOutput::Vanished(path, error)) = &event {
+                    panic!("unexpected vanished entry {path:?}: {error}");
+                }
+                if let Event::Processed(ScanOutput::Observation(observation)) = event {
+                    let parent = *parents.get(observation.path.parent().unwrap()).unwrap();
+                    let directory = observation.kind == EntryKind::Directory;
+                    let path = observation.path.clone();
+                    let id = scan.nodes.len();
+                    scan.add(Some(parent), observation, Vec::new());
+                    if directory {
+                        parents.insert(path, id);
+                    }
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        for node in &mut scan.nodes {
+            if node.entry.kind == EntryKind::Directory {
+                node.entry.coverage = Coverage::Partial;
+                node.retain_missing = true;
+            }
+        }
+        let mft_snapshot = scan.finish(None, started).unwrap().snapshot;
+        let mft_time = timer.elapsed();
+        let timer = std::time::Instant::now();
+        let walk_snapshot = NativeSnapshotProvider
+            .scan(root, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let walk_time = timer.elapsed();
+        assert_eq!(mft_snapshot.entries().len(), walk_snapshot.entries().len());
+        assert_eq!(
+            mft_snapshot.root().descendants,
+            walk_snapshot.root().descendants
+        );
+        let value = |bytes| match bytes {
+            crate::snapshot::Bytes::Known(value) | crate::snapshot::Bytes::Partial(value) => {
+                Some(value)
+            }
+            _ => None,
+        };
+        let mft_apparent = value(mft_snapshot.root().subtree_bytes.apparent)
+            .expect("MFT apparent total must be available");
+        let walk_apparent = value(walk_snapshot.root().subtree_bytes.apparent)
+            .expect("walk apparent total must be available");
+        assert_eq!(mft_apparent, walk_apparent);
+        assert_eq!(mft_snapshot.root().coverage, Coverage::Partial);
+        assert_eq!(walk_snapshot.root().coverage, Coverage::Complete);
+        eprintln!(
+            "{} entries, {mft_apparent} apparent file bytes: scoped MFT snapshot {mft_time:?}, native walk snapshot {walk_time:?}; MFT coverage partial",
+            mft_snapshot.entries().len(),
+        );
+        (mft_snapshot.entries().len(), mft_apparent)
     }
 
     #[test]
@@ -868,6 +1076,63 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert_eq!(published, 0);
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_image_cancel_during_discovery() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        for index in 0..512 {
+            std::fs::write(root.path().join(format!("file-{index:04}")), b"x").unwrap();
+        }
+        assert!(
+            std::process::Command::new("sync")
+                .arg("-f")
+                .arg(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(root.path()).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut published = 0;
+        let mut reached_verification = false;
+        let error = run_scoped_batched_with(
+            index,
+            root.path(),
+            reference,
+            &volume,
+            0,
+            8,
+            &|| Volume::from_device_path(&image).map_err(io::Error::other),
+            |event| {
+                if matches!(&event, Event::Processed(ScanOutput::Observation(_))) {
+                    published += 1;
+                }
+                if matches!(&event, Event::Processed(ScanOutput::Progress)) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            },
+            || {
+                reached_verification = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(published, 0);
+        assert!(!reached_verification);
     }
 
     #[test]
