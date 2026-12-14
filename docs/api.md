@@ -7,15 +7,16 @@ zdirstat --server 127.0.0.1 --tui /path/to/tree
 zdirstat --server 127.0.0.1 --indexed /path/to/tree
 ```
 
-Use `server --index` to run the indexer alongside the listener. Without `--index`, the server opens an existing database without acquiring a writer lease and follows committed updates from its writer; it cannot request scans itself. Use `--index-file PATH` to select the database. Provisional scan frames are currently available only when the indexer and server run together.
+Use `server --index` to run the indexer alongside the listener. Without `--index`, the server opens an existing database without acquiring a writer lease and follows committed updates from its writer. A separate `zdirstat index` process can supply scan requests, progress, and provisional frames through the local indexer bridge. Use `--index-file PATH` to select the database; both processes must select the same file.
 
 With `server --index --scan-method mft`, supported roots use the provisional
 direct-MFT source. If it cannot be established, the server uses the walk
-indexer on demand. The separate `index` process currently uses walk for an MFT
-request because the separate-process direct-MFT transport is not implemented.
-For separate processes, the server takes configured-root information from the
-authenticated indexer connection. On disconnect, those roots lose refresh
-authority while any committed snapshots remain readable.
+indexer on demand. A separate `index --scan-method mft` process also attempts
+the direct-MFT source and makes its provisional pages and live stream available
+to the server over the authenticated local bridge. For separate processes, the
+server takes configured-root information from the indexer connection. On
+disconnect, those roots lose refresh authority and direct-MFT views must be
+reopened; any committed snapshots remain readable.
 
 Use `--root` repeatedly to allow refreshes of several directories. The working directory is the default
 refresh root. The foreground process scans on demand. A cached open renders the committed snapshot
