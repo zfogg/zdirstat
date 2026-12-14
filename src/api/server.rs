@@ -4197,20 +4197,52 @@ mod tests {
             ops::ControlFlow,
             sync::atomic::{AtomicUsize, Ordering},
         };
-        struct Source(Arc<AtomicUsize>);
+        struct Source(Arc<AtomicUsize>, PathBuf);
+        fn child(root: &std::path::Path) -> crate::index::IndexedEntry {
+            direct_mft::ObservedLink {
+                id: 2,
+                parent_id: 1,
+                link: direct_mft::LinkIdentity {
+                    parent: 1,
+                    reference: 2,
+                    name: "child".into(),
+                },
+                observation: crate::scan::Observation {
+                    path: root.join("child"),
+                    kind: crate::snapshot::EntryKind::Directory,
+                    object: None,
+                    links: None,
+                    bytes: crate::snapshot::ByteSizes {
+                        apparent: crate::snapshot::Bytes::Unknown,
+                        allocated: crate::snapshot::Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                },
+            }
+            .into_provisional_indexed()
+        }
         impl DirectQuery for Source {
             fn verify(&self) -> io::Result<()> {
                 Ok(())
             }
             fn page(
                 &mut self,
-                _: u64,
+                id: u64,
                 _: Option<&str>,
                 _: usize,
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<QueryPage> {
-                unreachable!()
+                Ok(QueryPage {
+                    entries: if id == 1 {
+                        vec![child(&self.1)]
+                    } else {
+                        Vec::new()
+                    },
+                    next: None,
+                })
             }
             fn scan_next(
                 &mut self,
@@ -4218,8 +4250,11 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Ok(None)
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Ok(Some(vec![child(&self.1)]))
+                } else {
+                    Ok(None)
+                }
             }
             fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
                 unreachable!()
@@ -4237,8 +4272,9 @@ mod tests {
         .unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let source_calls = calls.clone();
+        let source_root = root.clone();
         let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(&mut Source(source_calls), requests);
+            direct_mft::serve_direct_requests(&mut Source(source_calls, source_root), requests);
             Ok(())
         })
         .unwrap();
@@ -4261,7 +4297,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         let listener = crate::api::ListenerConfig {
             port: 0,
             ..Default::default()
@@ -4284,7 +4320,17 @@ mod tests {
             late.recv().await.unwrap(),
             super::super::direct_live::DirectLiveEvent::Finished { .. }
         ));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let progress =
+            crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
+        let snapshot = super::super::direct_snapshot::load_existing(&client, &root, &progress)
+            .await
+            .unwrap();
+        assert!(
+            snapshot
+                .entries()
+                .any(|entry| entry.path == root.join("child"))
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         drop(late);
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
