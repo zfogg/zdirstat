@@ -899,10 +899,24 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     let scm_name = (manager == "windows" && system).then(|| name.clone());
     let parent = zdirstat::telemetry::Context::current();
     let ntfs_mft = matches.get_one::<String>("scan-method").map(|v| v == "mft");
+    #[cfg(windows)]
+    let managed_user = scope == "user"
+        && matches.value_source("service-manager")
+            == Some(clap_builder::parser::ValueSource::CommandLine);
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
         fs::create_dir_all(&data)?;
         let _log = service::redirect_logs(&log_dir)?;
+        #[cfg(windows)]
+        let _cpu_limit = if shutdown.is_windows_managed(managed_user) {
+            let limit = service::limit_cpu()?;
+            eprintln!(
+                "managed service CPU limit: 5% of total processor capacity; below-normal priority"
+            );
+            Some(limit)
+        } else {
+            None
+        };
         env::set_current_dir(&data)?;
         let result = asynchronous()?.block_on(serve(
             shutdown,

@@ -15,6 +15,10 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_cpu;
+#[cfg(windows)]
+pub use windows_cpu::limit_cpu;
 
 pub type RunError = Box<dyn std::error::Error + Send + Sync>;
 pub type RunResult = Result<(), RunError>;
@@ -27,6 +31,11 @@ pub struct Shutdown {
 }
 
 impl Shutdown {
+    #[cfg(windows)]
+    pub fn is_windows_managed(&self, managed_user: bool) -> bool {
+        self.status.is_some() || managed_user
+    }
+
     pub fn request(&self) {
         self.requested.store(true, Ordering::Release);
     }

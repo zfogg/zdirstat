@@ -63,6 +63,10 @@ specific to the selected scope and instance.
 
 The service identity must be able to create and write the selected index file and its parent directory. The parent directory is locked to prevent another cooperative writer from using a database there concurrently.
 
+Windows managed services run at below-normal priority and use a job object to
+cap the entire service at 5% of total processor capacity, including the API.
+Foreground commands do not use this cap.
+
 `ntfs_mft` defaults to true on Windows and false on Linux and macOS. It can
 also be overridden with `zdirstat daemon --scan-method walk|mft`,
 `zdirstat server --index --scan-method walk|mft`, or
