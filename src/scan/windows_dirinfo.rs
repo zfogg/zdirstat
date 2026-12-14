@@ -8,7 +8,11 @@ use std::{
     fs::{self, OpenOptions},
     io,
     mem::{offset_of, size_of},
-    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::{
+        ffi::OsStringExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::Path,
     ptr,
     time::SystemTime,
@@ -41,6 +45,24 @@ pub(super) struct DirectoryReader {
 }
 
 impl DirectoryReader {
+    /// Recheck the pathname's directory type and full file identity without
+    /// fetching file sizes or reopening it for a complete observation.
+    pub fn verify_path(path: &Path, expected: ObjectId) -> io::Result<()> {
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_dir()
+            || metadata.file_attributes() & REPARSE != 0
+            || native::file_identity(&file)? != Some(expected)
+        {
+            return Err(io::Error::other("directory changed during scan"));
+        }
+        Ok(())
+    }
+
     /// Open a directory under the effective caller token and pin its identity.
     pub fn open(path: &Path, expected: ObjectId) -> io::Result<Self> {
         Self::open_reusing(path, expected, None)
@@ -201,6 +223,21 @@ impl DirectoryReader {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn verify_path_rejects_replaced_directory_and_file() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        let expected = native::observe(&directory).unwrap().0.object.unwrap();
+        DirectoryReader::verify_path(&directory, expected).unwrap();
+        fs::rename(&directory, root.path().join("old")).unwrap();
+        fs::create_dir(&directory).unwrap();
+        assert!(DirectoryReader::verify_path(&directory, expected).is_err());
+        fs::remove_dir(&directory).unwrap();
+        fs::write(&directory, b"x").unwrap();
+        assert!(DirectoryReader::verify_path(&directory, expected).is_err());
+    }
 
     #[test]
     fn caller_directory_batch_matches_native_identity_and_sizes() {

@@ -481,7 +481,7 @@ where
             "filesystem scan cancelled",
         ));
     }
-    scan.finish_with_observations(previous, started)
+    scan.finish(previous, started)
 }
 
 #[cfg(all(test, windows))]
@@ -657,10 +657,12 @@ fn scan_bulk_compact(
             "filesystem scan cancelled",
         ));
     }
-    scan.finish_with_observations(previous, started)
+    scan.finish(previous, started)
 }
 
-/// Attempt an MFT snapshot; callers can fall back before any events are emitted.
+/// Attempt a foreground MFT snapshot; callers can fall back before any events
+/// are emitted. The foreground caller consumes only the snapshot; staged
+/// indexing uses `scan_staged` and maintains its own observation metadata.
 pub(super) fn scan(
     root: &Path,
     previous: Option<&Snapshot>,
@@ -955,7 +957,7 @@ pub(super) fn scan(
             "filesystem scan cancelled",
         ));
     }
-    scan.finish_with_observations(previous, started)
+    scan.finish(previous, started)
 }
 
 fn stage_paths(

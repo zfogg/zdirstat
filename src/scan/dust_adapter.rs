@@ -342,7 +342,7 @@ fn dust_try_open_inner(
         errors: Arc::clone(&errors),
         has_any_filter: true,
     };
-    let mut roots = dust_walk_it(HashSet::from([root.clone()]), &data);
+    let mut roots = dust_walk_with_worker_limit(HashSet::from([root.clone()]), &data);
     check_cancelled()?;
     let errors = errors.lock().unwrap();
     if roots.len() != 1
@@ -445,6 +445,40 @@ fn dust_try_open_inner(
     Ok(Some(scan.finish(None, started_at)?.snapshot))
 }
 
+fn dust_walk_with_worker_limit(
+    roots: HashSet<PathBuf>,
+    data: &DustWalkData<'_>,
+) -> Vec<super::dust::DustNode> {
+    // Windows file-handle observations contend above the native scanner's
+    // worker cap. An explicit Rayon setting or caller pool takes precedence.
+    #[cfg(windows)]
+    if let Some(pool) = dust_worker_pool(
+        std::env::var_os("RAYON_NUM_THREADS").is_some(),
+        std::thread::available_parallelism().map_or(1, |count| count.get()),
+    ) {
+        return pool.install(|| dust_walk_it(roots, data));
+    }
+    dust_walk_it(roots, data)
+}
+
+#[cfg(windows)]
+fn dust_worker_pool(configured: bool, available: usize) -> Option<&'static rayon::ThreadPool> {
+    // A caller already inside a Rayon pool has explicitly selected its
+    // execution context; keep the scan within that pool.
+    if configured || available <= MAX_WORKERS || rayon::current_thread_index().is_some() {
+        return None;
+    }
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(MAX_WORKERS)
+            .thread_name(|index| format!("zdirstat-dust-{index}"))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
 fn dust_directory_children(path: &Path) -> io::Result<Option<Vec<DirectoryChild>>> {
     #[cfg(windows)]
     let entries = native::read_dir(path)?;
@@ -459,6 +493,16 @@ fn dust_directory_children(path: &Path) -> io::Result<Option<Vec<DirectoryChild>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn dust_pool_respects_explicit_rayon_setting() {
+        assert!(dust_worker_pool(true, MAX_WORKERS + 1).is_none());
+        assert!(dust_worker_pool(false, MAX_WORKERS).is_none());
+        let pool = dust_worker_pool(false, MAX_WORKERS + 1).expect("bounded pool");
+        assert_eq!(pool.install(rayon::current_num_threads), MAX_WORKERS);
+        assert!(pool.install(|| dust_worker_pool(false, MAX_WORKERS + 1).is_none()));
+    }
 
     #[test]
     fn regular_tree_uses_dust_and_retains_native_metadata() {
