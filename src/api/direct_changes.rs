@@ -28,16 +28,19 @@ const MAX_PRIORITY_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Default)]
 pub(super) struct ChangeHints {
     pub(super) directories: HashSet<PathBuf>,
+    /// Exact paths reported by the watcher, distinct from priority ancestors.
+    pub(super) paths: HashSet<PathBuf>,
 }
 
 impl ChangeHints {
     pub(super) fn merge(mut self, other: Self) -> Option<Self> {
         self.directories.extend(other.directories);
-        if self.directories.len() > MAX_PRIORITY_PATHS {
+        self.paths.extend(other.paths);
+        if self.directories.len().saturating_add(self.paths.len()) > MAX_PRIORITY_PATHS {
             return None;
         }
         let mut bytes = 0usize;
-        for path in &self.directories {
+        for path in self.directories.iter().chain(&self.paths) {
             bytes = bytes.checked_add(path.as_os_str().len().checked_mul(2)?)?;
             if bytes > MAX_PRIORITY_BYTES {
                 return None;
@@ -49,14 +52,14 @@ impl ChangeHints {
 
 pub(super) struct PendingChanges {
     root: PathBuf,
-    state: Mutex<Option<(HashSet<PathBuf>, usize)>>,
+    state: Mutex<Option<(ChangeHints, usize)>>,
 }
 
 impl PendingChanges {
     pub(super) fn new(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
-            state: Mutex::new(Some((HashSet::new(), 0))),
+            state: Mutex::new(Some((ChangeHints::default(), 0))),
         }
     }
 
@@ -70,7 +73,7 @@ impl PendingChanges {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        let Some((paths, bytes)) = state.as_mut() else {
+        let Some((hints, bytes)) = state.as_mut() else {
             return;
         };
         if event.paths.is_empty()
@@ -93,18 +96,29 @@ impl PendingChanges {
                 *state = None;
                 return;
             }
-            for ancestor in path.ancestors().take_while(|path| path.starts_with(root)) {
-                if paths.contains(ancestor) {
-                    continue;
-                }
-                let size = ancestor.as_os_str().len().saturating_mul(2);
-                if paths.len() >= MAX_PRIORITY_PATHS
+            if !hints.paths.contains(path) {
+                let size = path.as_os_str().len().saturating_mul(2);
+                if hints.paths.len().saturating_add(hints.directories.len()) >= MAX_PRIORITY_PATHS
                     || size > MAX_PRIORITY_BYTES.saturating_sub(*bytes)
                 {
                     *state = None;
                     return;
                 }
-                paths.insert(ancestor.to_owned());
+                hints.paths.insert(path.to_owned());
+                *bytes += size;
+            }
+            for ancestor in path.ancestors().take_while(|path| path.starts_with(root)) {
+                if hints.directories.contains(ancestor) {
+                    continue;
+                }
+                let size = ancestor.as_os_str().len().saturating_mul(2);
+                if hints.paths.len().saturating_add(hints.directories.len()) >= MAX_PRIORITY_PATHS
+                    || size > MAX_PRIORITY_BYTES.saturating_sub(*bytes)
+                {
+                    *state = None;
+                    return;
+                }
+                hints.directories.insert(ancestor.to_owned());
                 *bytes += size;
             }
         }
@@ -117,15 +131,15 @@ impl PendingChanges {
                 "zdirstat: direct MFT change hints are incomplete or exceed their limit; using the normal traversal order"
             );
         }
-        pending.map(|(directories, _)| ChangeHints { directories })
+        pending.map(|(hints, _)| hints)
     }
 
     /// Drain one bounded batch while allowing the same watcher to collect the
     /// next. A lost batch returns no hints; the caller must use a full scan.
     fn drain(&self) -> Option<ChangeHints> {
         let mut state = self.state.lock().ok()?;
-        let previous = state.replace((HashSet::new(), 0));
-        previous.map(|(directories, _)| ChangeHints { directories })
+        let previous = state.replace((ChangeHints::default(), 0));
+        previous.map(|(hints, _)| hints)
     }
 }
 
@@ -361,6 +375,30 @@ mod tests {
     }
 
     #[test]
+    fn merged_batches_preserve_exact_paths_and_enforce_shared_limit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let first = PendingChanges::new(&root);
+        let second = PendingChanges::new(&root);
+        first.record(&Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("a")));
+        second.record(&Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("b")));
+        let merged = first.take().unwrap().merge(second.take().unwrap()).unwrap();
+        assert_eq!(
+            merged.paths,
+            HashSet::from([root.join("a"), root.join("b")])
+        );
+        assert!(merged.directories.contains(&root));
+
+        let oversized = ChangeHints {
+            directories: HashSet::new(),
+            paths: (0..=MAX_PRIORITY_PATHS)
+                .map(|n| root.join(n.to_string()))
+                .collect(),
+        };
+        assert!(ChangeHints::default().merge(oversized).is_none());
+    }
+
+    #[test]
     fn continuous_watcher_retains_changes_across_batch_drains() {
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
@@ -400,6 +438,7 @@ mod tests {
         assert!(hints.directories.contains(&root.join("a")));
         assert!(hints.directories.contains(&root.join("a").join("b")));
         assert!(hints.directories.contains(&path));
+        assert_eq!(hints.paths, HashSet::from([path]));
         let moved = PendingChanges::new(&root);
         moved.record(
             &Event::new(EventKind::Modify(ModifyKind::Name(
@@ -411,6 +450,10 @@ mod tests {
         let hints = moved.take().unwrap();
         assert!(hints.directories.contains(&root.join("old")));
         assert!(hints.directories.contains(&root.join("new")));
+        assert_eq!(
+            hints.paths,
+            HashSet::from([root.join("old").join("item"), root.join("new").join("item")])
+        );
         let outside = PendingChanges::new(&root);
         outside.record(
             &Event::new(EventKind::Create(CreateKind::File))
