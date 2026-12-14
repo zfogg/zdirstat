@@ -3133,11 +3133,16 @@ mod tests {
         let mut index = DirectoryIndex::new(File::open(&image).unwrap()).unwrap();
         let root = index.root_reference().unwrap();
         let mut sample = None;
+        let mut root_expected = Vec::new();
         index
             .visit_children(
                 root,
                 || false,
                 |child| {
+                    if child.namespace != Namespace::Dos && !special_index_name(&child.name) {
+                        root_expected
+                            .push((child.reference, String::from_utf16(&child.name).unwrap()));
+                    }
                     if child.directory
                         && String::from_utf16(&child.name).ok().as_deref() == Some("sample")
                     {
@@ -3215,6 +3220,34 @@ mod tests {
                 .iter()
                 .any(|(reference, name)| *reference == hello && name == "hardlink.txt")
         );
+        root_expected.sort();
+        root_expected.dedup();
+        let mut root_actual = Vec::new();
+        let mut position = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "single-credit NTFS stream did not finish"
+            );
+            let page = source
+                .page(root, position.as_ref(), 1, 1, &mut || {
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            root_actual.extend(
+                page.children
+                    .into_iter()
+                    .map(|child| (child.reference, child.name.into_string().unwrap())),
+            );
+            position = page.next;
+            if position.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        root_actual.sort();
+        assert_eq!(root_actual, root_expected);
     }
 
     #[test]
