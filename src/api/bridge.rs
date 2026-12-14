@@ -164,6 +164,8 @@ impl IndexerControl for crate::daemon::RefreshHandle {
 
 pub mod endpoint;
 pub mod proxy;
+mod scan_lease;
+pub use scan_lease::ScanToken;
 #[cfg(unix)]
 pub mod unix;
 #[cfg(windows)]
@@ -358,6 +360,10 @@ pub struct Envelope<T> {
 pub enum Request {
     Roots,
     DirectRoots,
+    ClaimScan {
+        root: RootRequest,
+        instance: String,
+    },
     Refresh {
         root: RootRequest,
     },
@@ -371,6 +377,8 @@ pub enum Request {
         root: RootRequest,
         instance: String,
         operation: DirectOperation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lease: Option<ScanToken>,
     },
 }
 
@@ -392,6 +400,10 @@ pub enum Response {
     },
     DirectRoots {
         roots: Vec<DirectAnnouncement>,
+    },
+    ScanClaim {
+        token: Option<ScanToken>,
+        error: Option<String>,
     },
     Refresh {
         reply: RefreshReply,
@@ -575,8 +587,30 @@ pub async fn serve_indexer_with_progress<S>(
     stream: S,
     control: std::sync::Arc<dyn IndexerControl>,
     instance: String,
+    previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
+    progress: Option<tokio::sync::watch::Receiver<Option<super::Progress>>>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_indexer_with_leases(
+        stream,
+        control,
+        instance,
+        previews,
+        progress,
+        std::sync::Arc::new(scan_lease::ScanLeases::default()),
+    )
+    .await
+}
+
+async fn serve_indexer_with_leases<S>(
+    stream: S,
+    control: std::sync::Arc<dyn IndexerControl>,
+    instance: String,
     mut previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
     mut progress: Option<tokio::sync::watch::Receiver<Option<super::Progress>>>,
+    leases: std::sync::Arc<scan_lease::ScanLeases>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -586,6 +620,20 @@ where
 
     let mut validity = SessionFence::default();
     validity.attach(instance.clone())?;
+    struct OwnerGuard {
+        leases: std::sync::Arc<scan_lease::ScanLeases>,
+        owner: u64,
+    }
+    impl Drop for OwnerGuard {
+        fn drop(&mut self) {
+            self.leases.release_owner(self.owner);
+        }
+    }
+    let owner = leases.owner()?;
+    let _owner = OwnerGuard {
+        leases: leases.clone(),
+        owner,
+    };
     let (mut reader, mut writer) = tokio::io::split(stream);
     let (incoming, mut requests) =
         tokio::sync::mpsc::channel::<io::Result<Envelope<Request>>>(MAX_PENDING);
@@ -656,6 +704,17 @@ where
                             }
                             send(&mut writer, request.id, Response::DirectRoots { roots }).await?;
                         }
+                        Request::ClaimScan { root, instance: source_instance } => {
+                            let source = control.direct_source(&root.root);
+                            let claim = if control.roots().contains(&root.root)
+                                && source.as_ref().is_some_and(|source| source.instance == source_instance
+                                    && source.sender.startup_status().phase == super::direct_mft::DirectStartupPhase::Ready
+                                    && source.sender.startup_status().continuity != super::direct_mft::DirectContinuity::Unknown)
+                            { leases.claim(owner, &root.root, &source_instance) }
+                            else { Err(io::Error::new(io::ErrorKind::NotFound, "direct source unavailable")) };
+                            let (token, error) = match claim { Ok(token) => (Some(token), None), Err(error) => (None, Some(error.to_string())) };
+                            send(&mut writer, request.id, Response::ScanClaim { token, error }).await?;
+                        }
                         Request::Refresh { root } => {
                             send(&mut writer, request.id, Response::Refresh { reply: control.refresh(&root.root) }).await?;
                         }
@@ -702,14 +761,21 @@ where
                                 (id, page)
                             });
                         }
-                        Request::Direct { root, instance: source_instance, operation } => {
+                        Request::Direct { root, instance: source_instance, operation, lease } => {
                             // Direct proxy calls use a dedicated connection;
                             // do not stream unrelated preview events into it.
                             direct_only = true;
                             let source = control.direct_source(&root.root);
-                            if active.len() >= MAX_PENDING || !control.roots().contains(&root.root)
-                                || source_instance.len() != 32 || !source_instance.bytes().all(|byte| byte.is_ascii_hexdigit())
-                                || source.as_ref().is_none_or(|source| source.instance != source_instance)
+                            let scan = matches!(&operation, DirectOperation::Scan { .. });
+                            let needs_lease = scan || matches!(&operation, DirectOperation::Updates { .. });
+                            let valid_source = active.len() < MAX_PENDING && control.roots().contains(&root.root)
+                                && source_instance.len() == 32 && source_instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                && source.as_ref().is_some_and(|source| source.instance == source_instance);
+                            let cancellation = if needs_lease && valid_source {
+                                lease.as_ref().and_then(|token| leases.admit(&root.root, &source_instance, token, scan))
+                            } else { None };
+                            if !valid_source
+                                || (needs_lease && cancellation.is_none())
                             {
                                 send(&mut writer, request.id, Response::Direct { result: None, error: Some("direct source unavailable".into()) }).await?;
                                 continue;
@@ -717,16 +783,22 @@ where
                             active.insert(request.id);
                             let source = source.expect("checked above");
                             direct.push(async move {
-                                let result = execute_direct(source.sender, operation).await;
-                                (request.id, root.root, source_instance, result)
+                                let result = if let Some(cancelled) = &cancellation {
+                                    tokio::select! {
+                                        result = execute_direct(source.sender, operation) => result,
+                                        _ = async { while !cancelled.load(std::sync::atomic::Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(25)).await; } } => Err(io::Error::from(io::ErrorKind::Interrupted)),
+                                    }
+                                } else { execute_direct(source.sender, operation).await };
+                                (request.id, root.root, source_instance, cancellation, result)
                             });
                         }
                     }
                 }
-                Some((id, root, source_instance, result)) = direct.next(), if !direct.is_empty() => {
+                Some((id, root, source_instance, cancellation, result)) = direct.next(), if !direct.is_empty() => {
                     active.remove(&id);
                     let still_current = control.roots().contains(&root)
-                        && control.direct_source(&root).is_some_and(|source| source.instance == source_instance);
+                        && control.direct_source(&root).is_some_and(|source| source.instance == source_instance)
+                        && cancellation.as_ref().is_none_or(|cancelled| !cancelled.load(std::sync::atomic::Ordering::Acquire));
                     let result = if still_current { result.ok() } else { None };
                     let error = result.is_none().then(|| "direct source changed or request failed".into());
                     let reply = Response::Direct { result, error };
@@ -942,6 +1014,7 @@ mod tests {
             }
         })
         .unwrap();
+        sender.mark_test_observed();
         let source = DirectSource {
             instance: "b".repeat(32),
             sender: sender.clone(),
@@ -959,6 +1032,26 @@ mod tests {
             previews,
         ));
         let _hello = read_frame_async::<Response>(&mut client).await.unwrap();
+        write_frame_async(
+            &mut client,
+            10,
+            Request::ClaimScan {
+                root: RootRequest { root: root.clone() },
+                instance: "b".repeat(32),
+            },
+        )
+        .await
+        .unwrap();
+        let Response::ScanClaim {
+            token: Some(lease),
+            error: None,
+        } = read_frame_async::<Response>(&mut client)
+            .await
+            .unwrap()
+            .message
+        else {
+            panic!("scan claim failed")
+        };
         for (id, instance, operation, success) in [
             (1, "b".repeat(32), DirectOperation::Verify, true),
             (2, "b".repeat(32), DirectOperation::Lookup { id: 1 }, true),
@@ -997,6 +1090,7 @@ mod tests {
                     root: RootRequest { root: root.clone() },
                     instance,
                     operation,
+                    lease: Some(lease.clone()),
                 },
             )
             .await
@@ -1016,6 +1110,7 @@ mod tests {
                 root: RootRequest { root: root.clone() },
                 instance: "b".repeat(32),
                 operation: DirectOperation::Verify,
+                lease: Some(lease.clone()),
             },
         )
         .await
@@ -1037,6 +1132,7 @@ mod tests {
             Request::Direct {
                 root: RootRequest { root: root.clone() },
                 instance: "b".repeat(32),
+                lease: Some(lease.clone()),
                 operation: DirectOperation::Page {
                     directory: 1,
                     cursor: None,
@@ -1075,6 +1171,7 @@ mod tests {
             Request::Direct {
                 root: RootRequest { root },
                 instance: "b".repeat(32),
+                lease: Some(lease),
                 operation: DirectOperation::Page {
                     directory: 1,
                     cursor: None,

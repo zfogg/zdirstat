@@ -32,6 +32,11 @@ enum Command {
         reply: mpsc::SyncSender<Option<u64>>,
         completion: ReconcileCompletion,
     },
+    ClaimScan {
+        root: PathBuf,
+        instance: String,
+        reply: tokio::sync::oneshot::Sender<io::Result<super::ScanToken>>,
+    },
 }
 
 enum Pending {
@@ -44,6 +49,7 @@ enum Pending {
         reply: Option<mpsc::SyncSender<Option<u64>>>,
         completion: ReconcileCompletion,
     },
+    ClaimScan(tokio::sync::oneshot::Sender<io::Result<super::ScanToken>>),
 }
 
 /// Synchronous admission interface. Its actor must run on a different thread
@@ -56,6 +62,51 @@ pub struct Proxy {
 }
 
 impl Proxy {
+    async fn claim_scan(&self, root: &Path, instance: &str) -> io::Result<super::ScanToken> {
+        if !(self.roots)().iter().any(|configured| configured == root) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "direct scan root unavailable",
+            ));
+        }
+        let session = self
+            .session
+            .read()
+            .map_err(|_| io::Error::other("bridge session lock unavailable"))?
+            .clone()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "indexer bridge disconnected")
+            })?;
+        let (reply, received) = tokio::sync::oneshot::channel();
+        self.commands
+            .try_send(Command::ClaimScan {
+                root: root.to_owned(),
+                instance: instance.to_owned(),
+                reply,
+            })
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "bridge command queue full"))?;
+        let token = tokio::time::timeout(Duration::from_secs(5), received)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct scan claim timed out"))?
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "indexer bridge disconnected")
+            })??;
+        if !token.valid()
+            || self
+                .session
+                .read()
+                .map_err(|_| io::Error::other("bridge session lock unavailable"))?
+                .as_ref()
+                != Some(&session)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "direct scan claim became stale",
+            ));
+        }
+        Ok(token)
+    }
+
     /// Discover the indexer's current direct-source generations. The result
     /// is invalid as soon as the primary bridge connection changes.
     pub async fn direct_roots(
@@ -151,6 +202,18 @@ impl Proxy {
         source_instance: &str,
         operation: DirectOperation,
     ) -> io::Result<DirectResult> {
+        self.direct_with_lease(database, root, source_instance, operation, None)
+            .await
+    }
+
+    async fn direct_with_lease(
+        &self,
+        database: &Path,
+        root: &Path,
+        source_instance: &str,
+        operation: DirectOperation,
+        lease: Option<super::ScanToken>,
+    ) -> io::Result<DirectResult> {
         if !root.is_absolute()
             || root
                 .components()
@@ -207,6 +270,7 @@ impl Proxy {
                     },
                     instance: source_instance.to_owned(),
                     operation,
+                    lease,
                 },
             )
             .await?;
@@ -280,6 +344,7 @@ struct RemoteDirectQuery {
     root: PathBuf,
     instance: String,
     runtime: &'static tokio::runtime::Runtime,
+    lease: super::ScanToken,
 }
 
 impl RemoteDirectQuery {
@@ -290,7 +355,7 @@ impl RemoteDirectQuery {
     ) -> io::Result<DirectResult> {
         self.runtime.block_on(async {
             tokio::select! {
-                result = self.proxy.direct(&self.database, &self.root, &self.instance, operation) => result,
+                result = self.proxy.direct_with_lease(&self.database, &self.root, &self.instance, operation, Some(self.lease.clone())) => result,
                 _ = async { while !cancelled() { tokio::time::sleep(Duration::from_millis(25)).await; } } =>
                     Err(io::Error::from(io::ErrorKind::Interrupted)),
             }
@@ -404,6 +469,7 @@ pub async fn spawn_remote_direct_worker(
             ));
         }
     }
+    let lease = proxy.claim_scan(&root, &instance).await?;
     let runtime = remote_direct_runtime()?;
     let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(8, move |requests| {
         let mut source = RemoteDirectQuery {
@@ -412,6 +478,7 @@ pub async fn spawn_remote_direct_worker(
             root,
             instance,
             runtime,
+            lease,
         };
         crate::api::direct_mft::serve_direct_requests(&mut source, requests);
         Ok(())
@@ -746,6 +813,7 @@ pub async fn supervise(
                         _ = &mut retry => break,
                         command = commands.receiver.recv() => match command {
                             Some(Command::PreviewPage { reply, .. }) => { let _ = reply.send(Err("indexer bridge disconnected".into())); }
+                            Some(Command::ClaimScan { reply, .. }) => { let _ = reply.send(Err(io::Error::new(io::ErrorKind::NotConnected, "indexer bridge disconnected"))); }
                             Some(Command::Refresh { reply, .. }) => { let _ = reply.send(RefreshReply::Busy); }
                             Some(Command::Force { reply, completion, .. }) => {
                                 let _ = reply.send(None);
@@ -879,7 +947,7 @@ where
                 command = commands.receiver.recv(), if commands_open => {
                     let Some(command) = command else { commands_open = false; continue; };
                     if pending.len() >= MAX_PENDING {
-                        match command { Command::PreviewPage { reply, .. } => { let _ = reply.send(Err("preview bridge busy".into())); }, Command::Refresh { reply, .. } => { let _ = reply.send(RefreshReply::Busy); }, Command::Force { reply, .. } => { let _ = reply.send(None); } }
+                        match command { Command::PreviewPage { reply, .. } => { let _ = reply.send(Err("preview bridge busy".into())); }, Command::Refresh { reply, .. } => { let _ = reply.send(RefreshReply::Busy); }, Command::Force { reply, .. } => { let _ = reply.send(None); }, Command::ClaimScan { reply, .. } => { let _ = reply.send(Err(io::Error::new(io::ErrorKind::WouldBlock, "bridge busy"))); } }
                         continue;
                     }
                     let id = next;
@@ -896,6 +964,7 @@ where
                             Request::PreviewPage { request }
                         }
                         Command::Refresh { root, reply } => { pending.insert(id, Pending::Refresh(reply)); Request::Refresh { root: RootRequest { root } } }
+                        Command::ClaimScan { root, instance, reply } => { pending.insert(id, Pending::ClaimScan(reply)); Request::ClaimScan { root: RootRequest { root }, instance } }
                         Command::Force { root, reply, completion } => {
                             fence.begin(id)?;
                             pending.insert(id, Pending::Force { reply: Some(reply), completion });
@@ -936,6 +1005,17 @@ where
                             }
                             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown preview page reply")),
                         },
+                        Response::ScanClaim { token, error } => match pending.remove(&response.id) {
+                            Some(Pending::ClaimScan(reply)) => {
+                                let result = match (token, error) {
+                                    (Some(token), None) if token.valid() => Ok(token),
+                                    (None, Some(message)) => Err(io::Error::other(message)),
+                                    _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid direct scan claim reply")),
+                                };
+                                let _ = reply.send(result);
+                            }
+                            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown direct scan claim reply")),
+                        },
                         Response::Force { generation } => {
                             let Some(Pending::Force { reply, .. }) = pending.get_mut(&response.id) else {
                                 return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown bridge force reply"));
@@ -975,6 +1055,12 @@ where
             }
             Pending::Refresh(reply) => {
                 let _ = reply.send(RefreshReply::Busy);
+            }
+            Pending::ClaimScan(reply) => {
+                let _ = reply.send(Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "indexer bridge disconnected",
+                )));
             }
             Pending::Force { reply, completion } => {
                 if let Some(reply) = reply {
@@ -1112,6 +1198,7 @@ mod tests {
             entered: Arc<AtomicBool>,
             cancelled: Arc<AtomicBool>,
             release: Arc<AtomicBool>,
+            block_scan: Arc<AtomicBool>,
         }
         impl DirectQuery for Source {
             fn verify(&self) -> io::Result<()> {
@@ -1142,8 +1229,16 @@ mod tests {
                 &mut self,
                 _: usize,
                 _: usize,
-                _: &mut dyn FnMut() -> ControlFlow<()>,
+                stop: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                if self.block_scan.load(Ordering::Acquire) {
+                    self.entered.store(true, Ordering::Release);
+                    while stop().is_continue() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    self.cancelled.store(true, Ordering::Release);
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
                 Ok(None)
             }
             fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
@@ -1188,16 +1283,19 @@ mod tests {
         let entered = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
+        let block_scan = Arc::new(AtomicBool::new(false));
         let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, {
             let entered = entered.clone();
             let cancelled = cancelled.clone();
             let release = release.clone();
+            let block_scan = block_scan.clone();
             move |requests| {
                 crate::api::direct_mft::serve_direct_requests(
                     &mut Source {
                         entered,
                         cancelled,
                         release,
+                        block_scan,
                     },
                     requests,
                 );
@@ -1323,8 +1421,64 @@ mod tests {
             relay.startup_status().continuity,
             crate::api::direct_mft::DirectContinuity::Observed
         );
+        assert!(
+            spawn_remote_direct_worker(
+                proxy.clone(),
+                database.clone(),
+                root.clone(),
+                "b".repeat(32)
+            )
+            .await
+            .is_err()
+        );
+        let other_stream = super::super::endpoint::connect(&database).await.unwrap();
+        let (other, other_commands) = channel_discovered(Vec::new);
+        let other_actor = tokio::spawn(run(other_stream, other_commands, |_| {}));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while other.roots().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            spawn_remote_direct_worker(
+                other.clone(),
+                database.clone(),
+                root.clone(),
+                "b".repeat(32)
+            )
+            .await
+            .is_err()
+        );
+        other_actor.abort();
+        let _ = other_actor.await;
         relay.verify().await.unwrap();
         assert!(relay.scan_next(1, 1).await.unwrap().is_none());
+        assert!(
+            proxy
+                .direct(
+                    &database,
+                    &root,
+                    &"b".repeat(32),
+                    DirectOperation::Scan {
+                        max_work: 1,
+                        limit: 1
+                    }
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            spawn_remote_direct_worker(
+                proxy.clone(),
+                database.clone(),
+                root.clone(),
+                "b".repeat(32)
+            )
+            .await
+            .is_err()
+        );
         entered.store(false, Ordering::Release);
         cancelled.store(false, Ordering::Release);
         let relay_task = tokio::spawn({
@@ -1347,28 +1501,12 @@ mod tests {
         })
         .await
         .unwrap();
-        relay.shutdown();
-        relay_worker.join().unwrap().unwrap();
         entered.store(false, Ordering::Release);
+        cancelled.store(false, Ordering::Release);
+        block_scan.store(true, Ordering::Release);
         let pending = tokio::spawn({
-            let proxy = proxy.clone();
-            let database = database.clone();
-            let root = root.clone();
-            async move {
-                proxy
-                    .direct(
-                        &database,
-                        &root,
-                        &"b".repeat(32),
-                        DirectOperation::Page {
-                            directory: 1,
-                            cursor: None,
-                            max_work: 1,
-                            limit: 1,
-                        },
-                    )
-                    .await
-            }
+            let relay = relay.clone();
+            async move { relay.scan_next(1, 1).await }
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !entered.load(Ordering::Acquire) {
@@ -1379,8 +1517,16 @@ mod tests {
         .unwrap();
         actor.abort();
         let _ = actor.await;
-        release.store(true, Ordering::Release);
         assert!(pending.await.unwrap().is_err());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !cancelled.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        relay.shutdown();
+        relay_worker.join().unwrap().unwrap();
         assert!(
             proxy
                 .direct(&database, &root, &"b".repeat(32), DirectOperation::Verify)

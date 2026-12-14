@@ -1,0 +1,198 @@
+//! Exclusive ownership of a stateful direct-source scan generation.
+use std::{
+    collections::BTreeMap,
+    io,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ScanToken(String);
+impl ScanToken {
+    pub(super) fn valid(&self) -> bool {
+        self.0.len() == 32 && self.0.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }
+}
+
+impl std::fmt::Debug for ScanToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+struct Lease {
+    instance: String,
+    token: ScanToken,
+    owner: Option<u64>,
+    consumed: bool,
+    cancelled: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub(super) struct ScanLeases {
+    next_owner: AtomicU64,
+    roots: Mutex<BTreeMap<PathBuf, Lease>>,
+}
+
+impl ScanLeases {
+    pub fn owner(&self) -> io::Result<u64> {
+        self.next_owner
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
+                value.checked_add(1)
+            })
+            .map(|value| value + 1)
+            .map_err(|_| io::Error::other("bridge session IDs exhausted"))
+    }
+
+    pub fn claim(&self, owner: u64, root: &Path, instance: &str) -> io::Result<ScanToken> {
+        if owner == 0
+            || !root.is_absolute()
+            || root.as_os_str().len() > super::super::direct_mft::MAX_DIRECT_ROOT_BYTES
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || instance.len() != 32
+            || !instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid direct scan lease",
+            ));
+        }
+        let mut roots = self
+            .roots
+            .lock()
+            .map_err(|_| io::Error::other("direct scan lease lock unavailable"))?;
+        if let Some(lease) = roots.get(root)
+            && lease.instance == instance
+        {
+            return if lease.owner.is_some() {
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "direct scan is already owned",
+                ))
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "direct scan generation must be restarted",
+                ))
+            };
+        }
+        if !roots.contains_key(root) && roots.len() >= super::super::direct_mft::MAX_DIRECT_ROOTS {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "direct scan lease limit reached",
+            ));
+        }
+        let mut bytes = [0u8; 16];
+        super::super::listener::tls_provider()
+            .secure_random
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other("cannot generate direct scan lease"))?;
+        let token = ScanToken(hex::encode(bytes));
+        let previous = roots.insert(
+            root.to_owned(),
+            Lease {
+                instance: instance.to_owned(),
+                token: token.clone(),
+                owner: Some(owner),
+                consumed: false,
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        if let Some(previous) = previous {
+            previous.cancelled.store(true, Ordering::Release);
+        }
+        Ok(token)
+    }
+
+    pub fn admit(
+        &self,
+        root: &Path,
+        instance: &str,
+        token: &ScanToken,
+        consume: bool,
+    ) -> Option<Arc<AtomicBool>> {
+        let Ok(mut roots) = self.roots.lock() else {
+            return None;
+        };
+        let lease = roots.get_mut(root)?;
+        if lease.instance != instance || lease.owner.is_none() || lease.token.0 != token.0 {
+            return None;
+        }
+        if consume {
+            lease.consumed = true;
+        }
+        Some(lease.cancelled.clone())
+    }
+
+    pub fn release_owner(&self, owner: u64) {
+        if let Ok(mut roots) = self.roots.lock() {
+            roots.retain(|_, lease| {
+                if lease.owner == Some(owner) {
+                    lease.cancelled.store(true, Ordering::Release);
+                    lease.owner = None;
+                    lease.consumed
+                } else {
+                    true
+                }
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn consumed_generations_require_restart_after_owner_disconnects() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let leases = ScanLeases::default();
+        let first = leases.owner().unwrap();
+        let second = leases.owner().unwrap();
+        let instance = "a".repeat(32);
+        let token = leases.claim(first, &root, &instance).unwrap();
+        assert!(leases.claim(first, &root, &instance).is_err());
+        assert!(leases.claim(second, &root, &instance).is_err());
+        assert!(leases.admit(&root, &instance, &token, false).is_some());
+        leases.release_owner(first);
+        assert!(leases.admit(&root, &instance, &token, false).is_none());
+        let token = leases.claim(second, &root, &instance).unwrap();
+        let cancelled = leases.admit(&root, &instance, &token, true).unwrap();
+        assert!(leases.claim(second, &root, &instance).is_err());
+        leases.release_owner(second);
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(leases.claim(first, &root, &instance).is_err());
+        let next = "b".repeat(32);
+        let replacement = leases.claim(first, &root, &next).unwrap();
+        assert!(leases.admit(&root, &instance, &token, true).is_none());
+        assert!(leases.admit(&root, &next, &replacement, true).is_some());
+        assert_eq!(format!("{replacement:?}"), "[redacted]");
+    }
+
+    #[test]
+    fn replacement_generation_cancels_the_old_owner() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let leases = ScanLeases::default();
+        let owner = leases.owner().unwrap();
+        let old = leases.claim(owner, &root, &"a".repeat(32)).unwrap();
+        let cancelled = leases.admit(&root, &"a".repeat(32), &old, true).unwrap();
+        let replacement = leases
+            .claim(leases.owner().unwrap(), &root, &"b".repeat(32))
+            .unwrap();
+        assert!(cancelled.load(Ordering::Acquire));
+        assert!(leases.admit(&root, &"a".repeat(32), &old, false).is_none());
+        assert!(
+            leases
+                .admit(&root, &"b".repeat(32), &replacement, true)
+                .is_some()
+        );
+    }
+}

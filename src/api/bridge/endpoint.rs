@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{io, path::Path, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{IndexerControl, RootRequest, SequencedPreview, serve_indexer_with_progress};
+use super::{IndexerControl, RootRequest, SequencedPreview, serve_indexer_with_leases};
 use crate::api::WriterLease;
 
 pub trait LocalStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -83,6 +83,7 @@ pub fn listen_with_progress(
     let first = super::windows::create(&name, true)?;
     let task = tokio::spawn(async move {
         let mut sessions = tokio::task::JoinSet::new();
+        let leases = Arc::new(super::scan_lease::ScanLeases::default());
         #[cfg(windows)]
         let _lease = lease;
         #[cfg(windows)]
@@ -121,9 +122,12 @@ pub fn listen_with_progress(
             let instance = instance.clone();
             let previews = previews.clone();
             let progress = progress.clone();
+            let leases = leases.clone();
             sessions.spawn(async move {
-                let _ = serve_indexer_with_progress(stream, control, instance, previews, progress)
-                    .await;
+                let _ = serve_indexer_with_leases(
+                    stream, control, instance, previews, progress, leases,
+                )
+                .await;
             });
         }
     });
