@@ -130,6 +130,27 @@ impl ScanLeases {
         Some(lease.cancelled.clone())
     }
 
+    /// Only the current scan owner can authorize replacing its generation.
+    pub fn may_restart(&self, root: &Path, instance: &str, token: Option<&ScanToken>) -> bool {
+        let Ok(mut roots) = self.roots.lock() else {
+            return false;
+        };
+        match roots.get_mut(root) {
+            None => false,
+            Some(lease) if lease.instance != instance => false,
+            Some(lease) if lease.owner.is_none() => false,
+            Some(lease) => {
+                let allowed = token.is_some_and(|token| token.0 == lease.token.0);
+                // Even if the owner disconnects during admission, nobody may
+                // claim this generation while its replacement is starting.
+                if allowed {
+                    lease.consumed = true;
+                }
+                allowed
+            }
+        }
+    }
+
     pub fn release_owner(&self, owner: u64) {
         if let Ok(mut roots) = self.roots.lock() {
             roots.retain(|_, lease| {
@@ -159,15 +180,18 @@ mod tests {
         let instance = "a".repeat(32);
         let token = leases.claim(first, &root, &instance).unwrap();
         assert!(leases.claim(first, &root, &instance).is_err());
+        assert!(!leases.may_restart(&root, &instance, None));
         assert!(leases.claim(second, &root, &instance).is_err());
         assert!(leases.admit(&root, &instance, &token, false).is_some());
         leases.release_owner(first);
         assert!(leases.admit(&root, &instance, &token, false).is_none());
         let token = leases.claim(second, &root, &instance).unwrap();
+        assert!(leases.may_restart(&root, &instance, Some(&token)));
         let cancelled = leases.admit(&root, &instance, &token, true).unwrap();
         assert!(leases.claim(second, &root, &instance).is_err());
         leases.release_owner(second);
         assert!(cancelled.load(Ordering::Acquire));
+        assert!(!leases.may_restart(&root, &instance, None));
         assert!(leases.claim(first, &root, &instance).is_err());
         let next = "b".repeat(32);
         let replacement = leases.claim(first, &root, &next).unwrap();

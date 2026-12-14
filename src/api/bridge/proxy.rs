@@ -62,6 +62,115 @@ pub struct Proxy {
 }
 
 impl Proxy {
+    /// Request replacement of a direct source owned by this session. The
+    /// returned generation is valid only while the primary session remains.
+    pub async fn restart_direct(
+        &self,
+        database: &Path,
+        root: &Path,
+        source_instance: &str,
+        lease: &super::ScanToken,
+    ) -> io::Result<String> {
+        if !(self.roots)().iter().any(|configured| configured == root)
+            || source_instance.len() != 32
+            || !source_instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || !lease.valid()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "direct restart unavailable",
+            ));
+        }
+        let session = self
+            .session
+            .read()
+            .map_err(|_| io::Error::other("bridge session lock unavailable"))?
+            .clone()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "indexer bridge disconnected")
+            })?;
+        let _slot = self
+            .direct_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "direct bridge is busy"))?;
+        let mut stream =
+            tokio::time::timeout(Duration::from_secs(5), super::endpoint::connect(database))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "direct bridge connect timed out")
+                })??;
+        let hello = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_frame_async::<Response>(&mut stream),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "direct bridge handshake timed out")
+        })??;
+        if hello.id != 0
+            || !matches!(hello.message, Response::Hello { instance, .. } if instance == session.0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "direct bridge instance changed",
+            ));
+        }
+        write_frame_async(
+            &mut stream,
+            1,
+            Request::RestartDirect {
+                root: RootRequest {
+                    root: root.to_owned(),
+                },
+                instance: source_instance.to_owned(),
+                lease: Some(lease.clone()),
+            },
+        )
+        .await?;
+        let mut events = 0usize;
+        let replacement = loop {
+            let reply = read_frame_async::<Response>(&mut stream).await?;
+            match reply.message {
+                Response::Event { .. } if reply.id == 0 && events < 64 => events += 1,
+                Response::DirectRestart {
+                    instance: Some(instance),
+                    error: None,
+                } if reply.id == 1 => break instance,
+                Response::DirectRestart {
+                    instance: None,
+                    error: Some(_),
+                } if reply.id == 1 => {
+                    return Err(io::Error::other(
+                        "direct restart rejected or source changed",
+                    ));
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid direct restart response",
+                    ));
+                }
+            }
+        };
+        if replacement == source_instance
+            || replacement.len() != 32
+            || !replacement.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || self
+                .session
+                .read()
+                .map_err(|_| io::Error::other("bridge session lock unavailable"))?
+                .as_ref()
+                != Some(&session)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "direct restart generation or session changed",
+            ));
+        }
+        Ok(replacement)
+    }
+
     async fn claim_scan(&self, root: &Path, instance: &str) -> io::Result<super::ScanToken> {
         if !(self.roots)().iter().any(|configured| configured == root) {
             return Err(io::Error::new(

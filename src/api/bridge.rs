@@ -27,6 +27,16 @@ pub trait IndexerControl: Send + Sync + 'static {
     fn direct_roots(&self) -> Vec<DirectAnnouncement> {
         Vec::new()
     }
+    fn restart_direct(
+        &self,
+        _root: &std::path::Path,
+        _instance: &str,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<String>>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "direct restart unavailable",
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -364,6 +374,11 @@ pub enum Request {
         root: RootRequest,
         instance: String,
     },
+    RestartDirect {
+        root: RootRequest,
+        instance: String,
+        lease: Option<ScanToken>,
+    },
     Refresh {
         root: RootRequest,
     },
@@ -403,6 +418,10 @@ pub enum Response {
     },
     ScanClaim {
         token: Option<ScanToken>,
+        error: Option<String>,
+    },
+    DirectRestart {
+        instance: Option<String>,
         error: Option<String>,
     },
     Refresh {
@@ -675,6 +694,7 @@ where
         let mut completions = FuturesUnordered::new();
         let mut pages = FuturesUnordered::new();
         let mut direct = FuturesUnordered::new();
+        let mut restarts = FuturesUnordered::new();
         let mut direct_only = false;
         let mut last_preview = BTreeMap::<u64, (crate::index::Revision, std::path::PathBuf)>::new();
         let mut last_sequence = None;
@@ -714,6 +734,22 @@ where
                             else { Err(io::Error::new(io::ErrorKind::NotFound, "direct source unavailable")) };
                             let (token, error) = match claim { Ok(token) => (Some(token), None), Err(error) => (None, Some(error.to_string())) };
                             send(&mut writer, request.id, Response::ScanClaim { token, error }).await?;
+                        }
+                        Request::RestartDirect { root, instance: source_instance, lease } => {
+                            direct_only = true;
+                            let allowed = active.len() < MAX_PENDING
+                                && control.roots().contains(&root.root)
+                                && control.direct_source(&root.root).is_some_and(|source| source.instance == source_instance)
+                                && leases.may_restart(&root.root, &source_instance, lease.as_ref());
+                            let restart = if allowed { control.restart_direct(&root.root, &source_instance) }
+                                else { Err(io::Error::new(io::ErrorKind::PermissionDenied, "direct restart unavailable")) };
+                            match restart {
+                                Ok(receiver) => {
+                                    active.insert(request.id);
+                                    restarts.push(async move { (request.id, root.root, source_instance, receiver.await) });
+                                }
+                                Err(_) => send(&mut writer, request.id, Response::DirectRestart { instance: None, error: Some("direct restart unavailable".into()) }).await?,
+                            }
                         }
                         Request::Refresh { root } => {
                             send(&mut writer, request.id, Response::Refresh { reply: control.refresh(&root.root) }).await?;
@@ -805,6 +841,17 @@ where
                     if encode(id, &reply).is_err() {
                         send(&mut writer, id, Response::Direct { result: None, error: Some("direct reply exceeds the bridge size limit".into()) }).await?;
                     } else { send(&mut writer, id, reply).await?; }
+                }
+                Some((id, root, previous, result)) = restarts.next(), if !restarts.is_empty() => {
+                    active.remove(&id);
+                    let replacement = result.ok().and_then(Result::ok).filter(|replacement| {
+                        replacement != &previous && replacement.len() == 32
+                            && replacement.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            && control.roots().contains(&root)
+                            && control.direct_source(&root).is_some_and(|source| source.instance == *replacement)
+                    });
+                    let error = replacement.is_none().then(|| "direct restart failed or source changed".into());
+                    send(&mut writer, id, Response::DirectRestart { instance: replacement, error }).await?;
                 }
                 Some((id, generation, completed)) = completions.next(), if !completions.is_empty() => {
                     active.remove(&id);
@@ -1200,6 +1247,118 @@ mod tests {
         .unwrap();
         sender.shutdown();
         worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_restart_requires_owner_and_returns_current_generation() {
+        struct Control {
+            root: std::path::PathBuf,
+            source: std::sync::Mutex<DirectSource>,
+        }
+        impl IndexerControl for Control {
+            fn roots(&self) -> Vec<std::path::PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn refresh(&self, _: &std::path::Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn force(
+                &self,
+                _: &std::path::Path,
+                _: super::super::ReconcileCompletion,
+            ) -> Option<u64> {
+                None
+            }
+            fn direct_source(&self, root: &std::path::Path) -> Option<DirectSource> {
+                (root == self.root).then(|| self.source.lock().unwrap().clone())
+            }
+            fn restart_direct(
+                &self,
+                _: &std::path::Path,
+                instance: &str,
+            ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<String>>> {
+                let mut source = self.source.lock().unwrap();
+                if source.instance != instance {
+                    return Err(io::ErrorKind::NotFound.into());
+                }
+                source.instance = "c".repeat(32);
+                let (send, receive) = tokio::sync::oneshot::channel();
+                send.send(Ok(source.instance.clone())).unwrap();
+                Ok(receive)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let (sender, _receiver) = crate::api::direct_mft::direct_request_channel(2).unwrap();
+        sender.mark_test_observed();
+        let control = std::sync::Arc::new(Control {
+            root: root.clone(),
+            source: std::sync::Mutex::new(DirectSource {
+                instance: "b".repeat(32),
+                sender,
+            }),
+        });
+        let (_publisher, previews) = PreviewPublisher::channel();
+        let (mut client, server) = tokio::io::duplex(65536);
+        let task = tokio::spawn(serve_indexer(server, control, "a".repeat(32), previews));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        write_frame_async(
+            &mut client,
+            1,
+            Request::ClaimScan {
+                root: RootRequest { root: root.clone() },
+                instance: "b".repeat(32),
+            },
+        )
+        .await
+        .unwrap();
+        let Response::ScanClaim {
+            token: Some(token),
+            error: None,
+        } = read_frame_async::<Response>(&mut client)
+            .await
+            .unwrap()
+            .message
+        else {
+            panic!("claim failed")
+        };
+        write_frame_async(
+            &mut client,
+            2,
+            Request::RestartDirect {
+                root: RootRequest { root: root.clone() },
+                instance: "b".repeat(32),
+                lease: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame_async::<Response>(&mut client)
+                .await
+                .unwrap()
+                .message,
+            Response::DirectRestart {
+                instance: None,
+                error: Some(_)
+            }
+        ));
+        write_frame_async(
+            &mut client,
+            3,
+            Request::RestartDirect {
+                root: RootRequest { root },
+                instance: "b".repeat(32),
+                lease: Some(token),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(read_frame_async::<Response>(&mut client).await.unwrap().message, Response::DirectRestart { instance: Some(instance), error: None } if instance == "c".repeat(32))
+        );
+        drop(client);
+        let _ = task.await;
     }
 
     #[cfg(unix)]

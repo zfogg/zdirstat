@@ -50,6 +50,20 @@ impl IndexerControl for IndexerBridgeControl {
             .filter(|source| self.roots.contains(&source.root))
             .collect()
     }
+
+    fn restart_direct(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+    ) -> std::io::Result<tokio::sync::oneshot::Receiver<std::io::Result<String>>> {
+        if !self.roots.iter().any(|configured| configured == root) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "direct root unavailable",
+            ));
+        }
+        self.api.bridge_restart_direct(root, instance)
+    }
 }
 
 pub fn command() -> Command {

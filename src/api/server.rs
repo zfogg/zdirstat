@@ -289,6 +289,33 @@ impl Api {
         })
     }
 
+    /// Admit a restart only for the currently registered source generation.
+    #[doc(hidden)]
+    pub fn bridge_restart_direct(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<String>>> {
+        let roots = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        let backend = roots
+            .get(root)
+            .filter(|backend| backend.instance == instance)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "direct MFT generation changed")
+            })?;
+        backend
+            .restarter
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::Unsupported, "direct MFT restart unavailable")
+            })?
+            .try_restart(instance)
+    }
+
     /// Stop a failed or obsolete worker before registering a fresh generation.
     pub fn detach_direct(&self, root: &std::path::Path) -> io::Result<bool> {
         let removed = self
