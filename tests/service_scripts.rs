@@ -243,6 +243,11 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
             } else {
                 "Limited"
             }));
+            if scope == "system" {
+                let definition: serde_json::Value =
+                    serde_json::from_str(definition.trim_start_matches('\u{feff}')).unwrap();
+                assert_eq!(definition["Name"], "zdirstat");
+            }
         } else if cfg!(target_os = "macos") {
             assert!(definition.contains("&amp; fixture"));
             assert_eq!(

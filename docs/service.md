@@ -23,6 +23,10 @@ On Windows the system executable defaults to
 checks its ownership and write permissions before copying the executable.
 System state is under the protected LocalSystem profile at
 `%WINDIR%\System32\config\systemprofile\AppData\Local\zdirstat`.
+System service logs are under its `logs` subdirectory; user-service logs remain
+under `%TEMP%\zdirstat`. Service logs record process CPU use every five seconds,
+rotate at 4 MiB with one previous copy, and prune old service logs when their
+directory exceeds 128 files or 64 MiB. Active process logs are retained.
 User configuration is selected in order from `%APPDATA%\zdirstat`,
 `%USERPROFILE%\.config\zdirstat`, and `%USERPROFILE%\.zdirstat`.
 

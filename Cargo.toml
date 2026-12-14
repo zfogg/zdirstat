@@ -27,6 +27,7 @@ clap_builder = { version = "4.6", default-features = false, features = [
   "std",
   "usage",
 ] }
+cpu-time = "1"
 crossterm = "0.29"
 ctrlc = { version = "3", features = ["termination"] }
 dotenvy = "0.15.7"
@@ -51,6 +52,7 @@ mime_guess2 = { version = "=2.3.1", default-features = false }
 notify = "8.2"
 ntfs-mft = "0.1.0"
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
+os_pipe = "1"
 percent-encoding = "2.3.2"
 pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
 png = "0.18.1"
@@ -59,6 +61,7 @@ ratatui-core = "0.1"
 rawzip = "0.5.3"
 rayon = "1"
 regex = "1"
+rolling-file = "0.2"
 rusqlite = { version = "0.43.0", features = ["blob", "bundled", "hooks"] }
 russh = { version = "0.66.1", default-features = false, features = [
   "ring",

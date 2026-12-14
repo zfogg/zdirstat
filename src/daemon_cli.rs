@@ -906,7 +906,11 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
         fs::create_dir_all(&data)?;
-        let _log = service::redirect_logs(&log_dir)?;
+        #[cfg(windows)]
+        let privileged_log = shutdown.is_windows_managed(false);
+        #[cfg(not(windows))]
+        let privileged_log = false;
+        let _log = service::redirect_logs(&log_dir, privileged_log)?;
         #[cfg(windows)]
         let _cpu_limit = if shutdown.is_windows_managed(managed_user) {
             let limit = service::limit_cpu()?;

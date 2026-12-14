@@ -251,7 +251,7 @@ try {
     $sid = $windowsIdentity.User.Value
     if ($scope -eq 'system') {
         $backend = 'Windows Service Control Manager'
-        $backendName = "$name-system"
+        $backendName = $name
         $identity = 'LocalSystem'
         $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'zdirstat'
         $legacyBase = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'zdirstat-service'
@@ -289,6 +289,7 @@ try {
             $systemProfile = Join-Path $env:WINDIR 'System32\config\systemprofile\AppData\Local'
             $data = Join-Path $systemProfile 'zdirstat'
             if ($name -ne 'zdirstat') { $data = Join-Path $data $name }
+            $logDirectory = Join-Path $data 'logs'
         } else {
             $data = Join-Path (Join-Path (Join-Path $profileData 'service') $scope) "$name\state"
         }
@@ -313,7 +314,11 @@ try {
         $logDirectory = Absolute-Path $values['--log-dir']
         if ($values.ContainsKey('--config-sha256')) { $approvedHash = $values['--config-sha256'] }
     }
-    $log = Join-Path $logDirectory 'service.<pid>.log'
+    $log = if ($registration -or $task) {
+        "$logDirectory (existing registration; filename depends on installed version)"
+    } else {
+        Join-Path $logDirectory 'service.<pid>.log'
+    }
     function Set-CommandLine {
         $arguments = @('service', '--service-manager', 'windows', '--service-scope', $scope,
             '--service-name', $backendName, '--config', $config, '--data-dir', $data, '--log-dir', $logDirectory)
@@ -336,6 +341,16 @@ try {
             $source = Absolute-Path $options['Binary']
             if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Executable unavailable at '$source'." }
             if ($registration -or $task) { throw 'Uninstall the existing registration before reinstalling.' }
+            if ($scope -eq 'system' -and !$stage -and
+                (Get-CimInstance -ClassName Win32_Service -Filter "Name='$name-system'")) {
+                throw "The legacy $name-system service is still registered. Stop and remove it before installing $name; preserve its configuration and index."
+            }
+            if ($scope -eq 'system' -and !$stage) {
+                Assert-AdminOnlyInstallPath $systemProfile
+                if (Test-Path -LiteralPath $data) { Assert-AdminOnlyInstallPath $data }
+                Ensure-Directory $logDirectory
+                Assert-AdminOnlyInstallPath $logDirectory
+            }
             Assert-WritableDirectory $program
             if ($scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))) {
                 Assert-AdminOnlyInstallPath $program
@@ -435,7 +450,7 @@ try {
             if ($scope -eq 'system') {
                 if (!(Find-Service)) {
                     $result = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
-                        Name = $backendName; DisplayName = "zdirstat ($name)"; PathName = $commandLine
+                        Name = $backendName; DisplayName = $(if ($name -eq 'zdirstat') { 'zdirstat' } else { "zdirstat ($name)" }); PathName = $commandLine
                         ServiceType = [byte] 16; ErrorControl = [byte] 1; StartMode = 'Automatic'
                         StartName = $identity; StartPassword = ''; DesktopInteract = $false
                     }
