@@ -722,6 +722,16 @@ pub(super) fn open_server_refreshed(
         .get_one::<String>("glyphs")
         .is_none_or(|glyphs| glyphs != "ascii");
     let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
+    if direct_service_supports(&client, &canonical) {
+        let snapshot = runtime()?
+            .block_on(api::load_fresh_direct(
+                &client,
+                &canonical,
+                tracker.as_ref(),
+            ))
+            .map_err(|error| format!("direct MFT refresh {}: {error}", client.endpoint()))?;
+        return require_refreshed_entries(snapshot);
+    }
     let snapshot = runtime()?
         .block_on(api::stream_forced_refresh(
             &client,

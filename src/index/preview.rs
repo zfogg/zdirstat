@@ -682,40 +682,12 @@ impl PreviewIndex {
                 self.discovery_complete = true;
             }
             ScanEvent::Observed(observation) => {
-                if observation.kind == EntryKind::File {
-                    self.files_sized = self.files_sized.saturating_add(1);
-                }
-                if self.failed_directory {
-                    let read = self.index.read().map_err(io::Error::other)?;
-                    if read
-                        .by_path(&self.root, &observation.path)
-                        .map_err(io::Error::other)?
-                        .is_some_and(|entry| entry.entry.stale)
-                    {
-                        return Ok(());
-                    }
-                }
-                if !self.parent_allowed(&observation.path)? {
-                    return Ok(());
-                }
-                if self
-                    .last_parent
-                    .as_ref()
-                    .is_some_and(|(parent, _)| parent == &observation.path)
-                {
-                    self.last_parent = None;
-                }
-                self.pending.push(Change::Put {
-                    observation: observation.clone(),
-                    coverage: if observation.kind == EntryKind::Directory {
-                        Coverage::Unobserved
-                    } else {
-                        Coverage::Complete
-                    },
-                });
-                if self.pending.len() >= BATCH {
-                    self.flush()?;
-                }
+                let coverage = if observation.kind == EntryKind::Directory {
+                    Coverage::Unobserved
+                } else {
+                    Coverage::Complete
+                };
+                self.accept_observation(observation, coverage)?;
             }
             ScanEvent::DirectoryFinished { path, coverage } => {
                 self.finish_directory(path, coverage)?
@@ -725,6 +697,53 @@ impl PreviewIndex {
                 return Err(io::Error::other("scan preview generation was reset"));
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// A remote direct-MFT observation has no proven continuity, even when
+    /// its individual metadata was read successfully.
+    pub(crate) fn accept_provisional(&mut self, observation: &Observation) -> io::Result<()> {
+        if observation.kind == EntryKind::File {
+            self.files_found = self.files_found.saturating_add(1);
+        }
+        self.accept_observation(observation, Coverage::Partial)
+    }
+
+    fn accept_observation(
+        &mut self,
+        observation: &Observation,
+        coverage: Coverage,
+    ) -> io::Result<()> {
+        if observation.kind == EntryKind::File {
+            self.files_sized = self.files_sized.saturating_add(1);
+        }
+        if self.failed_directory {
+            let read = self.index.read().map_err(io::Error::other)?;
+            if read
+                .by_path(&self.root, &observation.path)
+                .map_err(io::Error::other)?
+                .is_some_and(|entry| entry.entry.stale)
+            {
+                return Ok(());
+            }
+        }
+        if !self.parent_allowed(&observation.path)? {
+            return Ok(());
+        }
+        if self
+            .last_parent
+            .as_ref()
+            .is_some_and(|(parent, _)| parent == &observation.path)
+        {
+            self.last_parent = None;
+        }
+        self.pending.push(Change::Put {
+            observation: observation.clone(),
+            coverage,
+        });
+        if self.pending.len() >= BATCH {
+            self.flush()?;
         }
         Ok(())
     }
@@ -894,6 +913,13 @@ mod tests {
 
     #[test]
     fn service_preview_is_kept_under_the_index_staging_directory() {
+        #[cfg(windows)]
+        let private_parent =
+            private_windows::PrivateDirectory::create(&private_windows::default_parent().unwrap())
+                .unwrap();
+        #[cfg(windows)]
+        let fixture = tempfile::tempdir_in(private_parent.path()).unwrap();
+        #[cfg(not(windows))]
         let fixture = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(fixture.path()).unwrap();
         let preview = PreviewIndex::new_in(root.clone(), &root).unwrap();

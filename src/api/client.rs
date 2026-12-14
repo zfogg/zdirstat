@@ -901,6 +901,92 @@ impl Client {
         self.post("/v2/mft/restart/status", ticket, false).await
     }
 
+    /// Restart the selected direct source and claim its first fresh stream.
+    /// This does not page or load any observations from the previous instance.
+    pub async fn start_fresh_direct_mft(
+        &self,
+        requested: &Path,
+        reporter: &dyn crate::loading::LoadingProgressReporter,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<(std::path::PathBuf, std::path::PathBuf, DirectSubscription), Error> {
+        use super::direct_mft::{DirectRestartState, DirectStartupPhase};
+        if !requested.is_absolute()
+            || requested
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(protocol("invalid direct MFT refresh scope"));
+        }
+        let (root, scope, previous) = loop {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let roots = self.direct_mft_roots().await?;
+            let mut candidates = roots
+                .into_iter()
+                .filter_map(|candidate| {
+                    crate::query::scope_in_root(requested, &candidate.root)
+                        .map(|scope| (candidate, scope))
+                })
+                .collect::<Vec<_>>();
+            candidates.sort_by_key(|(candidate, _)| {
+                std::cmp::Reverse(candidate.root.components().count())
+            });
+            let Some((candidate, scope)) = candidates.first() else {
+                return Err(Error::DirectUnavailable);
+            };
+            if candidates.get(1).is_some_and(|(other, _)| {
+                other.root != candidate.root
+                    && other.root.components().count() == candidate.root.components().count()
+            }) {
+                return Err(protocol("ambiguous direct MFT refresh roots"));
+            }
+            match candidate.startup.phase {
+                DirectStartupPhase::Ready => {
+                    break (
+                        candidate.root.clone(),
+                        scope.clone(),
+                        candidate.instance.clone(),
+                    );
+                }
+                DirectStartupPhase::Starting => reporter.report(crate::loading::LoadingProgress {
+                    kind: crate::loading::LoadingKind::RemoteMftRoot,
+                    completed: candidate.startup.entries_inspected,
+                    total: None,
+                }),
+                DirectStartupPhase::Failed | DirectStartupPhase::Stopped => {
+                    return Err(Error::DirectUnavailable);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        let ticket = self.restart_direct_mft(&root, &previous).await?;
+        loop {
+            if cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let status = self.direct_mft_restart_status(&ticket).await?;
+            if status.root != root || status.previous != previous {
+                return Err(Error::DirectResnapshot);
+            }
+            match status.state {
+                DirectRestartState::Pending => tokio::time::sleep(Duration::from_millis(100)).await,
+                DirectRestartState::Failed { message } => {
+                    return Err(protocol(format!("direct MFT refresh failed: {message}")));
+                }
+                DirectRestartState::Ready { instance } => {
+                    if instance == previous {
+                        return Err(Error::DirectResnapshot);
+                    }
+                    let subscription = self
+                        .subscribe_restarted_direct_mft(&root, &instance, &ticket)
+                        .await?;
+                    return Ok((root, scope, subscription));
+                }
+            }
+        }
+    }
+
     /// Request a full scan after a local mutation and wait for its committed
     /// completion. On a long scan, the server keeps working after reporting
     /// `Error::ReconcileStillRunning`. A live host can keep applying revisions
@@ -1417,6 +1503,9 @@ pub struct DirectSubscription {
 }
 
 impl DirectSubscription {
+    pub fn instance(&self) -> &str {
+        &self.instance
+    }
     pub fn continuity(&self) -> super::direct_mft::DirectContinuity {
         self.continuity
     }

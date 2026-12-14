@@ -189,14 +189,13 @@ fn managed_mft_selects_direct_or_walk_without_duplicate_indexing() {
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     let direct = loop {
-        if let Ok(roots) = runtime.block_on(client.direct_mft_roots()) {
-            if let Some(root) = roots
+        if let Ok(roots) = runtime.block_on(client.direct_mft_roots())
+            && let Some(root) = roots
                 .iter()
                 .find(|root| root.startup.phase == DirectStartupPhase::Ready)
-            {
-                assert_eq!(root.startup.continuity, DirectContinuity::Observed);
-                break true;
-            }
+        {
+            assert_eq!(root.startup.continuity, DirectContinuity::Observed);
+            break true;
         }
         if status(&client).is_some_and(|status| status.watermark.0 > 0) {
             break false;

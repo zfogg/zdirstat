@@ -376,10 +376,12 @@ clients rather than silently dropping observations. `Client::subscribe_direct_mf
 instance, batch sequence, scope and provisional coverage; callers must still buffer and reconcile
 the initial snapshot. The live-server TUI selects this adapter when the service advertises a
 matching direct scope; it clears its provisional view if the stream fails. Explicit existing-index
-mode reads direct directory pages without starting a background scan. Forced-refresh support for
-direct scopes remains incomplete. The live-server text CLI reads a bounded provisional tree through
-directory pages while checking the stream; its current limits are one million entries and 256 MiB
-of native paths.
+mode reads direct directory pages without starting a background scan. A forced refresh consumes the
+reserved stream into temporary, paged preview databases and does not preload earlier observations.
+The TUI invalidates the preview if the source changes; automatic catch-up after that invalidation is
+not yet implemented. The live-server text CLI reads a bounded provisional tree through directory
+pages while checking the stream; its current limits are one million entries and 256 MiB of native
+paths.
 The direct worker supervisor can restart a failed source with a fresh instance while retaining an
 unavailable advertisement during recovery. A fenced source factory requires independent
 continuity evidence; supervision and filesystem notifications do not establish that evidence.

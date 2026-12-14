@@ -2275,6 +2275,7 @@ pub fn run_direct_appearance(
 pub fn run_remote_refresh(
     client: Client,
     root: PathBuf,
+    direct: bool,
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
     mut trusted_cleanup_paths: Vec<PathBuf>,
@@ -2286,6 +2287,13 @@ pub fn run_remote_refresh(
     fps: NonZeroU16,
     appearance: crate::appearance::Appearance,
 ) -> Result<(), FrameError> {
+    if direct
+        && (local_file_root.is_some()
+            || local_cleanup_root.is_some()
+            || !trusted_cleanup_paths.is_empty())
+    {
+        return Err("direct MFT views do not grant local file actions or cleanup authority".into());
+    }
     if (local_file_root.is_some()
         || local_cleanup_root.is_some()
         || !trusted_cleanup_paths.is_empty())
@@ -2320,11 +2328,18 @@ pub fn run_remote_refresh(
                 app.draw_in(frame, area, cell_aspect(area.width, area.height))
                     .map_err(io::Error::other)
             })?;
-            let feed = LocalScanFeed::start_remote_refresh(client.clone(), root.clone())?;
+            let feed = if direct {
+                LocalScanFeed::start_direct_refresh(client.clone(), root.clone())?
+            } else {
+                LocalScanFeed::start_remote_refresh(client.clone(), root.clone())?
+            };
             let workspace = Workspace {
                 client: Some(client),
                 local_scan: Some(feed),
-                force_follow_root: Some(root),
+                force_follow_root: (!direct).then_some(root),
+                file_message: direct.then(|| {
+                    "Direct MFT data is provisional; notifications can be delayed or missed".into()
+                }),
                 local_file_root,
                 trusted_cleanup_roots,
                 ..Workspace::default()

@@ -7,6 +7,7 @@ pub(crate) mod codec;
 pub mod direct_changes;
 pub mod direct_live;
 pub mod direct_mft;
+pub(crate) mod direct_preview;
 pub mod direct_snapshot;
 pub mod direct_supervisor;
 mod forced_refresh;
@@ -47,6 +48,7 @@ pub use candidate_sessions::{
 pub use client::{
     Client, DirectDirectoryHandle, DirectDirectoryPager, DirectSubscription, Error, Subscription,
 };
+pub use direct_preview::load_fresh_direct;
 pub(crate) use forced_refresh::stream_forced_refresh_browsing;
 pub use forced_refresh::{
     ForcedRefreshResult, ForcedRefreshUpdate, PreviewBrowse, stream_forced_refresh,

@@ -892,7 +892,7 @@ fn dispatch(
             Ok(path.map(|path| (config, client, path)))
         })();
         match direct {
-            Err(error) => return finish(Err(error.into()), appearance),
+            Err(error) => return finish(Err(error), appearance),
             Ok(Some((config, client, path))) => {
                 if options.get_flag("local-file-actions")
                     || options.get_flag("trust-local-cleanup-index")
@@ -931,6 +931,7 @@ fn dispatch(
             let client = api_cli::client(&config, options)?;
             let root = std::path::absolute(local_input::expand_home(root)?)?;
             let root = std::fs::canonicalize(&root).unwrap_or(root);
+            let direct = api_cli::direct_service_supports(&client, &root);
             let local_files = options
                 .get_flag("local-file-actions")
                 .then(|| local_input::resolve_directory(&root))
@@ -948,6 +949,7 @@ fn dispatch(
             tui::run_remote_refresh(
                 client,
                 root,
+                direct,
                 local_files,
                 cleanup_root,
                 cleanup_roots,

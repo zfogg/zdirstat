@@ -661,6 +661,116 @@ impl LocalScanFeed {
         })
     }
 
+    /// Show only observations received from a freshly restarted direct source.
+    pub fn start_direct_refresh(
+        client: crate::api::Client,
+        requested: PathBuf,
+    ) -> io::Result<Self> {
+        use crate::api::direct_live::DirectLiveEvent;
+        let placeholder = Self::placeholder(&requested)?;
+        let initial = LocalScanView {
+            snapshot: Some(placeholder.clone()),
+            paged_ready: None,
+            remote_revision: None,
+            authority: None,
+            progress: LoadingProgress {
+                kind: LoadingKind::RemoteMftRoot,
+                completed: 0,
+                total: None,
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let (updates, view) = watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        thread::Builder::new().name("zdirstat-direct-refresh".into()).spawn(move || {
+            let mut state = updates.borrow().clone();
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => { state.active = false; state.problem = Some(error.to_string()); updates.send_replace(state); return; }
+            };
+            let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = runtime.block_on(async {
+                let tracker = LoadingTracker::new(LoadingKind::RemoteMftRoot);
+                let opening = client.start_fresh_direct_mft(&requested, &tracker, || cancelled.load(Ordering::Acquire));
+                tokio::pin!(opening);
+                let (root, scope, mut stream) = loop {
+                    tokio::select! {
+                        result = &mut opening => break result?,
+                        _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                            if cancelled.load(Ordering::Acquire) { return Err("refresh cancelled".into()); }
+                            state.progress = tracker.progress();
+                            updates.send_replace(state.clone());
+                        }
+                    }
+                };
+                if stream.continuity() == crate::api::direct_mft::DirectContinuity::Unknown {
+                    return Err("direct MFT continuity is unavailable".into());
+                }
+                let instance = stream.instance().to_owned();
+                let mut preview = crate::api::direct_preview::DirectPreview::new(root.clone(), scope)?;
+                let mut next = Instant::now();
+                loop {
+                    let event = tokio::select! {
+                        result = stream.recv() => result?,
+                        _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                            if cancelled.load(Ordering::Acquire) { return Err("refresh cancelled".into()); }
+                            continue;
+                        }
+                    };
+                    let finished = match event {
+                        DirectLiveEvent::Batch { entries, directories, .. } => { preview.ingest(&entries, &directories)?; false }
+                        DirectLiveEvent::Finished { .. } => true,
+                        DirectLiveEvent::Invalidated { .. } => return Err("direct MFT refresh was invalidated".into()),
+                    };
+                    if finished || Instant::now() >= next {
+                        if finished { client.verify_direct_mft_root(&root, &instance).await?; }
+                        let available = preview.publish()?;
+                        state.progress = LoadingProgress { kind: LoadingKind::Files, completed: preview.files(), total: finished.then_some(preview.files()) };
+                        if available && state.paged_ready.is_none() {
+                            state.snapshot = None;
+                            state.paged_ready = Some(PagedLocalReady {
+                                database: preview.database(), root: preview.scope().to_owned(), revision: preview.revision(),
+                                preview: Some(preview.owner()), database_owner: None,
+                            });
+                        }
+                        state.active = !finished;
+                        state.following = finished;
+                        updates.send_replace(state.clone());
+                        if finished {
+                            if !available { return Err("requested directory was not observed during the refresh".into()); }
+                            break;
+                        }
+                        next = Instant::now() + PREVIEW_INTERVAL;
+                    }
+                }
+                // Keep the provisional result fenced to its source after the
+                // first scan finishes. A changed source invalidates the view.
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if cancelled.load(Ordering::Acquire) { return Ok(()); }
+                    client.verify_direct_mft_root(&root, &instance).await?;
+                }
+            });
+            if cancelled.load(Ordering::Acquire) { return; }
+            if let Err(error) = result {
+                state.snapshot = Some(placeholder);
+                state.paged_ready = None;
+                state.active = false;
+                state.following = false;
+                state.problem = Some(error.to_string());
+                updates.send_replace(state);
+            }
+        })?;
+        Ok(Self {
+            view,
+            stop,
+            remote_directory: None,
+            remote_page: None,
+        })
+    }
+
     /// Show only the observations from one admitted remote refresh.
     pub fn start_remote_refresh(client: crate::api::Client, root: PathBuf) -> io::Result<Self> {
         let placeholder = Self::placeholder(&root)?;
@@ -1403,6 +1513,301 @@ impl Drop for LocalScanFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_refresh_previews_only_new_stream_and_clears_on_invalidation() {
+        use crate::api::{
+            self,
+            direct_mft::{DirectQuery, DirectoryProgress, LinkIdentity, ObservedLink, QueryPage},
+            direct_supervisor::{DirectSupervisor, DirectSupervisorStatus},
+        };
+        use std::sync::atomic::AtomicUsize;
+        struct NoRoots;
+        impl api::Refresh for NoRoots {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &std::path::Path) -> api::RefreshReply {
+                api::RefreshReply::Busy
+            }
+        }
+        struct FreshSource {
+            root: PathBuf,
+            generation: usize,
+            sent: bool,
+            finish: bool,
+            invalid: Arc<AtomicBool>,
+        }
+        impl DirectQuery for FreshSource {
+            fn verify(&self) -> io::Result<()> {
+                if self.generation > 0 && self.invalid.load(Ordering::Acquire) {
+                    Err(io::Error::other("generation invalidated"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                if self.sent {
+                    if self.invalid.load(Ordering::Acquire) {
+                        return Err(io::Error::other("generation invalidated"));
+                    }
+                    if self.finish {
+                        return Ok(None);
+                    }
+                    return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                }
+                self.sent = true;
+                let name = if self.generation == 0 { "old" } else { "fresh" };
+                Ok(Some(vec![
+                    ObservedLink {
+                        id: 2,
+                        parent_id: 1,
+                        link: LinkIdentity {
+                            parent: 1,
+                            reference: 2,
+                            name: name.into(),
+                        },
+                        observation: crate::scan::Observation {
+                            path: self.root.join(name),
+                            kind: EntryKind::File,
+                            object: None,
+                            links: Some(1),
+                            bytes: ByteSizes {
+                                apparent: Bytes::Known(3),
+                                allocated: Bytes::Known(4),
+                            },
+                            observed_at: SystemTime::now(),
+                            modified_at: None,
+                            created_at: None,
+                        },
+                    }
+                    .into_provisional_indexed(),
+                ]))
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        std::fs::write(root.join("old"), b"old").unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let old = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[old]).unwrap();
+        std::fs::remove_file(root.join("old")).unwrap();
+        let api = api::Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        let generations = Arc::new(AtomicUsize::new(0));
+        let invalid = Arc::new(AtomicBool::new(false));
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), {
+            let root = root.clone();
+            let generations = generations.clone();
+            let invalid = invalid.clone();
+            move || {
+                let generation = generations.fetch_add(1, Ordering::AcqRel);
+                let root = root.clone();
+                let invalid = invalid.clone();
+                let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
+                    api::direct_mft::serve_direct_requests(
+                        &mut FreshSource {
+                            root,
+                            generation,
+                            sent: false,
+                            finish: false,
+                            invalid,
+                        },
+                        requests,
+                    );
+                    Ok(())
+                })?;
+                sender.mark_test_observed();
+                Ok((sender, worker))
+            }
+        });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    *status.borrow_and_update(),
+                    DirectSupervisorStatus::Ready { .. }
+                ) {
+                    break;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let feed =
+            LocalScanFeed::start_direct_refresh(api::Client::in_process(api.clone()), root.clone())
+                .unwrap();
+        assert!(
+            !feed
+                .view
+                .borrow()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .entries()
+                .any(|entry| entry.path.ends_with("old"))
+        );
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = feed.view.borrow().clone();
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                if let Some(ready) = state.paged_ready {
+                    assert_eq!(state.progress.kind, LoadingKind::Files);
+                    assert_eq!(state.progress.completed, 1);
+                    assert_eq!(state.progress.total, None);
+                    break ready;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let read = crate::index::Index::read_existing(&ready.database).unwrap();
+        let fresh = read.by_path(&root, &root.join("fresh")).unwrap().unwrap();
+        assert_eq!(fresh.entry.coverage, Coverage::Partial);
+        assert!(read.by_path(&root, &root.join("old")).unwrap().is_none());
+        drop(read);
+        invalid.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = feed.view.borrow().clone();
+                if !state.active && state.problem.is_some() {
+                    assert!(state.paged_ready.is_none());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(feed);
+        supervisor.shutdown().await;
+        invalid.store(false, Ordering::Release);
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), {
+            let root = root.clone();
+            let invalid = invalid.clone();
+            move || {
+                let root = root.clone();
+                let invalid = invalid.clone();
+                let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
+                    api::direct_mft::serve_direct_requests(
+                        &mut FreshSource {
+                            root,
+                            generation: 1,
+                            sent: false,
+                            finish: true,
+                            invalid,
+                        },
+                        requests,
+                    );
+                    Ok(())
+                })?;
+                sender.mark_test_observed();
+                Ok((sender, worker))
+            }
+        });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    *status.borrow_and_update(),
+                    DirectSupervisorStatus::Ready { .. }
+                ) {
+                    break;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let tracker = LoadingTracker::new(LoadingKind::RemoteIndex);
+        let snapshot =
+            api::load_fresh_direct(&api::Client::in_process(api.clone()), &root, &tracker)
+                .await
+                .unwrap();
+        assert!(
+            snapshot
+                .entries()
+                .any(|entry| entry.path.ends_with("fresh"))
+        );
+        assert!(!snapshot.entries().any(|entry| entry.path.ends_with("old")));
+        assert!(
+            snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("provisional"))
+        );
+        let retained = index.read().unwrap();
+        assert!(
+            retained
+                .by_path(&root, &root.join("old"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            retained
+                .by_path(&root, &root.join("fresh"))
+                .unwrap()
+                .is_none()
+        );
+        drop(retained);
+        let finished_feed =
+            LocalScanFeed::start_direct_refresh(api::Client::in_process(api), root.clone())
+                .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = finished_feed.view.borrow().clone();
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                if !state.active && state.following && state.paged_ready.is_some() {
+                    assert_eq!(state.progress.completed, 1);
+                    assert_eq!(state.progress.total, Some(1));
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        invalid.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = finished_feed.view.borrow().clone();
+                if state.problem.is_some() {
+                    assert!(!state.following);
+                    assert!(state.paged_ready.is_none());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(finished_feed);
+        supervisor.shutdown().await;
+    }
 
     #[test]
     fn direct_live_view_follows_walk_after_source_is_withdrawn() {

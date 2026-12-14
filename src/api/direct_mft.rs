@@ -2812,7 +2812,7 @@ impl DirectRequestSender {
         std::sync::Arc::ptr_eq(&self.stopped, &other.stopped)
     }
     #[cfg(test)]
-    pub(super) fn mark_test_observed(&self) {
+    pub(crate) fn mark_test_observed(&self) {
         self.startup
             .continuity
             .store(CONTINUITY_OBSERVED, std::sync::atomic::Ordering::Release);
