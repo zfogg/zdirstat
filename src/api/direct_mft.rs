@@ -36,6 +36,10 @@ fn valid_name(name: &std::ffi::OsStr) -> bool {
         && components.next().is_none()
 }
 
+fn internal_child(parent: &Path, name: &std::ffi::OsStr) -> bool {
+    crate::scan::internal_paths::contains(&parent.join(name))
+}
+
 /// A source-defined, process-scoped revision. All fields participate in the
 /// comparison: a restarted provider, replaced volume, journal reset or any
 /// relevant change must invalidate previously issued cursors.
@@ -2115,6 +2119,9 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                 if cancelled().is_break() {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
                 }
+                if internal_child(&parent.path, &child.name) {
+                    continue;
+                }
                 let link = LinkIdentity {
                     parent: parent.reference,
                     reference: child.reference,
@@ -2288,6 +2295,9 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
             for child in page.children {
                 if cancelled().is_break() {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                if internal_child(&parent.path, &child.name) {
+                    continue;
                 }
                 let link = LinkIdentity {
                     parent: parent.reference,
@@ -4052,6 +4062,66 @@ mod tests {
             allowed: Cell::new(true),
             continuity: Cell::new(true),
         }
+    }
+
+    #[test]
+    fn direct_pages_and_traversal_exclude_only_registered_internal_directories() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let internal = root.join("file-1");
+        std::fs::create_dir(&internal).unwrap();
+        let _registration =
+            crate::scan::internal_paths::InternalDirectory::register(&internal).unwrap();
+        let source = WithMetadata::new(
+            source(),
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: None,
+                    links: None,
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(1),
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let checkpoint = source.checkpoint().unwrap();
+        let make_traversal = || {
+            Traversal::new(
+                checkpoint.clone(),
+                DirectoryNode {
+                    reference: 1_u64 << 48,
+                    id: 1,
+                    path: root.clone(),
+                },
+                MemoryFrontier::new(4).unwrap(),
+            )
+            .unwrap()
+        };
+        let mut page_source = make_traversal();
+        let mut page_ids = IdentityCache::new(checkpoint.clone(), 8, 1024).unwrap();
+        let page = page_source
+            .observed_directory_page(&source, &mut page_ids, 1, None, 3, 2, || {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(page.entries.len(), 1);
+        assert_eq!(page.entries[0].observation.path, root.join("file-2"));
+        let mut scan_source = make_traversal();
+        let mut scan_ids = IdentityCache::new(checkpoint, 8, 1024).unwrap();
+        let batch = scan_source
+            .next_batch(&source, &mut scan_ids, 3, 2, || ControlFlow::Continue(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.len(), 1);
+        assert_eq!(batch[0].observation.path, root.join("file-2"));
     }
 
     #[test]

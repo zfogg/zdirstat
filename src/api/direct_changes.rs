@@ -127,6 +127,7 @@ impl ProvisionalChangeWatch {
             || root
                 .components()
                 .any(|part| matches!(part, std::path::Component::ParentDir))
+            || crate::scan::internal_paths::contains(root)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
