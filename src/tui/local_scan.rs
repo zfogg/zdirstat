@@ -2354,7 +2354,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        api.attach_direct(root.clone(), sender).unwrap();
+        let instance = api.attach_direct(root.clone(), sender).unwrap();
         let existing =
             LocalScanFeed::start_direct(api::Client::in_process(api.clone()), root.clone(), false)
                 .unwrap();
@@ -2476,8 +2476,35 @@ mod tests {
             assert!(Instant::now() < deadline, "direct view did not reconnect");
             thread::sleep(Duration::from_millis(5));
         }
+        // The server can withdraw a generation while a directory request is
+        // still blocked. The live stream must clear the old view and cancel
+        // that request rather than waiting for the page to finish.
+        entered.store(false, Ordering::Release);
+        feed.browse_remote_directory(Some(EntryId(2)));
+        let page_deadline = Instant::now() + Duration::from_secs(4);
+        while !entered.load(Ordering::Acquire) {
+            assert!(Instant::now() < page_deadline, "child page did not block");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(api.detach_direct_instance(&root, &instance).unwrap());
+        let invalidation_deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let state = feed.view.borrow().clone();
+            if state.problem.is_some()
+                && state
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.entries().len() == 1)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < invalidation_deadline,
+                "blocked page hid invalidation"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         drop(feed);
-        assert!(api.detach_direct(&root).unwrap());
         worker.join().unwrap().unwrap();
     }
 
