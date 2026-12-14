@@ -1994,6 +1994,7 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
                 "MFT directory refresh is no longer active",
             ));
         }
+        let mut pending_position = None;
         let result = (|| {
             if source.checkpoint()? != self.checkpoint {
                 return Err(io::Error::other("MFT directory refresh checkpoint changed"));
@@ -2007,6 +2008,7 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
                 max_children,
                 &mut cancelled,
             )?;
+            pending_position = page.next.as_ref().map(|next| next.next.clone());
             if page.checkpoint != self.checkpoint {
                 return Err(io::Error::other("MFT directory refresh checkpoint changed"));
             }
@@ -2067,6 +2069,9 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
             if source.checkpoint()? != self.checkpoint {
                 return Err(io::Error::other("MFT directory refresh checkpoint changed"));
             }
+            if let Some(next) = &page.next {
+                source.protect_position(&next.next)?;
+            }
             self.cursor = page.next;
             if self.cursor.is_some() {
                 return Ok(None);
@@ -2078,6 +2083,12 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
             Ok(Some(self.files))
         })();
         if result.is_err() {
+            if let Some(position) = pending_position.as_ref() {
+                source.release_position(position);
+            }
+            if let Some(cursor) = &self.cursor {
+                source.release_position(&cursor.next);
+            }
             let _ = self.names.execute_batch("ROLLBACK");
             self.failed = true;
         }
@@ -7364,6 +7375,88 @@ mod tests {
                 .is_err()
         );
         assert!(stale.failed);
+    }
+
+    #[test]
+    fn direct_file_refresh_reserves_and_releases_its_cursor() {
+        struct Factory(std::rc::Rc<Cell<bool>>);
+        struct Stream(std::rc::Rc<Cell<bool>>, bool);
+        impl ChildStreamFactory for Factory {
+            type Stream = Stream;
+            fn open(&self, _: u64) -> io::Result<Stream> {
+                Ok(Stream(self.0.clone(), false))
+            }
+        }
+        impl BoundedChildStream for Stream {
+            fn poll(&mut self, _: usize) -> io::Result<ChildStreamPoll> {
+                if !std::mem::replace(&mut self.1, true) {
+                    Ok(ChildStreamPoll::Pending)
+                } else {
+                    self.0.set(true);
+                    Ok(ChildStreamPoll::Child(Child {
+                        reference: 2,
+                        directory: false,
+                        name: "file".into(),
+                    }))
+                }
+            }
+        }
+        let cancelled = std::rc::Rc::new(Cell::new(false));
+        let checkpoint = Checkpoint {
+            instance: [1; 16],
+            volume: [2; 16],
+            journal: 1,
+            generation: 1,
+            continuity: DirectContinuity::Fenced,
+        };
+        let raw = StreamDirectorySource::new(Factory(cancelled.clone()), 1).unwrap();
+        let guarded = Guarded::new(
+            raw,
+            {
+                let checkpoint = checkpoint.clone();
+                move || Ok(checkpoint.clone())
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let source = WithMetadata::new(
+            guarded,
+            |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> { unreachable!() },
+            |_, _: &Path| Ok(()),
+        );
+        let mut refresh = DirectFileRefresh::new(
+            checkpoint,
+            DirectoryNode {
+                reference: 1,
+                id: 1,
+                path: std::env::temp_dir(),
+            },
+            0,
+        )
+        .unwrap();
+        let frontier = MemoryFrontier::new(1).unwrap();
+        assert!(
+            refresh
+                .step(&source, &frontier, 1, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_none()
+        );
+        let raw = &source.source.source;
+        assert!(
+            matches!(raw.page(2, None, 1, 1, &mut || ControlFlow::Continue(())), Err(error) if stream_capacity_error(&error))
+        );
+        let result = refresh.step(&source, &frontier, 1, 1, || {
+            if cancelled.get() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        cancelled.set(false);
+        assert!(
+            raw.page(2, None, 1, 1, &mut || ControlFlow::Continue(()))
+                .is_ok()
+        );
     }
 
     #[test]
