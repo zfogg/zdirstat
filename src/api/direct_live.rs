@@ -42,7 +42,6 @@ pub struct DirectLiveHub {
     events: broadcast::Sender<Arc<DirectLiveEvent>>,
     terminal: watch::Receiver<Option<Arc<DirectLiveEvent>>>,
     identity: Arc<()>,
-    background: Option<broadcast::Receiver<Arc<DirectLiveEvent>>>,
 }
 
 type Observer = Arc<dyn Fn(&DirectLiveEvent) + Send + Sync>;
@@ -78,9 +77,21 @@ impl DirectLiveHub {
 
     pub(crate) fn keep_background_receiver(
         &mut self,
-        receiver: broadcast::Receiver<Arc<DirectLiveEvent>>,
+        mut receiver: broadcast::Receiver<Arc<DirectLiveEvent>>,
     ) {
-        self.background = Some(receiver);
+        // Keep the traversal alive without retaining its last eight batches
+        // for the lifetime of a service that has no connected clients.
+        tokio::spawn(async move {
+            loop {
+                match receiver.recv().await {
+                    Ok(event) if matches!(event.as_ref(), DirectLiveEvent::Invalidated { .. }) => {
+                        break;
+                    }
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     pub(crate) fn start_paused_observed(
@@ -110,7 +121,6 @@ impl DirectLiveHub {
                 events,
                 terminal,
                 identity,
-                background: None,
             },
             first,
             start,
@@ -378,6 +388,42 @@ mod tests {
                 },
             }])
         }
+    }
+
+    #[tokio::test]
+    async fn background_receiver_drains_batches_without_clients() {
+        let valid = Arc::new(AtomicBool::new(true));
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut Stub {
+                    valid,
+                    scanned: false,
+                    updates_sent: false,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let (mut hub, receiver, start) = DirectLiveHub::start_paused(source.clone());
+        hub.keep_background_receiver(receiver);
+        start.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    hub.terminal.borrow().as_deref(),
+                    Some(DirectLiveEvent::Finished { .. })
+                ) && hub.events.len() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        source.shutdown();
+        worker.join().unwrap().unwrap();
     }
 
     #[tokio::test]
