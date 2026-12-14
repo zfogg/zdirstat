@@ -321,6 +321,108 @@ impl RefreshHandle {
         self.0.roots.lock().unwrap().keys().cloned().collect()
     }
 
+    /// Add a newly classified walk root to the running writer. Existing roots
+    /// are unchanged and a new root starts with a full reconciliation.
+    pub fn add_root(&self, root: PathBuf) -> io::Result<bool> {
+        if !root.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "daemon root must be absolute",
+            ));
+        }
+        let root = match dunce::canonicalize(&root) {
+            Ok(root) if root.is_dir() => root,
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "daemon root must be a directory",
+                ));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                root
+            }
+            Err(error) => return Err(error),
+        }
+        .components()
+        .collect::<PathBuf>();
+        let now = Instant::now();
+        let mut roots = self
+            .0
+            .roots
+            .lock()
+            .map_err(|_| io::Error::other("refresh roots lock unavailable"))?;
+        if self.0.stopping() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "refresh worker is stopping",
+            ));
+        }
+        if roots.contains_key(&root) {
+            return Ok(false);
+        }
+        roots.insert(
+            root,
+            RootState {
+                pending: BTreeSet::new(),
+                retries: BTreeMap::new(),
+                ready_at: now,
+                reconcile_at: now,
+                active: false,
+                last_completed: None,
+                queued_reconcile: None,
+                active_reconcile: None,
+                request_parent: None,
+                on_demand: false,
+            },
+        );
+        drop(roots);
+        self.0.wake();
+        Ok(true)
+    }
+
+    /// Transfer a root to another backend before this handle's writer starts.
+    /// Lock ordering matches `Runtime::start_internal`; accepted work is never
+    /// silently discarded during backend classification.
+    pub fn exclude_root_before_start(&self, root: &Path) -> io::Result<bool> {
+        let worker = self
+            .0
+            .worker
+            .lock()
+            .map_err(|_| io::Error::other("refresh worker lock unavailable"))?;
+        if worker.is_some() || self.0.stopping() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "refresh worker already started or stopped",
+            ));
+        }
+        let mut roots = self
+            .0
+            .roots
+            .lock()
+            .map_err(|_| io::Error::other("refresh roots lock unavailable"))?;
+        let Some(state) = roots.get(root) else {
+            return Ok(false);
+        };
+        if state.active
+            || !state.pending.is_empty()
+            || !state.retries.is_empty()
+            || state.queued_reconcile.is_some()
+            || state.active_reconcile.is_some()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "refresh work is already queued for this root",
+            ));
+        }
+        roots.remove(root);
+        Ok(true)
+    }
+
     pub fn request_refresh(&self, root: &Path) -> RefreshRequest {
         if self.0.stopping() {
             return RefreshRequest::Stopping;
@@ -564,6 +666,17 @@ enum WatchBackend {
 }
 
 impl RootWatch {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            current: None,
+            overflow: Arc::new(AtomicBool::new(false)),
+            dropped: Arc::new(AtomicU64::new(0)),
+            reported_error: false,
+            initialized: false,
+        }
+    }
+
     fn check(
         &mut self,
         sender: &SyncSender<(usize, Event)>,
@@ -921,14 +1034,7 @@ fn work(
         .unwrap()
         .keys()
         .cloned()
-        .map(|path| RootWatch {
-            path,
-            current: None,
-            overflow: Arc::new(AtomicBool::new(false)),
-            dropped: Arc::new(AtomicU64::new(0)),
-            reported_error: false,
-            initialized: false,
-        })
+        .map(RootWatch::new)
         .collect();
     let (sender, events) = mpsc::sync_channel(256);
     let mut writer = RuntimeWriter::new(index.clone(), &publish);
@@ -962,6 +1068,20 @@ fn work(
                 continue;
             }
             let now = Instant::now();
+            // Watch IDs remain stable for queued events; roots are only
+            // appended after startup and are never reordered or removed.
+            let new_roots: Vec<_> = shared
+                .roots
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|root| !watches.iter().any(|watch| &watch.path == *root))
+                .cloned()
+                .collect();
+            if !new_roots.is_empty() {
+                watches.extend(new_roots.into_iter().map(RootWatch::new));
+                watch_at = now;
+            }
             if now >= watch_at || watches.iter().any(|w| w.overflow.load(Ordering::Acquire)) {
                 for (id, watch) in watches.iter_mut().enumerate() {
                     watch.check(
@@ -994,9 +1114,13 @@ fn work(
                 if active[slot].is_some() {
                     continue;
                 }
-                let Some((started, parent, generation)) =
-                    take_job(shared, last_roots[slot].as_deref(), now, class)
-                else {
+                let Some((started, parent, generation)) = take_job(
+                    shared,
+                    last_roots[slot].as_deref(),
+                    now,
+                    class,
+                    Some(&watches),
+                ) else {
                     continue;
                 };
                 last_roots[slot] = Some(started.root.clone());
@@ -1183,6 +1307,7 @@ fn take_job(
     last_root: Option<&Path>,
     now: Instant,
     class: ScanClass,
+    watches: Option<&[RootWatch]>,
 ) -> Option<(Progress, Context, Option<u64>)> {
     let mut states = shared.roots.lock().unwrap();
     let eligible = |state: &RootState| {
@@ -1200,8 +1325,18 @@ fn take_job(
     };
     let root = states
         .iter()
-        .find(|(root, state)| last_root.is_none_or(|last| root.as_path() > last) && eligible(state))
-        .or_else(|| states.iter().find(|(_, state)| eligible(state)))?
+        .find(|(root, state)| {
+            last_root.is_none_or(|last| root.as_path() > last)
+                && eligible(state)
+                && watches.is_none_or(|watches| watches.iter().any(|watch| watch.path == **root))
+        })
+        .or_else(|| {
+            states.iter().find(|(root, state)| {
+                eligible(state)
+                    && watches
+                        .is_none_or(|watches| watches.iter().any(|watch| watch.path == **root))
+            })
+        })?
         .0
         .clone();
     let state = states.get_mut(&root).unwrap();
@@ -1703,6 +1838,50 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_root_handoff_preserves_queued_work_and_requires_an_unstarted_writer() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let handle = RefreshHandle::new(vec![first, second]).unwrap();
+        let roots = handle.roots();
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        assert!(handle.force_refresh(&roots[0], completion).is_some());
+        assert_eq!(
+            handle
+                .exclude_root_before_start(&roots[0])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(handle.exclude_root_before_start(&roots[1]).unwrap());
+        assert!(!handle.exclude_root_before_start(&roots[1]).unwrap());
+        assert_eq!(handle.roots(), vec![roots[0].clone()]);
+        // Remove the queued root only in a separate handle; then verify the
+        // real runtime closes the handoff boundary even with no roots.
+        let empty = RefreshHandle::new(Vec::new()).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let runtime = Runtime::start(
+            index,
+            Settings::default(),
+            empty.clone(),
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            empty
+                .exclude_root_before_start(&roots[1])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        drop(runtime);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
@@ -1870,20 +2049,20 @@ mod tests {
         let (busy, _busy_receiver) = tokio::sync::oneshot::channel();
         assert!(handle.force_refresh(&root, busy).is_none());
         let (job, _, generation) =
-            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile).unwrap();
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
         assert_eq!(job.path, root);
         assert_eq!(generation, Some(first_generation));
         let (second, _second_receiver) = tokio::sync::oneshot::channel();
         let second_generation = handle.force_refresh(&root, second).unwrap();
         assert_ne!(first_generation, second_generation);
-        assert!(take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile).is_none());
+        assert!(take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).is_none());
         let mut roots = handle.0.roots.lock().unwrap();
         let state = roots.get_mut(&root).unwrap();
         state.active = false;
         state.active_reconcile.take();
         drop(roots);
         let (job, _, generation) =
-            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile).unwrap();
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
         assert_eq!(job.path, root);
         assert_eq!(generation, Some(second_generation));
     }
@@ -1921,7 +2100,7 @@ mod tests {
             let (completion, _receiver) = tokio::sync::oneshot::channel();
             assert!(handle.reconcile_after_mutation(&root, completion));
             sample_state(&handle.0, now);
-            assert!(take_job(&handle.0, None, now, ScanClass::Reconcile).is_some());
+            assert!(take_job(&handle.0, None, now, ScanClass::Reconcile, None).is_some());
             telemetry::shutdown(runtime);
             return;
         }

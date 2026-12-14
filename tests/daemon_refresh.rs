@@ -46,6 +46,45 @@ fn apparent(index: &Index, root: &Path) -> Option<Bytes> {
 }
 
 #[test]
+fn a_root_added_after_start_is_scanned_and_watched() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tree");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("one"), b"123").unwrap();
+    let settings = Settings {
+        ntfs_mft: false,
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(Vec::new()).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle.clone(),
+        |_| Ok(()),
+        move |progress| {
+            let _ = send.send(progress);
+        },
+    )
+    .unwrap();
+    assert!(handle.add_root(root.clone()).unwrap());
+    assert!(!handle.add_root(root).unwrap());
+    let root = handle.roots().remove(0);
+    until(&receive, |progress| {
+        progress.root == root && complete(progress)
+    });
+    assert_eq!(apparent(&index, &root), Some(Bytes::Known(3)));
+    fs::write(root.join("two"), b"45").unwrap();
+    until(&receive, |progress| {
+        progress.root == root
+            && complete(progress)
+            && apparent(&index, &root) == Some(Bytes::Known(5))
+    });
+    drop(runtime);
+}
+
+#[test]
 fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("scan me");
