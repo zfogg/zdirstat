@@ -346,8 +346,8 @@ impl LocalScanFeed {
                         let event = queued.take().or_else(|| live_rx.try_recv().ok());
                         if let Some(event) = event {
                             match event.map_err(|error: crate::api::Error| error.to_string())? {
-                                crate::api::direct_live::DirectLiveEvent::Batch { entries, .. } => {
-                                    if let Some(snapshot) = source.apply_live(entries).await.map_err(|error| error.to_string())? {
+                                crate::api::direct_live::DirectLiveEvent::Batch { entries, directories, .. } => {
+                                    if let Some(snapshot) = source.apply_live(entries, directories).await.map_err(|error| error.to_string())? {
                                         let current = source.directory_id();
                                         let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
                                         updates.send_modify(|state| {

@@ -79,6 +79,7 @@ pub struct DirectMftPageSource {
     page_limit: u32,
     ancestors: Vec<crate::snapshot::Entry>,
     current: crate::snapshot::Entry,
+    current_progress: Option<super::direct_mft::DirectoryProgress>,
     next_materialize: Option<tokio::time::Instant>,
     failed: Option<DirectSourceFailure>,
 }
@@ -166,6 +167,7 @@ impl DirectMftPageSource {
             page_limit: limit,
             ancestors,
             current,
+            current_progress: None,
             next_materialize: None,
             failed: None,
         })
@@ -187,17 +189,26 @@ impl DirectMftPageSource {
     pub async fn apply_live(
         &mut self,
         entries: Vec<crate::index::IndexedEntry>,
+        directories: Vec<super::direct_mft::DirectoryProgress>,
     ) -> Result<Option<Snapshot>, Error> {
         if self.failed.is_some() {
             return Err(Error::Protocol(
                 "direct MFT page source must be restarted".into(),
             ));
         }
-        let incoming: Vec<_> = entries
+        let mut incoming: Vec<_> = entries
             .into_iter()
             .filter(|entry| entry.entry.parent == Some(self.current.id))
             .collect();
-        if incoming.is_empty() {
+        let relevant: Vec<_> = directories
+            .into_iter()
+            .filter(|item| {
+                item.id == self.current.id
+                    || self.accumulated.entries.contains_key(&item.id)
+                    || incoming.iter().any(|entry| entry.entry.id == item.id)
+            })
+            .collect();
+        if incoming.is_empty() && relevant.is_empty() {
             return Ok(None);
         }
         if let Some(deadline) = self.next_materialize
@@ -205,10 +216,46 @@ impl DirectMftPageSource {
         {
             tokio::time::sleep_until(deadline).await;
         }
-        let result = self
-            .accumulated
-            .accept_live(incoming)
-            .and_then(|snapshot| self.with_ancestors(snapshot));
+        let result = (|| {
+            for progress in relevant {
+                if matches!(
+                    progress.subtree_bytes.apparent,
+                    crate::snapshot::Bytes::Known(_)
+                ) || matches!(
+                    progress.subtree_bytes.allocated,
+                    crate::snapshot::Bytes::Known(_)
+                ) {
+                    return Err(Error::Protocol(
+                        "complete bytes in direct MFT aggregate".into(),
+                    ));
+                }
+                if progress.id == self.current.id {
+                    self.current_progress = Some(progress);
+                } else {
+                    for child in self
+                        .accumulated
+                        .entries
+                        .get_mut(&progress.id)
+                        .into_iter()
+                        .chain(
+                            incoming
+                                .iter_mut()
+                                .filter(|entry| entry.entry.id == progress.id),
+                        )
+                    {
+                        if child.entry.kind != crate::snapshot::EntryKind::Directory {
+                            return Err(Error::Protocol(
+                                "direct MFT aggregate is not a directory".into(),
+                            ));
+                        }
+                        child.entry.descendants = progress.descendants;
+                        child.entry.subtree_bytes = progress.subtree_bytes;
+                    }
+                }
+            }
+            let snapshot = self.accumulated.accept_live(incoming)?;
+            self.with_ancestors(snapshot)
+        })();
         match result {
             Ok(snapshot) => {
                 self.next_materialize =
@@ -343,6 +390,10 @@ impl DirectMftPageSource {
     fn with_ancestors(&self, snapshot: Snapshot) -> Result<Snapshot, Error> {
         use crate::snapshot::{ByteSizes, Bytes, Counts, Coverage};
         let mut current = snapshot.root().clone();
+        if let Some(progress) = &self.current_progress {
+            current.descendants = progress.descendants;
+            current.subtree_bytes = progress.subtree_bytes;
+        }
         current.parent = self.current.parent;
         current.object = self.current.object;
         current.observed_bytes = self.current.observed_bytes;
@@ -840,15 +891,68 @@ mod direct_page_tests {
             DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap();
         let item = child(&root);
         let snapshot = source
-            .apply_live(vec![item.clone()])
+            .apply_live(vec![item.clone()], Vec::new())
             .await
             .unwrap()
             .unwrap();
         assert_eq!(snapshot.root().descendants.files, 1);
         let start = tokio::time::Instant::now();
-        let snapshot = source.apply_live(vec![item]).await.unwrap().unwrap();
+        let snapshot = source
+            .apply_live(vec![item], Vec::new())
+            .await
+            .unwrap()
+            .unwrap();
         assert!(start.elapsed() >= Duration::from_millis(450));
         assert_eq!(snapshot.root().descendants.files, 1);
+    }
+
+    #[tokio::test]
+    async fn live_directory_totals_update_tiles_and_root_as_partial() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let client = Client::new("http://127.0.0.1:8118", None, None).unwrap();
+        let handle = super::super::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root.clone(),
+            instance: "a".repeat(32),
+            id: EntryId(1),
+        };
+        let mut source =
+            DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap();
+        let mut item = child(&root);
+        item.entry.kind = EntryKind::Directory;
+        item.entry.subtree_bytes = ByteSizes {
+            apparent: Bytes::Unknown,
+            allocated: Bytes::Unknown,
+        };
+        let totals = ByteSizes {
+            apparent: Bytes::Partial(20),
+            allocated: Bytes::Partial(24),
+        };
+        let counts = crate::snapshot::Counts {
+            files: 3,
+            directories: 0,
+        };
+        let updates = vec![
+            super::super::direct_mft::DirectoryProgress {
+                id: EntryId(1),
+                descendants: counts,
+                subtree_bytes: totals,
+            },
+            super::super::direct_mft::DirectoryProgress {
+                id: EntryId(2),
+                descendants: counts,
+                subtree_bytes: totals,
+            },
+        ];
+        let snapshot = source
+            .apply_live(vec![item], updates)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.root().subtree_bytes, totals);
+        assert_eq!(snapshot.entry(EntryId(2)).unwrap().subtree_bytes, totals);
+        assert_eq!(snapshot.root().coverage, Coverage::Partial);
     }
 
     #[test]

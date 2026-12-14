@@ -362,7 +362,8 @@ itself provide a live change stream. The production service does not yet registe
 other API routes. The first client message is the JSON body accepted by `/v2/mft/verify`. A `ready`
 frame identifies the instance and requires a fresh directory snapshot. Subscribe before loading
 pages, buffer subsequent events during that load, and deduplicate observations by entry ID. Each
-`batch` event carries a monotonically increasing sequence and provisional entries; the first
+`batch` event carries a monotonically increasing sequence, provisional entries and coalesced
+provisional directory totals; the first
 sequence may be greater than one for a late subscriber. A sequence gap, `resnapshot` frame,
 `invalidated` event, unexpected disconnect, or instance change requires discarding the provisional
 view and starting again. `finished` marks the end of this scan, not a durable revision or proof that

@@ -1409,10 +1409,15 @@ fn validate_direct_live_event(
             }
             Ok(())
         }
-        DirectLiveEvent::Batch { sequence, entries } => {
+        DirectLiveEvent::Batch {
+            sequence,
+            entries,
+            directories,
+        } => {
             if *sequence == 0
-                || entries.is_empty()
+                || (entries.is_empty() && directories.is_empty())
                 || entries.len() > 512
+                || directories.len() > 512
                 || last.is_some_and(|last| last.checked_add(1) != Some(*sequence))
             {
                 return Err(Error::DirectResnapshot);
@@ -1439,6 +1444,16 @@ fn validate_direct_live_event(
                     || matches!(entry.subtree_bytes.allocated, Bytes::Known(_))
                     || !ids.insert(entry.id)
                     || !paths.insert(&entry.path)
+                {
+                    return Err(Error::DirectResnapshot);
+                }
+            }
+            let mut directory_ids = std::collections::HashSet::with_capacity(directories.len());
+            for directory in directories {
+                if directory.id.0 == 0
+                    || !directory_ids.insert(directory.id)
+                    || matches!(directory.subtree_bytes.apparent, Bytes::Known(_))
+                    || matches!(directory.subtree_bytes.allocated, Bytes::Known(_))
                 {
                     return Err(Error::DirectResnapshot);
                 }
@@ -1637,6 +1652,7 @@ mod direct_page_validation_tests {
                 &DirectLiveEvent::Batch {
                     sequence: 12,
                     entries: vec![entry.clone()],
+                    directories: Vec::new(),
                 }
             )
             .is_ok()
@@ -1648,6 +1664,7 @@ mod direct_page_validation_tests {
                 &DirectLiveEvent::Batch {
                     sequence: 14,
                     entries: vec![entry.clone()],
+                    directories: Vec::new(),
                 }
             ),
             Err(Error::DirectResnapshot)
@@ -1677,10 +1694,44 @@ mod direct_page_validation_tests {
                 &DirectLiveEvent::Batch {
                     sequence: 13,
                     entries: vec![bad],
+                    directories: Vec::new(),
                 }
             ),
             Err(Error::DirectResnapshot)
         ));
         assert_eq!(sequence, Some(12));
+        let mut directory = super::super::direct_mft::DirectoryProgress {
+            id: EntryId(1),
+            descendants: Default::default(),
+            subtree_bytes: ByteSizes {
+                apparent: Bytes::Partial(3),
+                allocated: Bytes::Unknown,
+            },
+        };
+        assert!(
+            validate_direct_live_event(
+                &root,
+                &mut sequence,
+                &DirectLiveEvent::Batch {
+                    sequence: 13,
+                    entries: Vec::new(),
+                    directories: vec![directory.clone()],
+                }
+            )
+            .is_ok()
+        );
+        directory.subtree_bytes.apparent = Bytes::Known(3);
+        assert!(matches!(
+            validate_direct_live_event(
+                &root,
+                &mut sequence,
+                &DirectLiveEvent::Batch {
+                    sequence: 14,
+                    entries: Vec::new(),
+                    directories: vec![directory],
+                }
+            ),
+            Err(Error::DirectResnapshot)
+        ));
     }
 }

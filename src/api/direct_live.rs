@@ -9,7 +9,7 @@ use std::{collections::VecDeque, io, sync::Arc, time::Duration};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
-use super::direct_mft::DirectRequestSender;
+use super::direct_mft::{DirectRequestSender, DirectoryProgress};
 use crate::{flow::ThrottledBatch, index::IndexedEntry};
 
 const MAX_BATCH_ITEMS: usize = 512;
@@ -26,6 +26,7 @@ pub enum DirectLiveEvent {
     Batch {
         sequence: u64,
         entries: Vec<IndexedEntry>,
+        directories: Vec<DirectoryProgress>,
     },
     Finished {
         sequence: u64,
@@ -124,6 +125,7 @@ async fn pump(
     );
     let mut pending = VecDeque::new();
     let mut finished = false;
+    let mut next_publication = tokio::time::Instant::now();
     loop {
         if events.receiver_count() == 0 {
             return Err(io::Error::new(
@@ -150,8 +152,10 @@ async fn pump(
             }
         }
         if let Some(entries) = batch.take_ready(std::time::Instant::now()) {
+            tokio::time::sleep_until(next_publication).await;
             // Recheck immediately before publication: results buffered while a
             // generation changes must never be presented as current.
+            let directories = request(source.directory_updates(MAX_BATCH_ITEMS)).await?;
             request(source.verify()).await?;
             *sequence = sequence
                 .checked_add(1)
@@ -159,7 +163,9 @@ async fn pump(
             let _ = events.send(Arc::new(DirectLiveEvent::Batch {
                 sequence: *sequence,
                 entries,
+                directories,
             }));
+            next_publication = tokio::time::Instant::now() + INTERVAL;
             continue;
         }
         if !pending.is_empty() || (finished && batch.delay(std::time::Instant::now()).is_some()) {
@@ -167,8 +173,22 @@ async fn pump(
             continue;
         }
         if finished {
+            tokio::time::sleep_until(next_publication).await;
+            let directories = request(source.directory_updates(MAX_BATCH_ITEMS)).await?;
             request(source.verify()).await?;
-            return Ok(());
+            if directories.is_empty() {
+                return Ok(());
+            }
+            *sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("direct MFT live sequence exhausted"))?;
+            let _ = events.send(Arc::new(DirectLiveEvent::Batch {
+                sequence: *sequence,
+                entries: Vec::new(),
+                directories,
+            }));
+            next_publication = tokio::time::Instant::now() + INTERVAL;
+            continue;
         }
         match request(source.scan_next(MAX_WORK, MAX_CHILDREN)).await {
             Ok(Some(entries)) => {
@@ -236,6 +256,7 @@ mod tests {
     struct Stub {
         valid: Arc<AtomicBool>,
         scanned: bool,
+        updates_sent: bool,
     }
     impl DirectQuery for Stub {
         fn verify(&self) -> io::Result<()> {
@@ -272,7 +293,21 @@ mod tests {
             unreachable!()
         }
         fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
-            unreachable!()
+            if self.updates_sent {
+                return Ok(Vec::new());
+            }
+            self.updates_sent = true;
+            Ok(vec![DirectoryProgress {
+                id: EntryId(1),
+                descendants: Counts {
+                    files: 2,
+                    directories: 0,
+                },
+                subtree_bytes: ByteSizes {
+                    apparent: Bytes::Partial(7),
+                    allocated: Bytes::Partial(8),
+                },
+            }])
         }
     }
 
@@ -284,6 +319,7 @@ mod tests {
                 &mut Stub {
                     valid,
                     scanned: false,
+                    updates_sent: false,
                 },
                 requests,
             );
@@ -297,10 +333,17 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let DirectLiveEvent::Batch { sequence, entries } = event.as_ref() else {
+            let DirectLiveEvent::Batch {
+                sequence,
+                entries,
+                directories,
+            } = event.as_ref()
+            else {
                 panic!("expected batch")
             };
             assert_eq!(*sequence, 1);
+            assert_eq!(directories.len(), 1);
+            assert_eq!(directories[0].subtree_bytes.apparent, Bytes::Partial(7));
             assert_eq!(
                 entries.iter().map(|e| e.entry.id.0).collect::<Vec<_>>(),
                 [2, 3]
@@ -326,6 +369,7 @@ mod tests {
                 &mut Stub {
                     valid,
                     scanned: false,
+                    updates_sent: false,
                 },
                 requests,
             );

@@ -1699,7 +1699,7 @@ pub struct ProvisionalTotals {
 }
 
 /// A partial directory summary suitable for a batched live update.
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DirectoryProgress {
     pub id: crate::snapshot::EntryId,
     pub descendants: crate::snapshot::Counts,
