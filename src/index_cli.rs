@@ -1,11 +1,56 @@
 use clap_builder::{Arg, ArgMatches, Command, builder::PathBufValueParser};
 use std::{env, fs, path::PathBuf, sync::Arc};
 use zdirstat::{
-    api::WriterLease,
+    api::{self, Api, WriterLease, bridge::IndexerControl},
     daemon::{RefreshHandle, Runtime, Settings},
     index::Index,
     tui::FrameError,
 };
+
+/// Keep direct-source discovery tied to the indexer's configured roots while
+/// retaining the existing walk indexer's refresh admission and completion.
+struct IndexerBridgeControl {
+    roots: Vec<PathBuf>,
+    walk: RefreshHandle,
+    api: Api,
+}
+
+impl IndexerControl for IndexerBridgeControl {
+    fn roots(&self) -> Vec<PathBuf> {
+        self.roots.clone()
+    }
+
+    fn refresh(&self, root: &std::path::Path) -> api::RefreshReply {
+        if !self.roots.iter().any(|configured| configured == root) {
+            return api::RefreshReply::Busy;
+        }
+        IndexerControl::refresh(&self.walk, root)
+    }
+
+    fn force(&self, root: &std::path::Path, completion: api::ReconcileCompletion) -> Option<u64> {
+        if !self.roots.iter().any(|configured| configured == root) {
+            return None;
+        }
+        IndexerControl::force(&self.walk, root, completion)
+    }
+
+    fn direct_source(&self, root: &std::path::Path) -> Option<api::bridge::DirectSource> {
+        self.roots
+            .iter()
+            .any(|configured| configured == root)
+            .then(|| self.api.bridge_direct_source(root))
+            .flatten()
+    }
+
+    fn direct_roots(&self) -> Vec<api::bridge::DirectAnnouncement> {
+        self.api
+            .bridge_direct_roots()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|source| self.roots.contains(&source.root))
+            .collect()
+    }
+}
 
 pub fn command() -> Command {
     Command::new("index")
@@ -123,13 +168,22 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         ..Settings::default()
     };
     let handle = RefreshHandle::new(roots)?;
+    let direct_api = Api::new(
+        index.clone(),
+        Arc::new(crate::daemon_cli::ManagedRefresh(handle.clone())),
+    )?;
+    let control = IndexerBridgeControl {
+        roots: handle.roots(),
+        walk: handle.clone(),
+        api: direct_api,
+    };
     crate::api_cli::runtime()?.block_on(async {
         let (previews, receiver) = zdirstat::api::bridge::PreviewPublisher::channel();
         let (progress, progress_receiver) = tokio::sync::watch::channel(None);
         let bridge = zdirstat::api::bridge::endpoint::listen_with_progress(
             &database,
             lease,
-            Arc::new(handle.clone()),
+            Arc::new(control),
             receiver,
             Some(progress_receiver),
         )?;
@@ -171,4 +225,39 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         Ok::<(), std::io::Error>(())
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_only_exposes_direct_sources_for_configured_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let other = root.join("other");
+        let walk = RefreshHandle::new(vec![root.clone()]).unwrap();
+        let index = Index::open(root.join("index.sqlite")).unwrap();
+        let api = Api::new(
+            index,
+            Arc::new(crate::daemon_cli::ManagedRefresh(walk.clone())),
+        )
+        .unwrap();
+        let (sender, _receiver) = api::direct_mft::direct_request_channel(2).unwrap();
+        let instance = api.attach_direct(root.clone(), sender).unwrap();
+        let (other_sender, _other_receiver) = api::direct_mft::direct_request_channel(2).unwrap();
+        api.attach_direct(other.clone(), other_sender).unwrap();
+        let control = IndexerBridgeControl {
+            roots: vec![root.clone()],
+            walk,
+            api: api.clone(),
+        };
+        assert_eq!(control.direct_roots().len(), 1);
+        assert_eq!(control.direct_source(&root).unwrap().instance, instance);
+        assert!(control.direct_source(&other).is_none());
+        assert!(matches!(control.refresh(&other), api::RefreshReply::Busy));
+        assert!(api.detach_direct_instance(&root, &instance).unwrap());
+        assert!(control.direct_source(&root).is_none());
+        assert!(control.direct_roots().is_empty());
+    }
 }
