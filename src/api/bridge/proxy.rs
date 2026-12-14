@@ -1684,15 +1684,256 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bridged_direct_stream_invalidates_after_discovery() {
-        bridged_direct_stream_invalidates(false).await;
+        bridged_direct_stream_invalidates(false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bridged_direct_stream_invalidates_when_indexer_disconnects() {
-        bridged_direct_stream_invalidates(true).await;
+        bridged_direct_stream_invalidates(true, false).await;
     }
 
-    async fn bridged_direct_stream_invalidates(disconnect: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_bridged_direct_stream_invalidates_after_discovery() {
+        bridged_direct_stream_invalidates(false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_bridge_forced_refresh_preserves_first_fresh_batch() {
+        use crate::api::direct_mft::{
+            self, DirectQuery, DirectRestartState, DirectoryProgress, QueryPage,
+        };
+        use std::{
+            ops::ControlFlow,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        struct Source {
+            root: PathBuf,
+            emitted: bool,
+            scans: Arc<AtomicUsize>,
+        }
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                if self.emitted {
+                    return Ok(None);
+                }
+                self.emitted = true;
+                self.scans.fetch_add(1, Ordering::AcqRel);
+                Ok(Some(vec![
+                    direct_mft::ObservedLink {
+                        id: 2,
+                        parent_id: 1,
+                        link: direct_mft::LinkIdentity {
+                            parent: 1,
+                            reference: 2,
+                            name: "fresh".into(),
+                        },
+                        observation: crate::scan::Observation {
+                            path: self.root.join("fresh"),
+                            kind: crate::snapshot::EntryKind::File,
+                            object: None,
+                            links: Some(1),
+                            bytes: crate::snapshot::ByteSizes {
+                                apparent: crate::snapshot::Bytes::Known(1),
+                                allocated: crate::snapshot::Bytes::Known(1),
+                            },
+                            observed_at: std::time::SystemTime::UNIX_EPOCH,
+                            modified_at: None,
+                            created_at: None,
+                        },
+                    }
+                    .into_provisional_indexed(),
+                ]))
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        struct Control {
+            root: PathBuf,
+            api: crate::api::Api,
+        }
+        impl IndexerControl for Control {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn refresh(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn force(&self, _: &Path, _: ReconcileCompletion) -> Option<u64> {
+                None
+            }
+            fn direct_source(&self, root: &Path) -> Option<super::super::DirectSource> {
+                self.api.bridge_direct_source(root)
+            }
+            fn direct_roots(&self) -> Vec<super::super::DirectAnnouncement> {
+                self.api.bridge_direct_roots().unwrap()
+            }
+            fn shared_direct_feed(&self) -> bool {
+                true
+            }
+            fn direct_feed(
+                &self,
+                root: &Path,
+                instance: &str,
+            ) -> io::Result<Option<super::super::DirectFeed>> {
+                self.api.bridge_direct_feed(root, instance)
+            }
+            fn reserve_direct_restart(
+                &self,
+                root: &Path,
+                instance: &str,
+            ) -> io::Result<Option<crate::api::BridgeDirectReservation>> {
+                self.api.reserve_bridge_direct(root, instance).map(Some)
+            }
+            fn restart_direct(
+                &self,
+                root: &Path,
+                instance: &str,
+            ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<String>>> {
+                self.api.bridge_restart_direct(root, instance)
+            }
+        }
+        struct NoRoots;
+        impl crate::api::Refresh for NoRoots {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let (lease, database) =
+            crate::api::WriterLease::acquire_for_index(&root, &root.join("index.sqlite")).unwrap();
+        let index = crate::index::Index::open(&database).unwrap();
+        let indexer = crate::api::Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        let scans = Arc::new(AtomicUsize::new(0));
+        let supervisor = crate::api::direct_supervisor::DirectSupervisor::start(
+            indexer.clone(),
+            root.clone(),
+            {
+                let root = root.clone();
+                let scans = scans.clone();
+                move || {
+                    let root = root.clone();
+                    let scans = scans.clone();
+                    let (sender, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+                        direct_mft::serve_direct_requests(
+                            &mut Source {
+                                root,
+                                emitted: false,
+                                scans,
+                            },
+                            requests,
+                        );
+                        Ok(())
+                    })?;
+                    sender.mark_test_observed();
+                    Ok((sender, worker))
+                }
+            },
+        );
+        let mut status = supervisor.subscribe();
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let crate::api::direct_supervisor::DirectSupervisorStatus::Ready { instance } =
+                    status.borrow_and_update().clone()
+                {
+                    break instance;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        indexer.start_background_direct(&root, &first).unwrap();
+        let (_previews, receiver) = super::super::PreviewPublisher::channel();
+        let control = Arc::new(Control {
+            root: root.clone(),
+            api: indexer.clone(),
+        });
+        let _bridge =
+            super::super::endpoint::listen(&database, Arc::new(lease), control, receiver).unwrap();
+        let stream = super::super::endpoint::connect(&database).await.unwrap();
+        let (proxy, commands) = channel_discovered(Vec::new);
+        let actor = tokio::spawn(run(stream, commands, |_| {}));
+        let server_api =
+            crate::api::Api::new(crate::index::Index::open(&database).unwrap(), proxy.clone())
+                .unwrap();
+        let monitor = tokio::spawn(supervise_remote_direct(proxy, database, server_api.clone()));
+        let current = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(source) = server_api.bridge_direct_source(&root) {
+                    break source.instance;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let client = crate::api::Client::in_process(server_api.clone());
+        let ticket = client.restart_direct_mft(&root, &current).await.unwrap();
+        let replacement = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                match client
+                    .direct_mft_restart_status(&ticket)
+                    .await
+                    .unwrap()
+                    .state
+                {
+                    DirectRestartState::Ready { instance } => break instance,
+                    DirectRestartState::Pending => {
+                        tokio::time::sleep(Duration::from_millis(20)).await
+                    }
+                    DirectRestartState::Failed { message } => panic!("restart failed: {message}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut stream = client
+            .subscribe_restarted_direct_mft(&root, &replacement, &ticket)
+            .await
+            .unwrap();
+        let batch = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(batch, crate::api::direct_live::DirectLiveEvent::Batch { sequence: 1, entries, .. } if entries.len() == 1 && entries[0].entry.path == root.join("fresh"))
+        );
+        assert!(scans.load(Ordering::Acquire) >= 2);
+        assert!(index.read().unwrap().roots().unwrap().is_empty());
+        drop(stream);
+        server_api.stop();
+        monitor.abort();
+        actor.abort();
+        supervisor.shutdown().await;
+    }
+
+    async fn bridged_direct_stream_invalidates(disconnect: bool, shared: bool) {
         use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
@@ -1739,6 +1980,7 @@ mod tests {
         struct Control {
             root: PathBuf,
             source: super::super::DirectSource,
+            indexer_api: Option<crate::api::Api>,
         }
         impl IndexerControl for Control {
             fn roots(&self) -> Vec<PathBuf> {
@@ -1759,6 +2001,19 @@ mod tests {
                     instance: self.source.instance.clone(),
                     startup: self.source.sender.startup_status(),
                 }]
+            }
+            fn shared_direct_feed(&self) -> bool {
+                self.indexer_api.is_some()
+            }
+            fn direct_feed(
+                &self,
+                root: &Path,
+                instance: &str,
+            ) -> io::Result<Option<super::super::DirectFeed>> {
+                match &self.indexer_api {
+                    Some(api) => api.bridge_direct_feed(root, instance),
+                    None => Ok(None),
+                }
             }
         }
         let temp = tempfile::tempdir().unwrap();
@@ -1781,12 +2036,36 @@ mod tests {
         })
         .unwrap();
         sender.mark_test_observed();
+        struct NoRoots;
+        impl crate::api::Refresh for NoRoots {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+        }
+        let indexer_api = if shared {
+            let api = crate::api::Api::new(
+                crate::index::Index::open(&database).unwrap(),
+                Arc::new(NoRoots),
+            )
+            .unwrap();
+            let instance = api.attach_direct(root.clone(), sender.clone()).unwrap();
+            api.start_background_direct(&root, &instance).unwrap();
+            Some((api, instance))
+        } else {
+            None
+        };
         let control = Arc::new(Control {
             root: root.clone(),
             source: super::super::DirectSource {
-                instance: "b".repeat(32),
+                instance: indexer_api
+                    .as_ref()
+                    .map_or_else(|| "b".repeat(32), |(_, instance)| instance.clone()),
                 sender: sender.clone(),
             },
+            indexer_api: indexer_api.map(|(api, _)| api),
         });
         let (_previews, receiver) = super::super::PreviewPublisher::channel();
         let _bridge =

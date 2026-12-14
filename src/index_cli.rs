@@ -62,6 +62,10 @@ impl IndexerControl for IndexerBridgeControl {
         self.api.bridge_direct_feed(root, instance)
     }
 
+    fn shared_direct_feed(&self) -> bool {
+        true
+    }
+
     fn reserve_direct_restart(
         &self,
         root: &std::path::Path,
@@ -309,7 +313,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                 handle.clone(),
                 rate,
                 false,
-                false,
+                true,
                 stopped.clone(),
             )));
         }

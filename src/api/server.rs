@@ -371,10 +371,43 @@ impl Api {
         else {
             return Ok(None);
         };
-        let live = backend
+        let mut reservation = backend
+            .reservation
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT reservation unavailable"))?;
+        expire_direct_reservation(&mut reservation, Instant::now());
+        let mut live = backend
             .live
             .lock()
             .map_err(|_| io::Error::other("direct MFT live state unavailable"))?;
+        if let Some(pending) = reservation.as_ref() {
+            if !pending.bridge || pending.instance.as_deref() != Some(instance) || live.is_some() {
+                return Ok(None);
+            }
+            let identity = Arc::new(());
+            let observer = direct_live_observer(
+                self.clone(),
+                root.to_owned(),
+                instance.to_owned(),
+                identity.clone(),
+            );
+            let (mut hub, first, start) = super::direct_live::DirectLiveHub::start_paused_observed(
+                backend.sender.clone(),
+                identity,
+                Some(observer),
+            );
+            let (_, terminal) = hub.subscribe();
+            // Keep the traversal active after a bridge disconnect; the lease
+            // still fences this particular subscriber.
+            let (background, _) = hub.subscribe();
+            hub.keep_background_receiver(background);
+            *live = Some(hub);
+            *reservation = None;
+            start
+                .send(())
+                .map_err(|_| io::Error::other("direct MFT traversal did not start"))?;
+            return Ok(Some(super::bridge::DirectFeed::new(first, terminal)));
+        }
         let Some(hub) = live.as_ref().filter(|hub| !hub.is_terminal()) else {
             return Ok(None);
         };
@@ -3856,6 +3889,109 @@ mod tests {
         assert!(reservation.as_ref().is_some_and(|pending| pending.bridge
             && pending.instance.as_deref() == Some(second_id.as_str())
             && pending.expires.is_some()));
+    }
+
+    #[tokio::test]
+    async fn bridge_claim_subscribes_before_reserved_traversal_starts() {
+        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use std::{
+            ops::ControlFlow,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        struct Source {
+            scans: Arc<AtomicUsize>,
+            sent: bool,
+            update: bool,
+        }
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                self.scans.fetch_add(1, Ordering::AcqRel);
+                if self.sent {
+                    Ok(None)
+                } else {
+                    self.sent = true;
+                    Ok(Some(Vec::new()))
+                }
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                if self.update {
+                    return Ok(Vec::new());
+                }
+                self.update = true;
+                Ok(vec![DirectoryProgress {
+                    id: crate::snapshot::EntryId(1),
+                    descendants: crate::snapshot::Counts {
+                        files: 1,
+                        directories: 0,
+                    },
+                    subtree_bytes: crate::snapshot::ByteSizes {
+                        apparent: crate::snapshot::Bytes::Partial(1),
+                        allocated: crate::snapshot::Bytes::Unknown,
+                    },
+                }])
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let (old, _requests) = direct_mft::direct_request_channel(1).unwrap();
+        let first = api.attach_direct(root.clone(), old).unwrap();
+        let mut reservation = api.reserve_bridge_direct(&root, &first).unwrap();
+        let scans = Arc::new(AtomicUsize::new(0));
+        let worker_scans = scans.clone();
+        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut Source {
+                    scans: worker_scans,
+                    sent: false,
+                    update: false,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let second = api.replace_direct(&root, &first, sender).unwrap();
+        reservation.mark_ready(&second).unwrap();
+        drop(reservation);
+        assert!(!api.start_background_direct(&root, &second).unwrap());
+        assert_eq!(scans.load(Ordering::Acquire), 0);
+        let mut feed = api.bridge_direct_feed(&root, &second).unwrap().unwrap();
+        let first = timeout(Duration::from_secs(3), feed.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first.as_ref(), super::super::direct_live::DirectLiveEvent::Batch { sequence: 1, directories, .. } if directories.len() == 1)
+        );
+        assert!(scans.load(Ordering::Acquire) > 0);
+        assert!(api.detach_direct(&root).unwrap());
+        worker.join().unwrap().unwrap();
     }
 
     pub(super) struct SearchProbe {
