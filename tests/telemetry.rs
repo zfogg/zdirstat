@@ -398,6 +398,7 @@ fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
     let mut provider = None;
     let mut fallback_provider = None;
     let mut duration = false;
+    let mut counted_file = false;
     for body in &requests["/v1/metrics"] {
         for metric in ExportMetricsServiceRequest::decode(&body[..])
             .unwrap()
@@ -426,11 +427,19 @@ fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
             } else if metric.name == "zdirstat.scan.ntfs.duration" {
                 assert_eq!(metric.unit, "s");
                 duration = true;
+            } else if metric.name == "zdirstat.scan.ntfs.entries" {
+                let Some(metric::Data::Sum(sum)) = metric.data else {
+                    panic!("entries must be a counter")
+                };
+                counted_file |= sum.data_points.iter().any(|point| {
+                    attribute(&point.attributes, "entry.kind") == Some("file")
+                        && point.value == Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(1))
+                });
             }
         }
     }
     let provider = provider.expect("successful provider metric");
-    assert!(duration);
+    assert!(duration && counted_file);
     if provider != "ntfs-mft" {
         assert_eq!(fallback_provider.as_deref(), Some(provider.as_str()));
     }

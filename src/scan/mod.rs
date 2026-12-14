@@ -77,6 +77,8 @@ static THROUGHPUT: Distribution = Distribution::new("zdirstat.scan.throughput", 
 static NTFS_ATTEMPTS: Count = Count::new("zdirstat.scan.ntfs.attempts", "{scan}");
 static NTFS_FALLBACKS: Count = Count::new("zdirstat.scan.ntfs.fallbacks", "{scan}");
 static NTFS_DURATION: Distribution = Distribution::seconds("zdirstat.scan.ntfs.duration");
+static NTFS_ENTRIES: Count = Count::new("zdirstat.scan.ntfs.entries", "{entry}");
+static NTFS_ISSUES: Count = Count::new("zdirstat.scan.ntfs.issues", "{issue}");
 
 fn record_scan_metrics(
     operation: &telemetry::Operation,
@@ -434,11 +436,23 @@ impl NativeSnapshotProvider {
         let mut provider = "unknown";
         let mut fallback = false;
         let mut cancelled = false;
+        let mut counts = [0u64; 4];
+        let mut issues = 0u64;
         let result = self.scan_with_ntfs_impl(root, previous, |event| {
             match event {
                 ScanEvent::Provider("ntfs-mft") => provider = "ntfs-mft",
                 ScanEvent::Provider("windows-directory") => provider = "windows-directory",
                 ScanEvent::Fallback => fallback = true,
+                ScanEvent::Observed(observation) => {
+                    let index = match observation.kind {
+                        EntryKind::File => 0,
+                        EntryKind::Directory => 1,
+                        EntryKind::Symlink => 2,
+                        EntryKind::Other => 3,
+                    };
+                    counts[index] += 1;
+                }
+                ScanEvent::Issue(_) => issues += 1,
                 _ => {}
             }
             let flow = on_event(event);
@@ -468,6 +482,20 @@ impl NativeSnapshotProvider {
         if fallback {
             NTFS_FALLBACKS.add(1, &attributes);
         }
+        for (kind, count) in ["file", "directory", "symlink", "other"]
+            .into_iter()
+            .zip(counts)
+        {
+            NTFS_ENTRIES.add(
+                count,
+                &[
+                    attributes[0].clone(),
+                    attributes[1].clone(),
+                    KeyValue::new("entry.kind", kind),
+                ],
+            );
+        }
+        NTFS_ISSUES.add(issues, &attributes);
         drop(attached);
         operation.finish(match outcome {
             "cancelled" => Outcome::Cancelled,
