@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     io,
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, RwLock, mpsc},
     time::Duration,
 };
 use tokio::{
@@ -135,14 +135,65 @@ pub fn channel_dynamic(
             receiver,
             roots,
             next_epoch: 0,
+            discovered: None,
         },
     )
+}
+
+/// Trust configured roots only while the authenticated indexer is connected.
+/// The fallback supports older peers that predate root advertisements.
+pub fn channel_discovered(
+    fallback: impl Fn() -> Vec<PathBuf> + Send + Sync + 'static,
+) -> (Arc<Proxy>, ProxyCommands) {
+    let roots = Arc::new(RwLock::new(Vec::new()));
+    let shared = Arc::clone(&roots);
+    let (proxy, mut commands) =
+        channel_dynamic(move || shared.read().map(|roots| roots.clone()).unwrap_or_default());
+    commands.discovered = Some(DiscoveredRoots {
+        shared: roots,
+        fallback: Arc::new(fallback),
+    });
+    (proxy, commands)
+}
+
+struct DiscoveredRoots {
+    shared: Arc<RwLock<Vec<PathBuf>>>,
+    fallback: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
 }
 
 pub struct ProxyCommands {
     receiver: async_mpsc::Receiver<Command>,
     roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     next_epoch: u64,
+    discovered: Option<DiscoveredRoots>,
+}
+
+fn validate_discovered_roots(roots: &[PathBuf]) -> io::Result<()> {
+    if roots.len() > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "too many indexer roots",
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for root in roots {
+        if !root.is_absolute()
+            || root.as_os_str().len() > 32 * 1024
+            || root.components().any(|part| {
+                matches!(
+                    part,
+                    std::path::Component::ParentDir | std::path::Component::CurDir
+                )
+            })
+            || !seen.insert(root)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid indexer root advertisement",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Reconnect without retaining requests from a disconnected indexer. Run on a
@@ -220,7 +271,7 @@ where
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bridge handshake timed out"))??;
-    let Response::Hello { instance } = hello.message else {
+    let Response::Hello { instance, roots } = hello.message else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "bridge did not send a handshake",
@@ -234,6 +285,28 @@ where
     }
     let mut fence = SessionFence::default();
     fence.attach(instance.clone())?;
+    struct RootGuard(Option<Arc<RwLock<Vec<PathBuf>>>>);
+    impl Drop for RootGuard {
+        fn drop(&mut self) {
+            if let Some(roots) = &self.0
+                && let Ok(mut roots) = roots.write()
+            {
+                roots.clear();
+            }
+        }
+    }
+    let _roots = if let Some(DiscoveredRoots { shared, fallback }) = &commands.discovered {
+        let roots = roots
+            .map(|roots| roots.into_iter().map(|root| root.root).collect())
+            .unwrap_or_else(|| fallback());
+        validate_discovered_roots(&roots)?;
+        *shared
+            .write()
+            .map_err(|_| io::Error::other("bridge root lock unavailable"))? = roots;
+        RootGuard(Some(Arc::clone(shared)))
+    } else {
+        RootGuard(None)
+    };
     // A restarted indexer can reuse its process-local generation numbers.
     // Offset each connection beyond every generation previously delivered by
     // this server, so tickets from the preceding connection cannot match.
@@ -511,6 +584,44 @@ mod tests {
     }
 
     struct Fake(Mutex<Option<ReconcileCompletion>>);
+
+    #[tokio::test]
+    async fn discovered_roots_are_bounded_and_cleared_on_disconnect() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        assert!(validate_discovered_roots(std::slice::from_ref(&root)).is_ok());
+        assert!(validate_discovered_roots(&[root.clone(), root.clone()]).is_err());
+        assert!(validate_discovered_roots(&[root.join("..").join("outside")]).is_err());
+        for advertised in [true, false] {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let fallback = root.clone();
+            let (proxy, commands) = channel_discovered(move || vec![fallback.clone()]);
+            assert!(proxy.roots().is_empty());
+            let actor = tokio::spawn(run(client, commands, |_| {}));
+            write_frame_async(
+                &mut server,
+                0,
+                Response::Hello {
+                    instance: "a".repeat(32),
+                    roots: advertised.then(|| vec![RootRequest { root: root.clone() }]),
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while proxy.roots().is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(proxy.roots(), vec![root.clone()]);
+            drop(server);
+            assert!(actor.await.unwrap().is_err());
+            assert!(proxy.roots().is_empty());
+        }
+    }
+
     impl IndexerControl for Fake {
         fn roots(&self) -> Vec<PathBuf> {
             vec!["/fixture".into()]
@@ -624,6 +735,7 @@ mod tests {
             0,
             Response::Hello {
                 instance: "a".repeat(32),
+                roots: None,
             },
         )
         .await

@@ -257,6 +257,8 @@ pub enum Response {
     /// A fresh unpredictable value on each indexer start fences old tickets.
     Hello {
         instance: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roots: Option<Vec<RootRequest>>,
     },
     Roots {
         roots: Vec<RootRequest>,
@@ -452,7 +454,8 @@ where
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local bridge writer timed out"))?
     }
     async {
-        send(&mut writer, 0, Response::Hello { instance: instance.clone() }).await?;
+        let roots = control.roots().into_iter().map(|root| RootRequest { root }).collect();
+        send(&mut writer, 0, Response::Hello { instance: instance.clone(), roots: Some(roots) }).await?;
         // A server may connect after a scan has already started. Deliver the
         // current state immediately instead of waiting for another update.
         previews.mark_changed();

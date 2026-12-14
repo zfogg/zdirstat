@@ -13,6 +13,9 @@ With `server --index --scan-method mft`, supported roots use the provisional
 direct-MFT source. If it cannot be established, the server uses the walk
 indexer on demand. The separate `index` process currently uses walk for an MFT
 request because the separate-process direct-MFT transport is not implemented.
+For separate processes, the server takes configured-root information from the
+authenticated indexer connection. On disconnect, those roots lose refresh
+authority while any committed snapshots remain readable.
 
 Use `--root` repeatedly to allow refreshes of several directories. The working directory is the default
 refresh root. The foreground process scans on demand. A cached open renders the committed snapshot

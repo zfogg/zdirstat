@@ -261,7 +261,7 @@ pub(super) fn server(
         None
     } else {
         let roots_index = index.clone();
-        Some(api::bridge::proxy::channel_dynamic(move || {
+        Some(api::bridge::proxy::channel_discovered(move || {
             roots_index
                 .read()
                 .and_then(|read| read.roots())

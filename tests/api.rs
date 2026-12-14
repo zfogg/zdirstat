@@ -437,6 +437,85 @@ async fn server_without_index_reads_existing_database_and_follows_external_commi
 }
 
 #[tokio::test]
+async fn separate_server_clears_indexer_root_authority_on_disconnect() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let data = fixture.path().join("state");
+    let database = data.join("index.sqlite3");
+    let mut indexer = Server(
+        binary(fixture.path())
+            .args(["index", "--scan-method", "walk", "--root"])
+            .arg(&root)
+            .arg("--data-dir")
+            .arg(&data)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if Index::read_existing(&database)
+                .ok()
+                .and_then(|read| read.snapshot(&root).ok().flatten())
+                .is_some()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("indexer did not commit");
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--index-file"])
+            .arg(&database),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client
+                .status()
+                .await
+                .unwrap()
+                .roots
+                .iter()
+                .any(|entry| entry.root == root && entry.configured == Some(true))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("indexer root was not advertised");
+    indexer.0.kill().unwrap();
+    indexer.0.wait().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client
+                .status()
+                .await
+                .unwrap()
+                .roots
+                .iter()
+                .any(|entry| entry.root == root && entry.configured == Some(false))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("disconnected indexer root stayed configured");
+    assert!(client.snapshot(&root).await.unwrap().snapshot.is_some());
+}
+
+#[tokio::test]
 async fn standalone_indexer_and_server_share_a_custom_database() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");
