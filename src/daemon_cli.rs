@@ -488,11 +488,12 @@ async fn monitor_managed_direct(
                 recovery.ready();
                 api.progress(api::Progress {
                     root: root.to_owned(),
-                    phase: RefreshPhase::Complete,
+                    phase: RefreshPhase::Queued,
                     observed: 0,
                     issues: 0,
                     message: Some(
-                        "Direct MFT ready; data is provisional and changes may be missed".into(),
+                        "Direct MFT available for an on-demand scan; completion is not established"
+                            .into(),
                     ),
                     loading: None,
                 });
@@ -1272,21 +1273,49 @@ mod tests {
         })
         .await
         .unwrap();
-        valid.store(false, Ordering::Release);
         let (_stop, mut stopped) = tokio::sync::watch::channel(false);
-        let message = tokio::time::timeout(
-            Duration::from_secs(3),
+        let monitor_api = api.clone();
+        let monitor_root = root.clone();
+        let monitor = tokio::spawn(async move {
             super::monitor_managed_direct(
                 supervisor,
-                &root,
-                &api,
+                &monitor_root,
+                &monitor_api,
                 &mut stopped,
                 Duration::from_millis(10),
-            ),
-        )
+            )
+            .await
+        });
+        let client = api::Client::in_process(api.clone());
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let status = client.status().await.unwrap();
+                if let Some(progress) = status
+                    .progress
+                    .iter()
+                    .find(|progress| progress.root == root)
+                {
+                    assert_eq!(progress.phase, api::RefreshPhase::Queued);
+                    assert!(
+                        progress
+                            .message
+                            .as_deref()
+                            .unwrap()
+                            .contains("completion is not established")
+                    );
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
+        valid.store(false, Ordering::Release);
+        let message = tokio::time::timeout(Duration::from_secs(3), monitor)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert!(message.contains("recovery did not succeed"));
         assert!(
             api::Client::in_process(api)
