@@ -2588,6 +2588,7 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
         let _ = start.send(());
     }
     let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+    let mut next_ping = Instant::now() + HEARTBEAT;
     loop {
         tokio::select! {
             event = receiver.recv() => match event {
@@ -2615,6 +2616,10 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
                 if api.stopped() || !current() {
                     direct_stream_resnapshot(&mut socket, &request.instance).await?;
                     return Ok(());
+                }
+                if Instant::now() >= next_ping {
+                    send(&mut socket, Message::Ping(Default::default())).await?;
+                    next_ping = Instant::now() + HEARTBEAT;
                 }
             },
             message = socket.recv() => match message {
@@ -3365,6 +3370,12 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<QueryPage> {
+                if id == 2 {
+                    return Ok(QueryPage {
+                        entries: Vec::new(),
+                        next: None,
+                    });
+                }
                 assert_eq!(id, 1);
                 let child = direct_mft::ObservedLink {
                     id: 2,
@@ -3643,6 +3654,13 @@ mod tests {
             direct.recv().await.unwrap(),
             super::super::direct_live::DirectLiveEvent::Finished { .. }
         ));
+        let progress =
+            crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
+        let snapshot = super::super::direct_snapshot::load(&client, &root, &progress)
+            .await
+            .unwrap();
+        assert_eq!(snapshot.root().coverage, crate::snapshot::Coverage::Partial);
+        assert_eq!(snapshot.root().descendants.directories, 1);
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
         api.stop();

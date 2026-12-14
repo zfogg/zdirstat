@@ -1,0 +1,349 @@
+//! Full, bounded provisional text snapshots from direct-MFT directory pages.
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::Path,
+    time::{Duration, SystemTime},
+};
+
+use super::{Client, DirectDirectoryPager, Error, direct_live::DirectLiveEvent};
+use crate::{
+    loading::LoadingReporter,
+    snapshot::{
+        ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind, Snapshot,
+        SnapshotTimes,
+    },
+};
+
+const MAX_ENTRIES: usize = 1_000_000;
+const MAX_PATH_BYTES: usize = 256 * 1024 * 1024;
+
+struct StreamTask(tokio::task::JoinHandle<Result<(), Error>>);
+impl Drop for StreamTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Resolve the requested scope, subscribe before reading pages, and drain the
+/// bounded stream concurrently. Directory pages are the initial snapshot;
+/// stream gaps or an invalidated generation fail the entire operation.
+pub async fn load(
+    client: &Client,
+    requested: &Path,
+    progress: &dyn LoadingReporter,
+) -> Result<Snapshot, Error> {
+    let handle = loop {
+        match client
+            .resolve_direct_mft_directory(requested, 1_000_000)
+            .await
+        {
+            Ok(Some(handle)) => break handle,
+            Ok(None) => return Err(Error::DirectUnavailable),
+            Err(Error::DirectStarting { .. }) => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let mut subscription = client
+        .subscribe_direct_mft(&handle.root, &handle.instance)
+        .await?;
+    let mut stream = Some(StreamTask(tokio::spawn(async move {
+        loop {
+            if matches!(subscription.recv().await?, DirectLiveEvent::Finished { .. }) {
+                return Ok(());
+            }
+        }
+    })));
+    let started = SystemTime::now();
+    let unknown = ByteSizes {
+        apparent: Bytes::Unknown,
+        allocated: Bytes::Unknown,
+    };
+    let root = Entry {
+        id: handle.id,
+        parent: None,
+        path: handle.path.clone(),
+        kind: EntryKind::Directory,
+        object: None,
+        observed_bytes: unknown,
+        subtree_bytes: unknown,
+        descendants: Counts::default(),
+        observed_at: None,
+        modified_at: None,
+        created_at: None,
+        coverage: Coverage::Partial,
+        stale: false,
+    };
+    let mut entries = vec![root];
+    let mut ids = HashSet::from([handle.id]);
+    let mut paths = HashSet::from([handle.path.clone()]);
+    let mut path_bytes = handle.path.as_os_str().len().saturating_mul(8);
+    let mut queue = VecDeque::from([(handle.id, handle.path.clone())]);
+    while let Some((parent, directory)) = queue.pop_front() {
+        let mut pager = DirectDirectoryPager::new(
+            handle.root.clone(),
+            Some(parent),
+            Some(handle.instance.clone()),
+            256,
+        )?;
+        loop {
+            let page = pager.next_page(client);
+            tokio::pin!(page);
+            let page = loop {
+                tokio::select! {
+                    result = &mut page => break result?,
+                    result = async { match &mut stream { Some(task) => Some((&mut task.0).await), None => std::future::pending().await } } => {
+                        let Some(result) = result else { unreachable!() };
+                        result.map_err(|error| Error::Protocol(format!("direct MFT stream task failed: {error}")))??;
+                        stream = None;
+                    }
+                }
+            };
+            let Some(page) = page else { break };
+            for indexed in page.entries {
+                let entry = indexed.entry;
+                if entry.parent != Some(parent)
+                    || entry.path.parent() != Some(directory.as_path())
+                    || !ids.insert(entry.id)
+                    || !paths.insert(entry.path.clone())
+                {
+                    return Err(Error::DirectResnapshot);
+                }
+                path_bytes = path_bytes
+                    .checked_add(entry.path.as_os_str().len().saturating_mul(8))
+                    .ok_or_else(|| {
+                        Error::Protocol("direct MFT snapshot path limit exceeded".into())
+                    })?;
+                if entries.len() >= MAX_ENTRIES || path_bytes > MAX_PATH_BYTES {
+                    return Err(Error::Protocol(
+                        "direct MFT snapshot exceeds its memory limits".into(),
+                    ));
+                }
+                if entry.kind == EntryKind::Directory {
+                    queue.push_back((entry.id, entry.path.clone()));
+                }
+                if entry.kind == EntryKind::File {
+                    progress.advance(1);
+                }
+                entries.push(entry);
+            }
+        }
+    }
+    client
+        .verify_direct_mft_root(&handle.root, &handle.instance)
+        .await?;
+    if let Some(task) = stream.as_mut()
+        && task.0.is_finished()
+    {
+        (&mut task.0).await.map_err(|error| {
+            Error::Protocol(format!("direct MFT stream task failed: {error}"))
+        })??;
+    }
+    let snapshot = materialize(handle.id, entries, started)?;
+    progress.finish();
+    Ok(snapshot)
+}
+
+fn materialize(
+    root: EntryId,
+    mut entries: Vec<Entry>,
+    started: SystemTime,
+) -> Result<Snapshot, Error> {
+    let positions: HashMap<_, _> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.id, index))
+        .collect();
+    let mut totals = vec![(None::<u64>, None::<u64>); entries.len()];
+    for (index, entry) in entries.iter_mut().enumerate() {
+        if entry.kind != EntryKind::Directory {
+            totals[index] = (
+                partial(entry.subtree_bytes.apparent)?,
+                partial(entry.subtree_bytes.allocated)?,
+            );
+        } else {
+            entry.descendants = Counts::default();
+        }
+    }
+    for index in (0..entries.len()).rev() {
+        let Some(parent) = entries[index].parent else {
+            continue;
+        };
+        let parent_index = *positions.get(&parent).ok_or(Error::DirectResnapshot)?;
+        if parent_index >= index || entries[parent_index].kind != EntryKind::Directory {
+            return Err(Error::DirectResnapshot);
+        }
+        let child_counts = entries[index].descendants;
+        let child_kind = entries[index].kind;
+        let parent_counts = &mut entries[parent_index].descendants;
+        parent_counts.files = parent_counts
+            .files
+            .checked_add(child_counts.files)
+            .and_then(|v| v.checked_add(u64::from(child_kind == EntryKind::File)))
+            .ok_or_else(|| Error::Protocol("direct MFT count overflow".into()))?;
+        parent_counts.directories = parent_counts
+            .directories
+            .checked_add(child_counts.directories)
+            .and_then(|v| v.checked_add(u64::from(child_kind == EntryKind::Directory)))
+            .ok_or_else(|| Error::Protocol("direct MFT count overflow".into()))?;
+        let child = totals[index];
+        let (parent_apparent, parent_allocated) = &mut totals[parent_index];
+        for (parent, value) in [(parent_apparent, child.0), (parent_allocated, child.1)] {
+            if let Some(value) = value {
+                *parent = Some(
+                    parent
+                        .unwrap_or(0)
+                        .checked_add(value)
+                        .ok_or_else(|| Error::Protocol("direct MFT byte total overflow".into()))?,
+                );
+            }
+        }
+    }
+    for (entry, (apparent, allocated)) in entries.iter_mut().zip(totals) {
+        if entry.kind == EntryKind::Directory {
+            entry.coverage = Coverage::Partial;
+            entry.subtree_bytes = ByteSizes {
+                apparent: apparent.map_or(Bytes::Unknown, Bytes::Partial),
+                allocated: allocated.map_or(Bytes::Unknown, Bytes::Partial),
+            };
+        }
+    }
+    let now = SystemTime::now();
+    Snapshot::new(
+        root,
+        entries,
+        SnapshotTimes {
+            started_at: started,
+            finished_at: now,
+            reference_at: now,
+        },
+        ByteAttribution::OncePerObject,
+        Vec::new(),
+    )
+    .map_err(|error| Error::Protocol(format!("invalid direct MFT snapshot: {error}")))
+}
+
+fn partial(value: Bytes) -> Result<Option<u64>, Error> {
+    match value {
+        Bytes::Partial(value) => Ok(Some(value)),
+        Bytes::Unknown => Ok(None),
+        Bytes::Known(_) => Err(Error::DirectResnapshot),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: u64, parent: Option<u64>, path: &Path, kind: EntryKind, size: Bytes) -> Entry {
+        let bytes = ByteSizes {
+            apparent: size,
+            allocated: size,
+        };
+        Entry {
+            id: EntryId(id),
+            parent: parent.map(EntryId),
+            path: path.to_owned(),
+            kind,
+            object: None,
+            observed_bytes: bytes,
+            subtree_bytes: bytes,
+            descendants: Counts::default(),
+            observed_at: None,
+            modified_at: None,
+            created_at: None,
+            coverage: Coverage::Partial,
+            stale: false,
+        }
+    }
+
+    #[test]
+    fn bottom_up_totals_remain_partial_and_do_not_reuse_directory_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let dir = root.join("dir");
+        let mut child_dir = entry(2, Some(1), &dir, EntryKind::Directory, Bytes::Partial(99));
+        child_dir.descendants.files = 99;
+        let snapshot = materialize(
+            EntryId(1),
+            vec![
+                entry(1, None, root, EntryKind::Directory, Bytes::Unknown),
+                child_dir,
+                entry(
+                    3,
+                    Some(2),
+                    &dir.join("a"),
+                    EntryKind::File,
+                    Bytes::Partial(7),
+                ),
+                entry(
+                    4,
+                    Some(2),
+                    &dir.join("hardlink"),
+                    EntryKind::File,
+                    Bytes::Unknown,
+                ),
+            ],
+            SystemTime::now(),
+        )
+        .unwrap();
+        assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(7));
+        assert_eq!(
+            snapshot.root().descendants,
+            Counts {
+                files: 2,
+                directories: 1
+            }
+        );
+        assert_eq!(snapshot.entry(EntryId(2)).unwrap().descendants.files, 2);
+        assert_eq!(snapshot.root().coverage, Coverage::Partial);
+    }
+
+    #[test]
+    fn rejects_out_of_order_parents_and_claimed_complete_bytes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        assert!(
+            materialize(
+                EntryId(1),
+                vec![
+                    entry(1, None, root, EntryKind::Directory, Bytes::Unknown),
+                    entry(
+                        3,
+                        Some(2),
+                        &root.join("d").join("f"),
+                        EntryKind::File,
+                        Bytes::Partial(1)
+                    ),
+                    entry(
+                        2,
+                        Some(1),
+                        &root.join("d"),
+                        EntryKind::Directory,
+                        Bytes::Unknown
+                    ),
+                ],
+                SystemTime::now()
+            )
+            .is_err()
+        );
+        assert!(
+            materialize(
+                EntryId(1),
+                vec![
+                    entry(1, None, root, EntryKind::Directory, Bytes::Unknown),
+                    entry(
+                        2,
+                        Some(1),
+                        &root.join("f"),
+                        EntryKind::File,
+                        Bytes::Known(1)
+                    ),
+                ],
+                SystemTime::now()
+            )
+            .is_err()
+        );
+    }
+}

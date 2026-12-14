@@ -430,7 +430,7 @@ pub(super) fn service_is_live(config: &Config, args: &ArgMatches, requested: &Pa
             }),
             _ => false,
         };
-        indexed || (args.get_flag("tui") && matches!(direct, Ok(Ok(true))))
+        indexed || matches!(direct, Ok(Ok(true)))
     })
 }
 
@@ -475,6 +475,18 @@ pub(super) fn open(
     let mut root = std::path::absolute(&path)?;
     let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let runtime = runtime()?;
+    if direct_service_supports(&client, &root)
+        || (canonical != root && direct_service_supports(&client, &canonical) && {
+            root = canonical.clone();
+            true
+        })
+    {
+        tracker.update(zdirstat::loading::LoadingKind::RemoteMftDirectory, 0, None);
+        return runtime
+            .block_on(api::direct_snapshot::load(&client, &root, tracker.as_ref()))
+            .map(|snapshot| (snapshot, None))
+            .map_err(|error| connect_error(&client, error).into());
+    }
     let cached = runtime
         .block_on(async {
             match client.snapshot(&root).await {

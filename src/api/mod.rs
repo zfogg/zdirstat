@@ -6,6 +6,7 @@ mod client;
 pub(crate) mod codec;
 pub mod direct_live;
 pub mod direct_mft;
+pub mod direct_snapshot;
 mod forced_refresh;
 mod foreground;
 mod freshness_session;

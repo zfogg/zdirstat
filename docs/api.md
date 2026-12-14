@@ -373,4 +373,5 @@ instance, batch sequence, scope and provisional coverage; callers must still buf
 the initial snapshot. The live-server TUI selects this adapter when the service advertises a
 matching direct scope; it clears its provisional view if the stream fails. Explicit existing-index
 and forced-refresh modes retain their own routing. The production service does not yet register a
-direct backend, and the ordinary text CLI does not yet select this source.
+direct backend. The live-server text CLI reads a bounded provisional tree through directory pages
+while checking the stream; its current limits are one million entries and 256 MiB of native paths.

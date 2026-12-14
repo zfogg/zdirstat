@@ -1367,9 +1367,7 @@ impl DirectSubscription {
         if self.finished {
             return Err(Error::DirectResnapshot);
         }
-        let result = timeout(STREAM_TIMEOUT, self.receive())
-            .await
-            .unwrap_or(Err(Error::Timeout));
+        let result = self.receive().await;
         if result.is_err()
             || matches!(
                 result,
@@ -1383,10 +1381,9 @@ impl DirectSubscription {
 
     async fn receive(&mut self) -> Result<super::direct_live::DirectLiveEvent, Error> {
         loop {
-            match self
-                .stream
-                .next()
+            match timeout(STREAM_TIMEOUT, self.stream.next())
                 .await
+                .map_err(|_| Error::Timeout)?
                 .transpose()
                 .map_err(websocket_error)?
             {
