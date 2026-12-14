@@ -1,20 +1,50 @@
 //! Native, read-only filesystem observations and their in-memory snapshot provider.
 
+#[cfg_attr(
+    windows,
+    allow(
+        dead_code,
+        reason = "the bounded worker pipeline is used on non-Windows hosts"
+    )
+)]
 mod bounded_pipeline;
 pub mod direct_mft;
 pub mod dust;
 mod dust_adapter;
+pub(crate) mod internal_paths;
 mod native;
 pub mod ntfs;
 mod ntfs_alloc;
+mod ntfs_bulk;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod ntfs_compact;
+#[cfg(windows)]
+mod ntfs_extents;
 pub mod ntfs_index;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod ntfs_parallel_discovery;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod ntfs_parallel_full;
+#[cfg(any(windows, test))]
+mod ntfs_parallel_records;
 mod ntfs_pipeline;
+#[allow(
+    unused_imports,
+    reason = "direct-MFT service integration consumes this seam"
+)]
+pub(crate) use ntfs_pipeline::verified_mft_link_observation;
 mod ntfs_provider;
 pub mod ntfs_volume;
 mod parallel;
 pub use dust_adapter::DustSnapshotProvider;
 pub mod preview;
 pub mod progressive;
+#[cfg(windows)]
+mod windows_dirinfo;
+#[cfg(windows)]
+mod windows_dirscan;
+#[cfg(windows)]
+mod windows_dirscan_parallel;
 #[cfg(windows)]
 pub(crate) use native::file_identity;
 pub(crate) use native::observe as observe_file;
@@ -44,6 +74,11 @@ static BYTES: Size = Size::new("zdirstat.scan.bytes", "By");
 static ISSUES: Count = Count::new("zdirstat.scan.issues", "{issue}");
 static PARTIAL: Count = Count::new("zdirstat.scan.partial", "{scan}");
 static THROUGHPUT: Distribution = Distribution::new("zdirstat.scan.throughput", "{entry}/s");
+static NTFS_ATTEMPTS: Count = Count::new("zdirstat.scan.ntfs.attempts", "{scan}");
+static NTFS_FALLBACKS: Count = Count::new("zdirstat.scan.ntfs.fallbacks", "{scan}");
+static NTFS_DURATION: Distribution = Distribution::seconds("zdirstat.scan.ntfs.duration");
+static NTFS_ENTRIES: Count = Count::new("zdirstat.scan.ntfs.entries", "{entry}");
+static NTFS_ISSUES: Count = Count::new("zdirstat.scan.ntfs.issues", "{issue}");
 
 fn record_scan_metrics(
     operation: &telemetry::Operation,
@@ -151,6 +186,10 @@ pub enum ScanEvent<'a> {
 
 pub(crate) struct ScanTree {
     pub snapshot: Snapshot,
+    #[allow(
+        dead_code,
+        reason = "retained for index consumers that need direct scan metadata"
+    )]
     pub observations: HashMap<EntryId, (Coverage, Option<u64>)>,
 }
 
@@ -388,6 +427,90 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
+        if !telemetry::enabled() {
+            return self.scan_with_ntfs_impl(root, previous, on_event);
+        }
+        let operation = telemetry::operation("scan.ntfs");
+        let attached = operation.attach();
+        let started = Instant::now();
+        let mut provider = "unknown";
+        let mut fallback = false;
+        let mut cancelled = false;
+        let mut counts = [0u64; 4];
+        let mut issues = 0u64;
+        let result = self.scan_with_ntfs_impl(root, previous, |event| {
+            match event {
+                ScanEvent::Provider("ntfs-mft") => provider = "ntfs-mft",
+                ScanEvent::Provider("windows-directory") => provider = "windows-directory",
+                ScanEvent::Fallback => fallback = true,
+                ScanEvent::Observed(observation) => {
+                    let index = match observation.kind {
+                        EntryKind::File => 0,
+                        EntryKind::Directory => 1,
+                        EntryKind::Symlink => 2,
+                        EntryKind::Other => 3,
+                    };
+                    counts[index] += 1;
+                }
+                ScanEvent::Issue(_) => issues += 1,
+                _ => {}
+            }
+            let flow = on_event(event);
+            cancelled |= flow.is_break();
+            flow
+        });
+        if provider == "unknown" && fallback && result.is_ok() {
+            provider = "walk";
+        }
+        let outcome = if cancelled
+            || result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        {
+            "cancelled"
+        } else if result.is_ok() {
+            "success"
+        } else {
+            "error"
+        };
+        let attributes = [
+            KeyValue::new("scan.provider", provider),
+            KeyValue::new("scan.outcome", outcome),
+        ];
+        NTFS_ATTEMPTS.add(1, &attributes);
+        NTFS_DURATION.record(started.elapsed().as_secs_f64(), &attributes);
+        if fallback {
+            NTFS_FALLBACKS.add(1, &attributes);
+        }
+        for (kind, count) in ["file", "directory", "symlink", "other"]
+            .into_iter()
+            .zip(counts)
+        {
+            NTFS_ENTRIES.add(
+                count,
+                &[
+                    attributes[0].clone(),
+                    attributes[1].clone(),
+                    KeyValue::new("entry.kind", kind),
+                ],
+            );
+        }
+        NTFS_ISSUES.add(issues, &attributes);
+        drop(attached);
+        operation.finish(match outcome {
+            "cancelled" => Outcome::Cancelled,
+            "success" => Outcome::Success,
+            _ => Outcome::Error,
+        });
+        result
+    }
+
+    fn scan_with_ntfs_impl(
+        &self,
+        root: &Path,
+        previous: Option<&Snapshot>,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<Snapshot> {
         let mut emitted = false;
         let result = ntfs_provider::scan(root, previous, MAX_WORKERS, |event| {
             emitted |= !matches!(
@@ -406,6 +529,43 @@ impl NativeSnapshotProvider {
                         io::ErrorKind::Interrupted,
                         "filesystem scan cancelled",
                     ));
+                }
+                #[cfg(windows)]
+                {
+                    let mut published = false;
+                    let mut callback = |event: ScanEvent<'_>| {
+                        published |= !matches!(
+                            event,
+                            ScanEvent::Started(_)
+                                | ScanEvent::Discovering
+                                | ScanEvent::FileFound
+                                | ScanEvent::MftProgress { .. }
+                        );
+                        on_event(event)
+                    };
+                    let workers = thread::available_parallelism()
+                        .map_or(1, |value| value.get())
+                        .min(MAX_WORKERS);
+                    let fast = if workers > 1 {
+                        windows_dirscan_parallel::scan(root, previous, workers, &mut callback)
+                    } else {
+                        windows_dirscan::scan(root, previous, &mut callback)
+                    };
+                    match fast {
+                        Ok(tree) => {
+                            if on_event(ScanEvent::Provider("windows-directory")).is_break() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::Interrupted,
+                                    "filesystem scan cancelled",
+                                ));
+                            }
+                            return Ok(tree.snapshot);
+                        }
+                        Err(error) if published || error.kind() == io::ErrorKind::Interrupted => {
+                            return Err(error);
+                        }
+                        Err(_) => {}
+                    }
                 }
                 self.scan(root, previous, on_event)
             }
@@ -764,6 +924,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         };
         let root_object = match self.enclosing.first() {
             Some(root) => root.object,
+            None if self.stage.is_none() => self.nodes.first().and_then(|node| node.entry.object),
             None if self.stage.as_ref().map_or(self.nodes.len(), DiskTree::len) > 0 => {
                 self.node(0)?.entry.object
             }
@@ -780,7 +941,10 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             return Ok(Some("directory repeats an ancestor filesystem object"));
         }
         while let Some(index) = parent {
-            let ancestor = self.node(index)?;
+            let ancestor = match &self.stage {
+                Some(stage) => Cow::Owned(stage.get(index)?),
+                None => Cow::Borrowed(&self.nodes[index]),
+            };
             if ancestor.entry.object == Some(object) {
                 return Ok(Some("directory repeats an ancestor filesystem object"));
             }
@@ -985,10 +1149,24 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         }
     }
 
-    fn finish(
+    fn finish(self, previous: Option<&Snapshot>, started_at: SystemTime) -> io::Result<ScanTree> {
+        self.finish_inner(previous, started_at, false)
+    }
+
+    #[cfg(any(windows, test))]
+    fn finish_with_observations(
+        self,
+        previous: Option<&Snapshot>,
+        started_at: SystemTime,
+    ) -> io::Result<ScanTree> {
+        self.finish_inner(previous, started_at, true)
+    }
+
+    fn finish_inner(
         mut self,
         previous: Option<&Snapshot>,
         started_at: SystemTime,
+        include_observations: bool,
     ) -> io::Result<ScanTree> {
         let staged = self.stage.is_some();
         if let Some(stage) = self.stage.take() {
@@ -998,7 +1176,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             self.retain(previous);
         }
         assign_ids(&mut self.nodes, previous)?;
-        let observations = if staged {
+        let observations = if staged || include_observations {
             self.nodes
                 .iter()
                 .filter(|node| !node.entry.stale)
@@ -1197,6 +1375,13 @@ fn account(nodes: &mut [Node]) {
             }
         }
     }
+    // Ownership is fixed now. Mark the selected nodes so aggregation does not
+    // hash every file identity a second time, and release the map early.
+    let mut charged = vec![false; nodes.len()];
+    for &index in owners.values() {
+        charged[index] = true;
+    }
+    drop(owners);
     // A subtree with no chargeable files makes no contribution to its parent.
     // An actual file with a measured zero is a contribution.
     let mut totals = vec![None; nodes.len()];
@@ -1209,7 +1394,7 @@ fn account(nodes: &mut [Node]) {
         let entry = &mut node.entry;
         if entry.kind == EntryKind::File {
             totals[index] = match entry.object {
-                Some(object) if owners[&object] == index => Some(entry.observed_bytes),
+                Some(_) if charged[index] => Some(entry.observed_bytes),
                 None => Some(incomplete(entry.observed_bytes)),
                 _ => None,
             };
@@ -1264,6 +1449,65 @@ mod tests {
             modified_at: None,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn hard_link_accounting_prefers_fresh_then_lexical_path() {
+        let mut callback = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut callback);
+        scan.add(
+            None,
+            observation(PathBuf::from("root"), EntryKind::Directory, None),
+            vec![],
+        );
+        let object = Some(ObjectId { volume: 1, file: 7 });
+        for name in ["a", "z", "b"] {
+            let mut file = observation(PathBuf::from("root").join(name), EntryKind::File, object);
+            file.bytes = ByteSizes {
+                apparent: Bytes::Known(13),
+                allocated: Bytes::Known(8),
+            };
+            scan.add(Some(0), file, vec![]);
+        }
+        scan.nodes[1].entry.stale = true;
+        let snapshot = scan.finish(None, SystemTime::now()).unwrap().snapshot;
+        let bytes = |name: &str| {
+            snapshot
+                .entries()
+                .find(|entry| entry.path == PathBuf::from("root").join(name))
+                .unwrap()
+                .subtree_bytes
+                .apparent
+        };
+        assert_eq!(bytes("a"), Bytes::Known(0));
+        assert_eq!(bytes("z"), Bytes::Known(0));
+        assert_eq!(bytes("b"), Bytes::Known(13));
+    }
+
+    #[test]
+    fn finish_can_preserve_direct_coverage_and_link_counts() {
+        let mut on_event = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut on_event);
+        scan.add(
+            None,
+            observation(PathBuf::from("root"), EntryKind::Directory, None),
+            vec![],
+        );
+        scan.nodes[0].entry.coverage = Coverage::Partial;
+        let mut child = observation(PathBuf::from("root/file"), EntryKind::File, None);
+        child.links = Some(2);
+        scan.add(Some(0), child, vec![]);
+        let tree = scan
+            .finish_with_observations(None, SystemTime::now())
+            .unwrap();
+        let root = tree.snapshot.root();
+        let file = tree
+            .snapshot
+            .entries()
+            .find(|entry| entry.kind == EntryKind::File)
+            .unwrap();
+        assert_eq!(tree.observations[&root.id], (Coverage::Partial, None));
+        assert_eq!(tree.observations[&file.id], (Coverage::Complete, Some(2)));
     }
 
     #[test]

@@ -66,6 +66,9 @@ impl MftStage {
     }
 
     pub fn owns_path(&self, path: &Path) -> bool {
+        if crate::scan::internal_paths::contains(path) {
+            return true;
+        }
         let stage: &Path = self.file.as_ref();
         let Some(base) = stage.file_name() else {
             return false;

@@ -12,6 +12,7 @@
     "**/.git",
     "**/.git/**",
     "deps/**",
+    "third-party/ntfs-mft/src/**",
     "**/target/**",
     "**/build/**",
     "**/dist/**",

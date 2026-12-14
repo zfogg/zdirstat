@@ -117,6 +117,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_Storage_FileSystem",
   "Win32_Storage_Vhd",
   "Win32_System_Console",
+  "Win32_System_IO",
+  "Win32_System_Ioctl",
   "Win32_System_Com",
   "Win32_System_RemoteDesktop",
   "Win32_UI_Shell",
@@ -136,6 +138,7 @@ arboard = { version = "3.7", default-features = false, features = ["wayland-data
 portable-atomic = "1"
 
 [target.'cfg(windows)'.dev-dependencies]
+ntfs-mft = { version = "0.1.0", features = ["fixture-image"] }
 windows-sys = { version = "0.61", features = ["Win32_System_IO"] }
 
 [dev-dependencies]
@@ -150,3 +153,6 @@ prost = "0.14"
 rand = "0.10"
 rcgen = "0.14"
 reqwest = { version = "0.13", default-features = false }
+
+[patch.crates-io]
+ntfs-mft = { path = "third-party/ntfs-mft" }

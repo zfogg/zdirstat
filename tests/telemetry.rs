@@ -366,6 +366,86 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
 }
 
 #[test]
+fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
+    const PRIVATE: &str = "ntfs-private-filename-telemetry-73";
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(PRIVATE), b"data").unwrap();
+    let collector = Collector::start();
+    let mut command = cli(root.path());
+    command
+        .args(["--indexed=false", "--scan-method", "mft"])
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url);
+    let output = run(&mut command);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = collector.finish();
+    let root_text = root.path().to_string_lossy();
+    for body in requests.values().flatten() {
+        assert!(
+            !body
+                .windows(PRIVATE.len())
+                .any(|bytes| bytes == PRIVATE.as_bytes())
+        );
+        assert!(
+            !body
+                .windows(root_text.len())
+                .any(|bytes| bytes == root_text.as_bytes())
+        );
+    }
+    let mut provider = None;
+    let mut fallback_provider = None;
+    let mut duration = false;
+    let mut counted_file = false;
+    for body in &requests["/v1/metrics"] {
+        for metric in ExportMetricsServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_metrics
+            .into_iter()
+            .flat_map(|batch| batch.scope_metrics)
+            .flat_map(|scope| scope.metrics)
+        {
+            if metric.name == "zdirstat.scan.ntfs.attempts" {
+                let Some(metric::Data::Sum(sum)) = metric.data else {
+                    panic!("attempts must be a counter")
+                };
+                provider = sum.data_points.iter().find_map(|point| {
+                    let provider = attribute(&point.attributes, "scan.provider")?;
+                    (matches!(provider, "ntfs-mft" | "windows-directory" | "walk")
+                        && attribute(&point.attributes, "scan.outcome") == Some("success"))
+                    .then(|| provider.to_owned())
+                });
+            } else if metric.name == "zdirstat.scan.ntfs.fallbacks" {
+                let Some(metric::Data::Sum(sum)) = metric.data else {
+                    panic!("fallbacks must be a counter")
+                };
+                fallback_provider = sum.data_points.iter().find_map(|point| {
+                    attribute(&point.attributes, "scan.provider").map(str::to_owned)
+                });
+            } else if metric.name == "zdirstat.scan.ntfs.duration" {
+                assert_eq!(metric.unit, "s");
+                duration = true;
+            } else if metric.name == "zdirstat.scan.ntfs.entries" {
+                let Some(metric::Data::Sum(sum)) = metric.data else {
+                    panic!("entries must be a counter")
+                };
+                counted_file |= sum.data_points.iter().any(|point| {
+                    attribute(&point.attributes, "entry.kind") == Some("file")
+                        && point.value == Some(opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(1))
+                });
+            }
+        }
+    }
+    let provider = provider.expect("successful provider metric");
+    assert!(duration && counted_file);
+    if provider != "ntfs-mft" {
+        assert_eq!(fallback_provider.as_deref(), Some(provider.as_str()));
+    }
+}
+
+#[test]
 fn tree_exports_bounded_actions_viewport_search_and_marks() {
     const WORKER: &str = "ZDIRSTAT_TEST_TREE_TELEMETRY";
     const PRIVATE: &str = "local-tree-path-and-query-must-stay-private-41";

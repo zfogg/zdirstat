@@ -270,6 +270,94 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
     }
 }
 
+#[test]
+fn validated_reinstall_preserves_equivalent_and_custom_toml() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let other = temporary.path().join("other");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&other).unwrap();
+    let stage = temporary.path().join("stage");
+    fs::create_dir_all(stage.join("config")).unwrap();
+    let config = stage.join("config/config.toml");
+    let candidate = temporary.path().join("candidate.toml");
+    let encode = |path: &std::path::Path| serde_json::to_string(path.to_str().unwrap()).unwrap();
+    let original = format!(
+        "# keep custom settings\ndaemon = {{ roots = [{}], ntfs_mft = false }}\napi = {{ port = 8222 }}\n",
+        encode(&root)
+    );
+    fs::write(&config, &original).unwrap();
+    fs::write(
+        &candidate,
+        format!(
+            "[daemon]\nroots = [{}]\nntfs_mft = false\n[api]\nport = 8118\n",
+            encode(&root)
+        ),
+    )
+    .unwrap();
+    let binary = std::path::Path::new(env!("CARGO_BIN_EXE_zdirstat"));
+    let run = |check_root: bool, check_method: bool| {
+        let mut command = script();
+        if cfg!(windows) {
+            command
+                .args(["-Install", "system", "-Stage"])
+                .arg(&stage)
+                .arg("-Binary")
+                .arg(binary)
+                .arg("-Config")
+                .arg(&candidate)
+                .arg("-ValidateConfig");
+            if check_root {
+                command.arg("-CheckRoot");
+            }
+            if check_method {
+                command.arg("-CheckMethod");
+            }
+        } else {
+            command
+                .arg("--install=system")
+                .arg(format!("--stage={}", stage.display()))
+                .arg(format!("--binary={}", binary.display()))
+                .arg(format!("--config={}", candidate.display()))
+                .arg("--validate-config");
+            if check_root {
+                command.arg("--check-root");
+            }
+            if check_method {
+                command.arg("--check-method");
+            }
+        }
+        command.env("OTEL_SDK_DISABLED", "true").output().unwrap()
+    };
+    let equivalent = run(true, true);
+    assert!(
+        equivalent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&equivalent.stderr)
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    fs::write(
+        &candidate,
+        format!("[daemon]\nroots = [{}]\nntfs_mft = true\n", encode(&other)),
+    )
+    .unwrap();
+    assert!(run(false, false).status.success());
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    assert!(!run(true, false).status.success());
+    assert!(!run(false, true).status.success());
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    let installed = stage.join("bin").join(if cfg!(windows) {
+        "zdirstat.exe"
+    } else {
+        "zdirstat"
+    });
+    fs::write(&installed, b"unchanged executable").unwrap();
+    fs::write(&config, "[daemon\n").unwrap();
+    assert!(!run(false, false).status.success());
+    assert_eq!(fs::read(&installed).unwrap(), b"unchanged executable");
+    assert_eq!(fs::read_to_string(&config).unwrap(), "[daemon\n");
+}
+
 mod extensive {
     use super::*;
     use std::{

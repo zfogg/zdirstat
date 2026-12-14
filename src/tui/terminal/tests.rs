@@ -1121,7 +1121,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.trusted_roots_count == 1);
         if mark_type == 1 || mark_type == 2 {
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
@@ -1480,14 +1482,18 @@ mod paged_host_races {
                 .send(key(KeyCode::Right, KeyModifiers::NONE))
                 .unwrap();
             wait(&|state| state.active.as_ref() == Some(&marked));
-            events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
             wait(&|state| state.marks == 0 && state.quarantined == 0);
             let before = std::cell::Cell::new(0);
             wait(&|state| {
                 before.set(state.processed_inputs);
                 state.marks == 0
             });
-            events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
             wait(&|state| state.processed_inputs > before.get() && state.marks == 0);
             assert_eq!(fs::read(&marked).unwrap(), b"old");
         }
@@ -1658,7 +1664,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.trusted_roots_count == 1);
         let (entered, seen) = std::sync::mpsc::channel();
         let (release, released) = tokio::sync::oneshot::channel();
@@ -2025,7 +2033,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&original));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1);
         events
             .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
@@ -2267,7 +2277,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1);
         let observation = |path: PathBuf, kind: EntryKind, bytes: u64| Observation {
             path,
@@ -5250,7 +5262,14 @@ mod paged_host_races {
         events
             .send(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-        wait(&|state| state.search_ready);
+        wait(&|state| {
+            state.search_ready
+                && !state.flags_changed
+                && !state.interest_blocked
+                && !state.quarantine_all
+                && !state.source_jump_pending
+                && !state.page_loading
+        });
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();
@@ -8936,6 +8955,325 @@ fn read_only_intercepts_all_review_entry_points() {
 }
 
 #[test]
+fn provisional_index_never_authorizes_native_actions_or_cleanup() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+    let preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    let mut workspace = Workspace {
+        local: true,
+        local_file_root: Some(root),
+        local_preview: Some(preview.owner()),
+        ..Workspace::default()
+    };
+    assert!(!workspace.verified_native_root(&snapshot));
+    workspace
+        .open_review::<TerminalMapSource>(None, false, None, false)
+        .unwrap();
+    assert!(
+        workspace
+            .file_message
+            .as_deref()
+            .unwrap()
+            .contains("unfinished scan")
+    );
+    assert!(workspace.review.is_none() && workspace.indexed_review.is_none());
+    workspace
+        .open_review_inner::<TerminalMapSource>(None, false, None)
+        .unwrap();
+    assert!(workspace.review.is_none() && workspace.indexed_review.is_none());
+}
+
+#[test]
+fn fresh_local_scan_reaches_indexed_terminal_with_cleanup_authority() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("fresh"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let feed = LocalScanFeed::start_ephemeral(root.clone(), false).unwrap();
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            local_after_scan: true,
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let state = output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("fresh scan did not reach terminal");
+        if !state.local_preview
+            && !state.page_loading
+            && state.trusted_roots_count == 1
+            && state.snapshot_children.contains("fresh")
+            && state.paged_connected
+        {
+            break;
+        }
+    }
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    result
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .unwrap();
+    ui.join().unwrap();
+}
+
+#[test]
+fn large_local_refresh_handoff_quarantines_preview_marks() {
+    use crate::loading::{LoadingKind, LoadingProgress};
+    use crate::snapshot::LocalSnapshotProvider;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("fresh"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let database = temp.path().join("index.sqlite");
+    let index = crate::index::Index::open(&database).unwrap();
+    let update = index
+        .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+        .unwrap();
+    let revision = index.commit_revision(&[update]).unwrap().unwrap();
+    let authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+    let snapshot = Arc::new(NativeSnapshotProvider.open(&root).unwrap());
+    let initial = LocalScanView {
+        snapshot: None,
+        paged_ready: None,
+        authority: None,
+        progress: LoadingProgress {
+            kind: LoadingKind::Files,
+            completed: 0,
+            total: None,
+        },
+        active: true,
+        following: false,
+        problem: None,
+    };
+    let (feed, updates) = LocalScanFeed::fixture(initial.clone());
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui_root = root.clone();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&ui_root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            local_after_scan: true,
+            local_scan_authority: Some(LocalScanAuthority {
+                root: authority,
+                ntfs_mft: false,
+            }),
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let value = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(value.map_err(|error| error.to_string()));
+    });
+    let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut last = None;
+        loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!("TUI observation timed out: {error}; last={last:?}")
+                });
+            if predicate(&state) {
+                return state;
+            }
+            last = Some(state);
+        }
+    };
+    let mut preview = initial;
+    preview.snapshot = Some(snapshot);
+    updates.send_replace(preview.clone());
+    wait(&|state| state.snapshot_children.contains("fresh"));
+    events
+        .send(key(KeyCode::Right, KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.active.as_ref() == Some(&root.join("fresh")));
+    events
+        .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.preview_tree_marks == 1);
+    let mut disk_preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    let root_observation = crate::scan::observe_file(&root).unwrap().0;
+    let fresh_observation = crate::scan::observe_file(&root.join("fresh")).unwrap().0;
+    disk_preview
+        .accept(crate::scan::ScanEvent::Observed(&root_observation))
+        .unwrap();
+    disk_preview
+        .accept(crate::scan::ScanEvent::Observed(&fresh_observation))
+        .unwrap();
+    disk_preview.flush().unwrap();
+    preview.snapshot = None;
+    preview.paged_ready = Some(crate::tui::local_scan::PagedLocalReady {
+        database: disk_preview.database(),
+        root: root.clone(),
+        revision: disk_preview.revision(),
+        preview: Some(disk_preview.owner()),
+        database_owner: None,
+    });
+    updates.send_replace(preview.clone());
+    let state = wait(&|state| {
+        state.local_preview
+            && !state.page_loading
+            && state.revision == Some(disk_preview.revision())
+            && state.snapshot_children.contains("fresh")
+    });
+    assert_eq!(state.marks, 1);
+    assert_eq!(state.quarantined, 1);
+    assert!(disk_preview.owner().installed());
+    fs::write(root.join("later"), b"new").unwrap();
+    let later_observation = crate::scan::observe_file(&root.join("later")).unwrap().0;
+    disk_preview
+        .accept(crate::scan::ScanEvent::Observed(&later_observation))
+        .unwrap();
+    disk_preview.flush().unwrap();
+    wait(&|state| state.local_preview && state.snapshot_children.contains("later"));
+    preview.active = false;
+    preview.problem = Some("Refresh is incomplete; showing only newly observed entries".into());
+    updates.send_replace(preview.clone());
+    let state = wait(&|state| state.local_preview && state.local_scan_problem.is_some());
+    assert!(state.snapshot_children.contains("later"));
+    events
+        .send(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    let state = wait(&|state| state.processed_inputs >= 3);
+    assert!(!state.review_open);
+    assert_eq!(fs::read(root.join("fresh")).unwrap(), b"data");
+    preview.active = false;
+    preview.problem = None;
+    preview.paged_ready = Some(crate::tui::local_scan::PagedLocalReady {
+        database,
+        root: root.clone(),
+        revision,
+        preview: None,
+        database_owner: None,
+    });
+    updates.send_replace(preview);
+    let state = wait(&|state| {
+        !state.local_preview && state.revision == Some(revision) && !state.page_loading
+    });
+    assert_eq!(state.marks, 1);
+    assert_eq!(state.quarantined, 1);
+    assert_eq!(state.preview_tree_marks, 0);
+    assert_eq!(state.trusted_roots_count, 1);
+    events
+        .send(key(KeyCode::Delete, KeyModifiers::NONE))
+        .unwrap();
+    let state = wait(&|state| state.processed_inputs >= 4);
+    assert!(!state.review_open);
+    assert_eq!(fs::read(root.join("fresh")).unwrap(), b"data");
+    events
+        .send(key(KeyCode::Right, KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.active.as_ref() == Some(&root.join("fresh")));
+    events
+        .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.marks == 0);
+    events
+        .send(key(KeyCode::Delete, KeyModifiers::CONTROL))
+        .unwrap();
+    wait(&|state| state.review_state == Some((true, CleanupMode::Permanent, false, false, false)));
+    events
+        .send(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.review_state == Some((true, CleanupMode::Permanent, false, true, false)));
+    events
+        .send(key(KeyCode::Char('y'), KeyModifiers::NONE))
+        .unwrap();
+    events
+        .send(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.review_state == Some((true, CleanupMode::Permanent, false, false, true)));
+    events
+        .send(Event::Paste("DELETE PERMANENTLY".into()))
+        .unwrap();
+    events
+        .send(key(KeyCode::Enter, KeyModifiers::NONE))
+        .unwrap();
+    wait(&|state| state.review_results_ready);
+    assert!(!root.join("fresh").exists());
+    assert!(
+        index
+            .read()
+            .unwrap()
+            .by_path(&root, &root.join("fresh"))
+            .unwrap()
+            .is_none()
+    );
+    events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    result
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .unwrap();
+    ui.join().unwrap();
+}
+
+#[test]
 fn local_preview_renders_before_actions_are_enabled() {
     use crate::{
         loading::{LoadingKind, LoadingProgress},
@@ -8947,6 +9285,8 @@ fn local_preview_renders_before_actions_are_enabled() {
     let snapshot = Arc::new(crate::scan::NativeSnapshotProvider.open(&root).unwrap());
     let initial = LocalScanView {
         snapshot: None,
+        paged_ready: None,
+        authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,
             completed: 0,

@@ -502,9 +502,7 @@ pub(crate) fn apply_worker_token(token: &Option<std::sync::Arc<OwnedHandle>>) ->
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-#[path = "../../tests/support/windows_security.rs"]
-mod windows_security;
+use super::super::windows_dirscan::windows_security;
 
 #[cfg(test)]
 mod tests {

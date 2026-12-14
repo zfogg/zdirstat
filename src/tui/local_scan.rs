@@ -1,10 +1,11 @@
+#[cfg(test)]
+use crate::scan::{
+    preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
+    progressive::{LoadingEvent, LoadingScan},
+};
 use crate::{
     loading::{LoadingKind, LoadingProgress, LoadingSource, LoadingTracker},
-    scan::{
-        ScanEvent,
-        preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
-        progressive::{LoadingEvent, LoadingScan},
-    },
+    scan::ScanEvent,
     snapshot::{
         ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind, Snapshot,
         SnapshotTimes,
@@ -23,19 +24,103 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[cfg(test)]
 const PREVIEW_LIMIT: usize = 100_000;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone)]
 pub(super) struct LocalScanView {
     pub snapshot: Option<Arc<Snapshot>>,
+    pub paged_ready: Option<PagedLocalReady>,
+    pub authority: Option<LocalScanAuthority>,
     pub progress: LoadingProgress,
     pub active: bool,
     pub following: bool,
     pub problem: Option<String>,
 }
 
+#[derive(Clone)]
+pub(super) struct LocalScanAuthority {
+    pub root: crate::cleanup::NativeCleanupRoot,
+    pub ntfs_mft: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct PagedLocalReady {
+    pub database: PathBuf,
+    pub root: PathBuf,
+    pub revision: crate::index::Revision,
+    pub preview: Option<Arc<crate::index::preview::PreviewDirectory>>,
+    pub database_owner: Option<Arc<dyn Send + Sync>>,
+}
+
+struct TemporaryIndexDirectory {
+    directory: tempfile::TempDir,
+    _registration: crate::scan::internal_paths::InternalDirectory,
+}
+
+impl TemporaryIndexDirectory {
+    fn new() -> io::Result<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("zdirstat-scan-")
+            .tempdir()?;
+        let registration =
+            crate::scan::internal_paths::InternalDirectory::register(directory.path())?;
+        Ok(Self {
+            directory,
+            _registration: registration,
+        })
+    }
+}
+
+enum FinishedLocalRefresh {
+    Snapshot(Snapshot),
+    Paged(PagedLocalReady),
+    Incomplete,
+}
+
+fn finish_local_refresh(
+    index: &crate::index::Index,
+    database: &std::path::Path,
+    root: &std::path::Path,
+    snapshot_limit: u32,
+) -> Result<FinishedLocalRefresh, Box<dyn std::error::Error + Send + Sync>> {
+    let read = index.read()?;
+    let mut after = None;
+    let mut count = 0_u64;
+    loop {
+        let page = read.entries_after(root, after, 512)?;
+        if page.is_empty() {
+            break;
+        }
+        if page.iter().any(|entry| entry.entry.stale) {
+            return Ok(FinishedLocalRefresh::Incomplete);
+        }
+        count = count
+            .checked_add(page.len() as u64)
+            .ok_or("too many index entries")?;
+        after = page.last().map(|entry| entry.entry.id);
+    }
+    if count == 0 {
+        return Err("refresh produced no committed snapshot".into());
+    }
+    if count <= u64::from(snapshot_limit) {
+        return Ok(FinishedLocalRefresh::Snapshot(
+            read.snapshot(root)?
+                .ok_or("refresh produced no committed snapshot")?,
+        ));
+    }
+    Ok(FinishedLocalRefresh::Paged(PagedLocalReady {
+        database: database.to_owned(),
+        root: root.to_owned(),
+        revision: read.watermark(),
+        preview: None,
+        database_owner: None,
+    }))
+}
+
 impl LocalScanView {
+    #[cfg(test)]
     fn fail_generation(&mut self, initial: Option<Arc<Snapshot>>, message: String) {
         self.snapshot = initial;
         self.problem = Some(message);
@@ -76,6 +161,8 @@ impl LocalScanFeed {
         let placeholder = Self::placeholder(&root)?;
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
+            paged_ready: None,
+            authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::RemoteIndex,
                 completed: 0,
@@ -178,9 +265,12 @@ impl LocalScanFeed {
         Ok(Arc::new(placeholder))
     }
 
+    #[cfg(test)]
     pub fn start(root: PathBuf, ntfs_mft: bool) -> io::Result<Self> {
         let initial = LocalScanView {
             snapshot: None,
+            paged_ready: None,
+            authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
                 completed: 0,
@@ -382,9 +472,36 @@ impl LocalScanFeed {
         database: PathBuf,
         ntfs_mft: bool,
     ) -> io::Result<Self> {
+        Self::start_local_refresh_interval(root, database, ntfs_mft, PREVIEW_INTERVAL)
+    }
+
+    pub fn start_ephemeral(root: PathBuf, ntfs_mft: bool) -> io::Result<Self> {
+        let owner = Arc::new(TemporaryIndexDirectory::new()?);
+        let database = owner.directory.path().join("index.sqlite");
+        Self::start_local_refresh_owned(root, database, ntfs_mft, PREVIEW_INTERVAL, Some(owner))
+    }
+
+    fn start_local_refresh_interval(
+        root: PathBuf,
+        database: PathBuf,
+        ntfs_mft: bool,
+        preview_interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_local_refresh_owned(root, database, ntfs_mft, preview_interval, None)
+    }
+
+    fn start_local_refresh_owned(
+        root: PathBuf,
+        database: PathBuf,
+        ntfs_mft: bool,
+        preview_interval: Duration,
+        database_owner: Option<Arc<dyn Send + Sync>>,
+    ) -> io::Result<Self> {
         let placeholder = Self::placeholder(&root)?;
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
+            paged_ready: None,
+            authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
                 completed: 0,
@@ -401,7 +518,13 @@ impl LocalScanFeed {
             .name("zdirstat-local-index-refresh".into())
             .spawn(move || {
                 let mut state = updates.borrow().clone();
-                let result = (|| -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+                state.authority = crate::cleanup::NativeCleanupRoot::capture(&root)
+                    .ok()
+                    .map(|root| LocalScanAuthority { root, ntfs_mft });
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                let result = (|| -> Result<FinishedLocalRefresh, Box<dyn std::error::Error + Send + Sync>> {
                     let parent = database
                         .parent()
                         .filter(|path| !path.as_os_str().is_empty())
@@ -409,10 +532,11 @@ impl LocalScanFeed {
                     let (_lease, database) =
                         crate::api::WriterLease::acquire_for_index(parent, &database)?;
                     let index = crate::index::Index::open(&database)?;
-                    let mut builder = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
+                    let mut builder = crate::index::preview::PreviewIndex::new(root.clone())?;
                     let mut found = 0_u64;
                     let mut sized = 0_u64;
                     let mut denied = None;
+                    let mut preview_failure = None;
                     let mut next = Instant::now();
                     let update = index.scan_with_method(&root, ntfs_mft, |event| {
                         if cancelled.load(Ordering::Acquire) {
@@ -450,8 +574,15 @@ impl LocalScanFeed {
                             ScanEvent::Fallback => {
                                 found = 0;
                                 sized = 0;
-                                builder = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
+                                match crate::index::preview::PreviewIndex::new(root.clone()) {
+                                    Ok(next) => builder = next,
+                                    Err(error) => {
+                                        preview_failure = Some(error.to_string());
+                                        return ControlFlow::Break(());
+                                    }
+                                }
                                 state.snapshot = Some(placeholder.clone());
+                                state.paged_ready = None;
                                 state.progress = LoadingProgress {
                                     kind: LoadingKind::Files,
                                     completed: 0,
@@ -471,59 +602,83 @@ impl LocalScanFeed {
                             }
                             _ => {}
                         }
-                        if let Some(preview) = &mut builder
-                            && let Err(error) = preview.accept(event)
+                        if !matches!(event, ScanEvent::Fallback)
+                            && let Err(error) = builder.accept(event)
                         {
-                            state.problem = Some(error.to_string());
-                            builder = None;
+                            preview_failure = Some(error.to_string());
+                            return ControlFlow::Break(());
                         }
-                        if Instant::now() >= next {
-                            if let Some(preview) = &mut builder {
-                                match preview.snapshot() {
-                                    Ok(Some(snapshot)) => state.snapshot = Some(Arc::new(snapshot)),
-                                    Ok(None) => {}
-                                    Err(error) => {
-                                        state.problem = Some(error.to_string());
-                                        builder = None;
-                                    }
-                                }
+                        if Instant::now() >= next
+                            || (state.paged_ready.is_none()
+                                && matches!(event, ScanEvent::Observed(observation) if observation.path == root))
+                        {
+                            if let Err(error) = builder.flush() {
+                                preview_failure = Some(error.to_string());
+                                return ControlFlow::Break(());
+                            }
+                            let starting_preview = builder.revision().0 > 0 && state.paged_ready.is_none();
+                            if starting_preview {
+                                state.snapshot = None;
+                                state.paged_ready = Some(PagedLocalReady {
+                                    database: builder.database(),
+                                    root: root.clone(),
+                                    revision: builder.revision(),
+                                    preview: Some(builder.owner()),
+                                    database_owner: None,
+                                });
                             }
                             updates.send_replace(state.clone());
-                            next = Instant::now() + PREVIEW_INTERVAL;
+                            if starting_preview {
+                                let preview = builder.owner();
+                                while !preview.installed() {
+                                    if cancelled.load(Ordering::Acquire) {
+                                        return ControlFlow::Break(());
+                                    }
+                                    thread::sleep(Duration::from_millis(10));
+                                }
+                            }
+                            next = Instant::now() + preview_interval;
                         }
                         ControlFlow::Continue(())
                     });
                     if let Some(error) = denied {
                         return Err(error.into());
                     }
+                    if let Some(error) = preview_failure {
+                        return Err(error.into());
+                    }
                     let update = update?;
                     if cancelled.load(Ordering::Acquire) {
                         return Err("refresh cancelled".into());
                     }
-                    index.commit(&[update])?;
-                    let snapshot = index
-                        .read()?
-                        .snapshot(&root)?
-                        .ok_or("refresh produced no committed snapshot")?;
-                    if snapshot.entries().any(|entry| entry.stale) {
-                        return Err(
-                            "refresh retained stale entries; a refreshed-only view is unavailable"
-                                .into(),
-                        );
+                    index.commit_revision(&[update])?;
+                    let snapshot_limit = if state.paged_ready.is_some() { 0 } else { crate::index::MAX_SNAPSHOT_ENTRIES };
+                    let finished = finish_local_refresh(&index, &database, &root, snapshot_limit)?;
+                    if matches!(finished, FinishedLocalRefresh::Incomplete) {
+                        builder.flush()?;
                     }
-                    Ok(snapshot)
+                    Ok(finished)
                 })();
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
                 state.active = false;
-                let should_follow = result.is_ok();
+                let should_follow = matches!(&result, Ok(FinishedLocalRefresh::Snapshot(_)));
                 state.following = should_follow;
                 match result {
-                    Ok(snapshot) => {
+                    Ok(FinishedLocalRefresh::Snapshot(snapshot)) => {
                         state.snapshot = Some(Arc::new(snapshot));
                         state.problem = None;
                         state.progress.total = Some(state.progress.completed);
+                    }
+                    Ok(FinishedLocalRefresh::Paged(mut ready)) => {
+                        ready.database_owner = database_owner;
+                        state.paged_ready = Some(ready);
+                        state.problem = None;
+                        state.progress.total = Some(state.progress.completed);
+                    }
+                    Ok(FinishedLocalRefresh::Incomplete) => {
+                        state.problem = Some("Refresh is incomplete; showing only newly observed entries".into());
                     }
                     Err(error) => {
                         state.snapshot = Some(placeholder);
@@ -562,6 +717,8 @@ impl LocalScanFeed {
         let tracker = Arc::new(LoadingTracker::new(LoadingKind::LocalIndex));
         let initial = LocalScanView {
             snapshot: None,
+            paged_ready: None,
+            authority: None,
             progress: tracker.progress(),
             active: true,
             following: true,
@@ -652,6 +809,8 @@ mod tests {
         let provisional = LocalScanFeed::placeholder(other.path()).unwrap();
         let mut view = LocalScanView {
             snapshot: Some(provisional),
+            paged_ready: None,
+            authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
                 completed: 1,
@@ -671,6 +830,8 @@ mod tests {
         let tracker = LoadingTracker::new(LoadingKind::Files);
         let initial = LocalScanView {
             snapshot: None,
+            paged_ready: None,
+            authority: None,
             progress: tracker.progress(),
             active: true,
             following: false,
@@ -905,6 +1066,304 @@ mod tests {
     }
 
     #[test]
+    fn large_refresh_handoff_is_paged_and_rejects_stale_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = crate::index::Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let FinishedLocalRefresh::Paged(ready) =
+            finish_local_refresh(&index, &database, &root, 1).unwrap()
+        else {
+            panic!("the bounded handoff should use pages");
+        };
+        assert_eq!(ready.revision, revision);
+        let update = crate::index::Update::changes(
+            root.clone(),
+            revision,
+            vec![crate::index::Change::MarkStale {
+                path: root.join("file"),
+                at: SystemTime::now(),
+            }],
+        );
+        index.commit_revision(&[update]).unwrap();
+        assert!(matches!(
+            finish_local_refresh(&index, &database, &root, 1).unwrap(),
+            FinishedLocalRefresh::Incomplete
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "extensive"]
+    fn large_ntfs_local_refresh_finishes_with_paged_index() {
+        let root = std::fs::canonicalize(PathBuf::from(
+            std::env::var_os("ZDIRSTAT_NTFS_LARGE_MOUNT").expect("large NTFS test mount"),
+        ))
+        .unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let database = temp.path().join("index.sqlite");
+        let mut feed = LocalScanFeed::start_local_refresh(root.clone(), database, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1200);
+        let ready = loop {
+            let (latest, closed) = feed.poll();
+            if let Some(preview) = latest
+                .as_ref()
+                .and_then(|state| state.paged_ready.as_ref())
+                .and_then(|ready| ready.preview.as_ref())
+            {
+                preview.acknowledge();
+            }
+            if let Some(state) = latest
+                && !state.active
+            {
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                break state
+                    .paged_ready
+                    .expect("large refresh should hand off to pages");
+            }
+            assert!(!closed, "refresh stopped without a result");
+            assert!(
+                Instant::now() < deadline,
+                "large local refresh did not finish"
+            );
+            thread::sleep(Duration::from_millis(50));
+        };
+        drop(feed);
+        let local = crate::api::LocalIndex::open(&ready.database).unwrap();
+        let selected = local.resolve_directory(&root.join("sample/d100")).unwrap();
+        assert_eq!(selected.revision, ready.revision);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let page = runtime.block_on(async {
+            local
+                .client()
+                .directory(&crate::api::DirectoryRequest {
+                    root: selected.source.path.clone(),
+                    directory: Some(selected.directory.id),
+                    after: None,
+                    before: None,
+                    limit: 256,
+                    watermark: Some(selected.revision),
+                })
+                .await
+                .unwrap()
+        });
+        assert_eq!(page.children.len(), 256);
+        assert!(page.next.is_some());
+    }
+
+    #[test]
+    fn local_refresh_streams_a_fresh_paged_generation_before_completion() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old"), b"old").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = crate::index::Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap();
+        std::fs::remove_file(root.join("old")).unwrap();
+        std::fs::write(root.join("fresh"), b"fresh").unwrap();
+        let mut feed = LocalScanFeed::start_local_refresh_interval(
+            root.clone(),
+            database.clone(),
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let preview = loop {
+            let (latest, closed) = feed.poll();
+            if let Some(state) = latest
+                && let Some(ready) = state.paged_ready
+                && ready.preview.is_some()
+            {
+                assert!(state.active);
+                break ready;
+            }
+            assert!(
+                !closed && Instant::now() < deadline,
+                "no live preview was published"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        let read = crate::index::Index::read_existing(&preview.database).unwrap();
+        assert!(read.by_path(&root, &root.join("old")).unwrap().is_none());
+        drop(read);
+        preview.preview.as_ref().unwrap().acknowledge();
+        let ready = loop {
+            let (latest, closed) = feed.poll();
+            if let Some(state) = latest
+                && !state.active
+            {
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                break state.paged_ready.expect("completed paged refresh");
+            }
+            assert!(
+                !closed && Instant::now() < deadline,
+                "refresh did not finish"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(ready.preview.is_none());
+        let read = crate::index::Index::read_existing(&ready.database).unwrap();
+        assert!(read.by_path(&root, &root.join("old")).unwrap().is_none());
+        assert!(read.by_path(&root, &root.join("fresh")).unwrap().is_some());
+    }
+
+    #[test]
+    fn cancelling_before_preview_install_releases_the_scan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let mut feed = LocalScanFeed::start_local_refresh_interval(
+            root,
+            database.clone(),
+            false,
+            Duration::ZERO,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let preview = loop {
+            let (latest, closed) = feed.poll();
+            if let Some(state) = latest
+                && let Some(ready) = state.paged_ready
+                && ready.preview.is_some()
+            {
+                break ready;
+            }
+            assert!(
+                !closed && Instant::now() < deadline,
+                "no preview was published"
+            );
+            thread::sleep(Duration::from_millis(5));
+        };
+        let directory = preview.database.parent().unwrap().to_owned();
+        drop(preview);
+        drop(feed);
+        loop {
+            if let Ok((lease, _)) =
+                crate::api::WriterLease::acquire_for_index(temp.path(), &database)
+            {
+                drop(lease);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "cancelled scan retained its writer lease"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !directory.exists(),
+            "cancelled preview directory was retained"
+        );
+    }
+
+    #[test]
+    fn cancelling_ephemeral_scan_releases_temporary_index() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let owner = Arc::new(TemporaryIndexDirectory::new().unwrap());
+        let weak = Arc::downgrade(&owner);
+        let directory = owner.directory.path().to_owned();
+        let database = directory.join("index.sqlite");
+        let mut feed = LocalScanFeed::start_local_refresh_owned(
+            root,
+            database,
+            false,
+            Duration::ZERO,
+            Some(owner),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (latest, closed) = feed.poll();
+            if latest.is_some_and(|state| state.paged_ready.is_some()) {
+                break;
+            }
+            assert!(
+                !closed && Instant::now() < deadline,
+                "no scan preview was published"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(feed);
+        while weak.upgrade().is_some() || directory.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "cancelled scan retained its temporary index"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn ephemeral_scan_keeps_index_until_last_reader_closes() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("fresh"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let feed = LocalScanFeed::start_ephemeral(root.clone(), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let ready = loop {
+            let state = feed.view.borrow().clone();
+            if let Some(preview) = state
+                .paged_ready
+                .as_ref()
+                .and_then(|ready| ready.preview.as_ref())
+            {
+                preview.acknowledge();
+            }
+            if !state.active {
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                break state.paged_ready.expect("completed paged scan");
+            }
+            assert!(Instant::now() < deadline, "ephemeral scan did not finish");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(ready.preview.is_none());
+        let directory = ready.database.parent().unwrap().to_owned();
+        let local =
+            crate::api::LocalIndex::open_with_owner(&ready.database, ready.database_owner.clone())
+                .unwrap();
+        let read = local.index().read().unwrap();
+        assert!(read.by_path(&root, &root.join("fresh")).unwrap().is_some());
+        drop(ready);
+        drop(feed);
+        drop(local);
+        assert!(
+            directory.exists(),
+            "reader must retain its temporary database"
+        );
+        drop(read);
+        while directory.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "temporary database was not removed"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
     fn local_refresh_never_displays_old_committed_entries() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
@@ -923,25 +1382,36 @@ mod tests {
         let feed =
             LocalScanFeed::start_local_refresh(root.clone(), database.clone(), false).unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
+        let paged = loop {
             let state = feed.view.borrow().clone();
+            if let Some(ready) = &state.paged_ready {
+                if let Some(preview) = &ready.preview {
+                    preview.acknowledge();
+                }
+                let read = crate::index::Index::read_existing(&ready.database).unwrap();
+                assert!(read.by_path(&root, &root.join("old")).unwrap().is_none());
+            }
             if let Some(snapshot) = &state.snapshot {
                 assert!(!snapshot.entries().any(|entry| entry.path.ends_with("old")));
             }
             if !state.active {
                 assert!(state.problem.is_none(), "{:?}", state.problem);
-                assert!(
-                    state
-                        .snapshot
-                        .unwrap()
-                        .entries()
-                        .any(|entry| entry.path.ends_with("fresh"))
-                );
-                break;
+                if let Some(snapshot) = state.snapshot {
+                    assert!(
+                        snapshot
+                            .entries()
+                            .any(|entry| entry.path.ends_with("fresh"))
+                    );
+                    break false;
+                }
+                let ready = state.paged_ready.expect("completed paged refresh");
+                let read = crate::index::Index::read_existing(&ready.database).unwrap();
+                assert!(read.by_path(&root, &root.join("fresh")).unwrap().is_some());
+                break true;
             }
             assert!(Instant::now() < deadline, "local refresh did not finish");
             thread::sleep(Duration::from_millis(5));
-        }
+        };
         let committed = crate::index::Index::read_existing(&database)
             .unwrap()
             .snapshot(&root)
@@ -960,6 +1430,19 @@ mod tests {
             .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
             .unwrap();
         index.commit(&[update]).unwrap();
+        if paged {
+            let local = crate::api::LocalIndex::open(&database).unwrap();
+            assert!(
+                local
+                    .index()
+                    .read()
+                    .unwrap()
+                    .by_path(&root, &root.join("later"))
+                    .unwrap()
+                    .is_some()
+            );
+            return;
+        }
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let state = feed.view.borrow().clone();
