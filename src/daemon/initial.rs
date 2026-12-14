@@ -1,8 +1,8 @@
 //! Incremental, restartable first traversal for a managed service.
-use super::{Pacer, Progress, Settings, Shared, is_internal_path};
+use super::{Pacer, Preview, Progress, Settings, Shared, is_internal_path};
 use crate::{
     index::{Change, Error, Index},
-    scan::observe_file,
+    scan::{ScanEvent, observe_file},
     snapshot::{Coverage, EntryKind, ObjectId},
 };
 use std::{
@@ -17,6 +17,95 @@ use std::{
 
 const BATCH: usize = 64;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// A fresh managed traversal can show its uncommitted observations without
+/// treating them as authoritative. Resumed traversals need a committed-data
+/// overlay and must not use an incomplete fresh-only preview.
+struct InitialPreview<'a, F: Fn(Preview)> {
+    builder: Option<crate::index::preview::PreviewIndex>,
+    index: &'a Index,
+    publish: &'a F,
+    generation: u64,
+    next: Instant,
+    published: bool,
+}
+
+impl<F: Fn(Preview)> InitialPreview<'_, F> {
+    fn accept(&mut self, event: ScanEvent<'_>) {
+        let Some(builder) = &mut self.builder else {
+            return;
+        };
+        if let Err(error) = builder.accept(event) {
+            eprintln!("zdirstat initial scan preview stopped: {error}");
+            self.clear();
+            self.builder = None;
+        }
+    }
+
+    fn accept_incomplete(&mut self, observation: &crate::scan::Observation) {
+        let Some(builder) = &mut self.builder else {
+            return;
+        };
+        if let Err(error) = builder.accept_provisional(observation) {
+            eprintln!("zdirstat initial scan preview stopped: {error}");
+            self.clear();
+            self.builder = None;
+        }
+    }
+
+    fn remove(&mut self, path: &Path) {
+        let Some(builder) = &mut self.builder else {
+            return;
+        };
+        if let Err(error) = builder.remove(path) {
+            eprintln!("zdirstat initial scan preview stopped: {error}");
+            self.clear();
+            self.builder = None;
+        }
+    }
+
+    fn publish_if_due(&mut self) {
+        if Instant::now() < self.next {
+            return;
+        }
+        let Some(builder) = &mut self.builder else {
+            return;
+        };
+        let result = self
+            .index
+            .read()
+            .map(|read| read.watermark())
+            .map_err(io::Error::other)
+            .and_then(|base| builder.publish(self.generation, base));
+        match result {
+            Ok(handle) => {
+                (self.publish)(Preview::Paged(handle));
+                self.published = true;
+                self.next = Instant::now() + FLUSH_INTERVAL;
+            }
+            Err(error) => {
+                eprintln!("zdirstat initial scan preview stopped: {error}");
+                self.clear();
+                self.builder = None;
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.published {
+            (self.publish)(Preview::Clear {
+                generation: self.generation,
+            });
+            self.published = false;
+        }
+    }
+}
+
+impl<F: Fn(Preview)> Drop for InitialPreview<'_, F> {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
 
 pub(super) struct CommitRequest {
     pub root: PathBuf,
@@ -107,6 +196,7 @@ pub(super) fn run(
     ),
     status: &mut Progress,
     report: &impl Fn(Progress),
+    preview: (&impl Fn(Preview), bool),
 ) -> Result<bool, Error> {
     let (index, root, root_object) = scan;
     let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
@@ -116,6 +206,30 @@ pub(super) fn run(
     if completed {
         return Ok(false);
     }
+    let (publish_preview, preview_enabled) = preview;
+    let fresh = index.read()?.by_path(root, root)?.is_none();
+    let builder = if preview_enabled && fresh {
+        match crate::index::preview::PreviewIndex::new_in(
+            root.to_path_buf(),
+            index.staging_directory(),
+        ) {
+            Ok(builder) => Some(builder),
+            Err(error) => {
+                eprintln!("zdirstat initial scan preview unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut live = InitialPreview {
+        builder,
+        index,
+        publish: publish_preview,
+        generation: super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        next: Instant::now(),
+        published: false,
+    };
     let pacer = if completed {
         regular_pacer
     } else {
@@ -165,6 +279,7 @@ pub(super) fn run(
         let (observation, errors) = match observe_file(&directory) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => {
+                live.remove(&directory);
                 let mut changes = vec![Change::Remove {
                     path: directory.clone(),
                     at: SystemTime::now(),
@@ -176,6 +291,10 @@ pub(super) fn run(
             Err(error) => {
                 status.issues += 1;
                 eprintln!("initial scan cannot inspect {directory:?}: {error}");
+                live.accept(ScanEvent::DirectoryFinished {
+                    path: &directory,
+                    coverage: Coverage::Unobserved,
+                });
                 mark_stale(index, sender, root, &directory, shared)?;
                 checkpoint.defer_directory(&directory)?;
                 continue;
@@ -183,10 +302,15 @@ pub(super) fn run(
         };
         if observation.kind != EntryKind::Directory || !errors.is_empty() {
             status.issues += 1;
+            live.accept(ScanEvent::DirectoryFinished {
+                path: &directory,
+                coverage: Coverage::Unobserved,
+            });
             mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
             continue;
         }
+        live.accept(ScanEvent::Observed(&observation));
         if directory == root && root_object.is_some() && observation.object != root_object {
             return Err(io::Error::other("initial scan root identity changed").into());
         }
@@ -231,6 +355,10 @@ pub(super) fn run(
             Err(error) => {
                 status.issues += 1;
                 eprintln!("initial scan cannot read {directory:?}: {error}");
+                live.accept(ScanEvent::DirectoryFinished {
+                    path: &directory,
+                    coverage: Coverage::Unobserved,
+                });
                 drop(read);
                 mark_stale(index, sender, root, &directory, shared)?;
                 checkpoint.defer_directory(&directory)?;
@@ -272,6 +400,9 @@ pub(super) fn run(
             };
             status.observed += 1;
             if child.kind == EntryKind::File {
+                if issues.is_empty() {
+                    live.accept(ScanEvent::FileFound);
+                }
                 found = found.saturating_add(1);
                 sized = sized.saturating_add(1);
                 status.loading = Some(crate::loading::LoadingProgress {
@@ -284,6 +415,12 @@ pub(super) fn run(
                 failed = true;
                 status.issues += issues.len() as u64;
             }
+            if issues.is_empty() {
+                live.accept(ScanEvent::Observed(&child));
+            } else {
+                live.accept_incomplete(&child);
+            }
+            live.publish_if_due();
             if had_children {
                 seen.push(child.path.clone());
             }
@@ -366,6 +503,10 @@ pub(super) fn run(
         checkpoint.record_seen(&directory, &seen)?;
         children.clear();
         if failed {
+            live.accept(ScanEvent::DirectoryFinished {
+                path: &directory,
+                coverage: Coverage::Unobserved,
+            });
             mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
             continue;
@@ -381,11 +522,19 @@ pub(super) fn run(
             || after.object != observation.object
             || after.modified_at != observation.modified_at
         {
+            live.accept(ScanEvent::DirectoryFinished {
+                path: &directory,
+                coverage: Coverage::Unobserved,
+            });
             status.issues += 1;
             mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
             continue;
         }
+        live.accept(ScanEvent::DirectoryFinished {
+            path: &directory,
+            coverage: Coverage::Complete,
+        });
         let mut cursor = 0;
         loop {
             if !had_children {

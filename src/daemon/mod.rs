@@ -1423,6 +1423,7 @@ fn work(
                                     (shared, pacer, pacer, initial_sender, settings),
                                     &mut status,
                                     progress,
+                                    (preview, preview_enabled),
                                 )
                             })(),
                         }
@@ -2709,6 +2710,59 @@ mod tests {
             .initial_scan(&root, inspect_root(&root).unwrap())
             .unwrap();
         assert!(scan.is_complete().unwrap());
+    }
+
+    #[test]
+    fn fresh_managed_walk_publishes_file_before_its_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file.txt"), b"hello").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let private = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        let index = Index::open(private.database().parent().unwrap().join("index.sqlite")).unwrap();
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            observations_per_second: NonZeroU32::new(20).unwrap(),
+            ..Settings::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let observed_index = index.clone();
+        let observed_root = root.clone();
+        let runtime = Runtime::start_revisions_with_preview(
+            index,
+            settings,
+            handle,
+            |_| Ok(()),
+            |_| {},
+            move |event| {
+                if let Preview::Paged(page) = event
+                    && page.files_sized > 0
+                {
+                    let provisional = page.directory(None, None, None, 10).unwrap().unwrap();
+                    let in_preview = provisional
+                        .children
+                        .iter()
+                        .any(|entry| entry.entry.path == observed_root.join("file.txt"));
+                    let committed = observed_index
+                        .read()
+                        .unwrap()
+                        .by_path(&observed_root, &observed_root.join("file.txt"))
+                        .unwrap()
+                        .is_some();
+                    let _ = sender.send((in_preview, committed));
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (true, false)
+        );
+        drop(runtime);
     }
 
     #[test]

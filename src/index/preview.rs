@@ -730,6 +730,22 @@ impl PreviewIndex {
         self.accept_observation(observation, Coverage::Partial)
     }
 
+    /// Remove a directory that vanished before the managed traversal reached it.
+    pub(crate) fn remove(&mut self, path: &Path) -> io::Result<()> {
+        if path == self.root || !path.starts_with(&self.root) {
+            return Err(io::Error::other("invalid preview removal"));
+        }
+        self.last_parent = None;
+        self.pending.push(Change::Remove {
+            path: path.to_owned(),
+            at: SystemTime::now(),
+        });
+        if self.pending.len() >= BATCH {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
     fn accept_observation(
         &mut self,
         observation: &Observation,
@@ -1059,6 +1075,51 @@ mod tests {
         assert!(preview.publish(7, Revision(3)).is_err());
         let same_base = preview.publish(7, Revision(4)).unwrap();
         assert_eq!(same_base.epoch, next.epoch);
+    }
+
+    #[test]
+    fn vanished_pending_directory_disappears_from_later_preview() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let mut preview = PreviewIndex::new(root.clone()).unwrap();
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.clone(),
+                EntryKind::Directory,
+            )))
+            .unwrap();
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.join("gone"),
+                EntryKind::Directory,
+            )))
+            .unwrap();
+        let before = preview.publish(2, Revision(1)).unwrap();
+        preview.remove(&root.join("gone")).unwrap();
+        let after = preview.publish(2, Revision(1)).unwrap();
+        assert_eq!(
+            before
+                .directory(None, None, None, 10)
+                .unwrap()
+                .unwrap()
+                .children
+                .len(),
+            1
+        );
+        assert!(
+            after
+                .directory(None, None, None, 10)
+                .unwrap()
+                .unwrap()
+                .children
+                .is_empty()
+        );
+        assert!(preview.remove(&root).is_err());
+        assert!(
+            preview
+                .remove(&fixture.path().parent().unwrap().join("outside"))
+                .is_err()
+        );
     }
 
     #[test]
