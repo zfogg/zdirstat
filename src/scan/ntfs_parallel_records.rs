@@ -11,7 +11,7 @@ use std::{
 use ntfs_mft::{MftRecord, Volume};
 
 enum Message<T> {
-    Batch(Vec<(u64, io::Result<T>)>),
+    Batch(Vec<(usize, u64, io::Result<T>)>),
     Failed(io::Error),
     Done,
 }
@@ -24,7 +24,7 @@ pub(super) fn visit<F>(
     volume_id: u64,
     workers: usize,
     open_verified: &F,
-    publish: impl FnMut(u64, io::Result<MftRecord>) -> io::Result<()>,
+    publish: impl FnMut(usize, u64, io::Result<MftRecord>) -> io::Result<()>,
 ) -> io::Result<()>
 where
     F: Fn() -> io::Result<Volume> + Sync,
@@ -49,7 +49,7 @@ fn run<T: Send, F>(
     references: &[u64],
     workers: usize,
     source: &F,
-    mut publish: impl FnMut(u64, io::Result<T>) -> io::Result<()>,
+    mut publish: impl FnMut(usize, u64, io::Result<T>) -> io::Result<()>,
 ) -> io::Result<()>
 where
     F: Fn(&[u64], &mut Emit<'_, T>) -> io::Result<()> + Sync,
@@ -63,7 +63,7 @@ where
     thread::scope(|scope| {
         let (send, receive) = mpsc::sync_channel::<Message<T>>(workers * 2);
         let mut started = 0;
-        for slice in references.chunks(chunk) {
+        for (chunk_number, slice) in references.chunks(chunk).enumerate() {
             started += 1;
             let send = send.clone();
             let cancelled = &cancelled;
@@ -74,6 +74,7 @@ where
                     batch
                         .try_reserve_exact(BATCH_SIZE)
                         .map_err(io::Error::other)?;
+                    let mut emitted = 0usize;
                     source(slice, &mut |reference, record| {
                         if cancelled.load(Ordering::Acquire) {
                             return Err(io::Error::new(
@@ -81,7 +82,14 @@ where
                                 "NTFS record verification cancelled",
                             ));
                         }
-                        batch.push((reference, record));
+                        if slice.get(emitted) != Some(&reference) {
+                            return Err(io::Error::other(
+                                "NTFS worker returned an unexpected record",
+                            ));
+                        }
+                        let ordinal = chunk_number * chunk + emitted;
+                        emitted += 1;
+                        batch.push((ordinal, reference, record));
                         if batch.len() == BATCH_SIZE {
                             send.send(Message::Batch(std::mem::take(&mut batch)))
                                 .map_err(|_| {
@@ -96,6 +104,9 @@ where
                         }
                         Ok(())
                     })?;
+                    if emitted != slice.len() {
+                        return Err(io::Error::other("NTFS worker omitted a requested record"));
+                    }
                     if !batch.is_empty() {
                         send.send(Message::Batch(batch)).map_err(|_| {
                             io::Error::new(
@@ -130,8 +141,8 @@ where
                     .map_err(|_| io::Error::other("NTFS record workers stopped"))?
                 {
                     Message::Batch(batch) => {
-                        for (reference, record) in batch {
-                            publish(reference, record)?;
+                        for (ordinal, reference, record) in batch {
+                            publish(ordinal, reference, record)?;
                         }
                     }
                     Message::Failed(error) => return Err(error),
@@ -163,7 +174,8 @@ mod tests {
                 }
                 Ok(())
             },
-            |reference, value| {
+            |ordinal, reference, value| {
+                assert_eq!(references[ordinal], reference);
                 assert_eq!(reference, value?);
                 received.push(reference);
                 Ok(())
@@ -186,7 +198,7 @@ mod tests {
                 }
                 Ok(())
             },
-            |_, _| Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+            |_, _, _| Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
         );
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
@@ -198,8 +210,30 @@ mod tests {
             &references,
             4,
             &|_, _| Err(io::Error::other("source failed")),
-            |_, _| Ok(()),
+            |_, _, _| Ok(()),
         );
         assert_eq!(result.unwrap_err().to_string(), "source failed");
+    }
+
+    #[test]
+    fn rejects_missing_or_out_of_order_records() {
+        let refs = [1, 2, 3];
+        let missing = run::<u64, _>(
+            &refs,
+            1,
+            &|slice, emit| {
+                emit(slice[0], Ok(slice[0]))?;
+                Ok(())
+            },
+            |_, _, _| Ok(()),
+        );
+        assert!(missing.is_err());
+        let reordered = run::<u64, _>(
+            &refs,
+            1,
+            &|slice, emit| emit(slice[1], Ok(slice[1])),
+            |_, _, _| Ok(()),
+        );
+        assert!(reordered.is_err());
     }
 }

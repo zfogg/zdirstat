@@ -67,12 +67,16 @@ pub(super) enum ScanOutput {
 }
 
 #[cfg(any(windows, test))]
-fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<Vec<u64>> {
+fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<(Vec<u64>, Vec<usize>)> {
     const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
     ordered.sort_unstable_by_key(|(reference, _)| reference & RECORD_MASK);
     let mut references = Vec::new();
+    let mut offsets = Vec::new();
     references
         .try_reserve(ordered.len())
+        .map_err(io::Error::other)?;
+    offsets
+        .try_reserve(ordered.len().saturating_add(1))
         .map_err(io::Error::other)?;
     for (index, &(reference, _)) in ordered.iter().enumerate() {
         if index > 0 && ordered[index - 1].0 & RECORD_MASK == reference & RECORD_MASK {
@@ -83,9 +87,11 @@ fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<Vec<u64>> {
             }
         } else {
             references.push(reference);
+            offsets.push(index);
         }
     }
-    Ok(references)
+    offsets.push(ordered.len());
+    Ok((references, offsets))
 }
 
 /// Discover a scoped tree first, then read its distinct MFT slots in order.
@@ -164,7 +170,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
         }
         ordered.push((job.child.reference, position));
     }
-    let references = ordered_slots(&mut ordered)?;
+    let (references, offsets) = ordered_slots(&mut ordered)?;
     let mut processed = 0usize;
     let mut extended_index = None;
     super::ntfs_parallel_records::visit(
@@ -172,11 +178,9 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
         volume_id,
         workers,
         open_verified,
-        |reference, record| {
-            const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
-            let slot = reference & RECORD_MASK;
-            let first = ordered.partition_point(|item| item.0 & RECORD_MASK < slot);
-            let end = ordered.partition_point(|item| item.0 & RECORD_MASK <= slot);
+        |ordinal, reference, record| {
+            let first = offsets[ordinal];
+            let end = offsets[ordinal + 1];
             if first == end || ordered[first].0 != reference {
                 return Err(io::Error::other(
                     "NTFS record order changed during verification",
@@ -586,7 +590,10 @@ mod suppression_tests {
         let a = (2u64 << 48) | 30;
         let b = (3u64 << 48) | 25;
         let mut ordered = vec![(a, 0), (b, 1), (a, 2)];
-        assert_eq!(ordered_slots(&mut ordered).unwrap(), vec![b, a]);
+        assert_eq!(
+            ordered_slots(&mut ordered).unwrap(),
+            (vec![b, a], vec![0, 1, 3])
+        );
         assert_eq!(ordered[0], (b, 1));
         assert!(ordered[1..].iter().all(|item| item.0 == a));
         let mut changed = vec![(a, 0), ((4u64 << 48) | 30, 1)];
