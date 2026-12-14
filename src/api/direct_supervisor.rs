@@ -267,6 +267,16 @@ pub struct DirectRestarter {
     status: watch::Receiver<DirectSupervisorStatus>,
 }
 
+pub(crate) trait RestartSource: Send + Sync {
+    fn try_restart(&self, expected: &str) -> io::Result<oneshot::Receiver<io::Result<String>>>;
+}
+
+impl RestartSource for DirectRestarter {
+    fn try_restart(&self, expected: &str) -> io::Result<oneshot::Receiver<io::Result<String>>> {
+        DirectRestarter::try_restart(self, expected)
+    }
+}
+
 struct RestartRequest {
     expected: String,
     reply: Option<oneshot::Sender<io::Result<String>>>,
@@ -470,7 +480,8 @@ async fn run<F>(
             }
         };
         instance = Some(current.clone());
-        if let Err(error) = api.bind_direct_restarter(&root, &current, restarter.clone()) {
+        if let Err(error) = api.bind_direct_restarter(&root, &current, Arc::new(restarter.clone()))
+        {
             sender.shutdown();
             if let Some(request) = restarting.take() {
                 request.finish(Err(error));

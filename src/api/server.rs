@@ -116,7 +116,7 @@ struct DirectBackend {
     instance: String,
     sender: super::direct_mft::DirectRequestSender,
     live: Arc<Mutex<Option<super::direct_live::DirectLiveHub>>>,
-    restarter: Option<super::direct_supervisor::DirectRestarter>,
+    restarter: Option<Arc<dyn super::direct_supervisor::RestartSource>>,
     reservation: Arc<Mutex<Option<DirectStreamReservation>>>,
 }
 
@@ -418,7 +418,7 @@ impl Api {
         &self,
         root: &std::path::Path,
         instance: &str,
-        restarter: super::direct_supervisor::DirectRestarter,
+        restarter: Arc<dyn super::direct_supervisor::RestartSource>,
     ) -> io::Result<()> {
         let mut roots = self
             .inner
