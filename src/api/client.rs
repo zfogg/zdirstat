@@ -1043,6 +1043,31 @@ impl Client {
         root: &Path,
         instance: &str,
     ) -> Result<DirectSubscription, Error> {
+        self.subscribe_direct_mft_mode(root, instance, None).await
+    }
+
+    /// Claim the first events from a restarted source. The ticket is
+    /// single-use and must be claimed before its reservation expires.
+    pub async fn subscribe_restarted_direct_mft(
+        &self,
+        root: &Path,
+        instance: &str,
+        ticket: &super::direct_mft::DirectRestartTicket,
+    ) -> Result<DirectSubscription, Error> {
+        if ticket.id.len() != 32 || !ticket.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(protocol("invalid direct MFT restart ticket"));
+        }
+        self.subscribe_direct_mft_mode(root, instance, Some(ticket.id.clone()))
+            .await
+    }
+
+    async fn subscribe_direct_mft_mode(
+        &self,
+        root: &Path,
+        instance: &str,
+        restart_ticket: Option<String>,
+    ) -> Result<DirectSubscription, Error> {
+        let from_start = restart_ticket.is_some();
         if !root.is_absolute()
             || root
                 .components()
@@ -1073,9 +1098,10 @@ impl Client {
                 client_async_with_config(request, self.connect().await?, Some(config))
                     .await
                     .map_err(websocket_error)?;
-            let open = super::direct_mft::DirectVerifyRequest {
+            let open = super::direct_mft::DirectStreamRequest {
                 root: root.to_owned(),
                 instance: instance.to_owned(),
+                restart_ticket,
             };
             stream
                 .send(Message::Text(
@@ -1100,7 +1126,7 @@ impl Client {
                 root: root.to_owned(),
                 instance: instance.to_owned(),
                 continuity: ready.continuity,
-                sequence: None,
+                sequence: from_start.then_some(0),
                 finished: false,
             })
         })
@@ -1690,6 +1716,19 @@ mod direct_page_validation_tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         let entry = fixture(&root);
+        let mut from_start = Some(0);
+        assert!(matches!(
+            validate_direct_live_event(
+                &root,
+                &mut from_start,
+                &DirectLiveEvent::Batch {
+                    sequence: 2,
+                    entries: vec![entry.clone()],
+                    directories: Vec::new(),
+                },
+            ),
+            Err(Error::DirectResnapshot)
+        ));
         let mut sequence = None;
         assert!(
             validate_direct_live_event(

@@ -2422,6 +2422,17 @@ pub struct DirectVerifyRequest {
     pub instance: String,
 }
 
+/// Stream scope plus an optional single-use reservation for a fresh restart.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectStreamRequest {
+    #[serde(with = "crate::api::codec::path")]
+    pub root: PathBuf,
+    pub instance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart_ticket: Option<String>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectVerifyReply {

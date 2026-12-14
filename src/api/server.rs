@@ -117,6 +117,26 @@ struct DirectBackend {
     sender: super::direct_mft::DirectRequestSender,
     live: Arc<Mutex<Option<super::direct_live::DirectLiveHub>>>,
     restarter: Option<super::direct_supervisor::DirectRestarter>,
+    reservation: Arc<Mutex<Option<DirectStreamReservation>>>,
+}
+
+struct DirectStreamReservation {
+    ticket: String,
+    /// None while the replacement is starting.
+    instance: Option<String>,
+    expires: Option<Instant>,
+}
+
+const DIRECT_RESERVATION_TIME: Duration = Duration::from_secs(30);
+
+fn expire_direct_reservation(reservation: &mut Option<DirectStreamReservation>, now: Instant) {
+    if reservation
+        .as_ref()
+        .and_then(|value| value.expires)
+        .is_some_and(|expires| expires <= now)
+    {
+        *reservation = None;
+    }
 }
 
 fn direct_instance() -> io::Result<String> {
@@ -231,6 +251,7 @@ impl Api {
                 sender,
                 live: Arc::new(Mutex::new(None)),
                 restarter: None,
+                reservation: Arc::new(Mutex::new(None)),
             },
         );
         Ok(instance)
@@ -279,6 +300,19 @@ impl Api {
                 )
             })?;
         let restarter = entry.restarter.clone();
+        let reservation = entry.reservation.clone();
+        {
+            let mut pending = reservation
+                .lock()
+                .map_err(|_| io::Error::other("direct MFT reservation unavailable"))?;
+            // A second replacement invalidates a ready but unclaimed ticket.
+            if pending
+                .as_ref()
+                .is_some_and(|pending| pending.instance.as_deref() == Some(expected))
+            {
+                *pending = None;
+            }
+        }
         let old = std::mem::replace(
             entry,
             DirectBackend {
@@ -286,6 +320,7 @@ impl Api {
                 sender,
                 live: Arc::new(Mutex::new(None)),
                 restarter,
+                reservation,
             },
         );
         drop(roots);
@@ -1775,6 +1810,8 @@ async fn direct_restart(
     }
     let restarter = backend.restarter.ok_or(Failure::DirectUnavailable)?;
     let ticket = direct_instance().map_err(|_| Failure::Internal)?;
+    let root = request.root.clone();
+    let reservation = backend.reservation.clone();
     let receiver = {
         let mut tickets = api
             .inner
@@ -1793,14 +1830,27 @@ async fn direct_restart(
                 return Err(Failure::ForceBusy);
             }
         }
-        let receiver =
-            restarter
-                .try_restart(&request.instance)
-                .map_err(|error| match error.kind() {
+        let mut pending = reservation.lock().map_err(|_| Failure::Internal)?;
+        expire_direct_reservation(&mut pending, Instant::now());
+        if pending.is_some() {
+            return Err(Failure::ForceBusy);
+        }
+        *pending = Some(DirectStreamReservation {
+            ticket: ticket.clone(),
+            instance: None,
+            expires: None,
+        });
+        let receiver = match restarter.try_restart(&request.instance) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                *pending = None;
+                return Err(match error.kind() {
                     io::ErrorKind::WouldBlock => Failure::ForceBusy,
                     io::ErrorKind::NotFound => Failure::Changed,
                     _ => Failure::DirectUnavailable,
-                })?;
+                });
+            }
+        };
         tickets.insert(
             ticket.clone(),
             DirectRestartStatus {
@@ -1815,7 +1865,36 @@ async fn direct_restart(
     let ticket_id = ticket.clone();
     tokio::spawn(async move {
         let state = match receiver.await {
-            Ok(Ok(instance)) => DirectRestartState::Ready { instance },
+            Ok(Ok(instance)) => {
+                let ready = worker.inner.direct.lock().ok().is_some_and(|roots| {
+                    let Some(backend) = roots.get(&root) else {
+                        return false;
+                    };
+                    if backend.instance != instance
+                        || !Arc::ptr_eq(&backend.reservation, &reservation)
+                    {
+                        return false;
+                    }
+                    let Ok(mut pending) = reservation.lock() else {
+                        return false;
+                    };
+                    let Some(pending) = pending.as_mut().filter(|pending| {
+                        pending.ticket == ticket_id && pending.instance.is_none()
+                    }) else {
+                        return false;
+                    };
+                    pending.instance = Some(instance.clone());
+                    pending.expires = Some(Instant::now() + DIRECT_RESERVATION_TIME);
+                    true
+                });
+                if ready {
+                    DirectRestartState::Ready { instance }
+                } else {
+                    DirectRestartState::Failed {
+                        message: "direct MFT source changed before reservation".into(),
+                    }
+                }
+            }
             Ok(Err(error)) => DirectRestartState::Failed {
                 message: error.to_string(),
             },
@@ -1823,6 +1902,14 @@ async fn direct_restart(
                 message: "direct MFT supervisor stopped".into(),
             },
         };
+        if matches!(state, DirectRestartState::Failed { .. })
+            && let Ok(mut pending) = reservation.lock()
+            && pending
+                .as_ref()
+                .is_some_and(|pending| pending.ticket == ticket_id)
+        {
+            *pending = None;
+        }
         if let Ok(mut tickets) = worker.inner.direct_restarts.lock()
             && let Some(status) = tickets.get_mut(&ticket_id)
         {
@@ -2744,7 +2831,7 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
     // potentially sensitive root in the WebSocket URL or request logs.
     let request = match timeout(REQUEST_TIMEOUT, socket.recv()).await {
         Ok(Some(Ok(Message::Text(text)))) => {
-            match serde_json::from_str::<super::direct_mft::DirectVerifyRequest>(&text) {
+            match serde_json::from_str::<super::direct_mft::DirectStreamRequest>(&text) {
                 Ok(request) => request,
                 Err(_) => return send(&mut socket, Message::Close(None)).await,
             }
@@ -2781,20 +2868,45 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
     if !current() {
         return send(&mut socket, Message::Close(None)).await;
     }
-    let (mut receiver, terminal, start) = {
+    let claimed = {
+        let mut reservation = backend
+            .reservation
+            .lock()
+            .map_err(|_| StreamError::Transport)?;
+        expire_direct_reservation(&mut reservation, Instant::now());
         let mut live = backend.live.lock().map_err(|_| StreamError::Transport)?;
-        if live.as_ref().is_some_and(DirectLiveHub::is_terminal) {
-            *live = None;
-        }
-        if let Some(hub) = live.as_ref() {
-            let (receiver, terminal) = hub.subscribe();
-            (receiver, terminal, None)
+        if let Some(pending) = reservation.as_ref() {
+            if pending.instance.as_deref() != Some(request.instance.as_str())
+                || request.restart_ticket.as_deref() != Some(pending.ticket.as_str())
+                || live.is_some()
+            {
+                None
+            } else {
+                let (hub, first, start) = DirectLiveHub::start_paused(backend.sender.clone());
+                let (_, terminal) = hub.subscribe();
+                *live = Some(hub);
+                *reservation = None;
+                Some((first, terminal, Some(start)))
+            }
+        } else if request.restart_ticket.is_some() {
+            None
         } else {
-            let (hub, first, start) = DirectLiveHub::start_paused(backend.sender.clone());
-            let (_, terminal) = hub.subscribe();
-            *live = Some(hub);
-            (first, terminal, Some(start))
+            if live.as_ref().is_some_and(DirectLiveHub::is_terminal) {
+                *live = None;
+            }
+            if let Some(hub) = live.as_ref() {
+                let (receiver, terminal) = hub.subscribe();
+                Some((receiver, terminal, None))
+            } else {
+                let (hub, first, start) = DirectLiveHub::start_paused(backend.sender.clone());
+                let (_, terminal) = hub.subscribe();
+                *live = Some(hub);
+                Some((first, terminal, Some(start)))
+            }
         }
+    };
+    let Some((mut receiver, terminal, start)) = claimed else {
+        return send(&mut socket, Message::Close(None)).await;
     };
     // Subscribing precedes the snapshot: the client buffers these events
     // while it loads pages, deduplicates IDs, and restarts if it sees a gap.
@@ -3189,6 +3301,28 @@ mod tests {
     use super::*;
     use std::{path::Path, thread};
     use tokio::sync::{Notify, oneshot};
+
+    #[test]
+    fn direct_stream_reservation_expires_only_after_source_is_ready() {
+        let now = Instant::now();
+        let mut pending = Some(DirectStreamReservation {
+            ticket: "ticket".into(),
+            instance: None,
+            expires: None,
+        });
+        expire_direct_reservation(&mut pending, now + Duration::from_secs(120));
+        assert!(pending.is_some());
+        let ready = pending.as_mut().unwrap();
+        ready.instance = Some("instance".into());
+        ready.expires = Some(now + DIRECT_RESERVATION_TIME);
+        expire_direct_reservation(
+            &mut pending,
+            now + DIRECT_RESERVATION_TIME - Duration::from_millis(1),
+        );
+        assert!(pending.is_some());
+        expire_direct_reservation(&mut pending, now + DIRECT_RESERVATION_TIME);
+        assert!(pending.is_none());
+    }
 
     pub(super) struct SearchProbe {
         started: Arc<Notify>,

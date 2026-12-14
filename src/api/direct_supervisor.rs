@@ -828,22 +828,94 @@ mod tests {
 
     #[tokio::test]
     async fn restart_api_returns_a_ticket_for_the_new_source_instance() {
-        use api::direct_mft::DirectRestartState;
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        use api::direct_mft::{DirectRestartState, LinkIdentity, ObservedLink};
+        struct FreshSource {
+            root: PathBuf,
+            calls: Arc<AtomicUsize>,
+            sent: bool,
+        }
+        impl DirectQuery for FreshSource {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                if self.sent {
+                    return Ok(None);
+                }
+                self.sent = true;
+                Ok(Some(vec![
+                    ObservedLink {
+                        id: 2,
+                        parent_id: 1,
+                        link: LinkIdentity {
+                            parent: 1,
+                            reference: 2,
+                            name: "fresh".into(),
+                        },
+                        observation: crate::scan::Observation {
+                            path: self.root.join("fresh"),
+                            kind: EntryKind::File,
+                            object: None,
+                            links: Some(1),
+                            bytes: ByteSizes {
+                                apparent: Bytes::Known(1),
+                                allocated: Bytes::Known(1),
+                            },
+                            observed_at: std::time::SystemTime::now(),
+                            modified_at: None,
+                            created_at: None,
+                        },
+                    }
+                    .into_provisional_indexed(),
+                ]))
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
-        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), || {
-            api::direct_mft::spawn_direct_worker(2, |requests| {
-                api::direct_mft::serve_direct_requests(
-                    &mut Fake {
-                        generation: 0,
-                        first_valid: Arc::new(AtomicBool::new(true)),
-                    },
-                    requests,
-                );
-                Ok(())
-            })
+        let calls = Arc::new(AtomicUsize::new(0));
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), {
+            let root = root.clone();
+            let calls = calls.clone();
+            move || {
+                let root = root.clone();
+                let calls = calls.clone();
+                api::direct_mft::spawn_direct_worker(2, move |requests| {
+                    api::direct_mft::serve_direct_requests(
+                        &mut FreshSource {
+                            root,
+                            calls,
+                            sent: false,
+                        },
+                        requests,
+                    );
+                    Ok(())
+                })
+            }
         });
         let mut status = supervisor.subscribe();
         let first = tokio::time::timeout(Duration::from_secs(5), async {
@@ -887,6 +959,33 @@ mod tests {
                 .is_err()
         );
         client.verify_direct_mft_root(&root, &second).await.unwrap();
+        // An unrelated client cannot start the scan before the requester has
+        // obtained its first receiver, and the reservation is single-use.
+        assert!(client.subscribe_direct_mft(&root, &second).await.is_err());
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        let mut stream = client
+            .subscribe_restarted_direct_mft(&root, &second, &ticket)
+            .await
+            .unwrap();
+        let api::direct_live::DirectLiveEvent::Batch {
+            sequence, entries, ..
+        } = stream.recv().await.unwrap()
+        else {
+            panic!("first fresh observation missing")
+        };
+        assert_eq!(sequence, 1);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entry.path, root.join("fresh"));
+        assert!(matches!(
+            stream.recv().await.unwrap(),
+            api::direct_live::DirectLiveEvent::Finished { sequence: 1 }
+        ));
+        assert!(
+            client
+                .subscribe_restarted_direct_mft(&root, &second, &ticket)
+                .await
+                .is_err()
+        );
         assert!(index.read().unwrap().roots().unwrap().is_empty());
         supervisor.shutdown().await;
     }

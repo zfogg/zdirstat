@@ -391,6 +391,9 @@ ticket. `/v2/mft/restart/status` reports pending, failure, or a new verified ins
 restart per root is admitted at a time. A ready ticket means the source is ready; it does not
 mean a scan has completed or that a committed index revision exists. Tickets expire on service
 restart or bounded-history eviction.
+The ready ticket reserves the restarted source's first WebSocket receiver for 30 seconds. Its
+holder supplies `restart_ticket` in the stream opening message; other subscribers cannot start
+that source's scan first. The reservation is single-use and expires if it is not claimed.
 An already-open live direct TUI switches to the walk index if its direct candidate is withdrawn.
 It clears the provisional MFT view first and retains the requested directory scope. The walk live
 snapshot limit still applies to that handoff.
