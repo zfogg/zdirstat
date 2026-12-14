@@ -230,14 +230,19 @@ fn managed_mft_selects_direct_or_walk_without_duplicate_indexing() {
             "direct root was also persisted in the walk index"
         );
     } else {
-        let snapshot = runtime
-            .block_on(client.snapshot(&fixture.root))
-            .unwrap()
-            .snapshot
-            .unwrap()
-            .into_snapshot()
-            .unwrap();
-        assert!(snapshot.entries().any(|entry| entry.path.ends_with("file")));
+        // Incremental walk indexing can publish a root-only revision before
+        // the first child. Wait for the requested observation rather than
+        // treating any nonzero watermark as a completed traversal.
+        until("the walk fallback to index the file", || {
+            runtime
+                .block_on(client.snapshot(&fixture.root))
+                .ok()
+                .and_then(|response| response.snapshot)
+                .and_then(|snapshot| snapshot.into_snapshot().ok())
+                .is_some_and(|snapshot| {
+                    snapshot.entries().any(|entry| entry.path.ends_with("file"))
+                })
+        });
     }
     expect_success(fixture.control("request-stop"));
     until("the classified daemon to stop", || {
