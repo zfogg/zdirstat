@@ -23,6 +23,29 @@ pub struct MftByteReader {
     _volume: Volume,
 }
 
+/// A positional reader for the same opened NTFS volume as a [`RawMft`].
+///
+/// The reader owns a duplicate handle, maintains its own logical cursor and
+/// uses explicit-offset reads. `SeekFrom::End` is unsupported. Construct and
+/// use it on its owning thread; no cross-thread handle guarantee is made.
+pub struct VolumeByteReader {
+    // The reader borrows the handle internally, so drop it before the owner.
+    inner: VolumeReader,
+    _volume: Volume,
+}
+
+impl Read for VolumeByteReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(out)
+    }
+}
+
+impl Seek for VolumeByteReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
 impl std::fmt::Debug for MftByteReader {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MftByteReader")
@@ -33,6 +56,20 @@ impl std::fmt::Debug for MftByteReader {
 }
 
 impl RawMft<'_> {
+    /// Open a positional reader for this MFT's already-open volume, without
+    /// resolving its drive letter or mount point again.
+    pub fn volume_byte_reader(
+        &self,
+        buffer_bytes: std::num::NonZeroUsize,
+    ) -> MftResult<VolumeByteReader> {
+        let volume = self.volume.reopen()?;
+        let inner = VolumeReader::new(&volume, self.boot.bytes_per_sector as u64, buffer_bytes)?;
+        Ok(VolumeByteReader {
+            inner,
+            _volume: volume,
+        })
+    }
+
     /// Open an independent, read-only logical `$MFT` byte stream.
     ///
     /// Unlike `record_count()` (extent capacity), this reader's EOF is the

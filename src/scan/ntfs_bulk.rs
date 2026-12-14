@@ -49,7 +49,7 @@ impl<R: Read + Seek> Seek for BufferedSeeker<R> {
 /// must still verify the parent/name link and volume identity before use.
 #[cfg(any(windows, test))]
 pub(super) fn visit_selected(
-    volume: &ntfs_mft::Volume,
+    _volume: &ntfs_mft::Volume,
     mft: &RawMft<'_>,
     serial: u64,
     references: &[u64],
@@ -66,19 +66,15 @@ pub(super) fn visit_selected(
         ));
     }
     #[cfg(windows)]
-    let source: Box<dyn ReadSeek> =
-        match super::ntfs_extents::MftExtentReader::open(volume, mft, serial) {
-            Ok(reader) => Box::new(reader),
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                Box::new(mft.byte_reader().map_err(io::Error::other)?)
-            }
-            Err(error) => return Err(error),
-        };
+    if mft.volume_serial() != serial {
+        return Err(io::Error::other("NTFS record volume changed"));
+    }
     #[cfg(not(windows))]
-    let source: Box<dyn ReadSeek> = {
-        let _ = (volume, serial);
-        Box::new(mft.byte_reader().map_err(io::Error::other)?)
-    };
+    let _ = serial;
+    const BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap();
+    let source = mft
+        .byte_reader_with_buffer_size(BUFFER)
+        .map_err(io::Error::other)?;
     let reader = BufferedSeeker::new(4 * 1024 * 1024, source);
     let options = MftStreamOptions::new(mft.file_record_size()).map_err(io::Error::other)?;
     let mut stream = MftStream::from_reader(reader, options).map_err(io::Error::other)?;

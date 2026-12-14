@@ -71,7 +71,7 @@ use crate::{
     volume::Volume,
 };
 
-pub use byte_reader::MftByteReader;
+pub use byte_reader::{MftByteReader, VolumeByteReader};
 pub use chunk_plan::{RawMftChunkPlanOptions, RawMftChunkPlanOptionsBuilder, RawMftWorkChunk};
 pub use entry_build::{AdsInfo, RawMftChunkBatch, RawMftEntry, RawMftLeanEntry, RawMftLink};
 pub use layout::attribute::FileNameNamespace;

@@ -1001,11 +1001,13 @@ pub(super) fn scan(
             format!("{prefix}/{fd}")
         };
         let expected_reference = root_entry.file_reference.get();
+        #[cfg(windows)]
+        let pinned_source = volume.pinned_source().map_err(io::Error::other)?;
         let open_verified = || -> io::Result<Volume> {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let candidate = Volume::from_device_path(&source).map_err(io::Error::other)?;
             #[cfg(windows)]
-            let candidate = volume_for(&root).map_err(io::Error::other)?;
+            let candidate = pinned_source.open().map_err(io::Error::other)?;
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             let candidate = volume_for(&root).map_err(io::Error::other)?;
             #[cfg(windows)]
@@ -1017,6 +1019,10 @@ pub(super) fn scan(
                 }
             }
             let raw = candidate.raw_mft().map_err(io::Error::other)?;
+            #[cfg(windows)]
+            if raw.volume_serial() != root_object.volume {
+                return Err(io::Error::other("NTFS worker MFT volume changed"));
+            }
             let entry = raw
                 .read_record(root_record)
                 .map_err(io::Error::other)?

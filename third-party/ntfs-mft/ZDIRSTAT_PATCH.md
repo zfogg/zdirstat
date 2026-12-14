@@ -8,6 +8,8 @@ Examples, benchmarks and external test fixtures are omitted.
 The local patch exposes a pinned volume source, duplicates the original handle
 when opening MFT byte readers, exposes the serial parsed from its boot sector,
 and allows callers to select a larger MFT volume-read buffer.
+It also exposes an owned positional volume reader for same-volume directory
+index traversal, without asserting that the reader is transferable across threads.
 This keeps independent readers bound to the originally opened volume instead of
 resolving a potentially changed drive letter or mount path again.
 The vendored Rust source is excluded from repository-wide dprint formatting;

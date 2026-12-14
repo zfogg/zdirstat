@@ -122,36 +122,10 @@ pub(crate) fn inspect_records_visit(
 /// Reuses independent MFT readers across random record inspections. This permits
 /// scoped directory discovery to validate only records in the selected subtree.
 pub(crate) struct MftInspector {
-    stream: ntfs_mft::MftStream<super::ntfs_bulk::BufferedSeeker<InspectorSource>>,
+    stream: ntfs_mft::MftStream<super::ntfs_bulk::BufferedSeeker<ntfs_mft::MftByteReader>>,
     raw_reader: Option<super::ntfs_bulk::BufferedSeeker<ntfs_mft::MftByteReader>>,
     raw_record: Vec<u8>,
     cluster_size: u64,
-}
-
-enum InspectorSource {
-    Logical(ntfs_mft::MftByteReader),
-    #[cfg(windows)]
-    Extents(super::ntfs_extents::MftExtentReader),
-}
-
-impl io::Read for InspectorSource {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Logical(reader) => io::Read::read(reader, bytes),
-            #[cfg(windows)]
-            Self::Extents(reader) => io::Read::read(reader, bytes),
-        }
-    }
-}
-
-impl io::Seek for InspectorSource {
-    fn seek(&mut self, position: io::SeekFrom) -> io::Result<u64> {
-        match self {
-            Self::Logical(reader) => io::Seek::seek(reader, position),
-            #[cfg(windows)]
-            Self::Extents(reader) => io::Seek::seek(reader, position),
-        }
-    }
 }
 
 impl MftInspector {
@@ -164,7 +138,7 @@ impl MftInspector {
         const RANDOM_READ_BUFFER: usize = 16 * 1024;
         let reader = super::ntfs_bulk::BufferedSeeker::new(
             RANDOM_READ_BUFFER,
-            InspectorSource::Logical(mft.byte_reader().map_err(io::Error::other)?),
+            mft.byte_reader().map_err(io::Error::other)?,
         );
         Ok(Self {
             stream: ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?,
@@ -180,16 +154,13 @@ impl MftInspector {
     #[cfg(windows)]
     pub(crate) fn for_discovery(
         mft: &RawMft<'_>,
-        volume: &ntfs_mft::Volume,
+        _volume: &ntfs_mft::Volume,
         serial: u64,
     ) -> io::Result<Self> {
-        let source = match super::ntfs_extents::MftExtentReader::open(volume, mft, serial) {
-            Ok(reader) => InspectorSource::Extents(reader),
-            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                InspectorSource::Logical(mft.byte_reader().map_err(io::Error::other)?)
-            }
-            Err(error) => return Err(error),
-        };
+        if mft.volume_serial() != serial {
+            return Err(io::Error::other("NTFS discovery volume changed"));
+        }
+        let source = mft.byte_reader().map_err(io::Error::other)?;
         let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())
             .map_err(io::Error::other)?
             .resolve_extensions(true);

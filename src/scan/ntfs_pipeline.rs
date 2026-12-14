@@ -173,6 +173,8 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     let (references, offsets) = ordered_slots(&mut ordered)?;
     let mut processed = 0usize;
     let mut extended_index = None;
+    let extended_mft = volume.raw_mft().map_err(io::Error::other)?;
+    const INDEX_BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16 * 1024).unwrap();
     super::ntfs_parallel_records::visit(
         &references,
         volume_id,
@@ -224,7 +226,11 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                     true
                 } else {
                     if extended_index.is_none() {
-                        let candidate = DirectoryIndex::new(super::ntfs_volume::open(volume)?)?;
+                        let candidate = DirectoryIndex::new(
+                            extended_mft
+                                .volume_byte_reader(INDEX_BUFFER)
+                                .map_err(io::Error::other)?,
+                        )?;
                         #[cfg(windows)]
                         candidate.verify_volume_serial(volume_id)?;
                         extended_index = Some(candidate);
@@ -473,6 +479,7 @@ pub(super) fn worker(
     let mft = volume.raw_mft().map_err(io::Error::other)?;
     let mut inspector = MftInspector::new(&mft)?;
     let mut extended_index = None;
+    const INDEX_BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16 * 1024).unwrap();
     drive(&mut |job, cancelled, discovered| {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
@@ -497,7 +504,10 @@ pub(super) fn worker(
             discovered,
             &mut |job| {
                 if extended_index.is_none() {
-                    let index = DirectoryIndex::new(super::ntfs_volume::open(&volume)?)?;
+                    let index = DirectoryIndex::new(
+                        mft.volume_byte_reader(INDEX_BUFFER)
+                            .map_err(io::Error::other)?,
+                    )?;
                     #[cfg(windows)]
                     index.verify_volume_serial(volume_id)?;
                     extended_index = Some(index);
