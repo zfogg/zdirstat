@@ -81,13 +81,17 @@ impl ScanCounts {
     }
 }
 
-/// Render one bounded animation frame for CLI and TUI progress surfaces.
-pub fn progress_line(progress: LoadingProgress, frame: usize, unicode: bool) -> String {
+fn animation_icon(frame: usize, unicode: bool) -> &'static str {
     let icons = if unicode {
         ["ᗧ···", "ᗣ ··", "· ᗧ·", "·· ᗣ"]
     } else {
         [">...", "> ..", ". >.", ".. >"]
     };
+    icons[frame % icons.len()]
+}
+
+/// Render one bounded animation frame for CLI and TUI progress surfaces.
+pub fn progress_line(progress: LoadingProgress, frame: usize, unicode: bool) -> String {
     let total = progress
         .total
         .map_or_else(|| "?".to_owned(), |total| total.to_string());
@@ -116,7 +120,36 @@ pub fn progress_line(progress: LoadingProgress, frame: usize, unicode: bool) -> 
         progress.completed,
         total,
         bar,
-        icons[frame % icons.len()]
+        animation_icon(frame, unicode)
+    )
+}
+
+/// Keep the count visible when a terminal row is too narrow for the full
+/// phase label and bar. The caller still clips exceptionally small rows.
+pub fn progress_line_for_width(
+    progress: LoadingProgress,
+    frame: usize,
+    unicode: bool,
+    width: usize,
+) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let full = progress_line(progress, frame, unicode);
+    if full.width() <= width {
+        return full;
+    }
+    let label = match progress.kind {
+        LoadingKind::Files => "Scanning",
+        LoadingKind::Mft => "MFT",
+        LoadingKind::LocalIndex | LoadingKind::RemoteIndex => "Loading",
+        LoadingKind::RemoteMftRoot | LoadingKind::RemoteMftDirectory => "MFT loading",
+    };
+    let total = progress
+        .total
+        .map_or_else(|| "?".to_owned(), |total| total.to_string());
+    format!(
+        "{label} {}/{total}  {}",
+        progress.completed,
+        animation_icon(frame, unicode)
     )
 }
 
@@ -266,6 +299,21 @@ impl Drop for TerminalLoading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_progress_keeps_counts_and_full_width_keeps_the_phase() {
+        let progress = LoadingProgress {
+            kind: LoadingKind::Files,
+            completed: 42,
+            total: Some(123),
+        };
+        let full = progress_line_for_width(progress, 0, true, 80);
+        assert!(full.contains("Scanning files 42/123"));
+        let narrow = progress_line_for_width(progress, 0, true, 24);
+        assert!(narrow.contains("Scanning 42/123"));
+        assert!(unicode_width::UnicodeWidthStr::width(narrow.as_str()) <= 24);
+        assert_ne!(narrow, progress_line_for_width(progress, 1, true, 24));
+    }
 
     #[test]
     fn scan_counts_separate_mft_records_files_and_fallback() {

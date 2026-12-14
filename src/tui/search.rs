@@ -716,10 +716,11 @@ impl Search {
 
         let status = if self.pending && !self.cancelled {
             (
-                crate::loading::progress_line(
+                crate::loading::progress_line_for_width(
                     self.loading.progress(),
                     self.loading_frame,
                     glyphs == Glyphs::Utf8,
+                    usize::from(area.width),
                 ),
                 StyleRole::Focus,
             )
@@ -1092,6 +1093,8 @@ mod tests {
         assert!(search.animate_loading(now));
         let second = render(&mut search, 80, 12, Theme::Dark);
         assert_ne!(first, second);
+        let narrow = render(&mut search, 24, 12, Theme::Dark);
+        assert!(narrow.contains("Loading 0/?"), "{narrow}");
         assert!(!search.animate_loading(now + Duration::from_millis(99)));
         assert!(search.animate_loading(now + Duration::from_millis(100)));
         search.cancelled = true;

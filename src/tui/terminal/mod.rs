@@ -7004,7 +7004,7 @@ where
                             let text = if let Some(problem) = &scan.problem {
                                 format!("Scan: {problem}")
                             } else {
-                                crate::loading::progress_line(scan.progress, scan_frame, options.glyphs == crate::map::Glyphs::Utf8)
+                                crate::loading::progress_line_for_width(scan.progress, scan_frame, options.glyphs == crate::map::Glyphs::Utf8, usize::from(row.width))
                             };
                             frame.render_widget(Paragraph::new(text), row);
                         }
