@@ -135,6 +135,78 @@ fn unreadable_user_root_is_rejected_before_installation() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn user_install_without_start_registers_and_preserves_existing_config() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let commands = temporary.path().join("commands");
+    let calls = temporary.path().join("systemctl-calls");
+    let config_home = temporary.path().join("config");
+    let data_home = temporary.path().join("data");
+    let state_home = temporary.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&commands).unwrap();
+    let systemctl = commands.join("systemctl");
+    fs::write(
+        &systemctl,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ZDIRSTAT_TEST_CALLS\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(commands).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let install = || {
+        Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+            .args(["service", "install", "--user", "--start=false", "--root"])
+            .arg(&root)
+            .env("XDG_CONFIG_HOME", &config_home)
+            .env("XDG_DATA_HOME", &data_home)
+            .env("XDG_STATE_HOME", &state_home)
+            .env("ZDIRSTAT_TEST_CALLS", &calls)
+            .env("PATH", &path)
+            .env("OTEL_SDK_DISABLED", "true")
+            .output()
+            .unwrap()
+    };
+    let first = install();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let config = config_home.join("zdirstat/zdirstat/config.toml");
+    let original = fs::read_to_string(&config).unwrap();
+    let custom = format!("{original}\n# User settings survive reinstall.\n");
+    fs::write(&config, &custom).unwrap();
+    let second = install();
+    assert!(
+        second.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    assert_eq!(fs::read_to_string(config).unwrap(), custom);
+    assert!(data_home.join("zdirstat/zdirstat/bin/zdirstat").is_file());
+    assert!(config_home.join("systemd/user/zdirstat.service").is_file());
+    let calls = fs::read_to_string(calls).unwrap();
+    assert_eq!(
+        calls.lines().collect::<Vec<_>>(),
+        [
+            "--user daemon-reload",
+            "--user enable zdirstat.service",
+            "--user daemon-reload",
+            "--user enable zdirstat.service",
+        ]
+    );
+}
+
 #[test]
 fn standalone_server_and_indexer_expose_root_and_database_options() {
     let server = run(&["server", "--help"]);
