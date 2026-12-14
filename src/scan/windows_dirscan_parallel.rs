@@ -8,6 +8,18 @@ struct Job {
     node: Node,
 }
 
+enum Task {
+    Scan(Job),
+    Verify(Entry),
+}
+
+struct PendingDirectory {
+    parent: usize,
+    node: Node,
+    children: std::ops::Range<usize>,
+    directories: std::collections::VecDeque<usize>,
+}
+
 struct DirectoryResult {
     worker: usize,
     job: Job,
@@ -23,6 +35,10 @@ struct DirectoryResult {
 enum Message {
     Progress,
     Finished(DirectoryResult),
+    Verified {
+        worker: usize,
+        failure: Option<io::Error>,
+    },
     Failed(io::Error),
 }
 
@@ -39,7 +55,7 @@ fn verify_directory(entry: &Entry) -> io::Result<()> {
 
 fn worker(
     id: usize,
-    jobs: mpsc::Receiver<Job>,
+    jobs: mpsc::Receiver<Task>,
     messages: &mpsc::SyncSender<Message>,
     cancelled: &AtomicBool,
     token: &Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
@@ -47,14 +63,27 @@ fn worker(
     native::apply_worker_token(token)?;
     let mut reusable_buffer = None;
     let mut discovered = 0u64;
-    while let Ok(job) = jobs.recv() {
+    while let Ok(task) = jobs.recv() {
         if cancelled.load(Ordering::Acquire) {
             return Err(interrupted());
         }
+        let job = match task {
+            Task::Scan(job) => job,
+            Task::Verify(entry) => {
+                let failure = verify_directory(&entry).err();
+                messages
+                    .send(Message::Verified {
+                        worker: id,
+                        failure,
+                    })
+                    .map_err(|_| interrupted())?;
+                continue;
+            }
+        };
         let path = &job.node.entry.path;
         let mut children = Vec::new();
         let mut listing_error = None;
-        let mut failure = None;
+        let failure;
         let reader = job
             .node
             .entry
@@ -85,9 +114,9 @@ fn worker(
                     }
                 }
                 reusable_buffer = Some(reader.into_buffer());
-                // The coordinator checks this directory immediately before
-                // and after publishing its children. Reopening it here adds
-                // no identity evidence between those two checks.
+                // Validate in the worker so directory reopens can overlap.
+                // The coordinator checks again after publishing children.
+                failure = verify_directory(&job.node.entry).err();
             }
             Err(error) => failure = Some(error),
         }
@@ -107,7 +136,7 @@ fn worker(
 fn publish_directory<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
     scan: &mut Scan<'_, F>,
     result: DirectoryResult,
-) -> io::Result<()> {
+) -> io::Result<Option<PendingDirectory>> {
     let DirectoryResult {
         job,
         mut children,
@@ -117,8 +146,7 @@ fn publish_directory<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
     } = result;
     let Job { parent, mut node } = job;
     let path = node.entry.path.clone();
-    let initial = failure.or_else(|| verify_directory(&node.entry).err());
-    if let Some(error) = initial {
+    if let Some(error) = failure {
         node.entry.stale = error.kind() != io::ErrorKind::PermissionDenied;
         node.entry.coverage = Coverage::Unobserved;
         node.retain_missing = true;
@@ -128,11 +156,10 @@ fn publish_directory<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
             path: &path,
             coverage: Coverage::Unobserved,
         });
-        return Ok(());
+        return Ok(None);
     }
     let first_child = scan.nodes.len();
     let queued = scan.directories.len();
-    let mut coverage = Coverage::Partial;
     if let Some(error) = listing_error {
         scan.issue(&path, &error);
     }
@@ -173,21 +200,93 @@ fn publish_directory<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
         }
         scan.add(Some(parent), child, Vec::new());
     }
-    if let Err(error) = verify_directory(&node.entry) {
-        scan.nodes.truncate(first_child);
-        scan.directories.truncate(queued);
-        node.entry.stale = true;
-        coverage = Coverage::Unobserved;
+    Ok(Some(PendingDirectory {
+        parent,
+        node,
+        children: first_child..scan.nodes.len(),
+        directories: scan.directories.split_off(queued),
+    }))
+}
+
+fn complete_directory<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
+    scan: &mut Scan<'_, F>,
+    mut pending: PendingDirectory,
+    failure: Option<io::Error>,
+    invalid: &mut Vec<std::ops::Range<usize>>,
+) {
+    let path = pending.node.entry.path.clone();
+    let coverage = if let Some(error) = failure {
+        if !pending.children.is_empty() {
+            invalid.push(pending.children);
+        }
+        pending.node.entry.stale = true;
         scan.issue(&path, &error);
-    }
-    node.entry.coverage = coverage;
-    node.retain_missing = true;
-    scan.nodes[parent] = node;
+        Coverage::Unobserved
+    } else {
+        scan.directories.append(&mut pending.directories);
+        Coverage::Partial
+    };
+    pending.node.entry.coverage = coverage;
+    pending.node.retain_missing = true;
+    scan.nodes[pending.parent] = pending.node;
     scan.emit(ScanEvent::DirectoryFinished {
         path: &path,
         coverage,
     });
-    Ok(())
+}
+
+fn remove_invalid_nodes(
+    nodes: &mut Vec<Node>,
+    invalid: &[std::ops::Range<usize>],
+) -> io::Result<()> {
+    if invalid.is_empty() {
+        return Ok(());
+    }
+    let mut removed = Vec::new();
+    removed
+        .try_reserve_exact(nodes.len())
+        .map_err(io::Error::other)?;
+    removed.resize(nodes.len(), false);
+    for range in invalid {
+        let slice = removed
+            .get_mut(range.clone())
+            .ok_or_else(|| io::Error::other("invalid directory rollback range"))?;
+        slice.fill(true);
+    }
+    let mut mapping = Vec::new();
+    mapping
+        .try_reserve_exact(nodes.len())
+        .map_err(io::Error::other)?;
+    mapping.resize(nodes.len(), usize::MAX);
+    let mut old = 0;
+    let mut kept = 0;
+    let mut invalid_parent = false;
+    nodes.retain_mut(|node| {
+        let index = old;
+        old += 1;
+        if removed[index] {
+            return false;
+        }
+        if let Some(parent) = node.parent {
+            let Some(&mapped) = mapping.get(parent) else {
+                invalid_parent = true;
+                return false;
+            };
+            if mapped == usize::MAX {
+                invalid_parent = true;
+                return false;
+            }
+            node.parent = Some(mapped);
+        }
+        mapping[index] = kept;
+        kept += 1;
+        true
+    });
+    if invalid_parent {
+        Err(io::Error::other("removed directory has surviving children"))
+    } else {
+        Ok(())
+    }
 }
 
 /// Scan with independently opened directory handles and bounded worker messages.
@@ -223,11 +322,12 @@ pub(super) fn scan(
     let mut scan = Scan::new(&mut on_event);
     scan.emit(ScanEvent::Started(&root));
     scan.add(None, root_observation, root_issues);
+    let mut invalid = Vec::new();
     let outcome = thread::scope(|scope| {
         let (messages, received) = mpsc::sync_channel::<Message>(workers * 4);
         let mut senders = Vec::with_capacity(workers);
         for id in 0..workers {
-            let (sender, jobs) = mpsc::sync_channel::<Job>(1);
+            let (sender, jobs) = mpsc::sync_channel::<Task>(1);
             senders.push(sender);
             let messages = messages.clone();
             let token = token.clone();
@@ -247,6 +347,7 @@ pub(super) fn scan(
         drop(messages);
         let result = (|| {
             let mut idle: Vec<_> = (0..workers).collect();
+            let mut pending: Vec<Option<PendingDirectory>> = (0..workers).map(|_| None).collect();
             let mut active = 0usize;
             loop {
                 while !idle.is_empty() && !scan.cancelled {
@@ -255,7 +356,7 @@ pub(super) fn scan(
                     };
                     let id = idle.pop().unwrap();
                     senders[id]
-                        .send(Job { parent, node })
+                        .send(Task::Scan(Job { parent, node }))
                         .map_err(|_| io::Error::other("directory scan worker stopped"))?;
                     active += 1;
                 }
@@ -272,8 +373,25 @@ pub(super) fn scan(
                     Message::Progress => scan.emit(ScanEvent::Discovering),
                     Message::Finished(result) => {
                         active -= 1;
-                        idle.push(result.worker);
-                        publish_directory(&mut scan, result)?;
+                        let worker = result.worker;
+                        if let Some(directory) = publish_directory(&mut scan, result)? {
+                            let entry = directory.node.entry.clone();
+                            pending[worker] = Some(directory);
+                            senders[worker].send(Task::Verify(entry)).map_err(|_| {
+                                io::Error::other("directory verification worker stopped")
+                            })?;
+                            active += 1;
+                        } else {
+                            idle.push(worker);
+                        }
+                    }
+                    Message::Verified { worker, failure } => {
+                        active -= 1;
+                        let directory = pending[worker]
+                            .take()
+                            .ok_or_else(|| io::Error::other("unexpected directory verification"))?;
+                        complete_directory(&mut scan, directory, failure, &mut invalid);
+                        idle.push(worker);
                     }
                     Message::Failed(error) => return Err(error),
                 }
@@ -286,6 +404,7 @@ pub(super) fn scan(
         result
     });
     outcome?;
+    remove_invalid_nodes(&mut scan.nodes, &invalid)?;
     scan.issue(
         &root,
         &io::Error::new(
@@ -306,6 +425,69 @@ pub(super) fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_compacts_interleaved_nodes_and_remaps_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let bad = root.path().join("bad");
+        let good = root.path().join("good");
+        fs::create_dir(&bad).unwrap();
+        fs::create_dir(&good).unwrap();
+        fs::write(bad.join("child"), b"bad").unwrap();
+        fs::write(good.join("child"), b"good").unwrap();
+        let mut callback = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut callback);
+        for (parent, path) in [
+            (None, root.path().to_owned()),
+            (Some(0), bad.clone()),
+            (Some(0), good.clone()),
+            (Some(1), bad.join("child")),
+            (Some(2), good.join("child")),
+        ] {
+            let (observation, issues) = native::observe(&path).unwrap();
+            scan.add(parent, observation, issues);
+        }
+        let invalid = 3..4;
+        remove_invalid_nodes(&mut scan.nodes, std::slice::from_ref(&invalid)).unwrap();
+        assert_eq!(scan.nodes.len(), 4);
+        assert_eq!(scan.nodes[3].entry.path, good.join("child"));
+        assert_eq!(scan.nodes[3].parent, Some(2));
+    }
+
+    #[test]
+    fn concurrent_verification_matches_native_tree() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..128 {
+            let directory = root.path().join(format!("directory-{index:03}"));
+            fs::create_dir(&directory).unwrap();
+            for file in 0..3 {
+                fs::write(
+                    directory.join(format!("file-{file}")),
+                    vec![1; index + file + 1],
+                )
+                .unwrap();
+            }
+        }
+        let fast = scan(root.path(), None, 8, |_| ControlFlow::Continue(()))
+            .unwrap()
+            .snapshot;
+        let native = NativeSnapshotProvider
+            .scan(root.path(), None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let entries = |snapshot: &Snapshot| {
+            snapshot
+                .entries()
+                .map(|entry| {
+                    (
+                        entry.path.clone(),
+                        (entry.kind, entry.object, entry.observed_bytes.apparent),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        assert_eq!(entries(&fast), entries(&native));
+        assert_eq!(fast.root().descendants, native.root().descendants);
+    }
 
     #[test]
     fn retains_hard_links_and_missing_prior_entries() {
@@ -401,6 +583,10 @@ mod tests {
         let directory = root.path().join("directory");
         fs::create_dir(&directory).unwrap();
         fs::write(directory.join("file"), b"x").unwrap();
+        fs::create_dir(directory.join("nested")).unwrap();
+        fs::write(directory.join("nested/grandchild"), b"x").unwrap();
+        fs::create_dir(root.path().join("sibling")).unwrap();
+        fs::write(root.path().join("sibling/file"), b"ok").unwrap();
         let canonical = absolute_root(&directory).unwrap();
         let mut changed = false;
         let tree = scan(root.path(), None, 2, |event| {
@@ -428,6 +614,17 @@ mod tests {
                 .any(|entry| entry.path == canonical.join("file"))
         );
         assert!(
+            !tree
+                .snapshot
+                .entries()
+                .any(|entry| entry.path == canonical.join("nested/grandchild"))
+        );
+        assert!(
+            tree.snapshot.entries().any(
+                |entry| entry.path == absolute_root(&root.path().join("sibling/file")).unwrap()
+            )
+        );
+        assert!(
             tree.snapshot
                 .issues()
                 .iter()
@@ -436,14 +633,52 @@ mod tests {
     }
 
     #[test]
+    fn changed_directory_retains_prior_children_as_stale() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("directory");
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("file"), b"original").unwrap();
+        let previous = scan(root.path(), None, 2, |_| ControlFlow::Continue(()))
+            .unwrap()
+            .snapshot;
+        let canonical = absolute_root(&directory).unwrap();
+        let mut changed = false;
+        let current = scan(root.path(), Some(&previous), 2, |event| {
+            if let ScanEvent::Observed(observation) = event
+                && observation.path == canonical.join("file")
+            {
+                fs::rename(&directory, root.path().join("old-directory")).unwrap();
+                fs::create_dir(&directory).unwrap();
+                changed = true;
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+        .snapshot;
+        assert!(changed);
+        let retained = current
+            .entries()
+            .find(|entry| entry.path == canonical.join("file"))
+            .unwrap();
+        assert!(retained.stale);
+        assert_eq!(retained.coverage, Coverage::Unobserved);
+    }
+
+    #[test]
     fn emits_parents_before_descendants() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("one/two")).unwrap();
         fs::write(root.path().join("one/two/file"), b"x").unwrap();
         let mut observed = Vec::new();
+        let mut finished = Vec::new();
+        let mut sequence = 0usize;
         scan(root.path(), None, 2, |event| {
+            sequence += 1;
             if let ScanEvent::Observed(observation) = event {
-                observed.push(observation.path.clone());
+                observed.push((observation.path.clone(), sequence));
+            }
+            if let ScanEvent::DirectoryFinished { path, .. } = event {
+                finished.push((path.to_owned(), sequence));
             }
             ControlFlow::Continue(())
         })
@@ -456,14 +691,26 @@ mod tests {
         ] {
             let index = observed
                 .iter()
-                .position(|observed| observed == &path)
+                .position(|(observed, _)| observed == &path)
                 .unwrap();
             let parent = path.parent().unwrap();
             let parent_index = observed
                 .iter()
-                .position(|observed| observed == parent)
+                .position(|(observed, _)| observed == parent)
                 .unwrap();
             assert!(parent_index < index, "parent must be emitted first");
+            if parent != root {
+                let ancestor = parent.parent().unwrap();
+                let finished_at = finished
+                    .iter()
+                    .find(|(path, _)| path == ancestor)
+                    .unwrap()
+                    .1;
+                assert!(
+                    finished_at < observed[index].1,
+                    "ancestor must be verified before scanning its child directory"
+                );
+            }
         }
     }
 }

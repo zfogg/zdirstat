@@ -524,6 +524,15 @@ pub(super) fn observation(
     evidence: &ntfs::MftEvidence,
     volume: u64,
 ) -> Observation {
+    observation_owned(path.to_owned(), entry, evidence, volume)
+}
+
+pub(super) fn observation_owned(
+    path: PathBuf,
+    entry: &RawMftEntry,
+    evidence: &ntfs::MftEvidence,
+    volume: u64,
+) -> Observation {
     let (kind, bytes, timestamps_complete) = record_measurements(entry, evidence);
     let timestamp = |value: ntfs_mft::Filetime| {
         (timestamps_complete && !value.is_zero())
@@ -531,7 +540,7 @@ pub(super) fn observation(
             .flatten()
     };
     Observation {
-        path: path.to_owned(),
+        path,
         kind,
         object: Some(object_id(entry, volume)),
         links: Some(entry.hard_link_count.into()),
@@ -639,7 +648,7 @@ where
         match event {
             Event::Discovered => scan.emit(ScanEvent::FileFound),
             Event::DiscoveryFinished => scan.emit(ScanEvent::DiscoveryFinished),
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, all(test, target_os = "linux")))]
             Event::Processed(super::ntfs_pipeline::ScanOutput::Progress) => {
                 scan.emit(ScanEvent::Discovering)
             }
@@ -657,11 +666,11 @@ where
                     ));
                     return ControlFlow::Break(());
                 };
-                let path = observation.path.clone();
-                let directory = observation.kind == EntryKind::Directory;
+                let path =
+                    (observation.kind == EntryKind::Directory).then(|| observation.path.clone());
                 let id = scan.nodes.len();
                 scan.add(Some(parent), observation, Vec::new());
-                if directory {
+                if let Some(path) = path {
                     parents.insert(path, id);
                 }
             }
@@ -879,6 +888,55 @@ mod scoped_identity_tests {
         source.open_index_with_flow(&complete).unwrap();
         assert!(complete.inspected.get() > 1);
         assert_eq!(complete.credits.get(), complete.inspected.get());
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn scoped_provider_preserves_nested_parents() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = mount.join("sample");
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let (root_observation, issues) = native::observe(&root).unwrap();
+        let object = root_observation.object.unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(&root).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let reader = super::super::ntfs_volume::open(&volume).unwrap();
+        let index = super::super::ntfs_index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
+        let tree = scan_scoped(
+            index,
+            &root,
+            reference,
+            object,
+            root_observation,
+            issues,
+            None,
+            SystemTime::now(),
+            2,
+            || Volume::from_mount_point(&mount).map_err(io::Error::other),
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let find = |path: &Path| {
+            tree.snapshot
+                .entries()
+                .find(|entry| entry.path == path)
+                .unwrap()
+        };
+        let directory = find(&root.join("sub"));
+        assert_eq!(directory.parent, Some(tree.snapshot.root().id));
+        assert_eq!(
+            find(&root.join("hello.txt")).parent,
+            Some(tree.snapshot.root().id)
+        );
+        assert_eq!(
+            find(&root.join("sub/hardlink.txt")).parent,
+            Some(directory.id)
+        );
     }
 
     #[test]

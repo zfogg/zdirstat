@@ -67,6 +67,24 @@ pub struct Volume {
 }
 
 impl Volume {
+    /// Open a disposable image for integration tests without raw-volume access.
+    #[cfg(all(windows, feature = "fixture-image"))]
+    #[doc(hidden)]
+    pub fn from_fixture_image(path: &Path) -> Result<Self, MftError> {
+        use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x40000000)
+            .open(path)?;
+        if !file.metadata()?.is_file() {
+            return Err(std::io::Error::other("fixture image is not a regular file").into());
+        }
+        Ok(Self {
+            handle: HANDLE(file.into_raw_handle()),
+            source: VolumeSource::MountPoint(path.to_owned()),
+        })
+    }
+
     /// Capture a source that duplicates this open volume, without resolving its
     /// mount point or drive letter again. Each duplicate retains the same OS
     /// file object; raw reads use explicit offsets.

@@ -1143,7 +1143,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.trusted_roots_count == 1);
         if mark_type == 1 || mark_type == 2 {
             events.send(key(KeyCode::F(3), KeyModifiers::NONE)).unwrap();
@@ -1502,14 +1504,18 @@ mod paged_host_races {
                 .send(key(KeyCode::Right, KeyModifiers::NONE))
                 .unwrap();
             wait(&|state| state.active.as_ref() == Some(&marked));
-            events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
             wait(&|state| state.marks == 0 && state.quarantined == 0);
             let before = std::cell::Cell::new(0);
             wait(&|state| {
                 before.set(state.processed_inputs);
                 state.marks == 0
             });
-            events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+            events
+                .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+                .unwrap();
             wait(&|state| state.processed_inputs > before.get() && state.marks == 0);
             assert_eq!(fs::read(&marked).unwrap(), b"old");
         }
@@ -1680,7 +1686,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1 && state.trusted_roots_count == 1);
         let (entered, seen) = std::sync::mpsc::channel();
         let (release, released) = tokio::sync::oneshot::channel();
@@ -2047,7 +2055,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&original));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1);
         events
             .send(key(KeyCode::Enter, KeyModifiers::CONTROL))
@@ -2289,7 +2299,9 @@ mod paged_host_races {
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
         wait(&|state| state.active.as_ref() == Some(&marked));
-        events.send(key(KeyCode::Tab, KeyModifiers::NONE)).unwrap();
+        events
+            .send(key(KeyCode::Char(' '), KeyModifiers::NONE))
+            .unwrap();
         wait(&|state| state.marks == 1 && state.tracked == 1);
         let observation = |path: PathBuf, kind: EntryKind, bytes: u64| Observation {
             path,
@@ -5272,7 +5284,14 @@ mod paged_host_races {
         events
             .send(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-        wait(&|state| state.search_ready);
+        wait(&|state| {
+            state.search_ready
+                && !state.flags_changed
+                && !state.interest_blocked
+                && !state.quarantine_all
+                && !state.source_jump_pending
+                && !state.page_loading
+        });
         events
             .send(key(KeyCode::Delete, KeyModifiers::NONE))
             .unwrap();

@@ -13,15 +13,16 @@ and [`FinderBasic.cpp`](https://github.com/windirstat/windirstat/blob/b1a96a146f
 The implementation here uses the existing MIT-licensed `ntfs-mft` parser and
 Windows retrieval pointers to apply the sequential-read and parent-reference
 design to an explicitly chosen Windows MFT scan, including a selected subtree.
-Its current reader orders runs by physical position and reads synchronously;
-WinDirStat also reads runs in parallel on devices without a seek penalty.
+The whole-volume path uses independent readers in parallel when Windows reports
+no seek penalty; otherwise it uses a sequential extent reader. Windows volume
+reads use overlapped handles, with each reader waiting for its own operation.
 WinDirStat's source is
 GPL-3.0-or-later; no WinDirStat source is incorporated. A live MFT pass is not
 a snapshot: unverified continuity and incomplete metadata remain partial.
 
 Issue [#68](https://github.com/zfogg/zdirstat/issues/68) proposes a fast
-whole-volume scanner. This document records the integration constraints; it
-does not describe an implemented NTFS provider.
+whole-volume scanner. This document records the investigation and remaining
+integration constraints alongside the experimental provider.
 
 ## Upstream assessment
 
@@ -62,9 +63,10 @@ assessment, not independent validation of correctness.
 
 The project owner subsequently prioritized the fastest suitable libraries over
 the specific `dirstats-ntfs` dependency. Continue evaluating the alternative
-provider on that basis. Its initial parallel scan is followed by serial record
-inspection, so measure both stages on a representative Windows volume before
-choosing an optimization. WinDirStat reads MFT extents using aligned 4 MiB
+provider on that basis. The scoped path discovers links and then verifies
+selected records using bounded workers; the whole-volume path has a separate
+compact collector. Measure these stages on a representative Windows volume
+before choosing an optimization. WinDirStat reads MFT extents using aligned 4 MiB
 buffers and overlapped I/O, parsing records as they arrive; see its
 [scanner implementation](https://github.com/windirstat/windirstat/blob/master/windirstat/FinderNtfs.cpp).
 Different evidence and accounting make published timings insufficient for a
@@ -73,10 +75,11 @@ library speed ranking; compare equivalent outputs and report discrepancies.
 The experimental Windows subtree path now discovers names from directory
 indexes, sorts distinct full MFT references by slot, and reads them through a
 bounded 4 MiB buffer. Each link is checked against its sequence-bearing record
-before publication; extended names use the validated volume index. This path
-has not yet been benchmarked on the requested large Windows tree. The separate
-whole-volume bulk collector still retains volume-wide records and can exceed
-its 1 GiB retained-data limit. Neither path has journal-fenced coverage.
+before publication; extended names use the validated volume index. A previous
+large Windows-tree run did not complete successfully, and the current head
+still needs a matched live-volume comparison. The separate whole-volume bulk
+collector retains volume-wide compact records and names; full-volume peak
+memory has not been established. Neither path has journal-fenced coverage.
 
 The published metadata declares `ntfs-mft` MIT and `ntfs-reader` MIT OR
 Apache-2.0. Those declarations do not resolve zdirstat's own unspecified

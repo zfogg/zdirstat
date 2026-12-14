@@ -342,8 +342,9 @@ impl Records {
         }];
         let mut pending = VecDeque::from([0usize]);
         let mut directories = HashSet::from([root]);
+        let mut seen_names = HashSet::new();
         while let Some(parent) = pending.pop_front() {
-            let mut seen_names = HashSet::new();
+            seen_names.clear();
             let reference = self.bases[paths[parent].record_index].reference;
             let first = self
                 .names
@@ -376,7 +377,7 @@ impl Records {
                     return Err(io::Error::other("invalid NTFS path component"));
                 }
                 seen_names.try_reserve(1).map_err(io::Error::other)?;
-                if !seen_names.insert(name.clone()) {
+                if !seen_names.insert(units) {
                     return Err(io::Error::other("duplicate NTFS path"));
                 }
                 let path = paths[parent].path.join(name);
@@ -721,6 +722,56 @@ mod tests {
     }
 
     #[test]
+    fn compact_paths_allow_same_name_in_different_directories() {
+        let root = (3u64 << 48) | 5;
+        let first = (7u64 << 48) | 24;
+        let second = (8u64 << 48) | 25;
+        let file = (9u64 << 48) | 26;
+        let mut names = Names::default();
+        names
+            .push(root, first, &[b'a' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(root, second, &[b'b' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(first, file, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(second, file, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names.finish();
+        let mut positions = vec![usize::MAX; 27];
+        positions[5] = 0;
+        positions[24] = 1;
+        positions[25] = 2;
+        positions[26] = 3;
+        let records = Records {
+            bases: vec![
+                base(root, DIRECTORY | KIND_DIRECTORY),
+                base(first, DIRECTORY | KIND_DIRECTORY),
+                base(second, DIRECTORY | KIND_DIRECTORY),
+                base(file, 0),
+            ],
+            positions,
+            names,
+            unaccounted: 0,
+            unknown_bitmap: 0,
+        };
+        let paths = records.paths_under(root, Path::new("root")).unwrap();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.path == Path::new("root").join("a").join("x"))
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.path == Path::new("root").join("b").join("x"))
+        );
+    }
+
+    #[test]
     fn compact_paths_reject_duplicate_names_with_different_targets() {
         let root = (3u64 << 48) | 5;
         let first = (7u64 << 48) | 24;
@@ -766,6 +817,89 @@ mod tests {
         assert_eq!(observed.bytes.apparent, Bytes::Unknown);
         assert_eq!(observed.bytes.allocated, Bytes::Unknown);
         assert!(!value.names_complete());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with an NTFS image"]
+    fn windows_image_compact_collection_matches_single_worker() {
+        use std::ops::ControlFlow;
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_fixture_image(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft.read_record(5).unwrap().unwrap().file_reference.get();
+        let source = volume.pinned_source().unwrap();
+        let serial = mft.volume_serial();
+        let started = std::time::Instant::now();
+        let sequential = collect(&volume, &mft, serial, |_, _| ControlFlow::Continue(())).unwrap();
+        let single_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let parallel = collect_parallel(
+            &mft,
+            serial,
+            8,
+            &|| source.open().map_err(io::Error::other),
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let parallel_time = started.elapsed();
+        assert_eq!(sequential.unaccounted, parallel.unaccounted);
+        assert_eq!(sequential.unknown_bitmap, parallel.unknown_bitmap);
+        let root = Path::new(r"C:\zdirstat-image-fixture");
+        let convert = |records: &Records| {
+            let mut entries: Vec<_> = records
+                .paths_under(reference, root)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    let observation =
+                        records.bases[path.record_index].observation_owned(path.path, serial);
+                    (
+                        observation.path,
+                        observation.kind,
+                        observation.object,
+                        observation.bytes,
+                        observation.links,
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let single = convert(&sequential);
+        let multiple = convert(&parallel);
+        if let Some(minimum) = std::env::var_os("ZDIRSTAT_NTFS_MIN_ENTRIES") {
+            assert!(single.len() >= minimum.to_string_lossy().parse::<usize>().unwrap());
+        }
+        assert_eq!(single, multiple);
+        let started = std::time::Instant::now();
+        let paths = parallel.paths_under(reference, root).unwrap();
+        let reconstruction = started.elapsed();
+        let started = std::time::Instant::now();
+        let mut callback = |_: super::super::ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = super::super::Scan::new(&mut callback);
+        for path in paths {
+            let observation =
+                parallel.bases[path.record_index].observation_owned(path.path, serial);
+            scan.add(path.parent, observation, Vec::new());
+        }
+        for node in &mut scan.nodes {
+            if node.entry.kind == EntryKind::Directory {
+                node.entry.coverage = crate::snapshot::Coverage::Partial;
+                node.retain_missing = true;
+            }
+        }
+        let snapshot = scan
+            .finish(None, std::time::SystemTime::now())
+            .unwrap()
+            .snapshot;
+        let snapshot_time = started.elapsed();
+        assert_eq!(snapshot.entries().len(), single.len());
+        assert_eq!(snapshot.root().coverage, crate::snapshot::Coverage::Partial);
+        eprintln!(
+            "{} compact image paths: one worker {single_time:?}, eight workers {parallel_time:?}, reconstruction {reconstruction:?}, snapshot {snapshot_time:?}",
+            single.len()
+        );
     }
 
     #[cfg(target_os = "linux")]

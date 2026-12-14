@@ -47,7 +47,7 @@ impl<R: Read + Seek> Seek for BufferedSeeker<R> {
 /// Read selected, sorted MFT references from a bounded buffered stream. Every
 /// returned record must match the full sequence-bearing reference. The caller
 /// must still verify the parent/name link and volume identity before use.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) fn visit_selected(
     _volume: &ntfs_mft::Volume,
     mft: &RawMft<'_>,
@@ -75,9 +75,10 @@ pub(super) fn visit_selected(
     let source = mft
         .byte_reader_with_buffer_size(BUFFER)
         .map_err(io::Error::other)?;
-    let reader = BufferedSeeker::new(4 * 1024 * 1024, source);
     let options = MftStreamOptions::new(mft.file_record_size()).map_err(io::Error::other)?;
-    let mut stream = MftStream::from_reader(reader, options).map_err(io::Error::other)?;
+    // The volume reader already caches data. A second BufReader adds another
+    // copy while providing no additional read-ahead.
+    let mut stream = MftStream::from_reader(source, options).map_err(io::Error::other)?;
     for &reference in references {
         let number = reference & RECORD_MASK;
         if number >= mft.record_count() {
@@ -331,6 +332,55 @@ mod buffered_tests {
         reader.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [4]);
         assert_eq!(after - before, 1);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_image_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with allocated MFT records"]
+    fn scattered_selected_records_match_individual_reads() {
+        let image = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_fixture_image(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let mut expected = Vec::new();
+        for number in (24..mft.record_count()).step_by(97) {
+            if mft.bitmap_usage(number) == Some(true)
+                && let Some(entry) = mft.read_record(number).unwrap()
+                && entry.is_used
+                && entry.base_reference().is_none()
+            {
+                expected.push((
+                    entry.file_reference.get(),
+                    entry.is_directory,
+                    entry.file_name,
+                ));
+            }
+        }
+        assert!(expected.len() >= 100);
+        let references: Vec<_> = expected.iter().map(|entry| entry.0).collect();
+        let mut actual = Vec::new();
+        let started = std::time::Instant::now();
+        visit_selected(
+            &volume,
+            &mft,
+            mft.volume_serial(),
+            &references,
+            |reference, record| {
+                let entry = record?.entry;
+                actual.push((reference, entry.is_directory, entry.file_name));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(actual, expected);
+        eprintln!(
+            "matched {} scattered MFT records in {elapsed:?}",
+            actual.len()
+        );
     }
 }
 

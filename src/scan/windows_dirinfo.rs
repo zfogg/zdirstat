@@ -21,8 +21,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::ERROR_NO_MORE_FILES,
     Storage::FileSystem::{
-        FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+        FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
     },
 };
 
@@ -35,12 +36,16 @@ const DIRECTORY: u32 = 0x10;
 const REPARSE: u32 = 0x400;
 const SPARSE_OR_COMPRESSED: u32 = 0x200 | 0x800;
 const SYMLINK_TAG: u32 = 0xa000_000c;
+// Each worker reuses this buffer across directories; large listings are read
+// in multiple calls rather than retaining several MiB per worker.
+const DIRECTORY_BUFFER_BYTES: usize = 64 * 1024;
 
 pub(super) struct DirectoryReader {
     file: fs::File,
     volume: u64,
     buffer: Box<[u64]>,
     offset: Option<usize>,
+    batch_observed_at: SystemTime,
     finished: bool,
 }
 
@@ -53,9 +58,26 @@ impl DirectoryReader {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
             .open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_dir()
-            || metadata.file_attributes() & REPARSE != 0
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: the handle is live and the output points to a correctly
+        // sized writable FILE_ATTRIBUTE_TAG_INFO.
+        let attributes = if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } == 0
+        {
+            // Some providers lack this information class while still
+            // supporting the ordinary metadata query.
+            file.metadata()?.file_attributes()
+        } else {
+            tag.FileAttributes
+        };
+        if attributes & DIRECTORY == 0
+            || attributes & REPARSE != 0
             || native::file_identity(&file)? != Some(expected)
         {
             return Err(io::Error::other("directory changed during scan"));
@@ -84,9 +106,11 @@ impl DirectoryReader {
         Ok(Self {
             file,
             volume: expected.volume,
-            buffer: buffer
-                .unwrap_or_else(|| vec![0; 4 * 1024 * 1024 / size_of::<u64>()].into_boxed_slice()),
+            buffer: buffer.unwrap_or_else(|| {
+                vec![0; DIRECTORY_BUFFER_BYTES / size_of::<u64>()].into_boxed_slice()
+            }),
             offset: None,
+            batch_observed_at: SystemTime::now(),
             finished: false,
         })
     }
@@ -118,6 +142,8 @@ impl DirectoryReader {
                     return (error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32))
                         .then_some(Err(error));
                 }
+                // The returned entries were observed together by this call.
+                self.batch_observed_at = SystemTime::now();
                 self.offset = Some(0);
             }
             let offset = self.offset.unwrap();
@@ -211,7 +237,7 @@ impl DirectoryReader {
                         u64::try_from(allocation).map_or(Bytes::Unknown, Bytes::Known)
                     },
                 },
-                observed_at: SystemTime::now(),
+                observed_at: self.batch_observed_at,
                 modified_at: timestamp(offset_of!(FILE_ID_EXTD_DIR_INFO, LastWriteTime)),
                 created_at: timestamp(offset_of!(FILE_ID_EXTD_DIR_INFO, CreationTime)),
             }));
@@ -223,6 +249,27 @@ impl DirectoryReader {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn small_buffer_reads_all_directory_batches() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..40 {
+            fs::write(root.path().join(format!("file-{index:03}")), b"x").unwrap();
+        }
+        let parent = native::observe(root.path()).unwrap().0;
+        let buffer = vec![0; 512 / size_of::<u64>()].into_boxed_slice();
+        let mut reader =
+            DirectoryReader::open_reusing(root.path(), parent.object.unwrap(), Some(buffer))
+                .unwrap();
+        let mut paths = std::collections::BTreeSet::new();
+        while let Some(result) = reader.next(root.path()) {
+            assert!(paths.insert(result.unwrap().path));
+        }
+        assert_eq!(paths.len(), 40);
+        for index in 0..40 {
+            assert!(paths.contains(&root.path().join(format!("file-{index:03}"))));
+        }
+    }
 
     #[test]
     fn verify_path_rejects_replaced_directory_and_file() {
@@ -251,12 +298,17 @@ mod tests {
         let parent = native::observe(root.path()).unwrap().0;
         let mut reader = DirectoryReader::open(root.path(), parent.object.unwrap()).unwrap();
         let mut results = BTreeMap::new();
+        let before = SystemTime::now();
         while let Some(result) = reader.next(root.path()) {
             let observation = result.unwrap();
             results.insert(observation.path.clone(), observation);
         }
+        let after = SystemTime::now();
         assert_eq!(results.len(), 4);
+        let observed_at = results.values().next().unwrap().observed_at;
+        assert!(observed_at >= before && observed_at <= after);
         for (path, actual) in &results {
+            assert_eq!(actual.observed_at, observed_at);
             let (expected, issues) = native::observe(path).unwrap();
             assert!(issues.is_empty(), "{issues:?}");
             assert_eq!(actual.kind, expected.kind);

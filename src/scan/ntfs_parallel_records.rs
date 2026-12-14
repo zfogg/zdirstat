@@ -8,6 +8,7 @@ use std::{
     thread,
 };
 
+#[cfg(any(windows, all(test, target_os = "linux")))]
 use ntfs_mft::{MftRecord, Volume};
 
 enum Message<T> {
@@ -19,6 +20,7 @@ enum Message<T> {
 /// Each worker opens a separately verified source and reads a disjoint sorted
 /// range. Results can arrive out of order; callers must retain publication
 /// ordering separately. A dropped receiver unblocks workers on any error.
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) fn visit<F>(
     references: &[u64],
     volume_id: u64,

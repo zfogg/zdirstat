@@ -62,7 +62,7 @@ pub(crate) fn verified_mft_link_observation<R: Read + Seek>(
 pub(super) enum ScanOutput {
     Observation(Observation),
     Vanished(PathBuf, io::Error),
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     Progress,
 }
 
@@ -97,7 +97,7 @@ fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<(Vec<u64>, Vec<usiz
 /// Discover a scoped tree first, then read its distinct MFT slots in order.
 /// Directory verification occurs before descent and each discovered link is
 /// checked again against the selected record before any result is published.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 #[expect(
     clippy::too_many_arguments,
     reason = "source identity, concurrency and publication are independent"
@@ -125,7 +125,7 @@ pub(super) fn run_scoped_batched<R: Read + Seek, F: Fn() -> io::Result<Volume> +
     )
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 #[expect(
     clippy::too_many_arguments,
     reason = "source identity, concurrency, publication and test hooks are independent"
@@ -142,7 +142,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     before_records: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     drop(index);
-    let jobs = super::ntfs_parallel_discovery::discover(
+    let mut jobs = super::ntfs_parallel_discovery::discover(
         root,
         root_reference,
         volume_id,
@@ -157,10 +157,11 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     ordered
         .try_reserve_exact(jobs.len())
         .map_err(io::Error::other)?;
-    for (position, job) in jobs.iter().enumerate() {
+    for (position, job) in jobs.iter_mut().enumerate() {
         if job.vanished {
+            job.child.name = Vec::new();
             observations[position] = Some(ScanOutput::Vanished(
-                job.path.clone(),
+                std::mem::take(&mut job.path),
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     "NTFS directory vanished during discovery",
@@ -197,9 +198,10 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                 Ok(record) => record,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     for &(_, position) in group {
-                        let job = &jobs[position];
+                        let job = &mut jobs[position];
+                        job.child.name = Vec::new();
                         observations[position] = Some(ScanOutput::Vanished(
-                            job.path.clone(),
+                            std::mem::take(&mut job.path),
                             io::Error::new(error.kind(), error.to_string()),
                         ));
                     }
@@ -214,7 +216,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                 physical_allocation: None,
             };
             for &(_, position) in group {
-                let job = &jobs[position];
+                let job = &mut jobs[position];
                 let matched = entry.links.iter().any(|link| {
                     link.namespace != FileNameNamespace::Dos
                         && link.parent_reference.get() == job.parent_reference
@@ -240,14 +242,22 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                         .unwrap()
                         .verify_extended_name(job.parent_reference, &job.child)?
                 };
+                // Only the directory bit is needed for later subtree suppression.
+                // Release this potentially long UTF-16 name once verified.
+                job.child.name = Vec::new();
                 if entry.is_directory != job.child.directory || !extended_match {
                     let error = io::Error::other("NTFS index and MFT names changed or disagree");
-                    observations[position] = Some(ScanOutput::Vanished(job.path.clone(), error));
+                    observations[position] =
+                        Some(ScanOutput::Vanished(std::mem::take(&mut job.path), error));
                     continue;
                 }
-                observations[position] = Some(ScanOutput::Observation(ntfs_provider::observation(
-                    &job.path, entry, &evidence, volume_id,
-                )));
+                observations[position] =
+                    Some(ScanOutput::Observation(ntfs_provider::observation_owned(
+                        std::mem::take(&mut job.path),
+                        entry,
+                        &evidence,
+                        volume_id,
+                    )));
             }
             Ok(())
         },
@@ -294,8 +304,15 @@ fn suppress_changed_subtrees(
         if observation.is_none() {
             return Err(io::Error::other("missing NTFS observation"));
         }
-        let parent_suppressed = job
-            .path
+        let path = match observation.as_ref().unwrap() {
+            ScanOutput::Observation(entry) => &entry.path,
+            ScanOutput::Vanished(path, _) => path,
+            #[cfg(any(windows, all(test, target_os = "linux")))]
+            ScanOutput::Progress => {
+                return Err(io::Error::other("unexpected NTFS progress observation"));
+            }
+        };
+        let parent_suppressed = path
             .parent()
             .is_some_and(|path| suppressed_directories.contains(path));
         if parent_suppressed {
@@ -303,14 +320,14 @@ fn suppress_changed_subtrees(
                 suppressed_directories
                     .try_reserve(1)
                     .map_err(io::Error::other)?;
-                suppressed_directories.insert(job.path.clone());
+                suppressed_directories.insert(path.clone());
             }
             *observation = None;
         } else if job.child.directory && matches!(observation, Some(ScanOutput::Vanished(..))) {
             suppressed_directories
                 .try_reserve(1)
                 .map_err(io::Error::other)?;
-            suppressed_directories.insert(job.path.clone());
+            suppressed_directories.insert(path.clone());
         }
     }
     Ok(())
@@ -642,7 +659,7 @@ mod suppression_tests {
 
     #[test]
     fn vanished_parent_suppresses_its_descendants_but_not_siblings() {
-        let jobs = [
+        let mut jobs = [
             job("root/gone", true),
             job("root/gone/sub", true),
             job("root/gone/sub/file", false),
@@ -657,6 +674,10 @@ mod suppression_tests {
             observed("root/gone/sub/file"),
             observed("root/keep"),
         ];
+        // Production transfers paths out of the jobs before suppression.
+        for job in &mut jobs {
+            job.path.clear();
+        }
         suppress_changed_subtrees(&jobs, &mut output).unwrap();
         assert!(matches!(output[0].as_ref(), Some(ScanOutput::Vanished(..))));
         assert!(output[1].is_none());
@@ -665,6 +686,132 @@ mod suppression_tests {
             output[3].as_ref(),
             Some(ScanOutput::Observation(_))
         ));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_image_tests {
+    use super::*;
+    use std::{collections::HashSet, num::NonZeroUsize, ops::ControlFlow};
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with a sample directory"]
+    fn scoped_windows_image_matches_single_worker() {
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = Volume::from_fixture_image(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let volume_id = mft.volume_serial();
+        let source = volume.pinned_source().unwrap();
+        let mut index = DirectoryIndex::new(
+            mft.volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let volume_root = index.root_reference().unwrap();
+        let mut root_reference = None;
+        index
+            .visit_children(
+                volume_root,
+                || false,
+                |child| {
+                    if child.directory && child.name == "sample".encode_utf16().collect::<Vec<_>>()
+                    {
+                        root_reference = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let root_reference = root_reference.expect("sample fixture directory");
+        let root = PathBuf::from(r"C:\zdirstat-image-fixture");
+        let scan = |workers| {
+            let index = DirectoryIndex::new(
+                mft.volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut found = Vec::new();
+            let mut parents = HashSet::from([root.clone()]);
+            let started = std::time::Instant::now();
+            let discovery = std::cell::Cell::new(std::time::Duration::ZERO);
+            run_scoped_batched_with(
+                index,
+                &root,
+                root_reference,
+                &volume,
+                volume_id,
+                workers,
+                &|| source.open().map_err(io::Error::other),
+                |event| {
+                    match event {
+                        Event::Processed(ScanOutput::Observation(entry)) => {
+                            assert!(parents.contains(entry.path.parent().unwrap()));
+                            if entry.kind == crate::snapshot::EntryKind::Directory {
+                                parents.insert(entry.path.clone());
+                            }
+                            found.push((entry.path, entry.kind, entry.object, entry.bytes));
+                        }
+                        Event::Processed(ScanOutput::Vanished(path, error)) => {
+                            panic!("{path:?}: {error}")
+                        }
+                        _ => {}
+                    }
+                    ControlFlow::Continue(())
+                },
+                || {
+                    discovery.set(started.elapsed());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            let elapsed = started.elapsed();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            (found, elapsed, discovery.get())
+        };
+        let (single, single_time, single_discovery) = scan(1);
+        let (parallel, parallel_time, parallel_discovery) = scan(8);
+        assert!(!single.is_empty());
+        if let Some(expected) = std::env::var_os("ZDIRSTAT_NTFS_EXPECTED_ENTRIES") {
+            let expected: usize = expected.to_string_lossy().parse().unwrap();
+            assert_eq!(single.len(), expected);
+        }
+        if std::env::var_os("ZDIRSTAT_NTFS_CHECK_SAMPLE_HARDLINK").is_some() {
+            let first = single
+                .iter()
+                .find(|entry| entry.0 == root.join("hello.txt"))
+                .unwrap();
+            let alias = single
+                .iter()
+                .find(|entry| entry.0 == root.join("sub/hardlink.txt"))
+                .unwrap();
+            assert!(first.2.is_some());
+            assert_eq!(first.2, alias.2);
+            assert_eq!(first.3.apparent, crate::snapshot::Bytes::Known(5));
+            assert_eq!(alias.3.apparent, crate::snapshot::Bytes::Known(5));
+        }
+        assert_eq!(single, parallel);
+        let started = std::time::Instant::now();
+        let records = super::super::ntfs_compact::collect_parallel(
+            &mft,
+            volume_id,
+            8,
+            &|| source.open().map_err(io::Error::other),
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let paths = records.paths_under(root_reference, &root).unwrap();
+        let mut bulk = Vec::new();
+        for path in paths.into_iter().skip(1) {
+            let entry = records.bases[path.record_index].observation_owned(path.path, volume_id);
+            bulk.push((entry.path, entry.kind, entry.object, entry.bytes));
+        }
+        let bulk_time = started.elapsed();
+        bulk.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(single, bulk);
+        eprintln!(
+            "{} scoped entries: one worker {single_time:?} (discovery {single_discovery:?}), eight workers {parallel_time:?} (discovery {parallel_discovery:?}), eight-worker bulk {bulk_time:?}",
+            single.len()
+        );
     }
 }
 
@@ -860,8 +1007,26 @@ mod tests {
         let bulk_time = bulk_start.elapsed();
         bulk.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(single, bulk);
+        let parallel_bulk_start = std::time::Instant::now();
+        let records = super::super::ntfs_compact::collect_parallel(
+            &mft,
+            mft.volume_serial(),
+            8,
+            &|| Volume::from_device_path(&image).map_err(io::Error::other),
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let paths = records.paths_under(reference, &root).unwrap();
+        let mut parallel_bulk = Vec::new();
+        for path in paths.into_iter().skip(1) {
+            let observation = records.bases[path.record_index].observation_owned(path.path, 0);
+            parallel_bulk.push((observation.path, observation.object, observation.bytes));
+        }
+        let parallel_bulk_time = parallel_bulk_start.elapsed();
+        parallel_bulk.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(single, parallel_bulk);
         eprintln!(
-            "{} image entries: one worker {single_time:?} (discovery {single_discovery:?}), eight workers {parallel_time:?} (discovery {parallel_discovery:?}), bulk {bulk_time:?}",
+            "{} image entries: one worker {single_time:?} (discovery {single_discovery:?}), eight workers {parallel_time:?} (discovery {parallel_discovery:?}), bulk {bulk_time:?}, parallel bulk {parallel_bulk_time:?}",
             single.len()
         );
     }
