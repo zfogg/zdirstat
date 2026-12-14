@@ -272,6 +272,10 @@ async fn follow(
         };
         let mut replay_to = replica.revision;
         let mut preview_batch = PreviewBatch::new(time::Instant::now());
+        let mut paged_tasks = tokio::task::JoinSet::new();
+        let mut pending_page: Option<(crate::api::PreviewDirectoryRequest, Revision)> = None;
+        let mut latest_page: Option<(u64, Revision, u64)> = None;
+        let mut next_page = time::Instant::now();
         state.refresh_problem = None;
         let refresh = async {
             loop {
@@ -289,6 +293,31 @@ async fn follow(
             tokio::pin!(event);
             let event = loop {
                 tokio::select! {
+                    _ = time::sleep_until(next_page), if pending_page.is_some() && paged_tasks.is_empty() => {
+                        let (request, base) = pending_page.take().expect("pending page");
+                        let client = client.clone();
+                        paged_tasks.spawn(async move {
+                            let result = time::timeout(Duration::from_secs(5), client.preview_directory(&request))
+                                .await.unwrap_or(Err(Error::Timeout));
+                            (request, base, result)
+                        });
+                        next_page = time::Instant::now() + interval;
+                    }
+                    result = paged_tasks.join_next(), if !paged_tasks.is_empty() => {
+                        if let Some(Ok((request, base, Ok(page)))) = result
+                            && latest_page == Some((request.generation, base, request.epoch))
+                            && replica.revision == base && !replica.dirty
+                            && preview_batch.accepts(request.generation)
+                            && crate::api::bridge::proxy::valid_preview_page(&request, &page)
+                            && let Ok(snapshot) = super::local_scan::provisional_page_snapshot(page)
+                            && snapshot.root().path == root
+                        {
+                            state.preview = Some((request.generation, Arc::new(snapshot)));
+                            state.refresh_problem = None;
+                            replica.publish(&mut state, &updates);
+                            observe_view(&state, &replica, &mut first_snapshot);
+                        }
+                    }
                     reply = &mut refresh, if !admitted => {
                         admitted = true;
                         match reply {
@@ -350,18 +379,56 @@ async fn follow(
                         state.refresh_problem = None;
                         state.preview = None;
                         preview_batch.close_current();
+                        pending_page = None;
+                        latest_page = None;
+                        paged_tasks.abort_all();
                     }
                 }
                 Ok(StreamEvent::Preview {
                     generation,
-                    instance: _,
+                    instance,
                     base,
                     root: preview_root,
                     snapshot,
                     problem,
-                    ..
+                    paged,
                 }) => {
                     if preview_root == root && replica.revision == base && !replica.dirty {
+                        if let Some(descriptor) = paged {
+                            if preview_batch.clear(generation, false) {
+                                let next = (generation, base, descriptor.epoch);
+                                if latest_page != Some(next) {
+                                    paged_tasks.abort_all();
+                                }
+                                latest_page = Some(next);
+                                pending_page = Some((
+                                    crate::api::PreviewDirectoryRequest {
+                                        instance,
+                                        root: root.clone(),
+                                        generation,
+                                        epoch: descriptor.epoch,
+                                        revision: descriptor.revision,
+                                        directory: None,
+                                        after: None,
+                                        before: None,
+                                        limit: crate::api::MAX_QUERY_PAGE,
+                                    },
+                                    base,
+                                ));
+                                if state
+                                    .preview
+                                    .as_ref()
+                                    .is_some_and(|(old, _)| *old < generation)
+                                {
+                                    state.preview = None;
+                                    replica.publish(&mut state, &updates);
+                                }
+                            }
+                            continue;
+                        }
+                        pending_page = None;
+                        latest_page = None;
+                        paged_tasks.abort_all();
                         let mut clear_visible = snapshot.is_none() || problem.is_some();
                         let accepted = if let Some(problem) = problem {
                             if preview_batch.clear(generation, true) {
@@ -397,6 +464,9 @@ async fn follow(
                 }
                 Ok(StreamEvent::Commit { commit }) => {
                     preview_batch.close_current();
+                    pending_page = None;
+                    latest_page = None;
+                    paged_tasks.abort_all();
                     if initial_only && commit.roots.iter().any(|delta| delta.root == root) {
                         state.snapshot = None;
                         state.preview = None;

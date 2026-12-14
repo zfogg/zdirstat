@@ -302,7 +302,7 @@ enum FinishedLocalRefresh {
     Incomplete,
 }
 
-fn provisional_page_snapshot(
+pub(super) fn provisional_page_snapshot(
     mut page: crate::api::PreviewDirectoryPage,
 ) -> Result<Snapshot, super::FrameError> {
     // A page is only a subset of a scan, even when the scan is finishing.

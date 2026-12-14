@@ -24,6 +24,83 @@ use crate::{
 const WAIT: Duration = Duration::from_secs(12);
 
 #[tokio::test]
+async fn initial_live_feed_renders_paged_scan_updates_and_clears_them() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let api = Api::new(index, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut feed = LiveFeed::start_initial(
+        client,
+        root.clone(),
+        root.clone(),
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    until(&mut feed, |view| view.connected).await;
+
+    let mut preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    for path in [root.clone(), root.join("first")] {
+        if path != root {
+            fs::write(&path, b"first").unwrap();
+        }
+        let (observation, issues) = crate::scan::observe_file(&path).unwrap();
+        assert!(issues.is_empty());
+        preview
+            .accept(crate::scan::ScanEvent::Observed(&observation))
+            .unwrap();
+    }
+    api.preview(crate::daemon::Preview::Paged(
+        preview.publish(1, Revision(0)).unwrap(),
+    ));
+    let view = until(&mut feed, |view| {
+        view.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .entries()
+                .any(|entry| entry.path == root.join("first"))
+        })
+    })
+    .await;
+    assert!(view.revision.is_none());
+
+    let second = root.join("second");
+    fs::write(&second, b"second").unwrap();
+    let (observation, issues) = crate::scan::observe_file(&second).unwrap();
+    assert!(issues.is_empty());
+    preview
+        .accept(crate::scan::ScanEvent::Observed(&observation))
+        .unwrap();
+    api.preview(crate::daemon::Preview::Paged(
+        preview.publish(1, Revision(0)).unwrap(),
+    ));
+    until(&mut feed, |view| {
+        view.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.entries().any(|entry| entry.path == second))
+    })
+    .await;
+    api.preview(crate::daemon::Preview::Clear { generation: 1 });
+    until(&mut feed, |view| view.snapshot.is_none()).await;
+    drop(feed);
+    server.abort();
+}
+
+#[tokio::test]
 async fn websocket_progress_preserves_file_and_mft_counts() {
     use crate::loading::{LoadingKind, LoadingProgress, LoadingSource};
     let temp = tempfile::tempdir().unwrap();
