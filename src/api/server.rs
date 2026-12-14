@@ -289,6 +289,35 @@ impl Api {
         })
     }
 
+    /// Subscribe to an indexer-owned traversal only for its exact generation.
+    #[doc(hidden)]
+    pub fn bridge_direct_feed(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+    ) -> io::Result<Option<super::bridge::DirectFeed>> {
+        let roots = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        let Some(backend) = roots
+            .get(root)
+            .filter(|backend| backend.instance == instance)
+        else {
+            return Ok(None);
+        };
+        let live = backend
+            .live
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT live state unavailable"))?;
+        let Some(hub) = live.as_ref().filter(|hub| !hub.is_terminal()) else {
+            return Ok(None);
+        };
+        let (events, terminal) = hub.subscribe();
+        Ok(Some(super::bridge::DirectFeed::new(events, terminal)))
+    }
+
     /// Admit a restart only for the currently registered source generation.
     #[doc(hidden)]
     pub fn bridge_restart_direct(
@@ -4357,6 +4386,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(
+            api.bridge_direct_feed(&root, "old-instance")
+                .unwrap()
+                .is_none()
+        );
+        let mut feed = api.bridge_direct_feed(&root, &instance).unwrap().unwrap();
+        assert!(matches!(
+            feed.next().await.unwrap().as_ref(),
+            super::super::direct_live::DirectLiveEvent::Finished { .. }
+        ));
         let listener = crate::api::ListenerConfig {
             port: 0,
             ..Default::default()

@@ -29,6 +29,15 @@ pub trait IndexerControl: Send + Sync + 'static {
     fn direct_roots(&self) -> Vec<DirectAnnouncement> {
         Vec::new()
     }
+    /// Subscribe to an indexer-owned direct traversal, if one is active.
+    /// A receiver must discard its view on a gap or invalidation.
+    fn direct_feed(
+        &self,
+        _root: &std::path::Path,
+        _instance: &str,
+    ) -> io::Result<Option<DirectFeed>> {
+        Ok(None)
+    }
     fn restart_direct(
         &self,
         _root: &std::path::Path,
@@ -38,6 +47,100 @@ pub trait IndexerControl: Send + Sync + 'static {
             io::ErrorKind::Unsupported,
             "direct restart unavailable",
         ))
+    }
+}
+
+/// A bounded subscription to a single direct-MFT generation. The terminal
+/// watch also serves late subscribers after the initial traversal finished.
+pub struct DirectFeed {
+    events: tokio::sync::broadcast::Receiver<std::sync::Arc<super::direct_live::DirectLiveEvent>>,
+    terminal:
+        tokio::sync::watch::Receiver<Option<std::sync::Arc<super::direct_live::DirectLiveEvent>>>,
+    finished: bool,
+}
+
+impl DirectFeed {
+    pub(crate) fn new(
+        events: tokio::sync::broadcast::Receiver<
+            std::sync::Arc<super::direct_live::DirectLiveEvent>,
+        >,
+        terminal: tokio::sync::watch::Receiver<
+            Option<std::sync::Arc<super::direct_live::DirectLiveEvent>>,
+        >,
+    ) -> Self {
+        Self {
+            events,
+            terminal,
+            finished: false,
+        }
+    }
+
+    pub async fn next(
+        &mut self,
+    ) -> io::Result<std::sync::Arc<super::direct_live::DirectLiveEvent>> {
+        use super::direct_live::DirectLiveEvent;
+        use tokio::sync::broadcast::error::TryRecvError;
+        loop {
+            match self.events.try_recv() {
+                Ok(event) => {
+                    if matches!(event.as_ref(), DirectLiveEvent::Invalidated { .. }) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "direct MFT feed invalidated",
+                        ));
+                    }
+                    if matches!(event.as_ref(), DirectLiveEvent::Finished { .. }) {
+                        if self.finished {
+                            continue;
+                        }
+                        self.finished = true;
+                    }
+                    return Ok(event);
+                }
+                Err(TryRecvError::Lagged(_)) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "direct MFT feed fell behind",
+                    ));
+                }
+                Err(TryRecvError::Closed) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "direct MFT feed closed",
+                    ));
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+            let terminal = self.terminal.borrow_and_update().clone();
+            match terminal.as_deref() {
+                Some(DirectLiveEvent::Invalidated { .. }) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "direct MFT feed invalidated",
+                    ));
+                }
+                Some(DirectLiveEvent::Finished { .. }) if !self.finished => {
+                    self.finished = true;
+                    return Ok(terminal.expect("checked terminal"));
+                }
+                _ => {}
+            }
+            tokio::select! {
+                event = self.events.recv() => match event {
+                    Ok(event) => {
+                        if matches!(event.as_ref(), DirectLiveEvent::Invalidated { .. }) { return Err(io::Error::new(io::ErrorKind::InvalidData, "direct MFT feed invalidated")); }
+                        if matches!(event.as_ref(), DirectLiveEvent::Finished { .. }) {
+                            if self.finished { continue; }
+                            self.finished = true;
+                        }
+                        return Ok(event);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return Err(io::Error::new(io::ErrorKind::InvalidData, "direct MFT feed fell behind")),
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "direct MFT feed closed")),
+                },
+                changed = self.terminal.changed() => if changed.is_err() { return Err(io::Error::new(io::ErrorKind::BrokenPipe, "direct MFT feed closed")); },
+            }
+        }
     }
 }
 
@@ -1684,6 +1787,40 @@ mod tests {
         );
         drop(previews);
         worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_feed_reports_lag_and_late_completion() {
+        use crate::api::direct_live::DirectLiveEvent;
+        use std::sync::Arc;
+        let (events, receiver) = tokio::sync::broadcast::channel(2);
+        let (terminal, terminal_receiver) = tokio::sync::watch::channel(None);
+        let mut feed = DirectFeed::new(receiver, terminal_receiver);
+        for sequence in 1..=3 {
+            events
+                .send(Arc::new(DirectLiveEvent::Batch {
+                    sequence,
+                    entries: Vec::new(),
+                    directories: Vec::new(),
+                }))
+                .unwrap();
+        }
+        assert_eq!(
+            feed.next().await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let late = events.subscribe();
+        terminal.send_replace(Some(Arc::new(DirectLiveEvent::Finished { sequence: 3 })));
+        let mut feed = DirectFeed::new(late, terminal.subscribe());
+        assert!(matches!(
+            feed.next().await.unwrap().as_ref(),
+            DirectLiveEvent::Finished { sequence: 3 }
+        ));
+        terminal.send_replace(Some(Arc::new(DirectLiveEvent::Invalidated { sequence: 3 })));
+        assert_eq!(
+            feed.next().await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[tokio::test]

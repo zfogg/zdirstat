@@ -51,6 +51,17 @@ impl IndexerControl for IndexerBridgeControl {
             .collect()
     }
 
+    fn direct_feed(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+    ) -> std::io::Result<Option<api::bridge::DirectFeed>> {
+        if !self.roots.iter().any(|configured| configured == root) {
+            return Ok(None);
+        }
+        self.api.bridge_direct_feed(root, instance)
+    }
+
     fn restart_direct(
         &self,
         root: &std::path::Path,
