@@ -32,6 +32,12 @@ enum Command {
         reply: mpsc::SyncSender<Option<u64>>,
         completion: ReconcileCompletion,
     },
+    Reconcile {
+        root: PathBuf,
+        path: Option<PathBuf>,
+        reply: mpsc::SyncSender<bool>,
+        completion: ReconcileCompletion,
+    },
     ClaimScan {
         root: PathBuf,
         instance: String,
@@ -51,6 +57,10 @@ enum Pending {
         reply: Option<mpsc::SyncSender<Option<u64>>>,
         completion: ReconcileCompletion,
     },
+    Reconcile {
+        reply: Option<mpsc::SyncSender<bool>>,
+        completion: ReconcileCompletion,
+    },
     ClaimScan(tokio::sync::oneshot::Sender<io::Result<super::ScanToken>>),
 }
 
@@ -64,6 +74,34 @@ pub struct Proxy {
 }
 
 impl Proxy {
+    fn request_reconciliation(
+        &self,
+        root: &Path,
+        path: Option<&Path>,
+        completion: ReconcileCompletion,
+    ) -> bool {
+        if !(self.roots)().iter().any(|configured| configured == root)
+            || path.is_some_and(|path| !crate::api::mutation_path_in_scope(root, path))
+        {
+            return false;
+        }
+        let (reply, received) = mpsc::sync_channel(1);
+        if self
+            .commands
+            .try_send(Command::Reconcile {
+                root: root.to_owned(),
+                path: path.map(Path::to_owned),
+                reply,
+                completion,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        received
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap_or(false)
+    }
     /// Request replacement of a direct source owned by this session. The
     /// returned generation is valid only while the primary session remains.
     pub async fn restart_direct(
@@ -416,7 +454,10 @@ impl Proxy {
         let operation = async {
             let mut stream = super::endpoint::connect(database).await?;
             let hello = read_frame_async::<Response>(&mut stream).await?;
-            let Response::Hello { instance, roots } = hello.message else {
+            let Response::Hello {
+                instance, roots, ..
+            } = hello.message
+            else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid direct bridge handshake",
@@ -1226,6 +1267,12 @@ impl DirectExpectation {
 }
 
 impl Refresh for Proxy {
+    fn reconcile(&self, root: &Path, completion: ReconcileCompletion) -> bool {
+        self.request_reconciliation(root, None, completion)
+    }
+    fn reconcile_path(&self, root: &Path, path: &Path, completion: ReconcileCompletion) -> bool {
+        self.request_reconciliation(root, Some(path), completion)
+    }
     fn preview_page(
         &self,
         request: crate::api::PreviewDirectoryRequest,
@@ -1405,6 +1452,10 @@ pub async fn supervise(
                                 let _ = reply.send(None);
                                 let _ = completion.send(Err("indexer bridge disconnected".into()));
                             }
+                            Some(Command::Reconcile { reply, completion, .. }) => {
+                                let _ = reply.send(false);
+                                let _ = completion.send(Err("indexer bridge disconnected".into()));
+                            }
                             None => return,
                         }
                     }
@@ -1452,7 +1503,12 @@ where
     )
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bridge handshake timed out"))??;
-    let Response::Hello { instance, roots } = hello.message else {
+    let Response::Hello {
+        instance,
+        roots,
+        reconcile,
+    } = hello.message
+    else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "bridge did not send a handshake",
@@ -1533,7 +1589,7 @@ where
                 command = commands.receiver.recv(), if commands_open => {
                     let Some(command) = command else { commands_open = false; continue; };
                     if pending.len() >= MAX_PENDING {
-                        match command { Command::PreviewPage { reply, .. } => { let _ = reply.send(Err("preview bridge busy".into())); }, Command::Refresh { reply, .. } => { let _ = reply.send(RefreshReply::Busy); }, Command::Force { reply, .. } => { let _ = reply.send(None); }, Command::ClaimScan { reply, .. } => { let _ = reply.send(Err(io::Error::new(io::ErrorKind::WouldBlock, "bridge busy"))); } }
+                        match command { Command::PreviewPage { reply, .. } => { let _ = reply.send(Err("preview bridge busy".into())); }, Command::Refresh { reply, .. } => { let _ = reply.send(RefreshReply::Busy); }, Command::Force { reply, .. } => { let _ = reply.send(None); }, Command::Reconcile { reply, .. } => { let _ = reply.send(false); }, Command::ClaimScan { reply, .. } => { let _ = reply.send(Err(io::Error::new(io::ErrorKind::WouldBlock, "bridge busy"))); } }
                         continue;
                     }
                     let id = next;
@@ -1562,6 +1618,14 @@ where
                             fence.begin(id)?;
                             pending.insert(id, Pending::Force { reply: Some(reply), completion });
                             Request::Force { root: RootRequest { root } }
+                        }
+                        Command::Reconcile { root, path, reply, completion } => {
+                            if !reconcile {
+                                let _ = reply.send(false);
+                                continue;
+                            }
+                            pending.insert(id, Pending::Reconcile { reply: Some(reply), completion });
+                            Request::Reconcile { root: RootRequest { root }, path }
                         }
                     };
                     tokio::time::timeout(Duration::from_secs(5), write_frame_async(&mut writer, id, request)).await
@@ -1625,6 +1689,22 @@ where
                                 pending.remove(&response.id);
                             }
                         }
+                        Response::Reconcile { accepted } => {
+                            let Some(Pending::Reconcile { reply, .. }) = pending.get_mut(&response.id) else {
+                                return Err(io::Error::new(io::ErrorKind::InvalidData, "unknown bridge reconciliation reply"));
+                            };
+                            let Some(reply) = reply.take() else { return Err(io::Error::new(io::ErrorKind::InvalidData, "duplicate bridge reconciliation reply")); };
+                            let _ = reply.send(accepted);
+                            if !accepted { pending.remove(&response.id); }
+                        }
+                        Response::Reconciled { error } => {
+                            match pending.remove(&response.id) {
+                                Some(Pending::Reconcile { reply: None, completion }) => {
+                                    let _ = completion.send(error.map_or(Ok(()), Err));
+                                }
+                                _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected bridge reconciliation completion")),
+                            }
+                        }
                         Response::Completed { generation, error } => {
                             if !fence.finish(response.id, &instance, generation) {
                                 return Err(io::Error::new(io::ErrorKind::InvalidData, "stale bridge completion"));
@@ -1658,6 +1738,12 @@ where
             Pending::Force { reply, completion } => {
                 if let Some(reply) = reply {
                     let _ = reply.send(None);
+                }
+                let _ = completion.send(Err("indexer bridge disconnected".into()));
+            }
+            Pending::Reconcile { reply, completion } => {
+                if let Some(reply) = reply {
+                    let _ = reply.send(false);
                 }
                 let _ = completion.send(Err("indexer bridge disconnected".into()));
             }
@@ -3557,6 +3643,7 @@ mod tests {
                 Response::Hello {
                     instance: "a".repeat(32),
                     roots: advertised.then(|| vec![RootRequest { root: root.clone() }]),
+                    reconcile: false,
                 },
             )
             .await
@@ -3611,6 +3698,160 @@ mod tests {
         assert_eq!(completed.await.unwrap(), Ok(()));
         actor.abort();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_forwards_scoped_reconciliation_and_fails_on_disconnect() {
+        struct Reconciler {
+            root: PathBuf,
+            calls: Mutex<Vec<Option<PathBuf>>>,
+            pending: Mutex<Option<ReconcileCompletion>>,
+        }
+        impl IndexerControl for Reconciler {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn refresh(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+            fn force(&self, _: &Path, _: ReconcileCompletion) -> Option<u64> {
+                None
+            }
+            fn reconcile(
+                &self,
+                root: &Path,
+                path: Option<&Path>,
+                completion: ReconcileCompletion,
+            ) -> bool {
+                assert_eq!(root, self.root);
+                self.calls.lock().unwrap().push(path.map(Path::to_owned));
+                *self.pending.lock().unwrap() = Some(completion);
+                true
+            }
+        }
+        let root = std::env::temp_dir().join("zdirstat-bridge-reconcile");
+        let fake = Arc::new(Reconciler {
+            root: root.clone(),
+            calls: Mutex::new(Vec::new()),
+            pending: Mutex::new(None),
+        });
+        let (_preview, receiver) = tokio::sync::watch::channel(super::super::PreviewUpdates::new());
+        let (client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_indexer(
+            server,
+            fake.clone(),
+            "a".repeat(32),
+            receiver,
+        ));
+        let (proxy, commands) = channel(vec![root.clone()]);
+        let actor = tokio::spawn(run(client, commands, |_| {}));
+        let (completion, completed) = tokio::sync::oneshot::channel();
+        let path = root.join("file");
+        let caller = proxy.clone();
+        let caller_root = root.clone();
+        let caller_path = path.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || caller.reconcile_path(
+                &caller_root,
+                &caller_path,
+                completion
+            ))
+            .await
+            .unwrap()
+        );
+        assert_eq!(*fake.calls.lock().unwrap(), vec![Some(path)]);
+        fake.pending
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(Ok(()))
+            .unwrap();
+        assert_eq!(completed.await.unwrap(), Ok(()));
+        let (completion, _) = tokio::sync::oneshot::channel();
+        assert!(!proxy.reconcile_path(&root, &root.join("..").join("outside"), completion));
+        let (completion, completed) = tokio::sync::oneshot::channel();
+        let caller = proxy.clone();
+        let caller_root = root.clone();
+        assert!(
+            tokio::task::spawn_blocking(move || caller.reconcile(&caller_root, completion))
+                .await
+                .unwrap()
+        );
+        server.abort();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), completed)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert!(actor.await.unwrap().is_err());
+
+        // A raw authenticated peer must not bypass the proxy's scope check.
+        let (_preview, receiver) = tokio::sync::watch::channel(super::super::PreviewUpdates::new());
+        let (mut client, server) = tokio::io::duplex(4096);
+        let server = tokio::spawn(serve_indexer(
+            server,
+            fake.clone(),
+            "b".repeat(32),
+            receiver,
+        ));
+        let _hello = read_frame_async::<Response>(&mut client).await.unwrap();
+        write_frame_async(
+            &mut client,
+            1,
+            Request::Reconcile {
+                root: RootRequest { root: root.clone() },
+                path: Some(root.join("..").join("outside")),
+            },
+        )
+        .await
+        .unwrap();
+        let response = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert!(matches!(
+            response.message,
+            Response::Reconcile { accepted: false }
+        ));
+        assert_eq!(fake.calls.lock().unwrap().len(), 2);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn old_bridge_does_not_receive_unsupported_reconciliation_request() {
+        let old: Response = serde_json::from_str(&format!(
+            r#"{{"op":"hello","instance":"{}","roots":null}}"#,
+            "a".repeat(32)
+        ))
+        .unwrap();
+        assert!(matches!(
+            &old,
+            Response::Hello {
+                reconcile: false,
+                ..
+            }
+        ));
+        let root = std::env::temp_dir().join("zdirstat-old-bridge");
+        let (client, mut server) = tokio::io::duplex(4096);
+        let (proxy, commands) = channel(vec![root.clone()]);
+        let actor = tokio::spawn(run(client, commands, |_| {}));
+        write_frame_async(&mut server, 0, old).await.unwrap();
+        let (completion, _) = tokio::sync::oneshot::channel();
+        let caller = proxy.clone();
+        assert!(
+            !tokio::task::spawn_blocking(move || caller.reconcile(&root, completion))
+                .await
+                .unwrap()
+        );
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                read_frame_async::<Request>(&mut server)
+            )
+            .await
+            .is_err()
+        );
+        actor.abort();
     }
 
     #[tokio::test]
@@ -3689,6 +3930,7 @@ mod tests {
             Response::Hello {
                 instance: "a".repeat(32),
                 roots: None,
+                reconcile: false,
             },
         )
         .await

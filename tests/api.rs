@@ -786,6 +786,71 @@ async fn separate_server_receives_and_clears_multiple_bridge_roots() {
 }
 
 #[tokio::test]
+async fn standalone_server_forwards_reconciliation_to_indexer() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"initial").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let database = fixture.path().join("custom").join("index.sqlite3");
+    fs::create_dir(database.parent().unwrap()).unwrap();
+    let _indexer = Server(
+        binary(fixture.path())
+            .args(["index", "--scan-method", "walk", "--root"])
+            .arg(&root)
+            .arg("--data-dir")
+            .arg(fixture.path().join("state"))
+            .arg("--index-file")
+            .arg(&database)
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if Index::read_existing(&database).is_ok_and(|read| {
+                read.by_path(&root, &root.join("file"))
+                    .is_ok_and(|item| item.is_some())
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("indexer did not initialize");
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--index-file"])
+            .arg(&database),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if client
+                .status()
+                .await
+                .unwrap()
+                .roots
+                .iter()
+                .any(|entry| entry.root == root && entry.configured == Some(true))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("bridge did not advertise the root");
+    client
+        .reconcile_path_after_mutation(&root, &root.join("file"))
+        .await
+        .unwrap();
+    client.reconcile_after_mutation(&root).await.unwrap();
+}
+
+#[tokio::test]
 async fn standalone_indexer_and_server_share_a_custom_database() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");

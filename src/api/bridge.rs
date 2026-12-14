@@ -21,6 +21,14 @@ pub trait IndexerControl: Send + Sync + 'static {
     fn roots(&self) -> Vec<std::path::PathBuf>;
     fn refresh(&self, root: &std::path::Path) -> RefreshReply;
     fn force(&self, root: &std::path::Path, completion: super::ReconcileCompletion) -> Option<u64>;
+    fn reconcile(
+        &self,
+        _root: &std::path::Path,
+        _path: Option<&std::path::Path>,
+        _completion: super::ReconcileCompletion,
+    ) -> bool {
+        false
+    }
     /// Return the current direct source for a configured root. The generation
     /// must change whenever its worker or underlying volume changes.
     fn direct_source(&self, _root: &std::path::Path) -> Option<DirectSource> {
@@ -417,6 +425,18 @@ impl IndexerControl for crate::daemon::RefreshHandle {
     fn force(&self, root: &std::path::Path, completion: super::ReconcileCompletion) -> Option<u64> {
         self.force_refresh(root, completion)
     }
+
+    fn reconcile(
+        &self,
+        root: &std::path::Path,
+        path: Option<&std::path::Path>,
+        completion: super::ReconcileCompletion,
+    ) -> bool {
+        match path {
+            Some(path) => self.reconcile_path_after_mutation(root, path, completion),
+            None => self.reconcile_after_mutation(root, completion),
+        }
+    }
 }
 
 pub mod endpoint;
@@ -753,6 +773,11 @@ pub enum Request {
     Force {
         root: RootRequest,
     },
+    Reconcile {
+        root: RootRequest,
+        #[serde(default, with = "crate::api::codec::optional_path")]
+        path: Option<std::path::PathBuf>,
+    },
     PreviewPage {
         request: super::PreviewDirectoryRequest,
     },
@@ -777,6 +802,8 @@ pub enum Response {
         instance: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         roots: Option<Vec<RootRequest>>,
+        #[serde(default)]
+        reconcile: bool,
     },
     Roots {
         roots: Vec<RootRequest>,
@@ -798,6 +825,12 @@ pub enum Response {
     /// A generation is assigned only after the indexer accepts the request.
     Force {
         generation: Option<u64>,
+    },
+    Reconcile {
+        accepted: bool,
+    },
+    Reconciled {
+        error: Option<String>,
     },
     Completed {
         generation: u64,
@@ -1094,13 +1127,14 @@ where
     }
     async {
         let roots = control.roots().into_iter().map(|root| RootRequest { root }).collect();
-        send(&mut writer, 0, Response::Hello { instance: instance.clone(), roots: Some(roots) }).await?;
+        send(&mut writer, 0, Response::Hello { instance: instance.clone(), roots: Some(roots), reconcile: true }).await?;
         // A server may connect after a scan has already started. Deliver the
         // current state immediately instead of waiting for another update.
         previews.mark_changed();
         if let Some(receiver) = &mut progress { receiver.mark_changed(); }
         let mut active = BTreeSet::new();
         let mut completions = FuturesUnordered::new();
+        let mut reconciliations = FuturesUnordered::new();
         let mut pages = FuturesUnordered::new();
         let mut direct = FuturesUnordered::new();
         let mut restarts = FuturesUnordered::new();
@@ -1189,6 +1223,18 @@ where
                             if let Some(generation) = generation {
                                 active.insert(request.id);
                                 completions.push(async move { (request.id, generation, completed.await) });
+                            }
+                        }
+                        Request::Reconcile { root, path } => {
+                            let allowed = active.len() < MAX_PENDING
+                                && control.roots().contains(&root.root)
+                                && path.as_ref().is_none_or(|path| super::mutation_path_in_scope(&root.root, path));
+                            let (completion, completed) = tokio::sync::oneshot::channel();
+                            let accepted = allowed && control.reconcile(&root.root, path.as_deref(), completion);
+                            send(&mut writer, request.id, Response::Reconcile { accepted }).await?;
+                            if accepted {
+                                active.insert(request.id);
+                                reconciliations.push(async move { (request.id, completed.await) });
                             }
                         }
                         Request::PreviewPage { request: page_request } => {
@@ -1311,6 +1357,15 @@ where
                         Err(_) => Some("indexer stopped before refresh completed".into()),
                     };
                     send(&mut writer, id, Response::Completed { generation, error }).await?;
+                }
+                Some((id, completed)) = reconciliations.next(), if !reconciliations.is_empty() => {
+                    active.remove(&id);
+                    let error = match completed {
+                        Ok(Ok(())) => None,
+                        Ok(Err(error)) => Some(error),
+                        Err(_) => Some("indexer stopped before reconciliation completed".into()),
+                    };
+                    send(&mut writer, id, Response::Reconciled { error }).await?;
                 }
                 Some((id, page)) = pages.next(), if !pages.is_empty() => {
                     active.remove(&id);

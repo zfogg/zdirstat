@@ -34,6 +34,16 @@ impl IndexerControl for IndexerBridgeControl {
         IndexerControl::force(&self.walk, root, completion)
     }
 
+    fn reconcile(
+        &self,
+        root: &std::path::Path,
+        path: Option<&std::path::Path>,
+        completion: api::ReconcileCompletion,
+    ) -> bool {
+        self.roots.iter().any(|configured| configured == root)
+            && IndexerControl::reconcile(&self.walk, root, path, completion)
+    }
+
     fn direct_source(&self, root: &std::path::Path) -> Option<api::bridge::DirectSource> {
         self.roots
             .iter()
