@@ -1102,11 +1102,7 @@ impl Pacer {
     }
 
     fn wait(&self, shared: &Shared) -> ControlFlow<()> {
-        let deadline = {
-            let mut next = self.next.lock().unwrap();
-            *next = (*next).max(Instant::now()) + self.interval;
-            *next
-        };
+        let deadline = self.reserve(Instant::now());
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             if shared.stopping() {
                 return ControlFlow::Break(());
@@ -1114,6 +1110,13 @@ impl Pacer {
             thread::park_timeout(remaining.min(IDLE_WAIT));
         }
         ControlFlow::Continue(())
+    }
+
+    fn reserve(&self, now: Instant) -> Instant {
+        let mut next = self.next.lock().unwrap();
+        let deadline = (*next).max(now);
+        *next = deadline + self.interval;
+        deadline
     }
 }
 
@@ -2070,6 +2073,19 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pacing_starts_immediately_without_accumulating_idle_credit() {
+        use super::*;
+        let pacer = Pacer::new(NonZeroU32::new(10).unwrap());
+        let start = Instant::now() + Duration::from_secs(1);
+        assert_eq!(pacer.reserve(start), start);
+        assert_eq!(pacer.reserve(start), start + Duration::from_millis(100));
+        assert_eq!(pacer.reserve(start), start + Duration::from_millis(200));
+        let later = start + Duration::from_secs(5);
+        assert_eq!(pacer.reserve(later), later);
+        assert_eq!(pacer.reserve(later), later + Duration::from_millis(100));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retirement_is_serialized_with_publication_and_cancels_queued_work() {
         use super::*;
