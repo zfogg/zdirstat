@@ -723,19 +723,40 @@ pub(super) fn open_server_refreshed(
         .is_none_or(|glyphs| glyphs != "ascii");
     let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
     if direct_service_supports(&client, &canonical) {
-        let snapshot = runtime()?
-            .block_on(api::load_fresh_direct(
-                &client,
-                &canonical,
-                tracker.as_ref(),
-            ))
-            .map_err(|error| format!("direct MFT refresh {}: {error}", client.endpoint()))?;
-        return require_refreshed_entries(snapshot);
+        let direct = runtime()?.block_on(api::load_fresh_direct(
+            &client,
+            &canonical,
+            tracker.as_ref(),
+        ));
+        match direct {
+            Ok(snapshot) => return require_refreshed_entries(snapshot),
+            Err(
+                error @ (api::Error::DirectUnavailable
+                | api::Error::DirectRestartFailed(_)
+                | api::Error::DirectResnapshot),
+            ) => {
+                // A failed direct candidate may have been replaced by a walk
+                // worker. Only a configured walk root authorizes a retry.
+                if runtime()?
+                    .block_on(client.configured_refresh_scope(&canonical))?
+                    .is_none()
+                {
+                    return Err(format!("direct MFT refresh {}: {error}", client.endpoint()).into());
+                }
+                tracker.reset();
+            }
+            Err(error) => {
+                return Err(format!("direct MFT refresh {}: {error}", client.endpoint()).into());
+            }
+        }
     }
+    let (refresh_root, scope) = runtime()?
+        .block_on(client.configured_refresh_scope(&canonical))?
+        .ok_or("requested directory is outside the service's configured refresh roots")?;
     let snapshot = runtime()?
         .block_on(api::stream_forced_refresh(
             &client,
-            &canonical,
+            &refresh_root,
             |update| match update {
                 api::ForcedRefreshUpdate::Committed { .. } => {}
                 api::ForcedRefreshUpdate::Preview(snapshot) => {
@@ -764,6 +785,17 @@ pub(super) fn open_server_refreshed(
             },
         ))
         .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;
+    let snapshot = if scope == refresh_root {
+        snapshot
+    } else {
+        let entry = snapshot
+            .entries()
+            .find(|entry| entry.path == scope)
+            .ok_or("requested directory was not observed during the refresh")?;
+        snapshot
+            .subtree(entry.id)
+            .ok_or("requested directory is not a refreshable subtree")?
+    };
     require_refreshed_entries(snapshot)
 }
 

@@ -224,6 +224,10 @@ fn binary(cwd: &Path) -> Command {
         .env_remove("ZDIRSTAT_ENDPOINT")
         .env_remove("ZDIRSTAT_API_TOKEN_FILE")
         .env_remove("ZDIRSTAT_API_CA_FILE");
+    #[cfg(windows)]
+    command
+        .env("PROGRAMDATA", cwd.join("programdata"))
+        .env("APPDATA", cwd.join("appdata"));
     command
 }
 
@@ -860,6 +864,42 @@ async fn first_scan_streams_bounded_preview_without_advancing_revision() {
             .entries()
             .any(|entry| entry.path == root.join("cli-refresh-file"))
     );
+    // The refresh endpoint accepts a configured root, while the user may
+    // select a directory within it. The CLI must refresh the root and then
+    // render only the newly observed subtree.
+    let nested = root.join("selected-subtree");
+    fs::create_dir(&nested).unwrap();
+    fs::write(nested.join("fresh-scoped-file"), b"scoped bytes").unwrap();
+    let command_dir = fixture.path().to_path_buf();
+    let command_endpoint = endpoint.clone();
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::task::spawn_blocking(move || {
+            binary(&command_dir)
+                .args([
+                    "--server",
+                    &command_endpoint,
+                    "--indexed",
+                    "--refresh-index",
+                    "--metric",
+                    "apparent",
+                ])
+                .arg(nested)
+                .output()
+                .unwrap()
+        }),
+    )
+    .await
+    .expect("scoped CLI refresh timed out")
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("fresh-scoped-file"), "{text}");
+    assert!(!text.contains("cli-refresh-file"), "{text}");
 }
 
 #[tokio::test]

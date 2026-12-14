@@ -320,7 +320,7 @@ impl Snapshot {
     }
 
     /// Copy an already-accounted indexed subtree and retain its age evidence.
-    pub(crate) fn subtree(&self, root: EntryId) -> Option<Self> {
+    pub fn subtree(&self, root: EntryId) -> Option<Self> {
         let root_path = self.entry(root)?.path.clone();
         let mut pending = vec![root];
         let mut entries = Vec::new();

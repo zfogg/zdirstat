@@ -100,6 +100,47 @@ impl Error {
     }
 }
 
+fn configured_refresh_scope(
+    status: &Status,
+    requested: &Path,
+) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>, Error> {
+    if !requested.is_absolute()
+        || requested
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(protocol("invalid refresh scope"));
+    }
+    let mut best: Option<(std::path::PathBuf, std::path::PathBuf, usize)> = None;
+    for candidate in &status.roots {
+        if candidate.configured != Some(true) {
+            continue;
+        }
+        let root = &candidate.root;
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(protocol("invalid configured refresh root"));
+        }
+        let Some(scope) = crate::query::scope_in_root(requested, root) else {
+            continue;
+        };
+        let depth = root.components().count();
+        if let Some((previous, _, previous_depth)) = &best {
+            if *previous_depth > depth {
+                continue;
+            }
+            if *previous_depth == depth && previous != root {
+                return Err(protocol("ambiguous configured refresh roots"));
+            }
+        }
+        best = Some((root.clone(), scope, depth));
+    }
+    Ok(best.map(|(root, scope, _)| (root, scope)))
+}
+
 trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 type Socket = Box<dyn Transport>;
@@ -331,6 +372,15 @@ impl Client {
     pub async fn status(&self) -> Result<Status, Error> {
         self.request(Method::GET, "/v1/status", Bytes::new(), false)
             .await
+    }
+
+    /// Find the most specific configured walk root containing a requested
+    /// directory, retaining the service's native path spelling.
+    pub async fn configured_refresh_scope(
+        &self,
+        requested: &Path,
+    ) -> Result<Option<(std::path::PathBuf, std::path::PathBuf)>, Error> {
+        configured_refresh_scope(&self.status().await?, requested)
     }
 
     /// List direct-MFT scopes registered by this service process.
@@ -1753,6 +1803,40 @@ mod direct_page_validation_tests {
         scan::Observation,
         snapshot::{ByteSizes, Bytes, Coverage, EntryId, EntryKind},
     };
+
+    #[test]
+    fn refresh_scope_uses_the_deepest_configured_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let nested = root.join("nested");
+        let requested = nested.join("child");
+        let root_status = |path, configured| super::super::RootStatus {
+            root: path,
+            configured,
+            revision: Revision(0),
+            reference_at: None,
+        };
+        let status = Status {
+            pid: 1,
+            watermark: Revision(0),
+            progress: Vec::new(),
+            roots: vec![
+                root_status(root.clone(), Some(true)),
+                root_status(nested.clone(), Some(true)),
+                root_status(requested.clone(), Some(false)),
+            ],
+        };
+        assert_eq!(
+            configured_refresh_scope(&status, &requested).unwrap(),
+            Some((nested, requested))
+        );
+        assert!(
+            configured_refresh_scope(&status, &temp.path().join("outside"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(configured_refresh_scope(&status, &root.join("..").join("outside")).is_err());
+    }
 
     fn fixture(root: &Path) -> crate::index::IndexedEntry {
         ObservedLink {
