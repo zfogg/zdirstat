@@ -1380,6 +1380,14 @@ pub trait DirectoryFrontier {
     /// Resolve a directory ID in this traversal, including already visited directories.
     fn lookup(&self, id: u64) -> io::Result<Option<DirectoryNode>>;
     fn lookup_reference(&self, reference: u64) -> io::Result<Option<DirectoryNode>>;
+    /// Resolve the exact native path, including directories already visited.
+    /// A backend without a path index must fail rather than guess an identity.
+    fn lookup_path(&self, _path: &Path) -> io::Result<Option<DirectoryNode>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "MFT frontier path lookup unavailable",
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -1396,6 +1404,7 @@ pub struct MemoryFrontier {
     retained_path_bytes: usize,
     seen: HashMap<u64, u64>,
     seen_ids: HashSet<u64>,
+    paths: HashMap<PathBuf, u64>,
     directories: HashMap<u64, DirectoryNode>,
     pending: VecDeque<DirectoryNode>,
 }
@@ -1413,6 +1422,7 @@ impl MemoryFrontier {
             retained_path_bytes: 0,
             seen: HashMap::new(),
             seen_ids: HashSet::new(),
+            paths: HashMap::new(),
             directories: HashMap::new(),
             pending: VecDeque::new(),
         })
@@ -1421,17 +1431,22 @@ impl MemoryFrontier {
 
 impl DirectoryFrontier for MemoryFrontier {
     fn enqueue(&mut self, directory: DirectoryNode) -> io::Result<()> {
+        // The pending queue, directory table, and path map each retain a path.
+        let path_cost = directory.path.as_os_str().len().saturating_mul(3);
         if directory.id == 0
             || !directory.path.is_absolute()
-            || directory.path.as_os_str().len()
-                > MAX_IDENTITY_NAME_BYTES.saturating_sub(self.retained_path_bytes)
+            || path_cost > MAX_IDENTITY_NAME_BYTES.saturating_sub(self.retained_path_bytes)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "MFT directory frontier path is invalid or too large",
             ));
         }
-        if self.seen.contains_key(&directory.reference) || self.seen_ids.contains(&directory.id) {
+        let path_key = dunce::simplified(&directory.path);
+        if self.seen.contains_key(&directory.reference)
+            || self.seen_ids.contains(&directory.id)
+            || self.paths.contains_key(path_key)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "duplicate or cyclic MFT directory",
@@ -1445,7 +1460,8 @@ impl DirectoryFrontier for MemoryFrontier {
         }
         self.seen.insert(directory.reference, directory.id);
         self.seen_ids.insert(directory.id);
-        self.retained_path_bytes += directory.path.as_os_str().len();
+        self.paths.insert(path_key.to_owned(), directory.id);
+        self.retained_path_bytes += path_cost;
         self.directories.insert(directory.id, directory.clone());
         self.pending.push_back(directory);
         Ok(())
@@ -1463,6 +1479,14 @@ impl DirectoryFrontier for MemoryFrontier {
         Ok(self
             .seen
             .get(&reference)
+            .and_then(|id| self.directories.get(id))
+            .cloned())
+    }
+
+    fn lookup_path(&self, path: &Path) -> io::Result<Option<DirectoryNode>> {
+        Ok(self
+            .paths
+            .get(dunce::simplified(path))
             .and_then(|id| self.directories.get(id))
             .cloned())
     }
@@ -1505,7 +1529,7 @@ impl TemporaryFrontier {
             .map_err(temporary_sqlite_error)?;
         connection.execute_batch(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
-             CREATE TABLE directories (sequence INTEGER PRIMARY KEY, reference BLOB NOT NULL UNIQUE, entry_id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, pending INTEGER NOT NULL, priority INTEGER NOT NULL);\
+             CREATE TABLE directories (sequence INTEGER PRIMARY KEY, reference BLOB NOT NULL UNIQUE, entry_id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, path_key BLOB NOT NULL UNIQUE, pending INTEGER NOT NULL, priority INTEGER NOT NULL);\
              CREATE INDEX pending_directories ON directories(pending, priority, sequence);"
         ).map_err(temporary_sqlite_error)?;
         Ok(Self {
@@ -1534,13 +1558,14 @@ impl DirectoryFrontier for TemporaryFrontier {
             ));
         }
         let priority = i64::from(!self.priorities.contains(dunce::simplified(&directory.path)));
+        let path_key = crate::index::NativePath::new(dunce::simplified(&directory.path)).0;
         let path = serde_json::to_vec(&crate::api::RootRequest {
             root: directory.path,
         })
         .map_err(io::Error::other)?;
         let inserted = self.connection.execute(
-            "INSERT OR IGNORE INTO directories(reference, entry_id, path, pending, priority) VALUES (?1, ?2, ?3, 1, ?4)",
-            rusqlite::params![directory.reference.to_be_bytes().as_slice(), directory.id.to_be_bytes().as_slice(), path, priority],
+            "INSERT OR IGNORE INTO directories(reference, entry_id, path, path_key, pending, priority) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            rusqlite::params![directory.reference.to_be_bytes().as_slice(), directory.id.to_be_bytes().as_slice(), path, path_key, priority],
         ).map_err(temporary_sqlite_error)?;
         if inserted != 1 {
             return Err(io::Error::new(
@@ -1640,6 +1665,27 @@ impl DirectoryFrontier for TemporaryFrontier {
             .query_row(
                 "SELECT entry_id FROM directories WHERE reference=?1",
                 [reference.to_be_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(temporary_sqlite_error)?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let id: [u8; 8] = id.try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid temporary MFT entry ID")
+        })?;
+        self.lookup(u64::from_be_bytes(id))
+    }
+
+    fn lookup_path(&self, path: &Path) -> io::Result<Option<DirectoryNode>> {
+        use rusqlite::OptionalExtension;
+        let key = crate::index::NativePath::new(dunce::simplified(path));
+        let id: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT entry_id FROM directories WHERE path_key=?1",
+                [&key.0],
                 |row| row.get(0),
             )
             .optional()
@@ -2571,6 +2617,38 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "MFT traversal changed during lookup",
+            ));
+        }
+        Ok(directory)
+    }
+
+    /// Resolve a retained directory path only inside this verified generation.
+    /// Missing paths are not interpreted as proof that a directory was deleted.
+    pub fn lookup_directory_path<S: FencedMft<Position = P>>(
+        &self,
+        source: &S,
+        path: &Path,
+    ) -> io::Result<Option<DirectoryNode>> {
+        if self.failed || source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT traversal is stale",
+            ));
+        }
+        let directory = self.frontier.lookup_path(path)?;
+        if let Some(directory) = &directory {
+            if dunce::simplified(&directory.path) != dunce::simplified(path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT frontier path mismatch",
+                ));
+            }
+            source.authorize_directory(directory.reference, &directory.path)?;
+        }
+        if source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT traversal changed during path lookup",
             ));
         }
         Ok(directory)
@@ -5786,6 +5864,117 @@ mod tests {
     }
 
     #[test]
+    fn path_lookup_rechecks_scope_and_source_generation() {
+        let source = source();
+        let checkpoint = source.checkpoint().unwrap();
+        let root = std::env::temp_dir().join("zdirstat-path-lookup");
+        let traversal = Traversal::<Cursor, _>::new(
+            checkpoint,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            traversal
+                .lookup_directory_path(&source, &root)
+                .unwrap()
+                .unwrap()
+                .id,
+            1
+        );
+        source.allowed.set(false);
+        assert!(traversal.lookup_directory_path(&source, &root).is_err());
+        source.allowed.set(true);
+        source.generation.set(source.generation.get() + 1);
+        assert!(traversal.lookup_directory_path(&source, &root).is_err());
+        assert!(
+            traversal
+                .lookup_directory_path(&source, &root.join("missing"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn frontiers_resolve_exact_paths_and_reject_conflicting_directory_identities() {
+        fn exercise(frontier: &mut impl DirectoryFrontier, root: &Path) {
+            let directory = root.join("child");
+            frontier
+                .enqueue(DirectoryNode {
+                    reference: 11,
+                    id: 1,
+                    path: root.to_owned(),
+                })
+                .unwrap();
+            frontier
+                .enqueue(DirectoryNode {
+                    reference: 22,
+                    id: 2,
+                    path: directory.clone(),
+                })
+                .unwrap();
+            assert_eq!(
+                frontier.lookup_path(&directory).unwrap().unwrap().reference,
+                22
+            );
+            assert!(
+                frontier
+                    .lookup_path(&root.join("missing"))
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                frontier
+                    .enqueue(DirectoryNode {
+                        reference: 33,
+                        id: 3,
+                        path: directory.clone()
+                    })
+                    .is_err()
+            );
+            assert_eq!(frontier.dequeue().unwrap().unwrap().id, 1);
+            assert_eq!(frontier.dequeue().unwrap().unwrap().id, 2);
+            assert_eq!(frontier.lookup_path(&directory).unwrap().unwrap().id, 2);
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        exercise(&mut MemoryFrontier::new(4).unwrap(), &root);
+        exercise(&mut TemporaryFrontier::new().unwrap(), &root);
+        #[cfg(windows)]
+        {
+            let verbatim = std::fs::canonicalize(temp.path()).unwrap();
+            let plain = dunce::simplified(&verbatim).to_owned();
+            let mut memory = MemoryFrontier::new(2).unwrap();
+            let mut temporary = TemporaryFrontier::new().unwrap();
+            for frontier in [
+                &mut memory as &mut dyn DirectoryFrontier,
+                &mut temporary as &mut dyn DirectoryFrontier,
+            ] {
+                frontier
+                    .enqueue(DirectoryNode {
+                        reference: 1,
+                        id: 1,
+                        path: verbatim.clone(),
+                    })
+                    .unwrap();
+                assert_eq!(frontier.lookup_path(&plain).unwrap().unwrap().id, 1);
+                assert!(
+                    frontier
+                        .enqueue(DirectoryNode {
+                            reference: 2,
+                            id: 2,
+                            path: plain.clone()
+                        })
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn temporary_frontier_keeps_only_directory_paths_and_rejects_cycles() {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().join("root");
@@ -5941,6 +6130,88 @@ mod tests {
             .is_err()
         );
         assert_eq!(changed.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn traversal_rejects_a_directory_path_reused_by_another_reference() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        struct ReplacedDirectory;
+        impl DirectorySource for ReplacedDirectory {
+            type Position = u8;
+            fn page(
+                &self,
+                _: u64,
+                position: Option<&u8>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<SourcePage<u8>> {
+                Ok(SourcePage {
+                    children: vec![Child {
+                        reference: if position.is_none() { 42 } else { 43 },
+                        directory: true,
+                        name: "same".into(),
+                    }],
+                    next: position.is_none().then_some(1),
+                })
+            }
+        }
+        let checkpoint = source().checkpoint().unwrap();
+        let guarded = Guarded::new(
+            ReplacedDirectory,
+            || Ok(checkpoint.clone()),
+            |_, _: &Path| Ok(()),
+        );
+        let source = WithMetadata::new(
+            guarded,
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::Directory,
+                    object: None,
+                    links: None,
+                    bytes: ByteSizes {
+                        apparent: Bytes::Unknown,
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let root = std::env::temp_dir().join("zdirstat-replaced-directory");
+        let mut traversal = Traversal::new(
+            checkpoint.clone(),
+            DirectoryNode {
+                reference: 1,
+                id: 1,
+                path: root.clone(),
+            },
+            TemporaryFrontier::new().unwrap(),
+        )
+        .unwrap();
+        let mut ids = IdentityCache::new(checkpoint.clone(), 8, 1024).unwrap();
+        let first = traversal
+            .next_batch(&source, &mut ids, 1, 1, || ControlFlow::Continue(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(
+            traversal
+                .lookup_directory_path(&source, &root.join("same"))
+                .unwrap()
+                .unwrap()
+                .reference,
+            42
+        );
+        assert!(
+            traversal
+                .next_batch(&source, &mut ids, 1, 1, || ControlFlow::Continue(()))
+                .is_err()
+        );
+        assert!(traversal.failed);
     }
 
     #[test]
