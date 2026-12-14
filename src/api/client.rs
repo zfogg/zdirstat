@@ -179,7 +179,7 @@ pub struct DirectDirectoryHandle {
     pub continuity: super::direct_mft::DirectContinuity,
 }
 
-fn validate_direct_entries(
+pub(super) fn validate_direct_entries(
     root: &Path,
     parent: crate::snapshot::EntryId,
     entries: &[crate::index::IndexedEntry],

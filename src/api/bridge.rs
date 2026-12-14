@@ -611,6 +611,7 @@ where
         let mut completions = FuturesUnordered::new();
         let mut pages = FuturesUnordered::new();
         let mut direct = FuturesUnordered::new();
+        let mut direct_only = false;
         let mut last_preview = BTreeMap::<u64, (crate::index::Revision, std::path::PathBuf)>::new();
         let mut last_sequence = None;
         loop {
@@ -673,6 +674,9 @@ where
                             });
                         }
                         Request::Direct { root, instance: source_instance, operation } => {
+                            // Direct proxy calls use a dedicated connection;
+                            // do not stream unrelated preview events into it.
+                            direct_only = true;
                             let source = control.direct_source(&root.root);
                             if active.len() >= MAX_PENDING || !control.roots().contains(&root.root)
                                 || source_instance.len() != 32 || !source_instance.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -725,13 +729,13 @@ where
                         Some(receiver) => receiver.changed().await,
                         None => std::future::pending().await,
                     }
-                } => {
+                }, if !direct_only => {
                     if changed.is_err() { progress = None; }
                     else if let Some(root) = progress.as_mut().and_then(|receiver| receiver.borrow_and_update().clone()) {
                         send(&mut writer, 0, Response::Event { event: Box::new(StreamEvent::Progress { roots: vec![root] }) }).await?;
                     }
                 }
-                changed = previews.changed() => {
+                changed = previews.changed(), if !direct_only => {
                     if changed.is_err() { return Ok(()); }
                     let update = previews.borrow_and_update().clone();
                     if let Some(update) = &update {

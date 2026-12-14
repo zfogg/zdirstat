@@ -13,7 +13,8 @@ use tokio::{
 };
 
 use super::{
-    Envelope, MAX_PENDING, Request, Response, SessionFence, read_frame_async, write_frame_async,
+    DirectOperation, DirectResult, Envelope, MAX_PENDING, Request, Response, SessionFence,
+    read_frame_async, write_frame_async,
 };
 use crate::api::{ReconcileCompletion, Refresh, RefreshReply, RootRequest, StreamEvent};
 
@@ -50,6 +51,278 @@ enum Pending {
 pub struct Proxy {
     roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     commands: async_mpsc::Sender<Command>,
+    session: Arc<RwLock<Option<(String, u64)>>>,
+    direct_slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Proxy {
+    /// Issue one direct-source operation over its own authenticated local
+    /// connection. Dropping the future closes that connection and cancels
+    /// the indexer's in-flight request without disrupting other clients.
+    pub async fn direct(
+        &self,
+        database: &Path,
+        root: &Path,
+        source_instance: &str,
+        operation: DirectOperation,
+    ) -> io::Result<DirectResult> {
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || !(self.roots)().iter().any(|configured| configured == root)
+            || source_instance.len() != 32
+            || !source_instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "direct source is outside the connected indexer scope",
+            ));
+        }
+        let expected = DirectExpectation::new(&operation)?;
+        let session = self
+            .session
+            .read()
+            .map_err(|_| io::Error::other("bridge session lock unavailable"))?
+            .clone()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "indexer bridge disconnected")
+            })?;
+        let _slot = self
+            .direct_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "direct bridge is busy"))?;
+        let operation = async {
+            let mut stream = super::endpoint::connect(database).await?;
+            let hello = read_frame_async::<Response>(&mut stream).await?;
+            let Response::Hello { instance, roots } = hello.message else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid direct bridge handshake",
+                ));
+            };
+            if hello.id != 0
+                || instance != session.0
+                || roots
+                    .as_ref()
+                    .is_some_and(|roots| !roots.iter().any(|item| item.root == root))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "direct bridge instance or scope changed",
+                ));
+            }
+            write_frame_async(
+                &mut stream,
+                1,
+                Request::Direct {
+                    root: RootRequest {
+                        root: root.to_owned(),
+                    },
+                    instance: source_instance.to_owned(),
+                    operation,
+                },
+            )
+            .await?;
+            let mut events = 0usize;
+            let result = loop {
+                let reply = read_frame_async::<Response>(&mut stream).await?;
+                match reply.message {
+                    Response::Event { .. } if reply.id == 0 && events < 64 => events += 1,
+                    Response::Direct {
+                        result: Some(result),
+                        error: None,
+                    } if reply.id == 1 => break result,
+                    Response::Direct {
+                        result: None,
+                        error: Some(_),
+                    } if reply.id == 1 => {
+                        return Err(io::Error::other(
+                            "direct indexer request failed or source changed",
+                        ));
+                    }
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid direct bridge response",
+                        ));
+                    }
+                }
+            };
+            expected.validate(root, &result)?;
+            if self
+                .session
+                .read()
+                .map_err(|_| io::Error::other("bridge session lock unavailable"))?
+                .as_ref()
+                != Some(&session)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "indexer bridge connection changed",
+                ));
+            }
+            Ok(result)
+        };
+        tokio::time::timeout(Duration::from_secs(30), operation)
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "direct indexer request timed out")
+            })?
+    }
+}
+
+enum DirectExpectation {
+    Verify,
+    Page {
+        directory: u64,
+        cursor: Option<String>,
+        limit: usize,
+    },
+    Scan {
+        limit: usize,
+    },
+    Updates {
+        limit: usize,
+    },
+    Lookup,
+}
+
+impl DirectExpectation {
+    fn new(operation: &DirectOperation) -> io::Result<Self> {
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid direct bridge operation",
+            )
+        };
+        Ok(match operation {
+            DirectOperation::Verify => Self::Verify,
+            DirectOperation::Page {
+                directory,
+                cursor,
+                max_work,
+                limit,
+            } if *directory != 0
+                && (1..=65_536).contains(max_work)
+                && (1..=1024).contains(limit)
+                && cursor.as_ref().is_none_or(|value| {
+                    value.len() == 48 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                }) =>
+            {
+                Self::Page {
+                    directory: *directory,
+                    cursor: cursor.clone(),
+                    limit: *limit,
+                }
+            }
+            DirectOperation::Scan { max_work, limit }
+                if (1..=65_536).contains(max_work) && (1..=1024).contains(limit) =>
+            {
+                Self::Scan { limit: *limit }
+            }
+            DirectOperation::Updates { limit } if (1..=1024).contains(limit) => {
+                Self::Updates { limit: *limit }
+            }
+            DirectOperation::Lookup { id } if *id != 0 => Self::Lookup,
+            _ => return Err(invalid()),
+        })
+    }
+
+    fn validate(&self, root: &Path, result: &DirectResult) -> io::Result<()> {
+        use crate::snapshot::{Bytes, Coverage, EntryId};
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid direct bridge result");
+        match (self, result) {
+            (Self::Verify, DirectResult::Verified) => Ok(()),
+            (
+                Self::Page {
+                    directory,
+                    cursor,
+                    limit,
+                },
+                DirectResult::Page { page },
+            ) => {
+                if page.entries.len() > *limit
+                    || page.next.as_ref().is_some_and(|next| {
+                        next.len() != 48
+                            || !next.bytes().all(|byte| byte.is_ascii_hexdigit())
+                            || cursor.as_ref() == Some(next)
+                    })
+                {
+                    return Err(invalid());
+                }
+                super::super::client::validate_direct_entries(
+                    root,
+                    EntryId(*directory),
+                    &page.entries,
+                )
+                .map_err(|_| invalid())
+            }
+            (Self::Scan { limit }, DirectResult::Scan { entries }) => {
+                let entries = entries.as_deref().unwrap_or(&[]);
+                if entries.len() > *limit {
+                    return Err(invalid());
+                }
+                let mut ids = std::collections::HashSet::new();
+                let mut paths = std::collections::HashSet::new();
+                if entries.iter().any(|indexed| {
+                    let entry = &indexed.entry;
+                    entry.id.0 == 0
+                        || entry
+                            .parent
+                            .is_none_or(|parent| parent.0 == 0 || parent == entry.id)
+                        || !entry.path.is_absolute()
+                        || !entry.path.starts_with(root)
+                        || entry.path == root
+                        || entry
+                            .path
+                            .components()
+                            .any(|part| matches!(part, std::path::Component::ParentDir))
+                        || entry.stale
+                        || entry.coverage == Coverage::Complete
+                        || indexed.direct_coverage == Coverage::Complete
+                        || matches!(entry.subtree_bytes.apparent, Bytes::Known(_))
+                        || matches!(entry.subtree_bytes.allocated, Bytes::Known(_))
+                        || !ids.insert(entry.id)
+                        || !paths.insert(&entry.path)
+                }) {
+                    Err(invalid())
+                } else {
+                    Ok(())
+                }
+            }
+            (Self::Updates { limit }, DirectResult::Updates { directories }) => {
+                let mut ids = std::collections::HashSet::new();
+                if directories.len() > *limit
+                    || directories.iter().any(|directory| {
+                        directory.id.0 == 0
+                            || !ids.insert(directory.id)
+                            || matches!(directory.subtree_bytes.apparent, Bytes::Known(_))
+                            || matches!(directory.subtree_bytes.allocated, Bytes::Known(_))
+                    })
+                {
+                    Err(invalid())
+                } else {
+                    Ok(())
+                }
+            }
+            (Self::Lookup, DirectResult::Lookup { observation }) => {
+                if !observation.path.is_absolute()
+                    || !observation.path.starts_with(root)
+                    || observation
+                        .path
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    Err(invalid())
+                } else {
+                    Ok(())
+                }
+            }
+            _ => Err(invalid()),
+        }
+    }
 }
 
 impl Refresh for Proxy {
@@ -126,16 +399,21 @@ pub fn channel_dynamic(
 ) -> (Arc<Proxy>, ProxyCommands) {
     let (commands, receiver) = async_mpsc::channel(MAX_PENDING);
     let roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync> = Arc::new(roots);
+    let session = Arc::new(RwLock::new(None));
     (
         Arc::new(Proxy {
             roots: roots.clone(),
             commands,
+            session: session.clone(),
+            direct_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         }),
         ProxyCommands {
             receiver,
             roots,
             next_epoch: 0,
             discovered: None,
+            session,
+            next_connection: 0,
         },
     )
 }
@@ -166,6 +444,8 @@ pub struct ProxyCommands {
     roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     next_epoch: u64,
     discovered: Option<DiscoveredRoots>,
+    session: Arc<RwLock<Option<(String, u64)>>>,
+    next_connection: u64,
 }
 
 fn validate_discovered_roots(roots: &[PathBuf]) -> io::Result<()> {
@@ -285,17 +565,27 @@ where
     }
     let mut fence = SessionFence::default();
     fence.attach(instance.clone())?;
-    struct RootGuard(Option<Arc<RwLock<Vec<PathBuf>>>>);
+    struct RootGuard {
+        roots: Option<Arc<RwLock<Vec<PathBuf>>>>,
+        session: Arc<RwLock<Option<(String, u64)>>>,
+    }
     impl Drop for RootGuard {
         fn drop(&mut self) {
-            if let Some(roots) = &self.0
+            if let Some(roots) = &self.roots
                 && let Ok(mut roots) = roots.write()
             {
                 roots.clear();
             }
+            if let Ok(mut session) = self.session.write() {
+                *session = None;
+            }
         }
     }
-    let _roots = if let Some(DiscoveredRoots { shared, fallback }) = &commands.discovered {
+    let connection = commands
+        .next_connection
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("bridge connection IDs exhausted"))?;
+    let shared_roots = if let Some(DiscoveredRoots { shared, fallback }) = &commands.discovered {
         let roots = roots
             .map(|roots| roots.into_iter().map(|root| root.root).collect())
             .unwrap_or_else(|| fallback());
@@ -303,10 +593,20 @@ where
         *shared
             .write()
             .map_err(|_| io::Error::other("bridge root lock unavailable"))? = roots;
-        RootGuard(Some(Arc::clone(shared)))
+        Some(Arc::clone(shared))
     } else {
-        RootGuard(None)
+        None
     };
+    let _roots = RootGuard {
+        roots: shared_roots,
+        session: Arc::clone(&commands.session),
+    };
+    commands.next_connection = connection;
+    *commands
+        .session
+        .write()
+        .map_err(|_| io::Error::other("bridge session lock unavailable"))? =
+        Some((instance.clone(), connection));
     // A restarted indexer can reuse its process-local generation numbers.
     // Offset each connection beyond every generation previously delivered by
     // this server, so tickets from the preceding connection cannot match.
@@ -502,6 +802,287 @@ mod tests {
     use super::*;
     use crate::api::bridge::{IndexerControl, serve_indexer};
     use std::sync::Mutex;
+
+    #[test]
+    fn direct_proxy_rejects_bad_limits_and_escaped_results() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryId, EntryKind};
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        assert!(
+            DirectExpectation::new(&DirectOperation::Scan {
+                max_work: 0,
+                limit: 1
+            })
+            .is_err()
+        );
+        assert!(DirectExpectation::new(&DirectOperation::Updates { limit: 1025 }).is_err());
+        assert!(
+            DirectExpectation::Verify
+                .validate(&root, &DirectResult::Scan { entries: None })
+                .is_err()
+        );
+        let result = DirectResult::Lookup {
+            observation: super::super::WireObservation {
+                path: root.join("..").join("outside"),
+                kind: EntryKind::File,
+                object: None,
+                links: None,
+                bytes: ByteSizes {
+                    apparent: Bytes::Known(0),
+                    allocated: Bytes::Unknown,
+                },
+                observed_at: std::time::SystemTime::UNIX_EPOCH,
+                modified_at: None,
+                created_at: None,
+            },
+        };
+        assert!(DirectExpectation::Lookup.validate(&root, &result).is_err());
+        let result = DirectResult::Updates {
+            directories: vec![crate::api::direct_mft::DirectoryProgress {
+                id: EntryId(1),
+                descendants: Default::default(),
+                subtree_bytes: ByteSizes {
+                    apparent: Bytes::Known(0),
+                    allocated: Bytes::Unknown,
+                },
+            }],
+        };
+        assert!(
+            DirectExpectation::Updates { limit: 1 }
+                .validate(&root, &result)
+                .is_err()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_proxy_fences_and_cancels_its_own_connection() {
+        use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
+        use std::{
+            ops::ControlFlow,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        struct Source {
+            entered: Arc<AtomicBool>,
+            cancelled: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                stop: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                self.entered.store(true, Ordering::Release);
+                while !self.release.load(Ordering::Acquire) && stop().is_continue() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if self.release.load(Ordering::Acquire) {
+                    return Ok(QueryPage {
+                        entries: Vec::new(),
+                        next: None,
+                    });
+                }
+                self.cancelled.store(true, Ordering::Release);
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        struct Control {
+            root: PathBuf,
+            source: super::super::DirectSource,
+        }
+        impl IndexerControl for Control {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn refresh(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn force(&self, _: &Path, _: ReconcileCompletion) -> Option<u64> {
+                None
+            }
+            fn direct_source(&self, root: &Path) -> Option<super::super::DirectSource> {
+                (root == self.root).then(|| self.source.clone())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let (lease, database) = crate::api::WriterLease::acquire_for_index(
+            temp.path(),
+            &temp.path().join("index.sqlite"),
+        )
+        .unwrap();
+        let entered = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, {
+            let entered = entered.clone();
+            let cancelled = cancelled.clone();
+            let release = release.clone();
+            move |requests| {
+                crate::api::direct_mft::serve_direct_requests(
+                    &mut Source {
+                        entered,
+                        cancelled,
+                        release,
+                    },
+                    requests,
+                );
+                Ok(())
+            }
+        })
+        .unwrap();
+        let (_publisher, previews) = super::super::PreviewPublisher::channel();
+        let _listener = super::super::endpoint::listen(
+            &database,
+            Arc::new(lease),
+            Arc::new(Control {
+                root: root.clone(),
+                source: super::super::DirectSource {
+                    instance: "b".repeat(32),
+                    sender: sender.clone(),
+                },
+            }),
+            previews,
+        )
+        .unwrap();
+        let stream = super::super::endpoint::connect(&database).await.unwrap();
+        let (proxy, commands) = channel_discovered(Vec::new);
+        let actor = tokio::spawn(run(stream, commands, |_| {}));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while proxy.roots().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            proxy
+                .direct(&database, &root, &"b".repeat(32), DirectOperation::Verify)
+                .await
+                .unwrap(),
+            DirectResult::Verified
+        ));
+        assert!(
+            proxy
+                .direct(&database, &root, &"c".repeat(32), DirectOperation::Verify)
+                .await
+                .is_err()
+        );
+        assert!(
+            proxy
+                .direct(
+                    &database,
+                    &root.join("outside"),
+                    &"b".repeat(32),
+                    DirectOperation::Verify
+                )
+                .await
+                .is_err()
+        );
+        let task = tokio::spawn({
+            let proxy = proxy.clone();
+            let database = database.clone();
+            let root = root.clone();
+            async move {
+                proxy
+                    .direct(
+                        &database,
+                        &root,
+                        &"b".repeat(32),
+                        DirectOperation::Page {
+                            directory: 1,
+                            cursor: None,
+                            max_work: 1,
+                            limit: 1,
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !cancelled.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            proxy
+                .direct(&database, &root, &"b".repeat(32), DirectOperation::Verify)
+                .await
+                .unwrap(),
+            DirectResult::Verified
+        ));
+        entered.store(false, Ordering::Release);
+        let pending = tokio::spawn({
+            let proxy = proxy.clone();
+            let database = database.clone();
+            let root = root.clone();
+            async move {
+                proxy
+                    .direct(
+                        &database,
+                        &root,
+                        &"b".repeat(32),
+                        DirectOperation::Page {
+                            directory: 1,
+                            cursor: None,
+                            max_work: 1,
+                            limit: 1,
+                        },
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        actor.abort();
+        let _ = actor.await;
+        release.store(true, Ordering::Release);
+        assert!(pending.await.unwrap().is_err());
+        assert!(
+            proxy
+                .direct(&database, &root, &"b".repeat(32), DirectOperation::Verify)
+                .await
+                .is_err()
+        );
+        sender.shutdown();
+        worker.join().unwrap().unwrap();
+    }
 
     #[test]
     fn preview_page_validation_rejects_wrong_revision_and_scope() {
