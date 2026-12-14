@@ -3147,13 +3147,7 @@ async fn reconcile(
     let wait = RECONCILE_WAIT;
     #[cfg(test)]
     let wait = api.inner.reconcile_wait;
-    if !api.inner.refresh.roots().contains(&root)
-        || path
-            .as_ref()
-            .is_some_and(|path| !super::mutation_path_in_scope(&root, path))
-    {
-        return Err(Failure::RefreshScope);
-    }
+    let (root, path) = reconcile_scope(&api.inner.refresh.roots(), &root, path.as_deref())?;
     let (completion, completed) = tokio::sync::oneshot::channel();
     let accepted = match path {
         Some(path) => api.inner.refresh.reconcile_path(&root, &path, completion),
@@ -3169,6 +3163,30 @@ async fn reconcile(
         Err(_) => ReconcileReply::StillRunning,
     };
     Ok(Json(reply))
+}
+
+// Only normalize equivalent native spellings, never resolve links. Preserve
+// the configured root spelling when forwarding a permitted descendant.
+fn reconcile_scope(
+    roots: &[PathBuf],
+    requested: &std::path::Path,
+    path: Option<&std::path::Path>,
+) -> Result<(PathBuf, Option<PathBuf>), Failure> {
+    let root = matching_root(roots, requested)?.ok_or(Failure::RefreshScope)?;
+    let path = path
+        .map(|path| {
+            let requested = dunce::simplified(requested);
+            let path = dunce::simplified(path);
+            if !super::mutation_path_in_scope(requested, path) {
+                return Err(Failure::RefreshScope);
+            }
+            let relative = path
+                .strip_prefix(requested)
+                .map_err(|_| Failure::RefreshScope)?;
+            Ok(root.join(relative))
+        })
+        .transpose()?;
+    Ok((root, path))
 }
 
 // Resolve only equivalent spellings already present in the pinned index. Do
@@ -3895,6 +3913,103 @@ mod tests {
     use super::*;
     use std::{path::Path, thread};
     use tokio::sync::{Notify, oneshot};
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn reconciliation_maps_equivalent_root_and_path_without_widening_scope() {
+        struct RecordingRefresh {
+            root: PathBuf,
+            calls: std::sync::Mutex<Vec<(PathBuf, Option<PathBuf>)>>,
+        }
+        impl Refresh for RecordingRefresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+            fn reconcile(&self, root: &Path, completion: crate::api::ReconcileCompletion) -> bool {
+                self.calls.lock().unwrap().push((root.to_owned(), None));
+                let _ = completion.send(Ok(()));
+                true
+            }
+            fn reconcile_path(
+                &self,
+                root: &Path,
+                path: &Path,
+                completion: crate::api::ReconcileCompletion,
+            ) -> bool {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((root.to_owned(), Some(path.to_owned())));
+                let _ = completion.send(Ok(()));
+                true
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap().join("root");
+        let alias = dunce::simplified(&root).to_owned();
+        assert_ne!(root, alias);
+        let refresh = Arc::new(RecordingRefresh {
+            root: root.clone(),
+            calls: std::sync::Mutex::default(),
+        });
+        let api = Api::new(
+            Index::open(temp.path().join("db")).unwrap(),
+            refresh.clone(),
+        )
+        .unwrap();
+        let Json(reply) = reconcile(
+            State(api.clone()),
+            Ok(Json(ReconcileRequest {
+                root: alias.clone(),
+                path: None,
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply, ReconcileReply::Complete));
+        let Json(reply) = reconcile(
+            State(api.clone()),
+            Ok(Json(ReconcileRequest {
+                root: alias.clone(),
+                path: Some(alias.join("child")),
+            })),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(reply, ReconcileReply::Complete));
+        assert!(matches!(
+            reconcile(
+                State(api.clone()),
+                Ok(Json(ReconcileRequest {
+                    root: alias.clone(),
+                    path: Some(alias.join("..").join("outside"))
+                }))
+            )
+            .await,
+            Err(Failure::RefreshScope)
+        ));
+        assert!(matches!(
+            reconcile(
+                State(api),
+                Ok(Json(ReconcileRequest {
+                    root: alias.clone(),
+                    path: Some(alias.parent().unwrap().join("outside"))
+                }))
+            )
+            .await,
+            Err(Failure::RefreshScope)
+        ));
+        assert_eq!(
+            *refresh.calls.lock().unwrap(),
+            vec![
+                (root.clone(), None),
+                (root.clone(), Some(root.join("child")))
+            ]
+        );
+    }
 
     #[tokio::test]
     async fn retiring_a_root_forces_live_clients_to_resnapshot_surviving_roots() {
