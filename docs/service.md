@@ -64,12 +64,14 @@ specific to the selected scope and instance.
 The service identity must be able to create and write the selected index file and its parent directory. The parent directory is locked to prevent another cooperative writer from using a database there concurrently.
 
 `ntfs_mft` defaults to true on Windows and false on Linux and macOS. It can
-also be overridden with `zdirstat daemon --scan-method walk|mft` or
-`zdirstat server --index --scan-method walk|mft`. The foreground indexer starts
+also be overridden with `zdirstat daemon --scan-method walk|mft`,
+`zdirstat server --index --scan-method walk|mft`, or
+`zdirstat index --scan-method walk|mft`. The foreground indexer starts
 watching its roots and performs its first scan when a client requests one.
 On restart it reconciles any previously indexed roots to catch offline changes.
 
-For a managed daemon or foreground `server --index`, an MFT request probes each root separately. A supported,
+For a managed daemon, foreground `server --index`, or separate `index` process,
+an MFT request probes each root separately. A supported,
 accessible root without overlapping legacy index data uses the provisional
 direct-MFT source; unavailable or unsupported roots use the walk indexer.
 Slow probes remain pending rather than triggering a second indexer. Direct
@@ -82,9 +84,14 @@ Retirement rewrites retained history in one transaction, during which other
 index writes wait. Stopping the daemon cancels and rolls back an unfinished
 retirement.
 
-The separate `zdirstat index` process currently uses the walk backend even when
-MFT is requested; it reports that fallback. Direct MFT queries across the
-separate-process bridge are not yet available.
+The separate `zdirstat index` process and a read-only `zdirstat server` can use
+the same `--index-file PATH`. The server discovers the indexer's verified direct
+sources through an authenticated local bridge. The bridge transfers bounded
+pages and fresh scan batches; a lost connection invalidates its active source,
+and a new connection starts a new generation before streaming again. Direct
+results remain provisional, including after reconnect: notifications alone do
+not prove that every filesystem change was observed. If the root or its backing
+device cannot be accessed, the indexer reports the reason and uses walk.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports
