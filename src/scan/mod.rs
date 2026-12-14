@@ -1286,6 +1286,13 @@ fn account(nodes: &mut [Node]) {
             }
         }
     }
+    // Ownership is fixed now. Mark the selected nodes so aggregation does not
+    // hash every file identity a second time, and release the map early.
+    let mut charged = vec![false; nodes.len()];
+    for &index in owners.values() {
+        charged[index] = true;
+    }
+    drop(owners);
     // A subtree with no chargeable files makes no contribution to its parent.
     // An actual file with a measured zero is a contribution.
     let mut totals = vec![None; nodes.len()];
@@ -1298,7 +1305,7 @@ fn account(nodes: &mut [Node]) {
         let entry = &mut node.entry;
         if entry.kind == EntryKind::File {
             totals[index] = match entry.object {
-                Some(object) if owners[&object] == index => Some(entry.observed_bytes),
+                Some(_) if charged[index] => Some(entry.observed_bytes),
                 None => Some(incomplete(entry.observed_bytes)),
                 _ => None,
             };
@@ -1353,6 +1360,39 @@ mod tests {
             modified_at: None,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn hard_link_accounting_prefers_fresh_then_lexical_path() {
+        let mut callback = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut callback);
+        scan.add(
+            None,
+            observation(PathBuf::from("root"), EntryKind::Directory, None),
+            vec![],
+        );
+        let object = Some(ObjectId { volume: 1, file: 7 });
+        for name in ["a", "z", "b"] {
+            let mut file = observation(PathBuf::from("root").join(name), EntryKind::File, object);
+            file.bytes = ByteSizes {
+                apparent: Bytes::Known(13),
+                allocated: Bytes::Known(8),
+            };
+            scan.add(Some(0), file, vec![]);
+        }
+        scan.nodes[1].entry.stale = true;
+        let snapshot = scan.finish(None, SystemTime::now()).unwrap().snapshot;
+        let bytes = |name: &str| {
+            snapshot
+                .entries()
+                .find(|entry| entry.path == PathBuf::from("root").join(name))
+                .unwrap()
+                .subtree_bytes
+                .apparent
+        };
+        assert_eq!(bytes("a"), Bytes::Known(0));
+        assert_eq!(bytes("z"), Bytes::Known(0));
+        assert_eq!(bytes("b"), Bytes::Known(13));
     }
 
     #[test]
