@@ -175,6 +175,8 @@ pub struct Progress {
     pub issues: u64,
     pub last_completed: Option<SystemTime>,
     pub error: Option<String>,
+    /// Bounded examples of nonfatal issues observed during an active scan.
+    pub issue_examples: Option<String>,
     pub loading: Option<crate::loading::LoadingProgress>,
 }
 
@@ -1808,6 +1810,7 @@ fn take_job(
             issues: 0,
             last_completed: state.last_completed,
             error: None,
+            issue_examples: None,
             loading: None,
         },
         state.request_parent.take().unwrap_or_default(),
@@ -3231,6 +3234,7 @@ mod tests {
             issues: 0,
             last_completed: None,
             error: None,
+            issue_examples: None,
             loading: None,
         };
         let mut retries = BTreeSet::new();
@@ -3290,6 +3294,7 @@ mod tests {
             issues: 0,
             last_completed: None,
             error: None,
+            issue_examples: None,
             loading: None,
         };
         let events = Mutex::new(Vec::new());
@@ -3372,6 +3377,7 @@ mod tests {
             issues: 0,
             last_completed: None,
             error: None,
+            issue_examples: None,
             loading: None,
         };
         let mut retries = BTreeSet::new();
@@ -3662,6 +3668,7 @@ mod tests {
             issues: 0,
             last_completed: None,
             error: None,
+            issue_examples: None,
             loading: None,
         };
         let pacer = Pacer::new(NonZeroU32::new(100_000).unwrap());
@@ -3725,6 +3732,7 @@ mod tests {
             issues: 0,
             last_completed: None,
             error: None,
+            issue_examples: None,
             loading: None,
         };
         let mut retries = BTreeSet::new();

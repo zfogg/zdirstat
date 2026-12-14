@@ -280,23 +280,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
             handle.clone(),
             move |revisions| Ok(commit_api.publish_revisions(revisions)?),
             move |status| {
-                let phase = if status.committing {
-                    zdirstat::api::RefreshPhase::Committing
-                } else if status.active {
-                    zdirstat::api::RefreshPhase::Scanning
-                } else if status.error.is_some() {
-                    zdirstat::api::RefreshPhase::Failed
-                } else {
-                    zdirstat::api::RefreshPhase::Complete
-                };
-                progress_api.progress(zdirstat::api::Progress {
-                    root: status.root,
-                    phase,
-                    observed: status.observed,
-                    issues: status.issues,
-                    message: status.error,
-                    loading: status.loading,
-                });
+                progress_api.progress(status.into());
             },
             move |preview| {
                 previews.publish(preview);

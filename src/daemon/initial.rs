@@ -60,6 +60,26 @@ impl IssueExamples {
         }
         io::Error::other(message)
     }
+
+    fn progress_summary(&self) -> Option<String> {
+        (!self.0.is_empty()).then(|| format!("Scan issues: {}", self.0.join("; ")))
+    }
+
+    fn observe(
+        &mut self,
+        path: &Path,
+        reason: impl std::fmt::Display,
+        status: &Progress,
+        report: &impl Fn(Progress),
+    ) {
+        let previous = self.0.len();
+        self.add(path, reason);
+        if self.0.len() != previous {
+            let mut update = status.clone();
+            update.issue_examples = self.progress_summary();
+            report(update);
+        }
+    }
 }
 
 // Keep an unchanged stale directory stale until enumeration succeeds; a
@@ -379,7 +399,12 @@ pub(super) fn run(
             }
             Err(error) => {
                 status.issues += 1;
-                examples.add(&directory, format_args!("{:?}", error.kind()));
+                examples.observe(
+                    &directory,
+                    format_args!("{:?}", error.kind()),
+                    status,
+                    report,
+                );
                 eprintln!("initial scan cannot inspect {directory:?}: {error}");
                 live.accept(ScanEvent::DirectoryFinished {
                     path: &directory,
@@ -393,9 +418,14 @@ pub(super) fn run(
         if observation.kind != EntryKind::Directory || !errors.is_empty() {
             status.issues += 1;
             if let Some(issue) = errors.first() {
-                examples.add(&directory, format_args!("{:?}", issue.kind()));
+                examples.observe(
+                    &directory,
+                    format_args!("{:?}", issue.kind()),
+                    status,
+                    report,
+                );
             } else {
-                examples.add(&directory, "not a directory");
+                examples.observe(&directory, "not a directory", status, report);
             }
             live.accept(ScanEvent::DirectoryFinished {
                 path: &directory,
@@ -437,7 +467,12 @@ pub(super) fn run(
             Ok(entries) => entries,
             Err(error) => {
                 status.issues += 1;
-                examples.add(&directory, format_args!("{:?}", error.kind()));
+                examples.observe(
+                    &directory,
+                    format_args!("{:?}", error.kind()),
+                    status,
+                    report,
+                );
                 eprintln!("initial scan cannot read {directory:?}: {error}");
                 live.accept(ScanEvent::DirectoryFinished {
                     path: &directory,
@@ -463,7 +498,12 @@ pub(super) fn run(
                 Err(error) => {
                     failed = true;
                     status.issues += 1;
-                    examples.add(&directory, format_args!("{:?}", error.kind()));
+                    examples.observe(
+                        &directory,
+                        format_args!("{:?}", error.kind()),
+                        status,
+                        report,
+                    );
                     continue;
                 }
             };
@@ -480,7 +520,7 @@ pub(super) fn run(
                 Err(error) => {
                     failed = true;
                     status.issues += 1;
-                    examples.add(&path, format_args!("{:?}", error.kind()));
+                    examples.observe(&path, format_args!("{:?}", error.kind()), status, report);
                     continue;
                 }
             };
@@ -500,7 +540,12 @@ pub(super) fn run(
             if !issues.is_empty() {
                 failed = true;
                 status.issues += issues.len() as u64;
-                examples.add(&path, format_args!("{:?}", issues[0].kind()));
+                examples.observe(
+                    &path,
+                    format_args!("{:?}", issues[0].kind()),
+                    status,
+                    report,
+                );
             }
             if issues.is_empty() {
                 live.accept(ScanEvent::Observed(&child));
@@ -573,7 +618,9 @@ pub(super) fn run(
                 read = index.read()?;
             }
             if last_report.elapsed() >= Duration::from_millis(500) {
-                report(status.clone());
+                let mut update = status.clone();
+                update.issue_examples = examples.progress_summary();
+                report(update);
                 last_report = Instant::now();
             }
         }
@@ -614,7 +661,7 @@ pub(super) fn run(
                 coverage: Coverage::Unobserved,
             });
             status.issues += 1;
-            examples.add(&directory, "changed during scan");
+            examples.observe(&directory, "changed during scan", status, report);
             mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
             continue;
@@ -691,6 +738,12 @@ mod tests {
         assert!(message.contains("\\n"));
         assert!(!message.contains('\n'));
         assert!(message.len() < 1024);
+        let progress = examples.progress_summary().unwrap();
+        assert!(progress.starts_with("Scan issues: "));
+        assert!(progress.contains("PermissionDenied"));
+        assert!(progress.contains("\\n"));
+        assert!(!progress.contains('\n'));
+        assert!(progress.len() < 1024);
 
         let mut changed = IssueExamples::default();
         changed.add(Path::new("busy"), "changed during scan");

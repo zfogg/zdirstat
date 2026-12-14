@@ -181,6 +181,28 @@ pub struct Progress {
     pub loading: Option<crate::loading::LoadingProgress>,
 }
 
+impl From<crate::daemon::Progress> for Progress {
+    fn from(progress: crate::daemon::Progress) -> Self {
+        let phase = if progress.committing {
+            RefreshPhase::Committing
+        } else if progress.active {
+            RefreshPhase::Scanning
+        } else if progress.error.is_some() {
+            RefreshPhase::Failed
+        } else {
+            RefreshPhase::Complete
+        };
+        Self {
+            root: progress.root,
+            phase,
+            observed: progress.observed,
+            issues: progress.issues,
+            message: progress.error.or(progress.issue_examples),
+            loading: progress.loading,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootStatus {
     #[serde(with = "codec::path")]

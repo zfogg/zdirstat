@@ -932,23 +932,7 @@ async fn serve(
         refresh.clone(),
         move |commits| Ok(commit_api.publish_revisions(commits)?),
         move |progress| {
-            let phase = if progress.committing {
-                RefreshPhase::Committing
-            } else if progress.active {
-                RefreshPhase::Scanning
-            } else if progress.error.is_some() {
-                RefreshPhase::Failed
-            } else {
-                RefreshPhase::Complete
-            };
-            progress_api.progress(api::Progress {
-                root: progress.root,
-                phase,
-                observed: progress.observed,
-                issues: progress.issues,
-                message: progress.error,
-                loading: progress.loading,
-            });
+            progress_api.progress(progress.into());
         },
         move |preview| preview_api.preview(preview),
     )?;

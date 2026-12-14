@@ -45,6 +45,58 @@ fn apparent(index: &Index, root: &Path) -> Option<Bytes> {
         .map(|snapshot| snapshot.root().subtree_bytes.get(ByteMetric::Apparent))
 }
 
+#[cfg(unix)]
+#[test]
+fn initial_scan_reports_issue_examples_while_still_active() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let blocked = root.join("blocked");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let settings = Settings {
+        roots: vec![root.clone()],
+        ntfs_mft: false,
+        resumable_initial_walk: true,
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index,
+        settings,
+        handle,
+        |_| Ok(()),
+        move |status| {
+            let _ = send.send(status);
+        },
+    )
+    .unwrap();
+    let progress = until(&receive, |status| {
+        status.active && status.issue_examples.is_some()
+    });
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(progress.error.is_none());
+    assert!(progress.issues > 0);
+    let mut failed = progress.clone();
+    failed.active = false;
+    failed.error = Some("scan stopped".into());
+    let failed: zdirstat::api::Progress = failed.into();
+    assert_eq!(failed.phase, zdirstat::api::RefreshPhase::Failed);
+    assert_eq!(failed.message.as_deref(), Some("scan stopped"));
+    let api_progress: zdirstat::api::Progress = progress.into();
+    assert_eq!(api_progress.phase, zdirstat::api::RefreshPhase::Scanning);
+    let examples = api_progress.message.unwrap();
+    assert!(examples.contains("blocked"), "{examples}");
+    assert!(examples.contains("PermissionDenied"), "{examples}");
+    drop(runtime);
+}
+
 #[test]
 fn a_root_added_after_start_is_scanned_and_watched() {
     let temp = tempfile::tempdir().unwrap();
