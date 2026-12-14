@@ -114,6 +114,7 @@ struct Shared {
 struct DirectBackend {
     instance: String,
     sender: super::direct_mft::DirectRequestSender,
+    live: Arc<Mutex<Option<super::direct_live::DirectLiveHub>>>,
 }
 
 struct PreviewFrame {
@@ -221,6 +222,7 @@ impl Api {
             DirectBackend {
                 instance: instance.clone(),
                 sender,
+                live: Arc::new(Mutex::new(None)),
             },
         );
         Ok(instance)
@@ -536,6 +538,7 @@ impl Api {
             .route("/v2/mft/roots", get(direct_roots))
             .route("/v2/mft/directory", post(direct_directory_page))
             .route("/v2/mft/verify", post(direct_verify))
+            .route("/v2/mft/stream", get(direct_stream_upgrade))
             .route("/v1/candidate-session/start", post(candidate_session_start))
             .route("/v1/candidate-session/build", post(candidate_session_build))
             .route(
@@ -2500,6 +2503,138 @@ struct Resume {
     preview: bool,
 }
 
+async fn direct_stream_upgrade(State(api): State<Api>, ws: WebSocketUpgrade) -> Response {
+    let Ok(permit) = api.inner.streams.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    ws.max_message_size(256 * 1024)
+        .max_frame_size(256 * 1024)
+        .max_write_buffer_size(MAX_STREAM_MESSAGE + 1024)
+        .on_upgrade(move |socket| async move {
+            let _permit = permit;
+            let _ = direct_stream(socket, api).await;
+        })
+}
+
+async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamError> {
+    use super::direct_live::{DirectLiveEvent, DirectLiveHub};
+    use tokio::sync::broadcast::error::RecvError;
+
+    // The native path codec preserves non-UTF-8 names and avoids embedding a
+    // potentially sensitive root in the WebSocket URL or request logs.
+    let request = match timeout(REQUEST_TIMEOUT, socket.recv()).await {
+        Ok(Some(Ok(Message::Text(text)))) => {
+            match serde_json::from_str::<super::direct_mft::DirectVerifyRequest>(&text) {
+                Ok(request) => request,
+                Err(_) => return send(&mut socket, Message::Close(None)).await,
+            }
+        }
+        _ => return send(&mut socket, Message::Close(None)).await,
+    };
+    let backend = api
+        .inner
+        .direct
+        .lock()
+        .ok()
+        .and_then(|roots| roots.get(&request.root).cloned());
+    let Some(backend) = backend.filter(|backend| backend.instance == request.instance) else {
+        return send(&mut socket, Message::Close(None)).await;
+    };
+    if !matches!(
+        timeout(REQUEST_TIMEOUT, backend.sender.verify()).await,
+        Ok(Ok(()))
+    ) {
+        return send(&mut socket, Message::Close(None)).await;
+    }
+    let current = || {
+        api.inner
+            .direct
+            .lock()
+            .ok()
+            .and_then(|roots| {
+                roots
+                    .get(&request.root)
+                    .map(|root| root.instance == request.instance)
+            })
+            .unwrap_or(false)
+    };
+    if !current() {
+        return send(&mut socket, Message::Close(None)).await;
+    }
+    let (mut receiver, terminal, start) = {
+        let mut live = backend.live.lock().map_err(|_| StreamError::Transport)?;
+        if live.as_ref().is_some_and(DirectLiveHub::is_terminal) {
+            *live = None;
+        }
+        if let Some(hub) = live.as_ref() {
+            let (receiver, terminal) = hub.subscribe();
+            (receiver, terminal, None)
+        } else {
+            let (hub, first, start) = DirectLiveHub::start_paused(backend.sender.clone());
+            let (_, terminal) = hub.subscribe();
+            *live = Some(hub);
+            (first, terminal, Some(start))
+        }
+    };
+    // Subscribing precedes the snapshot: the client buffers these events
+    // while it loads pages, deduplicates IDs, and restarts if it sees a gap.
+    if terminal.borrow().is_some() || !current() {
+        direct_stream_resnapshot(&mut socket, &request.instance).await?;
+        return Ok(());
+    }
+    let ready = serde_json::json!({"type":"ready", "instance":request.instance, "resnapshot":true, "provisional":true});
+    send(&mut socket, Message::Text(ready.to_string().into())).await?;
+    if let Some(start) = start {
+        let _ = start.send(());
+    }
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
+    loop {
+        tokio::select! {
+            event = receiver.recv() => match event {
+                Ok(event) => {
+                    if !current() {
+                        direct_stream_resnapshot(&mut socket, &request.instance).await?;
+                        return Ok(());
+                    }
+                    let terminal = matches!(event.as_ref(), DirectLiveEvent::Finished { .. } | DirectLiveEvent::Invalidated { .. });
+                    let frame = serde_json::json!({"instance":request.instance, "event":event.as_ref()});
+                    let frame = serde_json::to_string(&frame)?;
+                    if frame.len() > MAX_STREAM_MESSAGE {
+                        direct_stream_resnapshot(&mut socket, &request.instance).await?;
+                        return Ok(());
+                    }
+                    send(&mut socket, Message::Text(frame.into())).await?;
+                    if terminal { return send(&mut socket, Message::Close(None)).await; }
+                }
+                Err(RecvError::Lagged(_) | RecvError::Closed) => {
+                    direct_stream_resnapshot(&mut socket, &request.instance).await?;
+                    return Ok(());
+                }
+            },
+            _ = heartbeat.tick() => {
+                if api.stopped() || !current() {
+                    direct_stream_resnapshot(&mut socket, &request.instance).await?;
+                    return Ok(());
+                }
+            },
+            message = socket.recv() => match message {
+                Some(Ok(Message::Ping(data))) => send(&mut socket, Message::Pong(data)).await?,
+                Some(Ok(Message::Pong(_))) => {},
+                _ => return Ok(()),
+            }
+        }
+    }
+}
+
+async fn direct_stream_resnapshot(
+    socket: &mut WebSocket,
+    instance: &str,
+) -> Result<(), StreamError> {
+    let frame = serde_json::json!({"type":"resnapshot", "instance":instance});
+    send(socket, Message::Text(frame.to_string().into())).await?;
+    send(socket, Message::Close(None)).await
+}
+
 async fn upgrade(
     State(api): State<Api>,
     Parameters(Resume {
@@ -3376,6 +3511,80 @@ mod tests {
             .await,
             Err(Failure::Changed)
         ));
+        // Exercise the actual WebSocket handshake and native-path request.
+        use futures_util::{SinkExt, StreamExt};
+        let listener = crate::api::ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = *listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(listener.serve(async {
+            let _ = shutdown.await;
+        }));
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut stale, _) =
+            tokio_tungstenite::client_async(format!("ws://{address}/v2/mft/stream"), stream)
+                .await
+                .unwrap();
+        let stale_request = super::super::direct_mft::DirectVerifyRequest {
+            root: root.clone(),
+            instance: "0".repeat(32),
+        };
+        stale
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&stale_request).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(3), stale.next()).await.unwrap(),
+            Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_)))
+        ));
+        let stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let (mut socket, _) =
+            tokio_tungstenite::client_async(format!("ws://{address}/v2/mft/stream"), stream)
+                .await
+                .unwrap();
+        let open = super::super::direct_mft::DirectVerifyRequest {
+            root: root.clone(),
+            instance: instance.clone(),
+        };
+        socket
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                serde_json::to_string(&open).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+        let ready = timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let ready: serde_json::Value = serde_json::from_str(&ready).unwrap();
+        assert_eq!(ready["type"], "ready");
+        assert_eq!(ready["instance"], instance);
+        assert_eq!(ready["resnapshot"], true);
+        let finished = timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let finished: serde_json::Value = serde_json::from_str(&finished).unwrap();
+        assert_eq!(finished["event"]["type"], "finished");
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
         api.stop();
         worker.join().unwrap().unwrap();
     }

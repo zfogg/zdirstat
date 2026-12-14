@@ -357,3 +357,15 @@ the root and instance and checks the worker's established root identity and cont
 a changed checkpoint or replaced instance is rejected. A provider that cannot establish continuity
 must fail verification. Polling detects a change only after the next successful check and does not
 itself provide a live change stream. The production service does not yet register this backend.
+
+`GET /v2/mft/stream` upgrades to a WebSocket using the same authentication and origin rules as the
+other API routes. The first client message is the JSON body accepted by `/v2/mft/verify`. A `ready`
+frame identifies the instance and requires a fresh directory snapshot. Subscribe before loading
+pages, buffer subsequent events during that load, and deduplicate observations by entry ID. Each
+`batch` event carries a monotonically increasing sequence and provisional entries; the first
+sequence may be greater than one for a late subscriber. A sequence gap, `resnapshot` frame,
+`invalidated` event, unexpected disconnect, or instance change requires discarding the provisional
+view and starting again. `finished` marks the end of this scan, not a durable revision or proof that
+future filesystem changes will be observed. The server bounds each batch and disconnects lagging
+clients rather than silently dropping observations. This experimental endpoint is not yet wired to
+the production service or the CLI/TUI.

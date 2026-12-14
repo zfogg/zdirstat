@@ -45,11 +45,38 @@ pub struct DirectLiveHub {
 }
 
 impl DirectLiveHub {
+    pub fn is_terminal(&self) -> bool {
+        self.terminal.borrow().is_some()
+    }
+
     pub fn start(source: DirectRequestSender) -> (Self, broadcast::Receiver<Arc<DirectLiveEvent>>) {
+        let (hub, first, start) = Self::start_paused(source);
+        let _ = start.send(());
+        (hub, first)
+    }
+
+    /// Delay scanning until the first subscriber has received its ready frame.
+    pub fn start_paused(
+        source: DirectRequestSender,
+    ) -> (
+        Self,
+        broadcast::Receiver<Arc<DirectLiveEvent>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (events, first) = broadcast::channel(8);
         let (terminal_tx, terminal) = watch::channel(None);
-        tokio::spawn(run(source, events.clone(), terminal_tx));
-        (Self { events, terminal }, first)
+        let (start, ready) = tokio::sync::oneshot::channel();
+        let task_events = events.clone();
+        tokio::spawn(async move {
+            if ready.await.is_ok() {
+                run(source, task_events, terminal_tx).await;
+            } else {
+                let event = Arc::new(DirectLiveEvent::Invalidated { sequence: 0 });
+                terminal_tx.send_replace(Some(event.clone()));
+                let _ = task_events.send(event);
+            }
+        });
+        (Self { events, terminal }, first, start)
     }
 
     pub fn subscribe(
