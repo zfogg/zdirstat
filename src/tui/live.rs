@@ -394,9 +394,20 @@ async fn follow(
                     paged,
                 }) => {
                     if preview_root == root && replica.revision == base && !replica.dirty {
+                        if !preview_batch.accepts(generation) {
+                            continue;
+                        }
                         if let Some(descriptor) = paged {
+                            if latest_page.is_some_and(|(old_generation, old_base, old_epoch)| {
+                                old_generation == generation
+                                    && old_base == base
+                                    && descriptor.epoch < old_epoch
+                            }) {
+                                continue;
+                            }
                             if preview_batch.clear(generation, false) {
                                 let next = (generation, base, descriptor.epoch);
+                                let changed_attempt = latest_page != Some(next);
                                 if latest_page != Some(next) {
                                     paged_tasks.abort_all();
                                 }
@@ -415,11 +426,9 @@ async fn follow(
                                     },
                                     base,
                                 ));
-                                if state
-                                    .preview
-                                    .as_ref()
-                                    .is_some_and(|(old, _)| *old < generation)
-                                {
+                                if state.preview.as_ref().is_some_and(|(old, _)| {
+                                    *old < generation || (*old == generation && changed_attempt)
+                                }) {
                                     state.preview = None;
                                     replica.publish(&mut state, &updates);
                                 }

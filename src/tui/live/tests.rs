@@ -94,6 +94,26 @@ async fn initial_live_feed_renders_paged_scan_updates_and_clears_them() {
             .is_some_and(|snapshot| snapshot.entries().any(|entry| entry.path == second))
     })
     .await;
+    let mut replacement = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    let (observation, _) = crate::scan::observe_file(&root).unwrap();
+    replacement
+        .accept(crate::scan::ScanEvent::Observed(&observation))
+        .unwrap();
+    api.preview(crate::daemon::Preview::Paged(
+        replacement.publish(1, Revision(0)).unwrap(),
+    ));
+    until(&mut feed, |view| {
+        view.snapshot
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.entries().all(|entry| entry.path != second))
+    })
+    .await;
+    until(&mut feed, |view| {
+        view.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.entries().count() == 1)
+    })
+    .await;
     api.preview(crate::daemon::Preview::Clear { generation: 1 });
     until(&mut feed, |view| view.snapshot.is_none()).await;
     drop(feed);
