@@ -3263,6 +3263,40 @@ mod tests {
         assert_eq!(root_actual, root_expected);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn pinned_scoped_source_streams_from_verified_mount() {
+        let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let pinned = std::sync::Arc::new(
+            crate::scan::PinnedScopedIndex::open(&mount.join("sample")).unwrap(),
+        );
+        let root = pinned.root_reference();
+        let source = pinned_scoped_directory_source(pinned, 1).unwrap();
+        let mut position = None;
+        let mut names = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pinned stream did not finish"
+            );
+            let page = source
+                .page(root, position.as_ref(), 8, 8, &mut || {
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            names.extend(page.children.into_iter().map(|child| child.name));
+            position = page.next;
+            if position.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(names.iter().any(|name| name == "hello.txt"));
+        assert!(names.iter().any(|name| name == "sub"));
+    }
+
     #[test]
     fn streamed_directory_pages_are_bounded_single_use_and_cancellable() {
         struct Factory(std::sync::Arc<std::sync::atomic::AtomicUsize>);
