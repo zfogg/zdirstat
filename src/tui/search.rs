@@ -24,6 +24,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     cleanup::FilesystemMark,
     index::Revision,
+    loading::{LoadingKind, LoadingSource, LoadingTracker},
     map::{Glyphs, StyleRole, escape_label},
     palette::TerminalPalette,
     query::{self, Backend, Filters, Hit, Page, Query, View},
@@ -209,6 +210,9 @@ struct Search {
     previous: Vec<Option<String>>,
     requested: Option<String>,
     pending: bool,
+    loading: LoadingTracker,
+    loading_frame: usize,
+    next_loading_frame: Instant,
     cancelled: bool,
     selection: usize,
     message: Option<(String, StyleRole)>,
@@ -255,6 +259,9 @@ impl SearchPane {
         }
         let worker = Worker::start(backend)?;
         let mut view = Search::new(query, filters, limit, vim);
+        if workspace {
+            view.loading.update(LoadingKind::RemoteIndex, 0, None);
+        }
         view.input.set_workspace_available(workspace, workspace);
         if view.query.text.is_empty() && view.query.view != View::List {
             view.focus = Focus::Text;
@@ -335,7 +342,7 @@ impl SearchPane {
             return Ok(false);
         }
         let Some(reply) = self.worker.reply()? else {
-            return Ok(false);
+            return Ok(self.view.animate_loading(Instant::now()));
         };
         let flag = std::mem::take(&mut self.flag_pending);
         if let Some((root, revision, selected, snapshot)) = self.view.receive(reply) {
@@ -422,6 +429,9 @@ impl Search {
             previous: Vec::new(),
             requested: None,
             pending: false,
+            loading: LoadingTracker::new(LoadingKind::LocalIndex),
+            loading_frame: 0,
+            next_loading_frame: Instant::now(),
             cancelled: false,
             selection: 0,
             message: None,
@@ -475,11 +485,23 @@ impl Search {
         match worker.submit(command) {
             Ok(()) => {
                 self.pending = true;
+                self.loading.reset();
+                self.loading_frame = 0;
+                self.next_loading_frame = Instant::now();
                 self.cancelled = false;
                 self.message = Some((format!("{label}…"), StyleRole::Focus));
             }
             Err(error) => self.message = Some((error.to_string(), StyleRole::Error)),
         }
+    }
+
+    fn animate_loading(&mut self, now: Instant) -> bool {
+        if !self.pending || self.cancelled || now < self.next_loading_frame {
+            return false;
+        }
+        self.loading_frame = self.loading_frame.wrapping_add(1);
+        self.next_loading_frame = now + Duration::from_millis(100);
+        true
     }
 
     fn receive(&mut self, reply: Reply) -> Option<(PathBuf, Revision, EntryId, Snapshot)> {
@@ -692,27 +714,38 @@ impl Search {
             }
         }
 
-        let status = self.message.clone().unwrap_or_else(|| {
-            let content = self.page.as_ref().map_or_else(
-                || "Enter a query or edit the filters".into(),
-                |page| {
-                    let count = if page.hits.is_empty() {
-                        "No matching paths".into()
-                    } else {
-                        match page.hits.len() {
-                            1 => "1 row".into(),
-                            count => format!("{count} rows"),
-                        }
-                    };
-                    format!(
-                        "{count} | Page {} | Revision {}",
-                        self.previous.len() + 1,
-                        page.revision.0
-                    )
-                },
-            );
-            (content, StyleRole::Muted)
-        });
+        let status = if self.pending && !self.cancelled {
+            (
+                crate::loading::progress_line(
+                    self.loading.progress(),
+                    self.loading_frame,
+                    glyphs == Glyphs::Utf8,
+                ),
+                StyleRole::Focus,
+            )
+        } else {
+            self.message.clone().unwrap_or_else(|| {
+                let content = self.page.as_ref().map_or_else(
+                    || "Enter a query or edit the filters".into(),
+                    |page| {
+                        let count = if page.hits.is_empty() {
+                            "No matching paths".into()
+                        } else {
+                            match page.hits.len() {
+                                1 => "1 row".into(),
+                                count => format!("{count} rows"),
+                            }
+                        };
+                        format!(
+                            "{count} | Page {} | Revision {}",
+                            self.previous.len() + 1,
+                            page.revision.0
+                        )
+                    },
+                );
+                (content, StyleRole::Muted)
+            })
+        };
         if status_row < header {
             line(
                 frame,
@@ -1034,6 +1067,37 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn pending_query_animates_shared_loading_progress_and_stops_on_cancel() {
+        let mut search = Search::new(
+            Query {
+                view: View::Search,
+                text: "report".into(),
+                scope: None,
+                metric: ByteMetric::Apparent,
+                filters: Filters::default(),
+            },
+            String::new(),
+            10,
+            false,
+        );
+        search.pending = true;
+        search.loading.update(LoadingKind::RemoteIndex, 0, None);
+        let now = Instant::now();
+        search.next_loading_frame = now;
+        let first = render(&mut search, 80, 12, Theme::Dark);
+        assert!(first.contains("Loading index from server 0/?"), "{first}");
+        assert!(search.animate_loading(now));
+        let second = render(&mut search, 80, 12, Theme::Dark);
+        assert_ne!(first, second);
+        assert!(!search.animate_loading(now + Duration::from_millis(99)));
+        assert!(search.animate_loading(now + Duration::from_millis(100)));
+        search.cancelled = true;
+        search.message = Some(("Cancelling…".into(), StyleRole::Warning));
+        assert!(!search.animate_loading(now + Duration::from_secs(1)));
+        assert!(render(&mut search, 80, 12, Theme::Dark).contains("Cancelling"));
     }
 
     #[test]

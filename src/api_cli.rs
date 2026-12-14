@@ -892,7 +892,7 @@ pub(super) fn open_local_existing(
     })
 }
 
-fn loading(
+pub(super) fn loading(
     args: &ArgMatches,
     kind: zdirstat::loading::LoadingKind,
 ) -> (
