@@ -27,6 +27,13 @@ mod metrics;
 
 const RETRY: Duration = Duration::from_millis(500);
 
+fn retry_preview_page(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Transport(_) | Error::Timeout | Error::Disconnected
+    ) || matches!(error, Error::Response { status, .. } if *status == 429 || *status >= 500)
+}
+
 struct PendingPreview {
     generation: u64,
     base: Revision,
@@ -310,18 +317,39 @@ async fn follow(
                             next_page = time::Instant::now() + interval;
                         }
                         result = paged_tasks.join_next(), if !paged_tasks.is_empty() => {
-                            if let Some(Ok((request, base, Ok(page)))) = result
+                            if let Some(Ok((request, base, result))) = result
                                 && latest_page == Some((request.generation, base, request.epoch))
                                 && replica.revision == base && !replica.dirty
                                 && preview_batch.accepts(request.generation)
-                                && crate::api::bridge::proxy::valid_preview_page(&request, &page)
-                                && let Ok(snapshot) = super::local_scan::provisional_page_snapshot(page)
-                                && snapshot.root().path == root
                             {
-                                state.preview = Some((request.generation, Arc::new(snapshot)));
-                                state.refresh_problem = None;
-                                replica.publish(&mut state, &updates);
-                                observe_view(&state, &replica, &mut first_snapshot);
+                                match result {
+                                    Ok(page) if crate::api::bridge::proxy::valid_preview_page(&request, &page) => {
+                                        match super::local_scan::provisional_page_snapshot(page) {
+                                            Ok(snapshot) if snapshot.root().path == root => {
+                                                state.preview = Some((request.generation, Arc::new(snapshot)));
+                                                state.refresh_problem = None;
+                                                replica.publish(&mut state, &updates);
+                                                observe_view(&state, &replica, &mut first_snapshot);
+                                            }
+                                            _ => {
+                                                state.refresh_problem = Some("Invalid scan preview page".into());
+                                                replica.publish(&mut state, &updates);
+                                            }
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        state.refresh_problem = Some("Invalid scan preview page".into());
+                                        replica.publish(&mut state, &updates);
+                                    }
+                                    Err(error) => {
+                                        if retry_preview_page(&error) && pending_page.is_none() {
+                                            pending_page = Some((request, base));
+                                            next_page = next_page.max(time::Instant::now() + RETRY);
+                                        }
+                                        state.refresh_problem = Some(format!("Scan preview unavailable: {error}"));
+                                        replica.publish(&mut state, &updates);
+                                    }
+                                }
                             }
                         }
                         reply = &mut refresh, if !admitted => {
