@@ -164,6 +164,76 @@ pub fn open(volume: &ntfs_mft::Volume) -> io::Result<AlignedReader<File>> {
     AlignedReader::new(file, alignment)
 }
 
+/// Use parallel extent reads only when Windows positively reports no seek
+/// penalty. Unknown devices retain the sequential, physical-order path.
+#[cfg(windows)]
+pub(super) fn has_no_seek_penalty(volume: &ntfs_mft::Volume) -> bool {
+    use std::{mem::size_of, os::windows::io::AsRawHandle, ptr};
+    use windows_sys::Win32::System::{
+        IO::DeviceIoControl,
+        Ioctl::{
+            IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+            StorageDeviceSeekPenaltyProperty,
+        },
+    };
+    let Ok((file, _)) = open_platform(volume) else {
+        return false;
+    };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    // Use bytes instead of the FFI descriptor's bool, since a malformed driver
+    // response must not create an invalid Rust bool value.
+    let mut output = [0u8; 12];
+    let mut returned = 0u32;
+    // SAFETY: the synchronous file handle and both buffers remain valid for
+    // the call; returned records the initialized portion of output.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            output.as_mut_ptr().cast(),
+            output.len() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    ok != 0 && seek_penalty_reports_none(&output, returned)
+}
+
+#[cfg(windows)]
+fn seek_penalty_reports_none(output: &[u8; 12], returned: u32) -> bool {
+    let version = u32::from_ne_bytes(output[..4].try_into().unwrap());
+    let declared = u32::from_ne_bytes(output[4..8].try_into().unwrap());
+    (9..=12).contains(&returned)
+        && (9..=returned).contains(&version)
+        && (9..=returned).contains(&declared)
+        && output[8] == 0
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn seek_penalty_requires_complete_known_negative_answer() {
+    let mut descriptor = [0u8; 12];
+    descriptor[..4].copy_from_slice(&12u32.to_ne_bytes());
+    descriptor[4..8].copy_from_slice(&12u32.to_ne_bytes());
+    assert!(seek_penalty_reports_none(&descriptor, 12));
+    assert!(!seek_penalty_reports_none(&descriptor, 8));
+    descriptor[8] = 1;
+    assert!(!seek_penalty_reports_none(&descriptor, 12));
+    descriptor[8] = 2;
+    assert!(!seek_penalty_reports_none(&descriptor, 12));
+    descriptor[8] = 0;
+    descriptor[4..8].copy_from_slice(&8u32.to_ne_bytes());
+    assert!(!seek_penalty_reports_none(&descriptor, 12));
+    descriptor[4..8].copy_from_slice(&13u32.to_ne_bytes());
+    assert!(!seek_penalty_reports_none(&descriptor, 12));
+}
+
 #[cfg(windows)]
 fn open_platform(volume: &ntfs_mft::Volume) -> io::Result<(File, usize)> {
     use std::{

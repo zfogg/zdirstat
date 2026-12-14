@@ -763,18 +763,30 @@ fn scan_bulk_compact(
     root_issues: Vec<io::Error>,
     volume: &Volume,
     mft: &ntfs_mft::RawMft<'_>,
+    workers: usize,
     previous: Option<&Snapshot>,
     started: SystemTime,
     on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<ScanTree> {
-    let records =
-        super::ntfs_compact::collect(volume, mft, root_object.volume, |processed, total| {
-            on_event(ScanEvent::MftProgress {
-                processed,
-                total,
-                verifying: false,
-            })
-        })?;
+    let mut progress = |processed, total| {
+        on_event(ScanEvent::MftProgress {
+            processed,
+            total,
+            verifying: false,
+        })
+    };
+    let records = if workers > 1 && super::ntfs_volume::has_no_seek_penalty(volume) {
+        let source = volume.pinned_source().map_err(io::Error::other)?;
+        super::ntfs_compact::collect_parallel(
+            mft,
+            root_object.volume,
+            workers,
+            &|| source.open().map_err(io::Error::other),
+            &mut progress,
+        )?
+    } else {
+        super::ntfs_compact::collect(volume, mft, root_object.volume, &mut progress)?
+    };
     let reference = u64::try_from(root_object.file).map_err(io::Error::other)?;
     let paths = records.paths_under(reference, root)?;
     let (bases, unaccounted, unknown_bitmap) = records.into_bases();
@@ -895,6 +907,10 @@ pub(super) fn scan(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mft_volume = &volume;
     let mft = mft_volume.raw_mft().map_err(io::Error::other)?;
+    #[cfg(windows)]
+    if mft.volume_serial() != root_object.volume {
+        return Err(io::Error::other("NTFS MFT volume does not match scan root"));
+    }
     let workers = NonZeroUsize::new(
         thread::available_parallelism()
             .map_or(1, |v| v.get())
@@ -930,6 +946,7 @@ pub(super) fn scan(
             root_issues,
             &volume,
             &mft,
+            workers.get(),
             previous,
             started,
             &mut on_event,

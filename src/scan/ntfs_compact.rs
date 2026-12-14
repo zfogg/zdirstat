@@ -530,6 +530,123 @@ pub(super) fn collect(
     Ok(records)
 }
 
+/// Experimental parallel whole-MFT collector; kept test-only until the
+/// assembled snapshot and source identity are verified on Windows.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(super) fn collect_parallel<F>(
+    mft: &ntfs_mft::RawMft<'_>,
+    serial: u64,
+    workers: usize,
+    open_verified: &F,
+    mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+) -> io::Result<Records>
+where
+    F: Fn() -> io::Result<ntfs_mft::Volume> + Sync,
+{
+    let size = mft.file_record_size();
+    let bytes = mft.byte_reader().map_err(io::Error::other)?.len();
+    if bytes % size as u64 != 0 || bytes / size as u64 > 1u64 << 48 {
+        return Err(io::Error::other("invalid MFT stream length"));
+    }
+    let total = bytes / size as u64;
+    let count = usize::try_from(total).map_err(io::Error::other)?;
+    let mut positions = Vec::new();
+    positions
+        .try_reserve_exact(count)
+        .map_err(io::Error::other)?;
+    positions.resize(count, usize::MAX);
+    let mut records = Records {
+        bases: Vec::new(),
+        positions,
+        names: Names::default(),
+        unaccounted: 0,
+        unknown_bitmap: mft.record_count().saturating_sub(total),
+    };
+    let mut extensions = Vec::new();
+    let mut processed = 0u64;
+    super::ntfs_parallel_full::visit(
+        total,
+        size,
+        serial,
+        workers,
+        open_verified,
+        |number, record| {
+            if processed % 4096 == 0 && progress(processed, total).is_break() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS scan cancelled",
+                ));
+            }
+            processed += 1;
+            let used = mft.bitmap_usage(number);
+            if used.is_none() {
+                records.unknown_bitmap += 1;
+            }
+            let Some(record) = record else {
+                if used == Some(true) {
+                    records.unaccounted += 1;
+                }
+                return Ok(());
+            };
+            let entry = record.entry;
+            if !entry.is_used || used == Some(false) {
+                if entry.is_used != (used == Some(true)) && used.is_some() {
+                    records.unaccounted += 1;
+                }
+                return Ok(());
+            }
+            if let Some(base) = entry.base_reference() {
+                extensions.try_reserve(1).map_err(io::Error::other)?;
+                extensions.push(base.get());
+                records.names.add_extension(base.get(), &entry)?;
+            } else {
+                let slot = usize::try_from(entry.record_number).map_err(io::Error::other)?;
+                let position = records
+                    .positions
+                    .get_mut(slot)
+                    .ok_or_else(|| io::Error::other("MFT record is out of range"))?;
+                if *position != usize::MAX {
+                    return Err(io::Error::other("duplicate MFT record"));
+                }
+                reserve_growth(&mut records.bases, 1)?;
+                *position = records.bases.len();
+                let evidence = MftEvidence {
+                    metadata: Some(record.metadata),
+                    changed_or_unreadable: false,
+                    physical_allocation: None,
+                };
+                records.bases.push(Base::from_record(&entry, &evidence));
+                records.names.add_base(&entry)?;
+            }
+            Ok(())
+        },
+    )?;
+    if processed != total {
+        return Err(io::Error::other("missing MFT records"));
+    }
+    for (index, reference) in extensions.into_iter().enumerate() {
+        if index % 4096 == 0 && progress(total, total).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        if let Some(position) = records.position(reference) {
+            records.bases[position].extension_seen();
+        } else {
+            records.unaccounted += 1;
+        }
+    }
+    records.names.finish();
+    if progress(total, total).is_break() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "NTFS scan cancelled",
+        ));
+    }
+    Ok(records)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,6 +766,70 @@ mod tests {
         assert_eq!(observed.bytes.apparent, Bytes::Unknown);
         assert_eq!(observed.bytes.allocated, Bytes::Unknown);
         assert!(!value.names_complete());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_compact_collection_matches_sequential_image() {
+        use std::{ops::ControlFlow, os::unix::fs::MetadataExt};
+        let root = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(&root).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let started = std::time::Instant::now();
+        let sequential = collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(())).unwrap();
+        let single_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let parallel = collect_parallel(
+            &mft,
+            mft.volume_serial(),
+            8,
+            &|| ntfs_mft::Volume::from_device_path(&image).map_err(io::Error::other),
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let parallel_time = started.elapsed();
+        assert_eq!(sequential.unaccounted, parallel.unaccounted);
+        assert_eq!(sequential.unknown_bitmap, parallel.unknown_bitmap);
+        let convert = |records: &Records| {
+            let mut entries: Vec<_> = records
+                .paths_under(reference, &root)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    let observation =
+                        records.bases[path.record_index].observation_owned(path.path, 0);
+                    (
+                        observation.path,
+                        observation.kind,
+                        observation.object,
+                        observation.bytes,
+                        observation.links,
+                        observation.modified_at,
+                        observation.created_at,
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let single = convert(&sequential);
+        let multiple = convert(&parallel);
+        assert!(
+            single == multiple,
+            "parallel compact observations differ from sequential"
+        );
+        eprintln!(
+            "{} compact paths: sequential {single_time:?}, eight workers {parallel_time:?}",
+            single.len()
+        );
     }
 
     #[cfg(target_os = "linux")]

@@ -24,6 +24,8 @@ pub mod ntfs_index;
 #[cfg(any(windows, test))]
 mod ntfs_parallel_discovery;
 #[cfg(any(windows, test))]
+mod ntfs_parallel_full;
+#[cfg(any(windows, test))]
 mod ntfs_parallel_records;
 mod ntfs_pipeline;
 #[allow(
