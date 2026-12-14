@@ -850,6 +850,104 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_batched_existing_image_snapshot_matches_walk() {
+        use super::super::{NativeSnapshotProvider, Scan, native};
+        use crate::snapshot::{Coverage, ObjectId};
+        let root = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        assert!(
+            std::process::Command::new("sync")
+                .arg("-f")
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let inode = std::fs::metadata(&root).unwrap().ino();
+        let reference = mft
+            .read_record(inode)
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let (mut root_observation, issues) = native::observe(&root).unwrap();
+        root_observation.object = Some(ObjectId {
+            volume: 0,
+            file: inode.into(),
+        });
+        let started = std::time::SystemTime::now();
+        let timer = std::time::Instant::now();
+        let mut callback = |_: super::super::ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = Scan::new(&mut callback);
+        scan.add(None, root_observation, issues);
+        let mut parents = std::collections::HashMap::from([(root.clone(), 0usize)]);
+        run_scoped_batched(
+            index,
+            &root,
+            reference,
+            &volume,
+            0,
+            8,
+            &|| Volume::from_device_path(&image).map_err(io::Error::other),
+            |event| {
+                if let Event::Processed(ScanOutput::Vanished(path, error)) = &event {
+                    panic!("unexpected vanished entry {path:?}: {error}");
+                }
+                if let Event::Processed(ScanOutput::Observation(observation)) = event {
+                    let parent = *parents.get(observation.path.parent().unwrap()).unwrap();
+                    let directory = observation.kind == EntryKind::Directory;
+                    let path = observation.path.clone();
+                    let id = scan.nodes.len();
+                    scan.add(Some(parent), observation, Vec::new());
+                    if directory {
+                        parents.insert(path, id);
+                    }
+                }
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap();
+        for node in &mut scan.nodes {
+            if node.entry.kind == EntryKind::Directory {
+                node.entry.coverage = Coverage::Partial;
+                node.retain_missing = true;
+            }
+        }
+        let mft_snapshot = scan.finish(None, started).unwrap().snapshot;
+        let mft_time = timer.elapsed();
+        let timer = std::time::Instant::now();
+        let walk_snapshot = NativeSnapshotProvider
+            .scan(&root, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let walk_time = timer.elapsed();
+        assert_eq!(mft_snapshot.entries().len(), walk_snapshot.entries().len());
+        assert_eq!(
+            mft_snapshot.root().descendants,
+            walk_snapshot.root().descendants
+        );
+        let value = |bytes| match bytes {
+            crate::snapshot::Bytes::Known(value) | crate::snapshot::Bytes::Partial(value) => {
+                Some(value)
+            }
+            _ => None,
+        };
+        assert_eq!(
+            value(mft_snapshot.root().subtree_bytes.apparent),
+            value(walk_snapshot.root().subtree_bytes.apparent)
+        );
+        assert_eq!(mft_snapshot.root().coverage, Coverage::Partial);
+        assert_eq!(walk_snapshot.root().coverage, Coverage::Complete);
+        eprintln!(
+            "{} entries: scoped MFT snapshot {mft_time:?}, native walk snapshot {walk_time:?}; MFT coverage partial",
+            mft_snapshot.entries().len()
+        );
+    }
+
+    #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and ZDIRSTAT_NTFS_TEST_IMAGE"]
     fn parallel_batched_image_failure_publishes_no_observations() {
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
