@@ -3135,9 +3135,81 @@ where
     Ok((sender, thread))
 }
 
+/// Start an explicitly best-effort live scope. Native identities and the
+/// pinned volume are checked, and observed notifications revoke the worker,
+/// but coalesced or delayed notifications cannot prove an atomic snapshot.
+/// All resulting data must remain provisional and advertise `Observed`.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub fn spawn_observed_scoped_mft(
+    root: PathBuf,
+    max_directories: usize,
+    stream_capacity: usize,
+    startup_entries_per_window: usize,
+    startup_window: std::time::Duration,
+) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
+    StartupRootFlow::new(
+        &std::sync::atomic::AtomicBool::new(false),
+        startup_entries_per_window,
+        startup_window,
+    )?;
+    let mut instance = [0u8; 16];
+    crate::api::listener::tls_provider()
+        .secure_random
+        .fill(&mut instance)
+        .map_err(|_| io::Error::other("could not initialize observed MFT generation"))?;
+    let (sender, requests) = direct_request_channel(16)?;
+    sender
+        .startup
+        .phase
+        .store(DIRECT_STARTING, std::sync::atomic::Ordering::Release);
+    sender
+        .startup
+        .continuity
+        .store(CONTINUITY_OBSERVED, std::sync::atomic::Ordering::Release);
+    let startup = sender.startup.clone();
+    let thread = std::thread::Builder::new()
+        .name("zdirstat-observed-mft".into())
+        .spawn(move || {
+            let stopped = requests.stopped.clone();
+            let mut completion = DirectStartupCompletion {
+                startup: startup.clone(),
+                stopped: stopped.clone(),
+                succeeded: false,
+            };
+            let result = (|| {
+                let mut flow =
+                    StartupRootFlow::new(&stopped, startup_entries_per_window, startup_window)?;
+                flow.progress = Some(&startup.entries_inspected);
+                let source = std::sync::Arc::new(crate::scan::PinnedScopedIndex::open_with_flow(
+                    &root, &flow,
+                )?);
+                let mut volume = [0u8; 16];
+                volume[..8].copy_from_slice(&source.native_volume().to_be_bytes());
+                let generation = Checkpoint {
+                    instance,
+                    volume,
+                    journal: 0,
+                    generation: 0,
+                    continuity: DirectContinuity::Observed,
+                };
+                serve_pinned_scoped_mft(
+                    source,
+                    || Ok(generation.clone()),
+                    &flow,
+                    max_directories,
+                    stream_capacity,
+                    requests,
+                )
+            })();
+            completion.succeeded = result.is_ok();
+            result
+        })?;
+    Ok((sender, thread))
+}
+
 /// Assemble one native query session on the thread that owns its MFT readers.
-/// The supplied checkpoint must prove continuity for the same pinned volume;
-/// this function does not infer continuity from a journal head or a scan.
+/// A fenced checkpoint must prove continuity for the same pinned volume. An
+/// observed checkpoint records only best-effort invalidation, not continuity.
 /// The supplied directory source must read the same verified volume. Results
 /// remain provisional until it proves complete names, coverage and continuity.
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -3210,8 +3282,8 @@ where
 }
 
 /// Join the pinned volume, scoped directory stream, and metadata reader
-/// on the MFT-owning thread. The caller must supply a checkpoint that proves
-/// continuity for this exact volume; this adapter does not create that proof.
+/// on the MFT-owning thread. Fenced checkpoints require an independent proof
+/// for this exact volume; observed checkpoints are explicitly provisional.
 /// Startup root verification is charged to the supplied cancellable flow.
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
@@ -4133,6 +4205,79 @@ mod tests {
             4,
         );
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn observed_worker_advertises_weak_evidence_and_fails_missing_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let (sender, worker) = spawn_observed_scoped_mft(
+            temp.path().join("missing"),
+            64,
+            1,
+            100,
+            std::time::Duration::from_millis(10),
+        )
+        .unwrap();
+        assert_eq!(
+            sender.startup_status().continuity,
+            DirectContinuity::Observed
+        );
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Failed);
+        assert_eq!(
+            sender.startup_status().continuity,
+            DirectContinuity::Observed
+        );
+    }
+
+    #[test]
+    fn observed_generation_only_produces_partial_entries() {
+        let base = source();
+        base.evidence.set(DirectContinuity::Observed);
+        let root = std::env::temp_dir().join("direct-observed");
+        let source = WithMetadata::new(
+            base,
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: crate::snapshot::EntryKind::File,
+                    object: None,
+                    links: Some(1),
+                    bytes: crate::snapshot::ByteSizes {
+                        apparent: crate::snapshot::Bytes::Known(3),
+                        allocated: crate::snapshot::Bytes::Known(4),
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let mut query = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root,
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        let entries = query
+            .scan_next(3, 2, || ControlFlow::Continue(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.entry.coverage
+            == crate::snapshot::Coverage::Partial
+            && entry.direct_coverage == crate::snapshot::Coverage::Partial));
+        assert_eq!(
+            query.traversal.checkpoint.continuity,
+            DirectContinuity::Observed
+        );
     }
 
     #[test]

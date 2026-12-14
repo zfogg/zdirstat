@@ -48,6 +48,9 @@ pub async fn load(
     let mut subscription = client
         .subscribe_direct_mft(&handle.root, &handle.instance)
         .await?;
+    if subscription.continuity() != handle.continuity {
+        return Err(Error::DirectResnapshot);
+    }
     let mut stream = Some(StreamTask(tokio::spawn(async move {
         loop {
             if matches!(subscription.recv().await?, DirectLiveEvent::Finished { .. }) {
@@ -140,7 +143,7 @@ pub async fn load(
             Error::Protocol(format!("direct MFT stream task failed: {error}"))
         })??;
     }
-    let snapshot = materialize(handle.id, entries, started)?;
+    let snapshot = materialize(handle.id, entries, started, handle.continuity)?;
     progress.finish();
     Ok(snapshot)
 }
@@ -149,6 +152,7 @@ fn materialize(
     root: EntryId,
     mut entries: Vec<Entry>,
     started: SystemTime,
+    continuity: super::direct_mft::DirectContinuity,
 ) -> Result<Snapshot, Error> {
     let positions: HashMap<_, _> = entries
         .iter()
@@ -210,6 +214,16 @@ fn materialize(
         }
     }
     let now = SystemTime::now();
+    let issues = if continuity == super::direct_mft::DirectContinuity::Fenced {
+        Vec::new()
+    } else {
+        vec![crate::snapshot::ScanIssue {
+            path: entries.first().ok_or(Error::DirectResnapshot)?.path.clone(),
+            kind: std::io::ErrorKind::Unsupported,
+            message: "Direct MFT data is provisional; notifications can be delayed or missed"
+                .into(),
+        }]
+    };
     Snapshot::new(
         root,
         entries,
@@ -219,7 +233,7 @@ fn materialize(
             reference_at: now,
         },
         ByteAttribution::OncePerObject,
-        Vec::new(),
+        issues,
     )
     .map_err(|error| Error::Protocol(format!("invalid direct MFT snapshot: {error}")))
 }
@@ -286,6 +300,7 @@ mod tests {
                 ),
             ],
             SystemTime::now(),
+            super::super::direct_mft::DirectContinuity::Observed,
         )
         .unwrap();
         assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(7));
@@ -298,6 +313,7 @@ mod tests {
         );
         assert_eq!(snapshot.entry(EntryId(2)).unwrap().descendants.files, 2);
         assert_eq!(snapshot.root().coverage, Coverage::Partial);
+        assert_eq!(snapshot.issues().len(), 1);
     }
 
     #[test]
@@ -324,7 +340,8 @@ mod tests {
                         Bytes::Unknown
                     ),
                 ],
-                SystemTime::now()
+                SystemTime::now(),
+                super::super::direct_mft::DirectContinuity::Fenced,
             )
             .is_err()
         );
@@ -341,7 +358,8 @@ mod tests {
                         Bytes::Known(1)
                     ),
                 ],
-                SystemTime::now()
+                SystemTime::now(),
+                super::super::direct_mft::DirectContinuity::Fenced,
             )
             .is_err()
         );

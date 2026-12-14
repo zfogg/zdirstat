@@ -372,6 +372,7 @@ impl LocalScanFeed {
                     };
                     let base = handle.id;
                     let mut subscription = client.subscribe_direct_mft(&handle.root, &handle.instance).await.map_err(direct_feed_error)?;
+                    if subscription.continuity() != handle.continuity { return Err(DirectFeedError::Retry("direct MFT continuity changed".into())); }
                     let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(2);
                     let _live_task = DirectLiveTask(tokio::spawn(async move {
                         loop {

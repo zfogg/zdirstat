@@ -886,6 +886,7 @@ mod direct_page_tests {
             path: root.clone(),
             instance: "a".repeat(32),
             id: EntryId(1),
+            continuity: Default::default(),
         };
         let mut source =
             DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap();
@@ -916,6 +917,7 @@ mod direct_page_tests {
             path: root.clone(),
             instance: "a".repeat(32),
             id: EntryId(1),
+            continuity: Default::default(),
         };
         let mut source =
             DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap();
@@ -965,6 +967,7 @@ mod direct_page_tests {
             path: root.clone(),
             instance: "a".repeat(32),
             id: EntryId(1),
+            continuity: Default::default(),
         };
         let mut source =
             DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap();
@@ -1108,6 +1111,7 @@ mod direct_page_tests {
             path: root.clone(),
             instance,
             id: EntryId(1),
+            continuity: Default::default(),
         };
         let mut source = DirectMftPageSource::new(client, handle, 1).unwrap();
         source.next_materialize = Some(tokio::time::Instant::now() + Duration::from_secs(5));

@@ -2251,7 +2251,7 @@ pub fn run_direct_appearance(
             let workspace = Workspace {
                 local_scan: Some(feed),
                 file_message: Some(
-                    "Direct MFT data is provisional; live changes are not followed".into(),
+                    "Direct MFT data is provisional; notifications can be delayed or missed".into(),
                 ),
                 ..Workspace::default()
             };

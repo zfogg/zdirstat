@@ -133,6 +133,7 @@ pub struct DirectDirectoryHandle {
     pub path: std::path::PathBuf,
     pub instance: String,
     pub id: crate::snapshot::EntryId,
+    pub continuity: super::direct_mft::DirectContinuity,
 }
 
 fn validate_direct_entries(
@@ -492,6 +493,7 @@ impl Client {
             path: current,
             instance: root.instance,
             id,
+            continuity: root.startup.continuity,
         }))
     }
 

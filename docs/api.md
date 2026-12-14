@@ -356,9 +356,10 @@ pages are provisional and carry a process-scoped instance identifier. `POST /v2/
 the root and instance and checks the worker's established root identity and continuity checkpoint;
 a changed checkpoint or replaced instance is rejected. Startup status and the stream ready frame
 also report `continuity`: `fenced` requires a continuity proof, `observed` means only best-effort
-change detection, and `unknown` makes no claim. Older advertisements default to `unknown`. The
-current native worker requires a fenced source; it does not promote observed notifications into a
-proof. Polling detects a change only after the next successful check and does not
+change detection, and `unknown` makes no claim. Older advertisements default to `unknown`. A
+fenced worker requires independent proof; an observed worker uses pinned-volume and identity
+checks plus a watcher, but may miss changes. Text snapshots surface that limitation as a scan issue.
+Polling detects a change only after the next successful check and does not
 itself provide a live change stream. The production service does not yet register this backend.
 
 `GET /v2/mft/stream` upgrades to a WebSocket using the same authentication and origin rules as the
@@ -379,5 +380,5 @@ and forced-refresh modes retain their own routing. The production service does n
 direct backend. The live-server text CLI reads a bounded provisional tree through directory pages
 while checking the stream; its current limits are one million entries and 256 MiB of native paths.
 The direct worker supervisor can restart a failed source with a fresh instance while retaining an
-unavailable advertisement during recovery. It requires a source factory with independent
+unavailable advertisement during recovery. A fenced source factory requires independent
 continuity evidence; supervision and filesystem notifications do not establish that evidence.
