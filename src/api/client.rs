@@ -1188,6 +1188,13 @@ impl Client {
                         candidate.instance.clone(),
                     );
                 }
+                DirectStartupPhase::Starting if candidate.startup.waiting_for_changes => {
+                    break (
+                        candidate.root.clone(),
+                        scope.clone(),
+                        candidate.instance.clone(),
+                    );
+                }
                 DirectStartupPhase::Starting => reporter.report(crate::loading::LoadingProgress {
                     kind: crate::loading::LoadingKind::RemoteMftRoot,
                     completed: candidate.startup.entries_inspected,

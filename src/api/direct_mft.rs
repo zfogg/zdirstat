@@ -2682,6 +2682,16 @@ pub struct DirectStartupStatus {
     pub entries_inspected: u64,
     #[serde(default)]
     pub continuity: DirectContinuity,
+    /// A started source is withholding data until its change batch is due.
+    #[serde(default)]
+    pub waiting_for_changes: bool,
+}
+
+impl DirectStartupStatus {
+    pub(super) fn restart_admissible(&self) -> bool {
+        (self.phase == DirectStartupPhase::Ready && !self.waiting_for_changes)
+            || (self.phase == DirectStartupPhase::Starting && self.waiting_for_changes)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2698,6 +2708,7 @@ const DIRECT_STARTING: u8 = 0;
 const DIRECT_READY: u8 = 1;
 const DIRECT_FAILED: u8 = 2;
 const DIRECT_STOPPED: u8 = 3;
+const DIRECT_WAITING: u8 = 4;
 const CONTINUITY_FENCED: u8 = 1;
 const CONTINUITY_OBSERVED: u8 = 2;
 
@@ -2716,6 +2727,7 @@ struct DirectStartupState {
     continuity: std::sync::atomic::AtomicU8,
     scan_rate: std::sync::atomic::AtomicU32,
     traversal_finished: std::sync::atomic::AtomicBool,
+    change_observed: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
 
 struct DirectStartupCompletion {
@@ -3061,6 +3073,40 @@ impl DirectRequestSender {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    pub(super) fn change_observed(&self) -> bool {
+        self.startup
+            .change_observed
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 1
+    }
+
+    pub(super) fn change_watcher_failed(&self) -> bool {
+        self.startup
+            .change_observed
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 2
+    }
+
+    pub(super) fn mark_waiting_for_changes(&self) {
+        self.startup
+            .phase
+            .store(DIRECT_WAITING, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_test_change(&self) {
+        self.startup
+            .change_observed
+            .store(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_test_watcher_failure(&self) {
+        self.startup
+            .change_observed
+            .store(2, std::sync::atomic::Ordering::Release);
+    }
+
     /// A verified bridge source is provisional even if its remote endpoint
     /// advertises stronger continuity; transport alone does not prove it.
     pub(super) fn mark_proxy_observed(&self) {
@@ -3080,8 +3126,10 @@ impl DirectRequestSender {
 
     pub fn startup_status(&self) -> DirectStartupStatus {
         use std::sync::atomic::Ordering;
-        let phase = match self.startup.phase.load(Ordering::Acquire) {
+        let raw_phase = self.startup.phase.load(Ordering::Acquire);
+        let phase = match raw_phase {
             DIRECT_STARTING => DirectStartupPhase::Starting,
+            DIRECT_WAITING => DirectStartupPhase::Starting,
             DIRECT_READY => DirectStartupPhase::Ready,
             DIRECT_FAILED => DirectStartupPhase::Failed,
             _ => DirectStartupPhase::Stopped,
@@ -3089,6 +3137,7 @@ impl DirectRequestSender {
         DirectStartupStatus {
             phase,
             entries_inspected: self.startup.entries_inspected.load(Ordering::Relaxed),
+            waiting_for_changes: raw_phase == DIRECT_WAITING,
             continuity: match self.startup.continuity.load(Ordering::Acquire) {
                 CONTINUITY_FENCED => DirectContinuity::Fenced,
                 CONTINUITY_OBSERVED => DirectContinuity::Observed,
@@ -3142,6 +3191,12 @@ impl DirectRequestSender {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     "direct MFT root is starting",
+                ));
+            }
+            DIRECT_WAITING => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "direct MFT view changed; the next change batch is pending",
                 ));
             }
             DIRECT_FAILED | DIRECT_STOPPED => {
@@ -3266,6 +3321,7 @@ pub fn direct_request_channel(
         continuity: std::sync::atomic::AtomicU8::new(0),
         scan_rate: std::sync::atomic::AtomicU32::new(0),
         traversal_finished: std::sync::atomic::AtomicBool::new(false),
+        change_observed: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
     });
     Ok((
         DirectRequestSender {
@@ -3579,7 +3635,10 @@ where
     // Create our private frontier before starting the watcher, so its own
     // temporary files cannot race registration and invalidate the scan.
     let frontier = TemporaryFrontier::new()?;
-    let _watch = super::direct_changes::ProvisionalChangeWatch::open(root)?;
+    let _watch = super::direct_changes::ProvisionalChangeWatch::open_with_change_flag(
+        root,
+        Some(requests.startup.change_observed.clone()),
+    )?;
     let signal = _watch.signal();
     let baseline = signal.generation()?;
     let checked_checkpoint = || signal.check_with(baseline, &checkpoint);
@@ -5784,6 +5843,7 @@ mod tests {
                 phase: DirectStartupPhase::Starting,
                 entries_inspected: 7,
                 continuity: DirectContinuity::Unknown,
+                waiting_for_changes: false,
             }
         );
         requests.mark_ready();
@@ -5803,12 +5863,42 @@ mod tests {
                 phase: DirectStartupPhase::Starting,
                 entries_inspected: 7,
                 continuity: DirectContinuity::Fenced,
+                waiting_for_changes: false,
             },
         };
         let mut json = serde_json::to_value(root).unwrap();
+        json["startup"]
+            .as_object_mut()
+            .unwrap()
+            .remove("waiting_for_changes");
+        let older: DirectRoot = serde_json::from_value(json.clone()).unwrap();
+        assert!(!older.startup.waiting_for_changes);
         json.as_object_mut().unwrap().remove("startup");
         let decoded: DirectRoot = serde_json::from_value(json).unwrap();
         assert_eq!(decoded.startup, DirectStartupStatus::default());
+    }
+
+    #[test]
+    fn waiting_source_uses_a_legacy_starting_phase() {
+        #[derive(serde::Deserialize)]
+        struct LegacyStatus {
+            phase: DirectStartupPhase,
+        }
+        let (sender, _requests) = direct_request_channel(1).unwrap();
+        sender.mark_waiting_for_changes();
+        let status = sender.startup_status();
+        assert!(status.waiting_for_changes);
+        let (reply, _) = direct_reply_channel();
+        assert_eq!(
+            sender
+                .try_send(DirectRequest::Updates { limit: 1, reply })
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let legacy: LegacyStatus =
+            serde_json::from_value(serde_json::to_value(status).unwrap()).unwrap();
+        assert_eq!(legacy.phase, DirectStartupPhase::Starting);
     }
 
     #[test]

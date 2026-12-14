@@ -614,6 +614,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waiting_change_batch_invalidates_the_live_stream() {
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut Stub {
+                    valid: Arc::new(AtomicBool::new(true)),
+                    scanned: false,
+                    updates_sent: false,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut events) = DirectLiveHub::start(source.clone());
+        let first = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(first.as_ref(), DirectLiveEvent::Batch { .. }));
+        source.mark_waiting_for_changes();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    events.recv().await.unwrap().as_ref(),
+                    DirectLiveEvent::Invalidated { .. }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        source.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn producer_fans_out_ordered_provisional_observations_and_finishes() {
         let valid = Arc::new(AtomicBool::new(true));
         let worker_valid = valid.clone();

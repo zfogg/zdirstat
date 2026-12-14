@@ -320,6 +320,7 @@ impl Drop for DirectCandidate {
 pub enum DirectSupervisorStatus {
     Starting,
     Ready { instance: String },
+    WaitingForChanges { instance: String },
     Recovering { message: String },
     StorageExhausted { message: String },
     Stopped,
@@ -354,6 +355,7 @@ impl RestartSource for DirectRestarter {
 
 struct RestartRequest {
     expected: String,
+    automatic: bool,
     reply: Option<oneshot::Sender<io::Result<String>>>,
     pending: Arc<AtomicBool>,
 }
@@ -375,7 +377,24 @@ impl Drop for RestartRequest {
 impl DirectRestarter {
     /// Admit only one restart and fence it to the instance the caller saw.
     pub fn try_restart(&self, expected: &str) -> io::Result<oneshot::Receiver<io::Result<String>>> {
+        self.enqueue_restart(expected, false)
+    }
+
+    pub fn try_restart_after_change(
+        &self,
+        expected: &str,
+    ) -> io::Result<oneshot::Receiver<io::Result<String>>> {
+        self.enqueue_restart(expected, true)
+    }
+
+    fn enqueue_restart(
+        &self,
+        expected: &str,
+        automatic: bool,
+    ) -> io::Result<oneshot::Receiver<io::Result<String>>> {
         if !matches!(&*self.status.borrow(), DirectSupervisorStatus::Ready { instance } if instance == expected)
+            && !(!automatic
+                && matches!(&*self.status.borrow(), DirectSupervisorStatus::WaitingForChanges { instance } if instance == expected))
         {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -393,6 +412,7 @@ impl DirectRestarter {
         let (reply, receiver) = oneshot::channel();
         let request = RestartRequest {
             expected: expected.to_owned(),
+            automatic,
             reply: Some(reply),
             pending: self.pending.clone(),
         };
@@ -423,6 +443,19 @@ impl DirectSupervisor {
     where
         F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
     {
+        Self::start_inner_with_interval(api, root, registration, factory, Duration::from_secs(600))
+    }
+
+    fn start_inner_with_interval<F>(
+        api: Api,
+        root: PathBuf,
+        registration: Option<String>,
+        factory: F,
+        change_interval: Duration,
+    ) -> Self
+    where
+        F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
+    {
         let (stop, stopped) = watch::channel(false);
         let (updates, status) = watch::channel(DirectSupervisorStatus::Starting);
         let (requests, restarts) = mpsc::channel(1);
@@ -441,6 +474,7 @@ impl DirectSupervisor {
                 status: updates,
                 restarts,
                 restarter: restarter.clone(),
+                change_interval,
             },
         ));
         Self {
@@ -483,11 +517,28 @@ async fn pause(stop: &mut watch::Receiver<bool>, duration: Duration) -> bool {
     }
 }
 
+struct ChangeGate {
+    last: Option<tokio::time::Instant>,
+    interval: Duration,
+}
+
+impl ChangeGate {
+    fn deadline(&self, now: tokio::time::Instant) -> tokio::time::Instant {
+        self.last
+            .map_or(now, |last| (last + self.interval).max(now))
+    }
+
+    fn started(&mut self, now: tokio::time::Instant) {
+        self.last = Some(now);
+    }
+}
+
 struct SupervisorChannels {
     stop: watch::Receiver<bool>,
     status: watch::Sender<DirectSupervisorStatus>,
     restarts: mpsc::Receiver<RestartRequest>,
     restarter: DirectRestarter,
+    change_interval: Duration,
 }
 
 async fn run<F>(
@@ -504,11 +555,17 @@ async fn run<F>(
         status,
         mut restarts,
         restarter,
+        change_interval,
     } = channels;
     let mut instance = initial_registration.clone();
     let mut backoff = Duration::from_millis(250);
     let mut restarting: Option<RestartRequest> = None;
     let mut storage_failure = None;
+    let mut change_gate = ChangeGate {
+        last: None,
+        interval: change_interval,
+    };
+    let mut initial_finished = false;
     while !*stop.borrow() {
         let (sender, worker) = match factory() {
             Ok(worker) => worker,
@@ -571,6 +628,8 @@ async fn run<F>(
         status.send_replace(DirectSupervisorStatus::Starting);
         let started = tokio::time::Instant::now();
         let mut requested_restart = false;
+        let mut automatic_restart = false;
+        let mut change_batch_started = false;
         loop {
             if *stop.borrow() {
                 break;
@@ -630,7 +689,12 @@ async fn run<F>(
                         "direct MFT instance changed",
                     )));
                 } else {
-                    restarting = Some(request);
+                    automatic_restart = request.automatic;
+                    if automatic_restart {
+                        drop(request);
+                    } else {
+                        restarting = Some(request);
+                    }
                     requested_restart = true;
                     status.send_replace(DirectSupervisorStatus::Starting);
                     break;
@@ -639,6 +703,53 @@ async fn run<F>(
             if !pause(&mut stop, Duration::from_millis(500)).await {
                 break;
             }
+        }
+        initial_finished |= sender.traversal_finished();
+        if sender.change_observed()
+            && initial_finished
+            && !worker.is_finished()
+            && (!requested_restart || automatic_restart)
+        {
+            let deadline = change_gate.deadline(tokio::time::Instant::now());
+            let mut forced = false;
+            let mut failed = false;
+            if deadline > tokio::time::Instant::now() {
+                sender.mark_waiting_for_changes();
+                status.send_replace(DirectSupervisorStatus::WaitingForChanges {
+                    instance: current.clone(),
+                });
+                loop {
+                    if worker.is_finished() || sender.change_watcher_failed() {
+                        failed = true;
+                        break;
+                    }
+                    tokio::select! {
+                        _ = stop.changed() => break,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = tokio::time::sleep(Duration::from_millis(250)), if !worker.is_finished() => {},
+                        request = restarts.recv() => {
+                            let Some(request) = request else { break };
+                            if request.expected != current {
+                                request.finish(Err(io::Error::new(io::ErrorKind::NotFound, "direct MFT instance changed")));
+                            } else if request.automatic {
+                                request.finish(Err(io::Error::new(io::ErrorKind::WouldBlock, "direct MFT change batch is waiting")));
+                            } else {
+                                restarting = Some(request);
+                                forced = true;
+                                break;
+                            }
+                        }
+                    }
+                    if worker.is_finished() || sender.change_watcher_failed() {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            if !forced && !failed && !*stop.borrow() {
+                change_batch_started = true;
+            }
+            requested_restart = true;
         }
         sender.shutdown();
         // Do not overlap two workers for the same root. Stop remains
@@ -659,6 +770,9 @@ async fn run<F>(
         }
         if storage_failure.is_some() {
             break;
+        }
+        if change_batch_started {
+            change_gate.started(tokio::time::Instant::now());
         }
         if requested_restart {
             // A requested generation must not wait behind failure backoff.
@@ -702,6 +816,23 @@ mod tests {
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
     };
+
+    #[test]
+    fn change_gate_admits_first_batch_then_waits_ten_minutes() {
+        let mut gate = ChangeGate {
+            last: None,
+            interval: Duration::from_secs(600),
+        };
+        let now = tokio::time::Instant::now();
+        assert_eq!(gate.deadline(now), now);
+        gate.started(now);
+        assert_eq!(
+            gate.deadline(now + Duration::from_secs(4)),
+            now + Duration::from_secs(600)
+        );
+        let later = now + Duration::from_secs(700);
+        assert_eq!(gate.deadline(later), later);
+    }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
@@ -809,6 +940,148 @@ mod tests {
         fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
             Ok(Vec::new())
         }
+    }
+
+    #[tokio::test]
+    async fn changed_source_remains_restartable_while_the_next_batch_waits() {
+        change_wait_case(0).await;
+    }
+
+    #[tokio::test]
+    async fn watcher_failure_interrupts_a_change_batch_wait() {
+        change_wait_case(1).await;
+    }
+
+    #[tokio::test]
+    async fn change_batch_restarts_when_its_deadline_arrives() {
+        change_wait_case(2).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_change_wait_stops_the_source() {
+        change_wait_case(3).await;
+    }
+
+    async fn change_wait_case(mode: u8) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let workers = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let interval = if mode == 2 {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(600)
+        };
+        let supervisor = DirectSupervisor::start_inner_with_interval(
+            api,
+            root,
+            None,
+            {
+                let workers = workers.clone();
+                move || {
+                    let valid = Arc::new(AtomicBool::new(true));
+                    let (sender, thread) = api::direct_mft::spawn_direct_worker(2, {
+                        let valid = valid.clone();
+                        move |requests| {
+                            api::direct_mft::serve_direct_requests(
+                                &mut Fake {
+                                    generation: 0,
+                                    first_valid: valid,
+                                },
+                                requests,
+                            );
+                            Ok(())
+                        }
+                    })?;
+                    workers.lock().unwrap().push((sender.clone(), valid));
+                    Ok((sender, thread))
+                }
+            },
+            interval,
+        );
+        let mut status = supervisor.subscribe();
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let DirectSupervisorStatus::Ready { instance } =
+                    status.borrow_and_update().clone()
+                {
+                    break instance;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let workers = workers.lock().unwrap();
+            workers[0].0.mark_traversal_finished();
+            workers[0].0.mark_test_change();
+            workers[0].1.store(false, Ordering::Release);
+        }
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let DirectSupervisorStatus::Ready { instance } =
+                    status.borrow_and_update().clone()
+                    && instance != first
+                {
+                    break instance;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let old = {
+            let workers = workers.lock().unwrap();
+            workers[1].0.mark_test_change();
+            workers[1].1.store(false, Ordering::Release);
+            workers[1].0.clone()
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(&*status.borrow_and_update(), DirectSupervisorStatus::WaitingForChanges { instance } if instance == &second) { break; }
+                status.changed().await.unwrap();
+            }
+        }).await.unwrap();
+        assert_eq!(workers.lock().unwrap().len(), 2);
+        assert!(old.startup_status().waiting_for_changes);
+        assert!(old.verify().await.is_err());
+        if mode == 3 {
+            supervisor.shutdown().await;
+            assert_eq!(old.startup_status().phase, DirectStartupPhase::Stopped);
+            return;
+        }
+        let third = if mode != 0 {
+            if mode == 1 {
+                old.mark_test_watcher_failure();
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let DirectSupervisorStatus::Ready { instance } =
+                        status.borrow_and_update().clone()
+                        && instance != second
+                    {
+                        break instance;
+                    }
+                    status.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap()
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                supervisor.restarter().try_restart(&second).unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        };
+        assert_ne!(third, second);
+        assert_eq!(workers.lock().unwrap().len(), 3);
+        supervisor.shutdown().await;
     }
 
     #[tokio::test]

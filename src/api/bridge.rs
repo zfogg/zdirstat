@@ -1136,7 +1136,7 @@ where
                             let source = control.direct_source(&root.root);
                             let claim = if control.roots().contains(&root.root)
                                 && source.as_ref().is_some_and(|source| source.instance == source_instance
-                                    && source.sender.startup_status().phase == super::direct_mft::DirectStartupPhase::Ready
+                                    && source.sender.startup_status().restart_admissible()
                                     && source.sender.startup_status().continuity != super::direct_mft::DirectContinuity::Unknown)
                             { leases.claim(owner, &root.root, &source_instance) }
                             else { Err(io::Error::new(io::ErrorKind::NotFound, "direct source unavailable")) };
@@ -1146,7 +1146,7 @@ where
                         Request::RecoverScan { root, instance: source_instance } => {
                             let allowed = control.roots().contains(&root.root)
                                 && control.direct_source(&root.root).is_some_and(|source| source.instance == source_instance
-                                    && source.sender.startup_status().phase == super::direct_mft::DirectStartupPhase::Ready
+                                    && source.sender.startup_status().restart_admissible()
                                     && source.sender.startup_status().continuity != super::direct_mft::DirectContinuity::Unknown);
                             let recovery = if allowed { leases.recover(owner, &root.root, &source_instance) }
                                 else { Err(io::Error::new(io::ErrorKind::NotFound, "direct source unavailable")) };

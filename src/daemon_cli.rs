@@ -499,7 +499,7 @@ async fn monitor_managed_direct(
                         Ok(true) => deferred_background = None,
                         Ok(false) => deferred_background = Some(instance),
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                            let _ = supervisor.restarter().try_restart(&instance);
+                            let _ = supervisor.restarter().try_restart_after_change(&instance);
                             deferred_background = None;
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -527,6 +527,18 @@ async fn monitor_managed_direct(
                     loading: None,
                 });
             }
+            DirectSupervisorStatus::WaitingForChanges { .. } => {
+                deferred_background = None;
+                recovery.ready();
+                api.progress(api::Progress {
+                    root: root.to_owned(),
+                    phase: RefreshPhase::Queued,
+                    observed: 0,
+                    issues: 0,
+                    message: Some("Waiting to process the next direct MFT change batch".into()),
+                    loading: None,
+                });
+            }
             DirectSupervisorStatus::Stopped => {
                 return Some("direct MFT supervisor stopped".into());
             }
@@ -549,7 +561,7 @@ async fn monitor_managed_direct(
                         Ok(true) => {},
                         Ok(false) => deferred_background = Some(instance),
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
-                            let _ = supervisor.restarter().try_restart(&instance);
+                            let _ = supervisor.restarter().try_restart_after_change(&instance);
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
                         Err(error) => {

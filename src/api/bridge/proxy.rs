@@ -632,34 +632,60 @@ async fn spawn_remote_with_lease(
     std::thread::JoinHandle<io::Result<()>>,
     super::ScanToken,
 )> {
-    use crate::api::direct_mft::{DirectContinuity, DirectStartupPhase};
+    use crate::api::direct_mft::DirectContinuity;
     let roots = proxy.direct_roots(&database).await?;
-    if !roots.iter().any(|source| {
-        source.root == root
-            && source.instance == instance
-            && source.startup.phase == DirectStartupPhase::Ready
-            && source.startup.continuity != DirectContinuity::Unknown
-    }) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "direct bridge source is not ready with continuity evidence",
-        ));
-    }
-    match proxy
-        .direct(&database, &root, &instance, DirectOperation::Verify)
-        .await?
-    {
-        DirectResult::Verified => {}
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected direct bridge verification",
-            ));
+    let mut waiting = roots
+        .iter()
+        .find(|source| {
+            source.root == root
+                && source.instance == instance
+                && source.startup.restart_admissible()
+                && source.startup.continuity != DirectContinuity::Unknown
+        })
+        .map(|source| source.startup.waiting_for_changes)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "direct bridge source is not ready with continuity evidence",
+            )
+        })?;
+    if !waiting {
+        match proxy
+            .direct(&database, &root, &instance, DirectOperation::Verify)
+            .await
+        {
+            Ok(DirectResult::Verified) => {}
+            result => {
+                waiting = proxy.direct_roots(&database).await?.iter().any(|source| {
+                    source.root == root
+                        && source.instance == instance
+                        && source.startup.waiting_for_changes
+                        && source.startup.restart_admissible()
+                        && source.startup.continuity != DirectContinuity::Unknown
+                });
+                if !waiting {
+                    return Err(result.err().unwrap_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected direct bridge verification",
+                        )
+                    }));
+                }
+            }
         }
     }
-    let lease = proxy
+    let lease = match proxy
         .claim_scan_for(&root, &instance, false, owner.as_ref())
-        .await?;
+        .await
+    {
+        Ok(lease) => lease,
+        Err(_) if waiting => {
+            proxy
+                .claim_scan_for(&root, &instance, true, owner.as_ref())
+                .await?
+        }
+        Err(error) => return Err(error),
+    };
     let worker_lease = lease.clone();
     let runtime = remote_direct_runtime()?;
     let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(8, move |requests| {
@@ -675,6 +701,9 @@ async fn spawn_remote_with_lease(
         Ok(())
     })?;
     sender.mark_proxy_observed();
+    if waiting {
+        sender.mark_waiting_for_changes();
+    }
     Ok((sender, worker, lease))
 }
 
@@ -782,7 +811,7 @@ async fn prepare_remote_restart(
 /// indexer session. A lost session removes its registrations; a transient
 /// discovery failure alone does not replace a still-live scan generation.
 pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: crate::api::Api) {
-    use crate::api::direct_mft::{DirectContinuity, DirectStartupPhase};
+    use crate::api::direct_mft::DirectContinuity;
     use futures_util::{StreamExt, stream::FuturesUnordered};
     let mut registrations = RemoteRegistrations {
         api,
@@ -904,7 +933,7 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
                 let still_ready = sources.iter().any(|source| {
                     source.root == *root
                         && source.instance == entry.source
-                        && source.startup.phase == DirectStartupPhase::Ready
+                        && source.startup.restart_admissible()
                         && source.startup.continuity != DirectContinuity::Unknown
                 });
                 (!still_ready || entry.worker.is_finished()).then(|| root.clone())
@@ -913,8 +942,19 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
         for root in stale {
             registrations.remove(&root);
         }
+        for source in &sources {
+            if source.startup.waiting_for_changes
+                && source.startup.restart_admissible()
+                && let Some(entry) = registrations.roots.get(&source.root)
+                && entry.source == source.instance
+                && let Some(local) = registrations.api.bridge_direct_source(&source.root)
+                && local.instance == entry.local
+            {
+                local.sender.mark_waiting_for_changes();
+            }
+        }
         for source in sources {
-            if source.startup.phase != DirectStartupPhase::Ready
+            if !source.startup.restart_admissible()
                 || source.startup.continuity == DirectContinuity::Unknown
                 || recovering.contains_key(&source.root)
                 || registrations.roots.contains_key(&source.root)
@@ -935,6 +975,10 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
             .await;
             let (sender, worker, lease) = match worker {
                 Ok(worker) => worker,
+                // An abandoned cursor may only be reclaimed for an explicit
+                // restart while the source is waiting. Do not automatically
+                // restart it merely because a server reconnected.
+                Err(_) if source.startup.waiting_for_changes => continue,
                 Err(_) => {
                     let recovery = match recoveries.get(&source.root) {
                         Some((instance, token)) if instance == &source.instance => {
@@ -1699,26 +1743,45 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_bridge_forced_refresh_preserves_first_fresh_batch() {
-        shared_bridge_forced_refresh_first_batch(false, 1).await;
+        shared_bridge_forced_refresh_first_batch(false, 1, 0).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_bridge_forced_refresh_streams_directory_only_batch() {
-        shared_bridge_forced_refresh_first_batch(true, 1).await;
+        shared_bridge_forced_refresh_first_batch(true, 1, 0).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_bridge_forced_refresh_streams_large_batches() {
-        shared_bridge_forced_refresh_first_batch(false, 1024).await;
+        shared_bridge_forced_refresh_first_batch(false, 1024, 0).await;
     }
 
-    async fn shared_bridge_forced_refresh_first_batch(directory_only: bool, count: u64) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bridge_connected_during_change_wait_can_force_a_fresh_scan() {
+        shared_bridge_forced_refresh_first_batch(false, 1, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bridge_connected_before_change_wait_can_force_a_fresh_scan() {
+        shared_bridge_forced_refresh_first_batch(false, 1, 2).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bridge_reconnect_with_consumed_cursor_waits_for_explicit_refresh() {
+        shared_bridge_forced_refresh_first_batch(false, 1, 3).await;
+    }
+
+    async fn shared_bridge_forced_refresh_first_batch(
+        directory_only: bool,
+        count: u64,
+        wait_mode: u8,
+    ) {
         use crate::api::direct_mft::{
             self, DirectQuery, DirectRestartState, DirectoryProgress, QueryPage,
         };
         use std::{
             ops::ControlFlow,
-            sync::atomic::{AtomicUsize, Ordering},
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
         };
         struct Source {
             root: PathBuf,
@@ -1728,10 +1791,15 @@ mod tests {
             directory_only: bool,
             directory_sent: bool,
             scans: Arc<AtomicUsize>,
+            valid: Arc<AtomicBool>,
         }
         impl DirectQuery for Source {
             fn verify(&self) -> io::Result<()> {
-                Ok(())
+                if self.valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("changed"))
+                }
             }
             fn page(
                 &mut self,
@@ -1876,15 +1944,19 @@ mod tests {
         let index = crate::index::Index::open(&database).unwrap();
         let indexer = crate::api::Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
         let scans = Arc::new(AtomicUsize::new(0));
+        let workers = Arc::new(std::sync::Mutex::new(Vec::new()));
         let supervisor = crate::api::direct_supervisor::DirectSupervisor::start(
             indexer.clone(),
             root.clone(),
             {
                 let root = root.clone();
                 let scans = scans.clone();
+                let workers = workers.clone();
                 move || {
                     let root = root.clone();
                     let scans = scans.clone();
+                    let valid = Arc::new(AtomicBool::new(true));
+                    let worker_valid = valid.clone();
                     let (sender, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
                         direct_mft::serve_direct_requests(
                             &mut Source {
@@ -1895,18 +1967,20 @@ mod tests {
                                 directory_only,
                                 directory_sent: false,
                                 scans,
+                                valid: worker_valid,
                             },
                             requests,
                         );
                         Ok(())
                     })?;
                     sender.mark_test_observed();
+                    workers.lock().unwrap().push((sender.clone(), valid));
                     Ok((sender, worker))
                 }
             },
         );
         let mut status = supervisor.subscribe();
-        let first = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut first = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let crate::api::direct_supervisor::DirectSupervisorStatus::Ready { instance } =
                     status.borrow_and_update().clone()
@@ -1918,7 +1992,61 @@ mod tests {
         })
         .await
         .unwrap();
-        indexer.start_background_direct(&root, &first).unwrap();
+        type TestWorkers =
+            Arc<std::sync::Mutex<Vec<(direct_mft::DirectRequestSender, Arc<AtomicBool>)>>>;
+        async fn first_change(
+            workers: &TestWorkers,
+            status: &mut tokio::sync::watch::Receiver<
+                crate::api::direct_supervisor::DirectSupervisorStatus,
+            >,
+            first: &str,
+        ) -> String {
+            {
+                let workers = workers.lock().unwrap();
+                workers[0].0.mark_traversal_finished();
+                workers[0].0.mark_test_change();
+                workers[0].1.store(false, Ordering::Release);
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let crate::api::direct_supervisor::DirectSupervisorStatus::Ready {
+                            instance,
+                        } = status.borrow_and_update().clone()
+                            && instance != first
+                        {
+                            break instance;
+                        }
+                        status.changed().await.unwrap();
+                    }
+                })
+                .await
+                .unwrap()
+        }
+        async fn second_change(
+            workers: &TestWorkers,
+            status: &mut tokio::sync::watch::Receiver<
+                crate::api::direct_supervisor::DirectSupervisorStatus,
+            >,
+            second: &str,
+        ) {
+            {
+                let workers = workers.lock().unwrap();
+                workers[1].0.mark_test_change();
+                workers[1].1.store(false, Ordering::Release);
+            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if matches!(&*status.borrow_and_update(), crate::api::direct_supervisor::DirectSupervisorStatus::WaitingForChanges { instance } if instance == second) { break; }
+                    status.changed().await.unwrap();
+                }
+            }).await.unwrap();
+        }
+        if wait_mode == 1 {
+            first = first_change(&workers, &mut status, &first).await;
+            second_change(&workers, &mut status, &first).await;
+        } else {
+            indexer.start_background_direct(&root, &first).unwrap();
+        }
         let (_previews, receiver) = super::super::PreviewPublisher::channel();
         let control = Arc::new(Control {
             root: root.clone(),
@@ -1928,12 +2056,16 @@ mod tests {
             super::super::endpoint::listen(&database, Arc::new(lease), control, receiver).unwrap();
         let stream = super::super::endpoint::connect(&database).await.unwrap();
         let (proxy, commands) = channel_discovered(Vec::new);
-        let actor = tokio::spawn(run(stream, commands, |_| {}));
-        let server_api =
+        let mut actor = tokio::spawn(run(stream, commands, |_| {}));
+        let mut server_api =
             crate::api::Api::new(crate::index::Index::open(&database).unwrap(), proxy.clone())
                 .unwrap();
-        let monitor = tokio::spawn(supervise_remote_direct(proxy, database, server_api.clone()));
-        let current = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut monitor = tokio::spawn(supervise_remote_direct(
+            proxy,
+            database.clone(),
+            server_api.clone(),
+        ));
+        let mut current = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(source) = server_api.bridge_direct_source(&root) {
                     break source.instance;
@@ -1943,6 +2075,85 @@ mod tests {
         })
         .await
         .unwrap();
+        if wait_mode == 2 || wait_mode == 3 {
+            let second = first_change(&workers, &mut status, &first).await;
+            if wait_mode == 3 {
+                indexer.start_background_direct(&root, &second).unwrap();
+                let source = tokio::time::timeout(Duration::from_secs(5), async {
+                    loop {
+                        if let Some(source) = server_api.bridge_direct_source(&root)
+                            && source.instance != current
+                            && !source.sender.startup_status().waiting_for_changes
+                        {
+                            break source;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let _ = source.sender.scan_next(1, 1).await.unwrap();
+                current = source.instance;
+            }
+            second_change(&workers, &mut status, &second).await;
+            current = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(source) = server_api.bridge_direct_source(&root)
+                        && (wait_mode == 3 || source.instance != current)
+                        && source.sender.startup_status().waiting_for_changes
+                    {
+                        break source.instance;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        if wait_mode == 3 {
+            actor.abort();
+            let _ = actor.await;
+            monitor.abort();
+            let _ = monitor.await;
+            server_api.stop();
+            let stream = super::super::endpoint::connect(&database).await.unwrap();
+            let (proxy, commands) = channel_discovered(Vec::new);
+            actor = tokio::spawn(run(stream, commands, |_| {}));
+            server_api =
+                crate::api::Api::new(crate::index::Index::open(&database).unwrap(), proxy.clone())
+                    .unwrap();
+            monitor = tokio::spawn(supervise_remote_direct(
+                proxy,
+                database.clone(),
+                server_api.clone(),
+            ));
+            current = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(source) = server_api.bridge_direct_source(&root)
+                        && source.sender.startup_status().waiting_for_changes
+                    {
+                        break source.instance;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(650)).await;
+            assert_eq!(
+                workers.lock().unwrap().len(),
+                2,
+                "reconnect must not restart the waiting generation"
+            );
+        }
+        if wait_mode != 0 {
+            let source = server_api.bridge_direct_source(&root).unwrap();
+            assert!(source.sender.startup_status().waiting_for_changes);
+            assert_eq!(
+                source.sender.verify().await.unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
         let listener = crate::api::ListenerConfig {
             port: 0,
             ..Default::default()
@@ -1960,29 +2171,51 @@ mod tests {
             let _ = shutdown_listener.await;
         }));
         let client = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
-        let ticket = client.restart_direct_mft(&root, &current).await.unwrap();
-        let replacement = tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                match client
-                    .direct_mft_restart_status(&ticket)
-                    .await
-                    .unwrap()
-                    .state
-                {
-                    DirectRestartState::Ready { instance } => break instance,
-                    DirectRestartState::Pending => {
-                        tokio::time::sleep(Duration::from_millis(20)).await
+        let mut stream = if wait_mode != 0 {
+            assert!(matches!(
+                client.resolve_direct_mft_directory(&root, 16).await,
+                Err(crate::api::Error::DirectStarting { .. })
+            ));
+            let tracker =
+                crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftRoot);
+            let (selected, scope, stream) = tokio::time::timeout(
+                Duration::from_secs(8),
+                client.start_fresh_direct_mft(&root, &tracker, || false),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(selected, root);
+            assert_eq!(scope, root);
+            assert_ne!(stream.instance(), current);
+            stream
+        } else {
+            let ticket = client.restart_direct_mft(&root, &current).await.unwrap();
+            let replacement = tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    match client
+                        .direct_mft_restart_status(&ticket)
+                        .await
+                        .unwrap()
+                        .state
+                    {
+                        DirectRestartState::Ready { instance } => break instance,
+                        DirectRestartState::Pending => {
+                            tokio::time::sleep(Duration::from_millis(20)).await
+                        }
+                        DirectRestartState::Failed { message } => {
+                            panic!("restart failed: {message}")
+                        }
                     }
-                    DirectRestartState::Failed { message } => panic!("restart failed: {message}"),
                 }
-            }
-        })
-        .await
-        .unwrap();
-        let mut stream = client
-            .subscribe_restarted_direct_mft(&root, &replacement, &ticket)
+            })
             .await
             .unwrap();
+            client
+                .subscribe_restarted_direct_mft(&root, &replacement, &ticket)
+                .await
+                .unwrap()
+        };
         let batch = tokio::time::timeout(Duration::from_secs(5), stream.recv())
             .await
             .unwrap()
@@ -2018,7 +2251,7 @@ mod tests {
             assert_eq!(ids, (2..count + 2).collect::<Vec<_>>());
             assert!(largest > 512, "largest batch: {largest}");
         }
-        assert!(scans.load(Ordering::Acquire) >= 2);
+        assert!(scans.load(Ordering::Acquire) >= if wait_mode != 0 { 1 } else { 2 });
         assert!(index.read().unwrap().roots().unwrap().is_empty());
         drop(stream);
         stop_listener.send(()).unwrap();

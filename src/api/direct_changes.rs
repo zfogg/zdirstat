@@ -15,7 +15,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
 };
 
@@ -23,6 +23,8 @@ use std::{
 struct State {
     generation: AtomicU64,
     failed: AtomicBool,
+    // 0: no relevant change, 1: observed change, 2: watcher failure.
+    changed: Option<Arc<AtomicU8>>,
 }
 
 impl State {
@@ -30,6 +32,9 @@ impl State {
         let event = match event {
             Ok(event) if !event.need_rescan() => event,
             _ => {
+                if let Some(changed) = &self.changed {
+                    changed.store(2, Ordering::Release);
+                }
                 self.failed.store(true, Ordering::Release);
                 return;
             }
@@ -59,6 +64,9 @@ impl State {
         ) {
             return;
         }
+        if let Some(changed) = &self.changed {
+            let _ = changed.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+        }
         if self
             .generation
             .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
@@ -66,6 +74,9 @@ impl State {
             })
             .is_err()
         {
+            if let Some(changed) = &self.changed {
+                changed.store(2, Ordering::Release);
+            }
             self.failed.store(true, Ordering::Release);
         }
     }
@@ -128,6 +139,13 @@ impl Drop for ProvisionalChangeWatch {
 
 impl ProvisionalChangeWatch {
     pub fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_change_flag(root, None)
+    }
+
+    pub(super) fn open_with_change_flag(
+        root: &Path,
+        changed: Option<Arc<AtomicU8>>,
+    ) -> io::Result<Self> {
         if !root.is_absolute()
             || root
                 .components()
@@ -139,7 +157,10 @@ impl ProvisionalChangeWatch {
                 "change watch root must be absolute",
             ));
         }
-        let state = Arc::new(State::default());
+        let state = Arc::new(State {
+            changed,
+            ..State::default()
+        });
         let callback = state.clone();
         let mut watcher = notify::recommended_watcher(move |event| callback.record(event))
             .map_err(io::Error::other)?;
@@ -167,6 +188,29 @@ mod tests {
     use notify::event::CreateKind;
 
     #[test]
+    fn change_flag_distinguishes_changes_from_reads_and_watcher_failure() {
+        let flag = Arc::new(AtomicU8::new(0));
+        let state = State {
+            changed: Some(flag.clone()),
+            ..State::default()
+        };
+        state.record(Ok(Event::new(EventKind::Access(AccessKind::Read))));
+        assert_eq!(flag.load(Ordering::Acquire), 0);
+        state.record(Err(notify::Error::generic("watcher failed")));
+        assert_eq!(flag.load(Ordering::Acquire), 2);
+        flag.store(0, Ordering::Release);
+        let state = State {
+            changed: Some(flag.clone()),
+            ..State::default()
+        };
+        state.record(Ok(Event::new(EventKind::Create(CreateKind::File))));
+        assert_eq!(flag.load(Ordering::Acquire), 1);
+        state.record(Err(notify::Error::generic("watcher failed after change")));
+        state.record(Ok(Event::new(EventKind::Create(CreateKind::File))));
+        assert_eq!(flag.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
     fn errors_and_overflow_fail_closed_but_read_access_does_not_invalidate() {
         let state = State::default();
         state.record(Ok(Event::new(EventKind::Access(AccessKind::Read))));
@@ -178,6 +222,7 @@ mod tests {
         let overflow = State {
             generation: AtomicU64::new(u64::MAX),
             failed: AtomicBool::new(false),
+            changed: None,
         };
         overflow.record(Ok(Event::new(EventKind::Create(CreateKind::File))));
         assert!(overflow.generation().is_err());

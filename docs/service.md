@@ -90,7 +90,11 @@ batching policy. The direct MFT backend uses the same estimate for its
 initial background traversal, without persisting a duplicate per-file index.
 After that traversal completes, later traversals in the same service process
 use the normal rate. Its live results remain provisional, and changes can
-require another traversal.
+require another traversal. The first observed change after the initial scan
+starts a traversal promptly; subsequent change-triggered traversals start at
+most once per ten minutes. During that wait the previous generation is invalid,
+and an explicit refresh can request a new one immediately. Direct-MFT change
+handling still rescans the root rather than only the changed paths.
 
 Use absolute scan roots and grant the service identity directory listing,
 traversal, and metadata access. On Windows TOML single quotes work for roots
