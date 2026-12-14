@@ -812,7 +812,7 @@ impl<F: ChildStreamFactory> StreamDirectorySource<F> {
 /// Connect bounded directory streams to the same pinned source that validated
 /// the scoped root. The query session still needs a verified metadata reader
 /// and a real live-continuity checkpoint before this can serve production.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
 pub(crate) fn pinned_scoped_directory_source(
     source: std::sync::Arc<crate::scan::PinnedScopedIndex>,
@@ -2925,7 +2925,7 @@ where
 
 /// A cancellable entry-rate limit for opening a pinned scope before a client
 /// can request pages. Device-open and native metadata syscalls are not charged.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 struct StartupRootFlow<'a> {
     stopped: &'a std::sync::atomic::AtomicBool,
     progress: Option<&'a std::sync::atomic::AtomicU64>,
@@ -2934,7 +2934,7 @@ struct StartupRootFlow<'a> {
     state: std::cell::Cell<(std::time::Instant, usize)>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl<'a> StartupRootFlow<'a> {
     fn new(
         stopped: &'a std::sync::atomic::AtomicBool,
@@ -2957,7 +2957,7 @@ impl<'a> StartupRootFlow<'a> {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl crate::scan::RootVerificationFlow for StartupRootFlow<'_> {
     fn cancelled(&self) -> bool {
         self.stopped.load(std::sync::atomic::Ordering::Acquire)
@@ -2999,7 +2999,7 @@ impl crate::scan::RootVerificationFlow for StartupRootFlow<'_> {
 
 /// Start a pinned scope on its owning thread, using the caller's entry-rate
 /// limit while opening it. A caller must still provide a real continuity proof.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
 pub(crate) fn spawn_pinned_scoped_mft<C>(
     root: PathBuf,
@@ -3105,11 +3105,11 @@ where
     Ok(())
 }
 
-/// Join the pinned Unix volume, scoped directory stream, and metadata reader
+/// Join the pinned volume, scoped directory stream, and metadata reader
 /// on the MFT-owning thread. The caller must supply a checkpoint that proves
 /// continuity for this exact volume; this adapter does not create that proof.
 /// Startup root verification is charged to the supplied cancellable flow.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[allow(dead_code)]
 pub(crate) fn serve_pinned_scoped_mft<C, F>(
     source: std::sync::Arc<crate::scan::PinnedScopedIndex>,
