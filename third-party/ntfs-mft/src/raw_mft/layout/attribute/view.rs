@@ -224,6 +224,20 @@ mod tests {
     }
 
     #[test]
+    fn exact_view_does_not_include_following_attribute() {
+        let first = build_resident_attr(NtfsAttributeType::Data as u32, b"first");
+        let second = build_resident_attr(NtfsAttributeType::Data as u32, b"second");
+        let mut bytes = first.clone();
+        bytes.extend_from_slice(&second);
+        let original = NtfsAttribute::new(&bytes).unwrap();
+        let exact = original.exact_view();
+        assert_eq!(exact.data(), first);
+        assert_eq!(exact.resident_value(), Some(&b"first"[..]));
+        assert_eq!(exact.type_id(), original.type_id());
+        assert_eq!(exact.len(), original.len());
+    }
+
+    #[test]
     fn parses_standard_information() {
         let si = NtfsStandardInformation {
             creation_time: 1,
