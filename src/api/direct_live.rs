@@ -41,7 +41,10 @@ pub enum DirectLiveEvent {
 pub struct DirectLiveHub {
     events: broadcast::Sender<Arc<DirectLiveEvent>>,
     terminal: watch::Receiver<Option<Arc<DirectLiveEvent>>>,
+    identity: Arc<()>,
 }
+
+type Observer = Arc<dyn Fn(&DirectLiveEvent) + Send + Sync>;
 
 impl DirectLiveHub {
     pub fn is_terminal(&self) -> bool {
@@ -65,20 +68,44 @@ impl DirectLiveHub {
         broadcast::Receiver<Arc<DirectLiveEvent>>,
         tokio::sync::oneshot::Sender<()>,
     ) {
+        Self::start_paused_observed(source, Arc::new(()), None)
+    }
+
+    pub(crate) fn is_observer(&self, identity: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.identity, identity)
+    }
+
+    pub(crate) fn start_paused_observed(
+        source: DirectRequestSender,
+        identity: Arc<()>,
+        observer: Option<Observer>,
+    ) -> (
+        Self,
+        broadcast::Receiver<Arc<DirectLiveEvent>>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
         let (events, first) = broadcast::channel(8);
         let (terminal_tx, terminal) = watch::channel(None);
         let (start, ready) = tokio::sync::oneshot::channel();
         let task_events = events.clone();
         tokio::spawn(async move {
             if ready.await.is_ok() {
-                run(source, task_events, terminal_tx).await;
+                run(source, task_events, terminal_tx, observer).await;
             } else {
                 let event = Arc::new(DirectLiveEvent::Invalidated { sequence: 0 });
                 terminal_tx.send_replace(Some(event.clone()));
                 let _ = task_events.send(event);
             }
         });
-        (Self { events, terminal }, first, start)
+        (
+            Self {
+                events,
+                terminal,
+                identity,
+            },
+            first,
+            start,
+        )
     }
 
     pub fn subscribe(
@@ -101,14 +128,18 @@ async fn run(
     source: DirectRequestSender,
     events: broadcast::Sender<Arc<DirectLiveEvent>>,
     terminal: watch::Sender<Option<Arc<DirectLiveEvent>>>,
+    observer: Option<Observer>,
 ) {
     let mut sequence = 0u64;
-    let result = pump(&source, &events, &mut sequence).await;
+    let result = pump(&source, &events, &mut sequence, observer.as_ref()).await;
     if let Err(error) = &result {
         eprintln!("direct MFT live scan failed; invalidating provisional results: {error}");
     }
     if result.is_ok() {
         let event = Arc::new(DirectLiveEvent::Finished { sequence });
+        if let Some(observer) = &observer {
+            observer(&event);
+        }
         terminal.send_replace(Some(event.clone()));
         let _ = events.send(event);
         loop {
@@ -125,6 +156,9 @@ async fn run(
         }
     }
     let event = Arc::new(DirectLiveEvent::Invalidated { sequence });
+    if let Some(observer) = &observer {
+        observer(&event);
+    }
     terminal.send_replace(Some(event.clone()));
     let _ = events.send(event);
 }
@@ -133,6 +167,7 @@ async fn pump(
     source: &DirectRequestSender,
     events: &broadcast::Sender<Arc<DirectLiveEvent>>,
     sequence: &mut u64,
+    observer: Option<&Observer>,
 ) -> io::Result<()> {
     let mut batch = ThrottledBatch::new(
         INTERVAL,
@@ -177,11 +212,15 @@ async fn pump(
             *sequence = sequence
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("direct MFT live sequence exhausted"))?;
-            let _ = events.send(Arc::new(DirectLiveEvent::Batch {
+            let event = Arc::new(DirectLiveEvent::Batch {
                 sequence: *sequence,
                 entries,
                 directories,
-            }));
+            });
+            if let Some(observer) = observer {
+                observer(&event);
+            }
+            let _ = events.send(event);
             next_publication = tokio::time::Instant::now() + INTERVAL;
             continue;
         }
@@ -199,11 +238,15 @@ async fn pump(
             *sequence = sequence
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("direct MFT live sequence exhausted"))?;
-            let _ = events.send(Arc::new(DirectLiveEvent::Batch {
+            let event = Arc::new(DirectLiveEvent::Batch {
                 sequence: *sequence,
                 entries: Vec::new(),
                 directories,
-            }));
+            });
+            if let Some(observer) = observer {
+                observer(&event);
+            }
+            let _ = events.send(event);
             next_publication = tokio::time::Instant::now() + INTERVAL;
             continue;
         }

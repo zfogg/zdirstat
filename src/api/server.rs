@@ -2889,6 +2889,70 @@ async fn direct_stream_upgrade(State(api): State<Api>, ws: WebSocketUpgrade) -> 
         })
 }
 
+fn direct_live_observer(
+    api: Api,
+    root: PathBuf,
+    instance: String,
+    identity: Arc<()>,
+) -> Arc<dyn Fn(&super::direct_live::DirectLiveEvent) + Send + Sync> {
+    use super::direct_live::DirectLiveEvent;
+    use std::sync::atomic::AtomicU64;
+    let observed = AtomicU64::new(0);
+    Arc::new(move |event| {
+        let Ok(roots) = api.inner.direct.lock() else {
+            return;
+        };
+        let Some(backend) = roots
+            .get(&root)
+            .filter(|backend| backend.instance == instance)
+        else {
+            return;
+        };
+        let Ok(live) = backend.live.lock() else {
+            return;
+        };
+        if !live.as_ref().is_some_and(|hub| hub.is_observer(&identity)) {
+            return;
+        }
+        let (phase, count, message) = match event {
+            DirectLiveEvent::Batch { entries, .. } => {
+                let count = observed
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                        Some(current.saturating_add(entries.len() as u64))
+                    })
+                    .expect("the update always succeeds")
+                    .saturating_add(entries.len() as u64);
+                (
+                    RefreshPhase::Scanning,
+                    count,
+                    "Scanning direct MFT; results are provisional",
+                )
+            }
+            DirectLiveEvent::Finished { .. } => (
+                RefreshPhase::Complete,
+                observed.load(Ordering::Relaxed),
+                "Direct MFT traversal finished; results remain provisional",
+            ),
+            DirectLiveEvent::Invalidated { .. } => (
+                RefreshPhase::Queued,
+                0,
+                "Direct MFT view expired; another traversal is needed",
+            ),
+        };
+        let progress = Progress {
+            root: root.clone(),
+            phase,
+            observed: count,
+            issues: 0,
+            message: Some(message.into()),
+            loading: None,
+        };
+        api.inner.progress.send_modify(|roots| {
+            roots.insert(root.clone(), Arc::new(progress));
+        });
+    })
+}
+
 async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamError> {
     use super::direct_live::{DirectLiveEvent, DirectLiveHub};
     use tokio::sync::broadcast::error::RecvError;
@@ -2948,7 +3012,18 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
             {
                 None
             } else {
-                let (hub, first, start) = DirectLiveHub::start_paused(backend.sender.clone());
+                let identity = Arc::new(());
+                let observer = direct_live_observer(
+                    api.clone(),
+                    request.root.clone(),
+                    request.instance.clone(),
+                    identity.clone(),
+                );
+                let (hub, first, start) = DirectLiveHub::start_paused_observed(
+                    backend.sender.clone(),
+                    identity,
+                    Some(observer),
+                );
                 let (_, terminal) = hub.subscribe();
                 *live = Some(hub);
                 *reservation = None;
@@ -2964,7 +3039,18 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
                 let (receiver, terminal) = hub.subscribe();
                 Some((receiver, terminal, None))
             } else {
-                let (hub, first, start) = DirectLiveHub::start_paused(backend.sender.clone());
+                let identity = Arc::new(());
+                let observer = direct_live_observer(
+                    api.clone(),
+                    request.root.clone(),
+                    request.instance.clone(),
+                    identity.clone(),
+                );
+                let (hub, first, start) = DirectLiveHub::start_paused_observed(
+                    backend.sender.clone(),
+                    identity,
+                    Some(observer),
+                );
                 let (_, terminal) = hub.subscribe();
                 *live = Some(hub);
                 Some((first, terminal, Some(start)))
@@ -4285,6 +4371,14 @@ mod tests {
         assert_eq!(batch["event"]["type"], "batch");
         assert_eq!(batch["event"]["sequence"], 1);
         assert_eq!(batch["event"]["entries"].as_array().unwrap().len(), 1);
+        let status = client.status().await.unwrap();
+        let progress = status
+            .progress
+            .iter()
+            .find(|item| item.root == root)
+            .unwrap();
+        assert_eq!(progress.phase, RefreshPhase::Scanning);
+        assert_eq!(progress.observed, 1);
         let finished = timeout(Duration::from_secs(3), socket.next())
             .await
             .unwrap()
@@ -4294,6 +4388,28 @@ mod tests {
             .unwrap();
         let finished: serde_json::Value = serde_json::from_str(&finished).unwrap();
         assert_eq!(finished["event"]["type"], "finished");
+        let status = client.status().await.unwrap();
+        let progress = status
+            .progress
+            .iter()
+            .find(|item| item.root == root)
+            .unwrap();
+        assert_eq!(progress.phase, RefreshPhase::Complete);
+        assert_eq!(progress.observed, 1);
+        assert!(progress.message.as_deref().unwrap().contains("provisional"));
+        let stale_observer =
+            direct_live_observer(api.clone(), root.clone(), instance.clone(), Arc::new(()));
+        stale_observer(&super::super::direct_live::DirectLiveEvent::Invalidated { sequence: 1 });
+        let status = client.status().await.unwrap();
+        assert_eq!(
+            status
+                .progress
+                .iter()
+                .find(|item| item.root == root)
+                .unwrap()
+                .phase,
+            RefreshPhase::Complete
+        );
         let mut direct = client.subscribe_direct_mft(&root, &instance).await.unwrap();
         assert_eq!(direct.continuity(), direct_mft::DirectContinuity::Unknown);
         assert!(matches!(
@@ -4316,6 +4432,13 @@ mod tests {
             .unwrap();
         let invalidated: serde_json::Value = serde_json::from_str(&invalidated).unwrap();
         assert_eq!(invalidated["event"]["type"], "invalidated");
+        let status = client.status().await.unwrap();
+        let progress = status
+            .progress
+            .iter()
+            .find(|item| item.root == root)
+            .unwrap();
+        assert_eq!(progress.phase, RefreshPhase::Queued);
         valid.store(true, std::sync::atomic::Ordering::Release);
         let progress =
             crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
