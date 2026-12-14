@@ -299,7 +299,7 @@ pub(super) fn server(
                         _ = api::bridge::proxy::supervise(bridge_database, commands, move |event| {
                             use zdirstat::daemon::Preview;
                             match event {
-                                StreamEvent::Progress { roots } => for progress in roots { bridge_api.progress(progress); },
+                                StreamEvent::Progress { roots } => for progress in roots { bridge_api.bridged_progress(progress); },
                                 StreamEvent::Preview { generation, base, root, snapshot, problem, paged, .. } => {
                                     let current = bridge_index.read().map(|read| read.watermark());
                                     if current.ok() != Some(base) { return; }

@@ -569,6 +569,27 @@ impl Api {
         });
     }
 
+    /// A remote indexer may resend an older per-root status when another root
+    /// changes. An active local direct stream owns that root's progress until
+    /// it invalidates or its source is detached.
+    #[doc(hidden)]
+    pub fn bridged_progress(&self, progress: Progress) {
+        let Ok(roots) = self.inner.direct.lock() else {
+            return;
+        };
+        if let Some(backend) = roots.get(&progress.root) {
+            let Ok(live) = backend.live.lock() else {
+                return;
+            };
+            if live.as_ref().is_some_and(|hub| !hub.is_terminal()) {
+                return;
+            }
+            self.progress(progress);
+        } else {
+            self.progress(progress);
+        }
+    }
+
     /// Observe coalesced per-root progress without advancing the index.
     #[doc(hidden)]
     pub fn subscribe_progress(&self) -> watch::Receiver<BTreeMap<PathBuf, Arc<Progress>>> {
@@ -4406,6 +4427,15 @@ mod tests {
         assert_eq!(batch["event"]["type"], "batch");
         assert_eq!(batch["event"]["sequence"], 1);
         assert_eq!(batch["event"]["entries"].as_array().unwrap().len(), 1);
+        let old_bridge_progress = Progress {
+            root: root.clone(),
+            phase: RefreshPhase::Queued,
+            observed: 0,
+            issues: 0,
+            message: Some("old bridge snapshot".into()),
+            loading: None,
+        };
+        api.bridged_progress(old_bridge_progress.clone());
         let status = client.status().await.unwrap();
         let progress = status
             .progress
@@ -4476,6 +4506,18 @@ mod tests {
             .find(|item| item.root == root)
             .unwrap();
         assert_eq!(progress.phase, RefreshPhase::Queued);
+        api.bridged_progress(old_bridge_progress);
+        let status = client.status().await.unwrap();
+        assert_eq!(
+            status
+                .progress
+                .iter()
+                .find(|item| item.root == root)
+                .unwrap()
+                .message
+                .as_deref(),
+            Some("old bridge snapshot")
+        );
         valid.store(true, std::sync::atomic::Ordering::Release);
         let progress =
             crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
