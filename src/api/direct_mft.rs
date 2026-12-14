@@ -3305,6 +3305,29 @@ fn revalidate_retired_directories<S: FencedMft>(
     previous.changed_directories(source, root, paths)
 }
 
+fn retain_completed_directories<S: MetadataSource>(
+    query: QuerySession<S, TemporaryFrontier>,
+    startup: &DirectStartupState,
+) {
+    if startup
+        .traversal_finished
+        .load(std::sync::atomic::Ordering::Acquire)
+        && query.traversal.checkpoint.continuity == DirectContinuity::Observed
+    {
+        let Traversal {
+            checkpoint,
+            frontier,
+            ..
+        } = query.traversal;
+        if let Ok(mut retired) = startup.retired_directories.lock() {
+            *retired = Some(RetiredDirectories {
+                checkpoint,
+                frontier,
+            });
+        }
+    }
+}
+
 struct DirectStartupCompletion {
     startup: std::sync::Arc<DirectStartupState>,
     stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -4439,23 +4462,7 @@ where
     requests.mark_ready();
     let startup = requests.startup.clone();
     serve_direct_requests(&mut query, requests);
-    if startup
-        .traversal_finished
-        .load(std::sync::atomic::Ordering::Acquire)
-        && query.traversal.checkpoint.continuity == DirectContinuity::Observed
-    {
-        let Traversal {
-            checkpoint,
-            frontier,
-            ..
-        } = query.traversal;
-        if let Ok(mut retired) = startup.retired_directories.lock() {
-            *retired = Some(RetiredDirectories {
-                checkpoint,
-                frontier,
-            });
-        }
-    }
+    retain_completed_directories(query, &startup);
     Ok(())
 }
 
@@ -7562,6 +7569,77 @@ mod tests {
             panic!("expected page request")
         };
         assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn completed_worker_hands_off_directory_frontier_but_incomplete_worker_does_not() {
+        struct Empty;
+        impl DirectorySource for Empty {
+            type Position = Cursor;
+            fn page(
+                &self,
+                _: u64,
+                _: Option<&Cursor>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<SourcePage<Cursor>> {
+                Ok(SourcePage {
+                    children: Vec::new(),
+                    next: None,
+                })
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        for complete in [true, false] {
+            let (sender, requests) = direct_request_channel(2).unwrap();
+            let worker_root = root.clone();
+            let worker = std::thread::spawn(move || {
+                let checkpoint = Checkpoint {
+                    instance: [1; 16],
+                    volume: [2; 16],
+                    journal: 0,
+                    generation: 1,
+                    continuity: DirectContinuity::Observed,
+                };
+                let guarded =
+                    Guarded::new(Empty, move || Ok(checkpoint.clone()), |_, _: &Path| Ok(()));
+                let source = WithMetadata::new(
+                    guarded,
+                    |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> {
+                        unreachable!()
+                    },
+                    |_, _: &Path| Ok(()),
+                );
+                let mut query = QuerySession::new(
+                    source,
+                    DirectoryNode {
+                        reference: 1_u64 << 48,
+                        id: 1,
+                        path: worker_root,
+                    },
+                    TemporaryFrontier::new().unwrap(),
+                    10,
+                )
+                .unwrap();
+                let startup = requests.startup.clone();
+                serve_direct_requests(&mut query, requests);
+                retain_completed_directories(query, &startup);
+            });
+            if complete {
+                while sender.scan_next(8, 8).await.unwrap().is_some() {}
+                assert!(sender.traversal_finished());
+            }
+            sender.shutdown();
+            worker.join().unwrap();
+            let retired = sender.take_retired_directories();
+            assert_eq!(retired.is_some(), complete);
+            if let Some(retired) = retired {
+                assert_eq!(retired.frontier.lookup_path(&root).unwrap().unwrap().id, 1);
+            }
+            assert!(sender.take_retired_directories().is_none());
+        }
     }
 
     #[tokio::test]
