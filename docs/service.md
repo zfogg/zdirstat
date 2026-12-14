@@ -127,7 +127,9 @@ returns the root to the walk indexer.
 The direct-MFT traversal frontier and provisional directory aggregates use
 protected temporary disk storage. They do not retain a persistent copy of
 per-file MFT metadata. Storage or scan failures invalidate the provisional
-view and are recorded in the service log.
+view and are recorded in the service log. Temporary writes check for at least
+256 MiB of reserve plus 16 MiB of write headroom; concurrent disk use can still
+cause a write to fail between checks.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports

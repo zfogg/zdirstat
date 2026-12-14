@@ -24,7 +24,7 @@ const BATCH: usize = 256;
 const PREVIEW_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 const PREVIEW_WRITE_HEADROOM: u64 = 16 * 1024 * 1024;
 
-fn require_preview_space(available: u64, remaining: u64) -> io::Result<()> {
+pub(crate) fn require_preview_space(available: u64, remaining: u64) -> io::Result<()> {
     let required = remaining
         .checked_add(PREVIEW_RESERVE_BYTES)
         .and_then(|size| size.checked_add(PREVIEW_WRITE_HEADROOM))

@@ -1475,11 +1475,17 @@ pub struct TemporaryFrontier {
     connection: rusqlite::Connection,
     // Keep the protected directory alive until after the database closes.
     _directory: crate::index::preview::PreviewDirectory,
+    writes_since_space_check: usize,
+}
+
+fn require_temporary_space(directory: &std::path::Path) -> io::Result<()> {
+    crate::index::preview::require_preview_space(crate::volumes::available_space(directory)?, 0)
 }
 
 impl TemporaryFrontier {
     pub fn new() -> io::Result<Self> {
         let directory = crate::index::preview::PreviewDirectory::create(None)?;
+        require_temporary_space(directory.path())?;
         let connection = rusqlite::Connection::open(directory.path().join("frontier.sqlite"))
             .map_err(io::Error::other)?;
         connection.execute_batch(
@@ -1490,12 +1496,17 @@ impl TemporaryFrontier {
         Ok(Self {
             connection,
             _directory: directory,
+            writes_since_space_check: 0,
         })
     }
 }
 
 impl DirectoryFrontier for TemporaryFrontier {
     fn enqueue(&mut self, directory: DirectoryNode) -> io::Result<()> {
+        if self.writes_since_space_check >= 256 {
+            require_temporary_space(self._directory.path())?;
+            self.writes_since_space_check = 0;
+        }
         if directory.id == 0
             || !directory.path.is_absolute()
             || directory.path.as_os_str().len() > 256 * 1024
@@ -1519,6 +1530,7 @@ impl DirectoryFrontier for TemporaryFrontier {
                 "duplicate or cyclic MFT directory",
             ));
         }
+        self.writes_since_space_check += 1;
         Ok(())
     }
 
@@ -1745,7 +1757,14 @@ enum TotalsStore {
 
 impl TotalsStore {
     fn batch(&self, sql: &str) -> io::Result<()> {
-        if let Self::Temporary { connection, .. } = self {
+        if let Self::Temporary {
+            connection,
+            _directory,
+        } = self
+        {
+            if sql == "BEGIN" {
+                require_temporary_space(_directory.path())?;
+            }
             connection.execute_batch(sql).map_err(io::Error::other)?;
         }
         Ok(())
@@ -1873,6 +1892,7 @@ impl ProvisionalTotals {
     /// observations remain sourced from the MFT and are never persisted here.
     fn temporary(checkpoint: Checkpoint) -> io::Result<Self> {
         let directory = crate::index::preview::PreviewDirectory::create(None)?;
+        require_temporary_space(directory.path())?;
         let connection = rusqlite::Connection::open(directory.path().join("totals.sqlite"))
             .map_err(io::Error::other)?;
         connection
