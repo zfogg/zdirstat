@@ -124,7 +124,7 @@ impl<R: Read + Seek> DirectoryIndex<R> {
         self.ntfs.serial_number()
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     pub(crate) fn verify_volume_serial(&self, expected: u64) -> io::Result<()> {
         if self.volume_serial() != expected {
             return Err(io::Error::other("NTFS extended-name volume changed"));

@@ -16,14 +16,14 @@ mod native;
 pub mod ntfs;
 mod ntfs_alloc;
 mod ntfs_bulk;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 mod ntfs_compact;
 #[cfg(windows)]
 mod ntfs_extents;
 pub mod ntfs_index;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 mod ntfs_parallel_discovery;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 mod ntfs_parallel_full;
 #[cfg(any(windows, test))]
 mod ntfs_parallel_records;

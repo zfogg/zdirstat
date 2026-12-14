@@ -285,7 +285,7 @@ where
         match event {
             Event::Discovered => scan.emit(ScanEvent::FileFound),
             Event::DiscoveryFinished => scan.emit(ScanEvent::DiscoveryFinished),
-            #[cfg(any(windows, test))]
+            #[cfg(any(windows, all(test, target_os = "linux")))]
             Event::Processed(super::ntfs_pipeline::ScanOutput::Progress) => {
                 scan.emit(ScanEvent::Discovering)
             }

@@ -47,7 +47,7 @@ impl<R: Read + Seek> Seek for BufferedSeeker<R> {
 /// Read selected, sorted MFT references from a bounded buffered stream. Every
 /// returned record must match the full sequence-bearing reference. The caller
 /// must still verify the parent/name link and volume identity before use.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) fn visit_selected(
     _volume: &ntfs_mft::Volume,
     mft: &RawMft<'_>,

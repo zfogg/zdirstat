@@ -62,7 +62,7 @@ pub(crate) fn verified_mft_link_observation<R: Read + Seek>(
 pub(super) enum ScanOutput {
     Observation(Observation),
     Vanished(PathBuf, io::Error),
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, all(test, target_os = "linux")))]
     Progress,
 }
 
@@ -97,7 +97,7 @@ fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<(Vec<u64>, Vec<usiz
 /// Discover a scoped tree first, then read its distinct MFT slots in order.
 /// Directory verification occurs before descent and each discovered link is
 /// checked again against the selected record before any result is published.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 #[expect(
     clippy::too_many_arguments,
     reason = "source identity, concurrency and publication are independent"
@@ -125,7 +125,7 @@ pub(super) fn run_scoped_batched<R: Read + Seek, F: Fn() -> io::Result<Volume> +
     )
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, all(test, target_os = "linux")))]
 #[expect(
     clippy::too_many_arguments,
     reason = "source identity, concurrency, publication and test hooks are independent"
