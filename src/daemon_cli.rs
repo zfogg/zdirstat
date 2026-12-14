@@ -484,6 +484,7 @@ async fn monitor_managed_direct(
             return None;
         }
         let current = status.borrow_and_update().clone();
+        let ready_for_background = matches!(current, DirectSupervisorStatus::Ready { .. });
         match current {
             DirectSupervisorStatus::Starting => {
                 deferred_background = None;
@@ -495,6 +496,10 @@ async fn monitor_managed_direct(
                     match api.start_background_direct(root, &instance) {
                         Ok(true) => deferred_background = None,
                         Ok(false) => deferred_background = Some(instance),
+                        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                            let _ = supervisor.restarter().try_restart(&instance);
+                            deferred_background = None;
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                             deferred_background = None
                         }
@@ -541,6 +546,9 @@ async fn monitor_managed_direct(
                     match api.start_background_direct(root, &instance) {
                         Ok(true) => {},
                         Ok(false) => deferred_background = Some(instance),
+                        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                            let _ = supervisor.restarter().try_restart(&instance);
+                        }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
                         Err(error) => {
                             supervisor.shutdown().await;
@@ -549,6 +557,7 @@ async fn monitor_managed_direct(
                     }
                 }
             }
+            _ = tokio::time::sleep(Duration::from_secs(1)), if background && ready_for_background && deferred_background.is_none() => {}
         }
     }
 }

@@ -598,8 +598,15 @@ impl Api {
             .live
             .lock()
             .map_err(|_| io::Error::other("direct MFT live state unavailable"))?;
-        if live.is_some() {
-            return Ok(true);
+        if let Some(hub) = live.as_ref() {
+            return if hub.is_terminal() {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "direct MFT traversal requires a new generation",
+                ))
+            } else {
+                Ok(true)
+            };
         }
         let identity = Arc::new(());
         let observer = direct_live_observer(
@@ -4773,6 +4780,12 @@ mod tests {
             .unwrap();
         let invalidated: serde_json::Value = serde_json::from_str(&invalidated).unwrap();
         assert_eq!(invalidated["event"]["type"], "invalidated");
+        assert_eq!(
+            api.start_background_direct(&root, &instance)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
         let status = client.status().await.unwrap();
         let progress = status
             .progress
