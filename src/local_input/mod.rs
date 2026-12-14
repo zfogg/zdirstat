@@ -168,15 +168,19 @@ impl ScanProgress {
             } => self
                 .tracker
                 .update(LoadingKind::Mft, *processed, Some(*total)),
-            ScanEvent::Started(_) => {
-                self.tracker
-                    .update(LoadingKind::Files, self.sized, Some(self.found))
-            }
+            ScanEvent::Started(_) => self.tracker.update(
+                LoadingKind::Files,
+                self.sized,
+                Some(self.found.max(self.sized)),
+            ),
             ScanEvent::Provider("ntfs-mft") => self.used_mft = true,
             ScanEvent::FileFound => {
                 self.found += 1;
-                self.tracker
-                    .update(LoadingKind::Files, self.sized, Some(self.found));
+                self.tracker.update(
+                    LoadingKind::Files,
+                    self.sized,
+                    Some(self.found.max(self.sized)),
+                );
             }
             ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
                 self.sized += 1;
@@ -336,6 +340,11 @@ mod tests {
         );
         progress.observe(&ScanEvent::Fallback);
         assert_eq!(progress.tracker.progress().total, Some(0));
+        // A provider may publish observations before discovery catches up.
+        progress.sized = 3;
+        progress.observe(&ScanEvent::FileFound);
+        let files = progress.tracker.progress();
+        assert_eq!((files.completed, files.total), (3, Some(3)));
     }
 
     fn open_with_archive(

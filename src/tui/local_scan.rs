@@ -1124,7 +1124,11 @@ impl LocalScanFeed {
                             None
                         }
                         LoadingEvent::Started { .. } => {
-                            state.progress.kind = LoadingKind::Files;
+                            state.progress = LoadingProgress {
+                                kind: LoadingKind::Files,
+                                completed: sized,
+                                total: Some(found.max(sized)),
+                            };
                             None
                         }
                         LoadingEvent::Records {
@@ -1144,7 +1148,7 @@ impl LocalScanFeed {
                             state.progress = LoadingProgress {
                                 kind: LoadingKind::Files,
                                 completed: sized,
-                                total: Some(found),
+                                total: Some(found.max(sized)),
                             };
                             None
                         }
@@ -1154,7 +1158,7 @@ impl LocalScanFeed {
                             state.progress = LoadingProgress {
                                 kind: LoadingKind::Files,
                                 completed: sized,
-                                total: Some(found),
+                                total: Some(found.max(sized)),
                             };
                             None
                         }
@@ -1168,7 +1172,7 @@ impl LocalScanFeed {
                             state.progress = LoadingProgress {
                                 kind: LoadingKind::Files,
                                 completed: sized,
-                                total: Some(found),
+                                total: Some(found.max(sized)),
                             };
                             Some(ScanEvent::Observed(observation))
                         }
@@ -1352,13 +1356,19 @@ impl LocalScanFeed {
                                     total: Some(*total),
                                 };
                             }
-                            ScanEvent::Started(_) => state.progress.kind = LoadingKind::Files,
+                            ScanEvent::Started(_) => {
+                                state.progress = LoadingProgress {
+                                    kind: LoadingKind::Files,
+                                    completed: sized,
+                                    total: Some(found.max(sized)),
+                                };
+                            }
                             ScanEvent::FileFound => {
                                 found += 1;
                                 state.progress = LoadingProgress {
                                     kind: LoadingKind::Files,
                                     completed: sized,
-                                    total: Some(found),
+                                    total: Some(found.max(sized)),
                                 };
                             }
                             ScanEvent::Observed(observation)

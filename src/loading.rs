@@ -2,11 +2,7 @@
 use crate::flow::{InputFlowThrottle, TimedGate};
 use std::{
     io::{self, IsTerminal, Write},
-    sync::{
-        Arc,
-        atomic::{AtomicU8, AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -104,53 +100,44 @@ pub trait SnapshotSource: Send {
     ) -> Result<crate::snapshot::Snapshot, Box<dyn std::error::Error + Send + Sync>>;
 }
 
-/// A small, lock-free progress source shared with a worker thread.
+/// A small progress source shared with a worker thread.
 pub struct LoadingTracker {
-    kind: AtomicU8,
-    completed: AtomicU64,
-    total: AtomicU64,
+    state: Mutex<LoadingProgress>,
 }
 impl LoadingTracker {
     pub fn new(kind: LoadingKind) -> Self {
         Self {
-            kind: AtomicU8::new(kind as u8),
-            completed: AtomicU64::new(0),
-            total: AtomicU64::new(u64::MAX),
+            state: Mutex::new(LoadingProgress {
+                kind,
+                completed: 0,
+                total: None,
+            }),
         }
     }
     pub fn advance(&self, count: u64) {
-        self.completed.fetch_add(count, Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.completed = state.completed.saturating_add(count);
     }
     pub fn reset(&self) {
-        self.completed.store(0, Ordering::Relaxed);
-        self.total.store(u64::MAX, Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.completed = 0;
+        state.total = None;
     }
     pub fn update(&self, kind: LoadingKind, completed: u64, total: Option<u64>) {
-        self.kind.store(kind as u8, Ordering::Relaxed);
-        self.completed.store(completed, Ordering::Relaxed);
-        self.total
-            .store(total.unwrap_or(u64::MAX), Ordering::Relaxed);
+        *self.state.lock().unwrap_or_else(|error| error.into_inner()) = LoadingProgress {
+            kind,
+            completed,
+            total,
+        };
     }
     pub fn finish(&self) {
-        self.total
-            .store(self.completed.load(Ordering::Relaxed), Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.total = Some(state.completed);
     }
 }
 impl LoadingSource for LoadingTracker {
     fn progress(&self) -> LoadingProgress {
-        let total = self.total.load(Ordering::Relaxed);
-        LoadingProgress {
-            kind: match self.kind.load(Ordering::Relaxed) {
-                1 => LoadingKind::Mft,
-                2 => LoadingKind::LocalIndex,
-                3 => LoadingKind::RemoteIndex,
-                4 => LoadingKind::RemoteMftRoot,
-                5 => LoadingKind::RemoteMftDirectory,
-                _ => LoadingKind::Files,
-            },
-            completed: self.completed.load(Ordering::Relaxed),
-            total: (total != u64::MAX).then_some(total),
-        }
+        *self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
 }
 
@@ -234,6 +221,47 @@ impl Drop for TerminalLoading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_phase_changes_produce_consistent_progress_snapshots() {
+        let tracker = Arc::new(LoadingTracker::new(LoadingKind::Files));
+        tracker.update(LoadingKind::Files, 10, Some(20));
+        std::thread::scope(|scope| {
+            let writer = tracker.clone();
+            scope.spawn(move || {
+                for _ in 0..2_000 {
+                    writer.update(LoadingKind::Mft, 30, Some(40));
+                    writer.update(LoadingKind::Files, 10, Some(20));
+                }
+            });
+            for _ in 0..2_000 {
+                assert!(matches!(
+                    tracker.progress(),
+                    LoadingProgress {
+                        kind: LoadingKind::Files,
+                        completed: 10,
+                        total: Some(20)
+                    } | LoadingProgress {
+                        kind: LoadingKind::Mft,
+                        completed: 30,
+                        total: Some(40)
+                    }
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn maximum_total_is_distinct_from_unknown_and_counters_saturate() {
+        let tracker = LoadingTracker::new(LoadingKind::Files);
+        tracker.update(LoadingKind::Files, u64::MAX, Some(u64::MAX));
+        tracker.advance(1);
+        assert_eq!(tracker.progress().completed, u64::MAX);
+        assert_eq!(tracker.progress().total, Some(u64::MAX));
+        tracker.reset();
+        assert_eq!(tracker.progress().total, None);
+    }
+
     #[test]
     fn unknown_totals_remain_unknown_until_work_finishes() {
         let tracker = LoadingTracker::new(LoadingKind::Files);
