@@ -1065,6 +1065,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         self.finish_inner(previous, started_at, false)
     }
 
+    #[cfg(any(windows, test))]
     fn finish_with_observations(
         self,
         previous: Option<&Snapshot>,
