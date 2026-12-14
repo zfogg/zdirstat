@@ -96,6 +96,40 @@ fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bo
         && prior.direct_coverage == Coverage::Unobserved
 }
 
+// A retry may rediscover a directory that is already explicitly unobserved.
+// Preserve its stale/coverage state when its stored metadata has not changed;
+// publishing another Put would create a revision and clear staleness even
+// though the directory has not been successfully enumerated.
+fn unchanged_child(prior: &IndexedEntry, observed: &Observation) -> bool {
+    let same_metadata = prior.entry.kind == observed.kind
+        && prior.entry.object == observed.object
+        && prior.entry.modified_at == observed.modified_at
+        && prior.entry.created_at == observed.created_at
+        && prior.entry.observed_bytes == observed.bytes
+        && prior.links == observed.links;
+    same_metadata
+        && if observed.kind == EntryKind::Directory {
+            already_pending_directory(prior, observed)
+        } else {
+            !prior.entry.stale && prior.entry.modified_at.is_some()
+        }
+}
+
+fn should_record_child(
+    prior: Option<&IndexedEntry>,
+    observed: &Observation,
+    incomplete: bool,
+) -> bool {
+    match prior {
+        // Do not replace last-known metadata with an incomplete observation.
+        // The failed parent is marked stale after its listing, including this
+        // entry, until a later complete observation can replace it safely.
+        Some(_) if incomplete => false,
+        Some(prior) => !unchanged_child(prior, observed),
+        None => true,
+    }
+}
+
 /// A managed traversal shows its uncommitted observations without treating
 /// them as authoritative; resumed scans retain their committed baseline.
 struct InitialPreview<'a, F: Fn(Preview)> {
@@ -290,6 +324,23 @@ pub(super) fn run(
     report: &impl Fn(Progress),
     preview: (&impl Fn(Preview), bool),
 ) -> Result<bool, Error> {
+    run_with_observer(scan, runtime, status, report, preview, &observe_file)
+}
+
+fn run_with_observer(
+    scan: (&Index, &Path, Option<ObjectId>),
+    runtime: (
+        &Arc<Shared>,
+        &Pacer,
+        &Pacer,
+        &SyncSender<CommitRequest>,
+        &Settings,
+    ),
+    status: &mut Progress,
+    report: &impl Fn(Progress),
+    preview: (&impl Fn(Preview), bool),
+    observe: &impl Fn(&Path) -> io::Result<(Observation, Vec<io::Error>)>,
+) -> Result<bool, Error> {
     let (index, root, root_object) = scan;
     let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
     let checkpoint = index.initial_scan(root, root_object)?;
@@ -401,7 +452,7 @@ pub(super) fn run(
                 io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
             );
         }
-        let (observation, errors) = match observe_file(&directory) {
+        let (observation, errors) = match observe(&directory) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => {
                 live.remove(&directory);
@@ -531,7 +582,7 @@ pub(super) fn run(
             ) {
                 continue;
             }
-            let (child, issues) = match observe_file(&path) {
+            let (child, issues) = match observe(&path) {
                 Ok(child) => child,
                 Err(error) => {
                     failed = true;
@@ -579,19 +630,19 @@ pub(super) fn run(
             if directory_child && same_volume {
                 children.push(path);
             }
-            let unchanged = !directory_child
-                && issues.is_empty()
-                && read.by_path(root, &child.path)?.is_some_and(|prior| {
-                    prior.entry.kind == child.kind
-                        && !prior.entry.stale
-                        && prior.entry.object == child.object
-                        && prior.entry.modified_at.is_some()
-                        && prior.entry.modified_at == child.modified_at
-                        && prior.entry.created_at == child.created_at
-                        && prior.entry.observed_bytes == child.bytes
-                        && prior.links == child.links
+            let prior = read.by_path(root, &child.path)?;
+            if !issues.is_empty()
+                && let Some(prior) = prior.as_ref()
+                && (prior.entry.kind == EntryKind::Directory
+                    || !prior.entry.stale
+                    || prior.direct_coverage != Coverage::Unobserved)
+            {
+                changes.push(Change::MarkStale {
+                    path: child.path.clone(),
+                    at: child.observed_at,
                 });
-            if !unchanged {
+            }
+            if should_record_child(prior.as_ref(), &child, !issues.is_empty()) {
                 changes.push(Change::Put {
                     observation: child,
                     coverage: if directory_child || !issues.is_empty() {
@@ -608,7 +659,7 @@ pub(super) fn run(
                     && (!changes.is_empty() || !children.is_empty() || !seen.is_empty()))
             {
                 drop(read);
-                let (current, errors) = match observe_file(&directory) {
+                let (current, errors) = match observe(&directory) {
                     Ok(value) => value,
                     Err(error) => {
                         mark_stale(index, sender, root, &directory, shared)?;
@@ -661,7 +712,7 @@ pub(super) fn run(
             checkpoint.defer_directory(&directory)?;
             continue;
         }
-        let (after, errors) = match observe_file(&directory) {
+        let (after, errors) = match observe(&directory) {
             Ok(value) => value,
             Err(error) => {
                 mark_stale(index, sender, root, &directory, shared)?;
@@ -718,7 +769,7 @@ pub(super) fn run(
             last_flush = Instant::now();
         }
     }
-    let (current, errors) = match observe_file(root) {
+    let (current, errors) = match observe(root) {
         Ok(value) => value,
         Err(error) => {
             mark_stale(index, sender, root, root, shared)?;
@@ -859,6 +910,168 @@ mod tests {
                 .entry
                 .stale
         );
+    }
+
+    #[test]
+    fn initial_scan_retries_preserve_incomplete_child_until_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file.txt"), b"last known data").unwrap();
+        let handle = super::super::RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let file = root.join("file.txt");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let previous = index
+            .read()
+            .unwrap()
+            .by_path(&root, &file)
+            .unwrap()
+            .unwrap();
+        let root_object = observe_file(&root).unwrap().0.object;
+        let fail = std::cell::Cell::new(true);
+        let observer = |path: &Path| {
+            let (mut observation, mut issues) = observe_file(path)?;
+            if path == file && fail.get() {
+                observation.object = None;
+                observation.links = None;
+                observation.bytes = crate::snapshot::ByteSizes {
+                    apparent: crate::snapshot::Bytes::Unknown,
+                    allocated: crate::snapshot::Bytes::Unknown,
+                };
+                issues.push(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
+            Ok((observation, issues))
+        };
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+            ..Settings::default()
+        };
+        let pacer = Pacer::new(settings.observations_per_second);
+        let (sender, receiver) = mpsc::sync_channel::<CommitRequest>(2);
+        std::thread::scope(|scope| {
+            let writer_index = &index;
+            scope.spawn(move || {
+                while let Ok(request) = receiver.recv() {
+                    let result = writer_index
+                        .read()
+                        .and_then(|read| read.root_revision(&request.root))
+                        .and_then(|revision| {
+                            writer_index.commit_revision(&[Update::changes(
+                                request.root,
+                                revision,
+                                request.changes,
+                            )])
+                        })
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
+                    request.reply.send(result).unwrap();
+                }
+            });
+            let mut status = Progress {
+                root: root.clone(),
+                path: root.clone(),
+                active: true,
+                committing: false,
+                observed: 0,
+                issues: 0,
+                last_completed: None,
+                error: None,
+                issue_examples: None,
+                loading: None,
+            };
+            let run_once = |status: &mut Progress| {
+                run_with_observer(
+                    (&index, &root, root_object),
+                    (&handle.0, &pacer, &pacer, &sender, &settings),
+                    status,
+                    &|_| {},
+                    (&|_| {}, false),
+                    &observer,
+                )
+            };
+            assert!(run_once(&mut status).is_err());
+            let watermark = index.read().unwrap().watermark();
+            let retained = index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .unwrap();
+            assert!(retained.entry.stale);
+            assert_eq!(retained.entry.object, previous.entry.object);
+            assert_eq!(retained.entry.observed_bytes, previous.entry.observed_bytes);
+            assert!(run_once(&mut status).is_err());
+            assert_eq!(index.read().unwrap().watermark(), watermark);
+            fail.set(false);
+            assert!(run_once(&mut status).unwrap());
+            let fresh = index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .unwrap();
+            assert!(!fresh.entry.stale);
+            assert_eq!(fresh.entry.object, previous.entry.object);
+            drop(sender);
+        });
+    }
+
+    #[test]
+    fn repeated_parent_listing_preserves_unchanged_pending_child_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let directory = root.join("child");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("retained.txt"), b"retained").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let directory = root.join("child");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::MarkStale {
+                    path: directory.clone(),
+                    at: SystemTime::now(),
+                }],
+            )])
+            .unwrap();
+        let before = index.read().unwrap().watermark();
+        let prior = index
+            .read()
+            .unwrap()
+            .by_path(&root, &directory)
+            .unwrap()
+            .unwrap();
+        let (observed, issues) = observe_file(&directory).unwrap();
+        assert!(issues.is_empty());
+        assert!(prior.entry.stale);
+        assert_eq!(prior.direct_coverage, Coverage::Unobserved);
+        assert!(unchanged_child(&prior, &observed));
+        assert!(!should_record_child(Some(&prior), &observed, false));
+        // The initial scan skips the Put when the predicate is true.
+        assert_eq!(index.read().unwrap().watermark(), before);
+        let mut modified = observed.clone();
+        modified.modified_at = Some(SystemTime::UNIX_EPOCH);
+        assert!(!unchanged_child(&prior, &modified));
+        assert!(should_record_child(Some(&prior), &modified, false));
+        let mut replaced = observed.clone();
+        replaced.object = None;
+        assert!(!unchanged_child(&prior, &replaced));
+        assert!(!should_record_child(Some(&prior), &replaced, true));
+        assert!(should_record_child(None, &replaced, true));
+        let mut complete = prior.clone();
+        complete.direct_coverage = Coverage::Complete;
+        assert!(!unchanged_child(&complete, &observed));
     }
 
     #[test]

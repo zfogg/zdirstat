@@ -108,7 +108,9 @@ Use absolute scan roots and grant the service identity directory listing,
 traversal, and metadata access. On Windows TOML single quotes work for roots
 such as `'C:\Scan Fixture'`. Roots can overlap and each receives its own
 accounting and revision. An unavailable root with an existing snapshot retains
-its last-known entries. Configuration, index state, and service identity are
+its last-known entries. During an initial walk, incomplete child observations
+also retain existing metadata as stale until a complete retry succeeds.
+Configuration, index state, and service identity are
 specific to the selected scope and instance.
 
 The service identity must be able to create and write the selected index file and its parent directory. The parent directory is locked to prevent another cooperative writer from using a database there concurrently.
