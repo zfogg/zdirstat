@@ -95,6 +95,13 @@ impl DirectLiveHub {
         }));
     }
 
+    pub(crate) fn ensure_background_receiver(&mut self) {
+        if self.background.is_none() {
+            let receiver = self.events.subscribe();
+            self.keep_background_receiver(receiver);
+        }
+    }
+
     pub(crate) fn start_paused_observed(
         source: DirectRequestSender,
         identity: Arc<()>,

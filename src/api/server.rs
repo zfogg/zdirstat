@@ -118,6 +118,7 @@ struct DirectBackend {
     live: Arc<Mutex<Option<super::direct_live::DirectLiveHub>>>,
     restarter: Option<Arc<dyn super::direct_supervisor::RestartSource>>,
     reservation: Arc<Mutex<Option<DirectStreamReservation>>>,
+    background: Arc<std::sync::atomic::AtomicBool>,
 }
 
 struct DirectStreamReservation {
@@ -316,6 +317,7 @@ impl Api {
                 live: Arc::new(Mutex::new(None)),
                 restarter: None,
                 reservation: Arc::new(Mutex::new(None)),
+                background: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         );
         Ok(instance)
@@ -533,6 +535,7 @@ impl Api {
             })?;
         let restarter = entry.restarter.clone();
         let reservation = entry.reservation.clone();
+        let background = entry.background.clone();
         {
             let mut pending = reservation
                 .lock()
@@ -553,6 +556,7 @@ impl Api {
                 live: Arc::new(Mutex::new(None)),
                 restarter,
                 reservation,
+                background,
             },
         );
         drop(roots);
@@ -759,6 +763,7 @@ impl Api {
             .get(root)
             .filter(|backend| backend.instance == instance)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "direct MFT source changed"))?;
+        backend.background.store(true, Ordering::Release);
         let mut reservation = backend
             .reservation
             .lock()
@@ -771,13 +776,14 @@ impl Api {
             .live
             .lock()
             .map_err(|_| io::Error::other("direct MFT live state unavailable"))?;
-        if let Some(hub) = live.as_ref() {
+        if let Some(hub) = live.as_mut() {
             return if hub.is_terminal() {
                 Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "direct MFT traversal requires a new generation",
                 ))
             } else {
+                hub.ensure_background_receiver();
                 Ok(true)
             };
         }
@@ -3340,11 +3346,14 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
                     request.instance.clone(),
                     identity.clone(),
                 );
-                let (hub, first, start) = DirectLiveHub::start_paused_observed(
+                let (mut hub, first, start) = DirectLiveHub::start_paused_observed(
                     backend.sender.clone(),
                     identity,
                     Some(observer),
                 );
+                if backend.background.load(Ordering::Acquire) {
+                    hub.ensure_background_receiver();
+                }
                 let (_, terminal) = hub.subscribe();
                 *live = Some(hub);
                 *reservation = None;
@@ -3367,11 +3376,14 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
                     request.instance.clone(),
                     identity.clone(),
                 );
-                let (hub, first, start) = DirectLiveHub::start_paused_observed(
+                let (mut hub, first, start) = DirectLiveHub::start_paused_observed(
                     backend.sender.clone(),
                     identity,
                     Some(observer),
                 );
+                if backend.background.load(Ordering::Acquire) {
+                    hub.ensure_background_receiver();
+                }
                 let (_, terminal) = hub.subscribe();
                 *live = Some(hub);
                 Some((first, terminal, Some(start)))
@@ -4530,6 +4542,130 @@ mod tests {
         assert!(weak.upgrade().is_none());
         sender.shutdown();
         drop(requests);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn managed_refresh_continues_after_requesting_client_disconnects() {
+        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use std::{ops::ControlFlow, sync::atomic::AtomicBool};
+
+        struct Source {
+            entered: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                self.entered.store(true, Ordering::Release);
+                if self.release.load(Ordering::Acquire) {
+                    Ok(None)
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let (old, _requests) = direct_mft::direct_request_channel(2).unwrap();
+        let first = api.attach_direct(root.clone(), old).unwrap();
+        let reservation = api
+            .inner
+            .direct
+            .lock()
+            .unwrap()
+            .get(&root)
+            .unwrap()
+            .reservation
+            .clone();
+        let ticket = direct_mft::DirectRestartTicket { id: "a".repeat(32) };
+        *reservation.lock().unwrap() = Some(DirectStreamReservation {
+            ticket: ticket.id.clone(),
+            bridge: false,
+            instance: None,
+            expires: None,
+        });
+        assert!(!api.start_background_direct(&root, &first).unwrap());
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (sender, worker) = direct_mft::spawn_direct_worker(2, {
+            let entered = entered.clone();
+            let release = release.clone();
+            move |requests| {
+                direct_mft::serve_direct_requests(&mut Source { entered, release }, requests);
+                Ok(())
+            }
+        })
+        .unwrap();
+        let replacement = api.replace_direct(&root, &first, sender).unwrap();
+        {
+            let mut pending = reservation.lock().unwrap();
+            let pending = pending.as_mut().unwrap();
+            pending.instance = Some(replacement.clone());
+            pending.expires = Some(Instant::now() + Duration::from_secs(5));
+        }
+        let client = crate::api::Client::in_process(api.clone());
+        let stream = client
+            .subscribe_restarted_direct_mft(&root, &replacement, &ticket)
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(2), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(stream);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        release.store(true, Ordering::Release);
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if client
+                    .status()
+                    .await
+                    .unwrap()
+                    .progress
+                    .iter()
+                    .any(|item| item.root == root && item.phase == RefreshPhase::Complete)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(api.detach_direct(&root).unwrap());
+        worker.join().unwrap().unwrap();
     }
 
     #[tokio::test]
