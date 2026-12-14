@@ -23,6 +23,82 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(12);
 
+#[tokio::test]
+async fn websocket_preview_burst_materializes_at_most_twice_per_second() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"content").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let snapshot = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let api = Api::new(index, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut feed =
+        LiveFeed::start_initial(client, root.clone(), root.clone(), Duration::from_millis(8))
+            .unwrap();
+    until(&mut feed, |view| view.connected).await;
+    let mut views = feed.view.clone();
+    let (observed, mut received) = mpsc::unbounded_channel();
+    let collector = tokio::spawn(async move {
+        let mut previous: Option<Arc<Snapshot>> = None;
+        while views.changed().await.is_ok() {
+            let snapshot = views.borrow_and_update().snapshot.clone();
+            if let Some(snapshot) = snapshot
+                && previous
+                    .as_ref()
+                    .is_none_or(|last| !Arc::ptr_eq(last, &snapshot))
+            {
+                previous = Some(snapshot);
+                let _ = observed.send(time::Instant::now());
+            }
+        }
+    });
+    let started = time::Instant::now();
+    for _ in 0..120 {
+        api.preview(crate::daemon::Preview::Snapshot {
+            generation: 1,
+            base: Revision(0),
+            root: root.clone(),
+            snapshot: snapshot.clone(),
+        });
+        time::sleep(Duration::from_millis(8)).await;
+    }
+    time::sleep(Duration::from_millis(600)).await;
+    let mut timestamps = Vec::new();
+    while let Ok(at) = received.try_recv() {
+        timestamps.push(at);
+    }
+    assert!(
+        timestamps.len() >= 2,
+        "only {} previews reached the client",
+        timestamps.len()
+    );
+    let allowance = 1 + started.elapsed().as_millis().div_ceil(500) as usize;
+    assert!(
+        timestamps.len() <= allowance,
+        "{} previews exceeded the {allowance} interval allowance",
+        timestamps.len()
+    );
+    collector.abort();
+    drop(feed);
+    server.abort();
+}
+
 #[test]
 fn preview_burst_coalesces_and_fences_cleared_generations() {
     let (_temp, _root, _index, snapshot) = indexed_tree();
