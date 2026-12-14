@@ -84,9 +84,10 @@ hard links, filesystem speed, the shared observation budget, and the service
 CPU limit can change the actual duration. If the MFT cannot be read, the
 service keeps the default rate. An
 explicit `observations_per_second` or `ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND`
-always takes precedence. Subsequent updates retain the ordinary rate and
-batching policy. This estimate applies to the managed walk backend; direct MFT
-queries do not perform a full persistent per-file index.
+always takes precedence. Subsequent walk updates retain the ordinary rate and
+batching policy. The direct MFT backend uses the same estimate for its
+background traversals, without persisting a duplicate per-file index. Its live
+results remain provisional, and changes can require another traversal.
 
 Use absolute scan roots and grant the service identity directory listing,
 traversal, and metadata access. On Windows TOML single quotes work for roots

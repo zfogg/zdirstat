@@ -276,12 +276,6 @@ fn mark_stale(
     Ok(())
 }
 
-#[cfg(any(windows, test))]
-fn initial_rate_for_slots(slots: u64) -> std::num::NonZeroU32 {
-    let per_second = slots.div_ceil(90 * 60).clamp(1, u64::from(u32::MAX));
-    std::num::NonZeroU32::new(per_second as u32).unwrap()
-}
-
 /// Returns false when the root already has a completed initial traversal.
 pub(super) fn run(
     scan: (&Index, &Path, Option<ObjectId>),
@@ -350,7 +344,7 @@ pub(super) fn run(
     #[cfg(windows)]
     let estimated_pacer = if settings.estimate_initial_walk_rate {
         crate::scan::full_volume_record_capacity(root).ok().map(|slots| {
-            let rate = initial_rate_for_slots(slots);
+            let rate = super::initial_rate_for_slots(slots);
             eprintln!("zdirstat: initial walk pacing estimates {slots} MFT slots at {rate} observations/second for a 90-minute target; actual time depends on the filesystem and CPU limit");
             Pacer::new(rate)
         })
@@ -743,7 +737,7 @@ pub(super) fn run(
 mod tests {
     #[test]
     fn initial_rate_targets_ninety_minutes_without_zero_or_overflow() {
-        use super::initial_rate_for_slots;
+        use super::super::initial_rate_for_slots;
         assert_eq!(initial_rate_for_slots(0).get(), 1);
         assert_eq!(initial_rate_for_slots(5400).get(), 1);
         assert_eq!(initial_rate_for_slots(5401).get(), 2);

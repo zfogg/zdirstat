@@ -393,6 +393,7 @@ pub(crate) struct PinnedScopedIndex {
     root: PathBuf,
     object: ObjectId,
     reference: u64,
+    record_capacity: u64,
     pinned: ntfs_mft::volume::PinnedVolumeSource,
 }
 
@@ -451,6 +452,7 @@ impl PinnedScopedIndex {
             root,
             object,
             reference,
+            record_capacity: raw.record_count(),
             pinned,
         };
         source.verify_pinned_root(&raw)?;
@@ -463,6 +465,9 @@ impl PinnedScopedIndex {
     }
     pub(crate) fn root_path(&self) -> &Path {
         &self.root
+    }
+    pub(crate) fn record_capacity(&self) -> u64 {
+        self.record_capacity
     }
     pub(crate) fn native_volume(&self) -> u64 {
         self.object.volume

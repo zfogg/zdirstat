@@ -296,6 +296,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                 direct_api.clone(),
                 handle.clone(),
                 rate,
+                true,
                 false,
                 true,
                 stopped.clone(),

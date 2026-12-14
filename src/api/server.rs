@@ -3315,7 +3315,11 @@ fn direct_live_observer(
             observed: count,
             issues: 0,
             message: Some(message.into()),
-            loading: None,
+            loading: (phase == RefreshPhase::Scanning).then_some(crate::loading::LoadingProgress {
+                kind: crate::loading::LoadingKind::Mft,
+                completed: count,
+                total: None,
+            }),
         };
         api.inner.progress.send_modify(|roots| {
             roots.insert(root.clone(), Arc::new(progress));
@@ -5324,6 +5328,14 @@ mod tests {
             .unwrap();
         assert_eq!(progress.phase, RefreshPhase::Scanning);
         assert_eq!(progress.observed, 1);
+        assert_eq!(
+            progress.loading,
+            Some(crate::loading::LoadingProgress {
+                kind: crate::loading::LoadingKind::Mft,
+                completed: 1,
+                total: None,
+            })
+        );
         let finished = timeout(Duration::from_secs(3), socket.next())
             .await
             .unwrap()

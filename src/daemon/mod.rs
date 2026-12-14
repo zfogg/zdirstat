@@ -61,6 +61,12 @@ static DROPPED: Count = Count::new("zdirstat.daemon.watcher.dropped", "{event}")
 static OBSERVATIONS: Count = Count::new("zdirstat.daemon.observations", "{observation}");
 static ACTIVE: InFlight = InFlight::new("zdirstat.daemon.active", "{job}");
 
+#[cfg(any(windows, test))]
+pub(crate) fn initial_rate_for_slots(slots: u64) -> NonZeroU32 {
+    let per_second = slots.div_ceil(90 * 60).clamp(1, u64::from(u32::MAX));
+    NonZeroU32::new(per_second as u32).unwrap()
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub roots: Vec<PathBuf>,

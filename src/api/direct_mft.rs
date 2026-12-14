@@ -2701,10 +2701,20 @@ const DIRECT_STOPPED: u8 = 3;
 const CONTINUITY_FENCED: u8 = 1;
 const CONTINUITY_OBSERVED: u8 = 2;
 
+#[cfg(any(windows, test))]
+fn estimated_direct_rate(configured: u32, enabled: bool, volume_root: bool, slots: u64) -> u32 {
+    if enabled && volume_root && slots > 0 {
+        crate::daemon::initial_rate_for_slots(slots).get()
+    } else {
+        configured
+    }
+}
+
 struct DirectStartupState {
     phase: std::sync::atomic::AtomicU8,
     entries_inspected: std::sync::atomic::AtomicU64,
     continuity: std::sync::atomic::AtomicU8,
+    scan_rate: std::sync::atomic::AtomicU32,
 }
 
 struct DirectStartupCompletion {
@@ -3241,6 +3251,7 @@ pub fn direct_request_channel(
         phase: std::sync::atomic::AtomicU8::new(DIRECT_READY),
         entries_inspected: std::sync::atomic::AtomicU64::new(0),
         continuity: std::sync::atomic::AtomicU8::new(0),
+        scan_rate: std::sync::atomic::AtomicU32::new(0),
     });
     Ok((
         DirectRequestSender {
@@ -3429,6 +3440,25 @@ pub fn spawn_observed_scoped_mft(
     startup_entries_per_window: usize,
     startup_window: std::time::Duration,
 ) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
+    spawn_observed_scoped_mft_with_policy(
+        root,
+        max_directories,
+        stream_capacity,
+        startup_entries_per_window,
+        startup_window,
+        false,
+    )
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) fn spawn_observed_scoped_mft_with_policy(
+    root: PathBuf,
+    max_directories: usize,
+    stream_capacity: usize,
+    startup_entries_per_window: usize,
+    startup_window: std::time::Duration,
+    estimate_initial_rate: bool,
+) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
     StartupRootFlow::new(
         &std::sync::atomic::AtomicBool::new(false),
         startup_entries_per_window,
@@ -3440,6 +3470,14 @@ pub fn spawn_observed_scoped_mft(
         .fill(&mut instance)
         .map_err(|_| io::Error::other("could not initialize observed MFT generation"))?;
     let (sender, requests) = direct_request_channel(16)?;
+    let per_second = (startup_entries_per_window as u128)
+        .saturating_mul(1_000_000_000)
+        .div_ceil(startup_window.as_nanos())
+        .clamp(1, u128::from(u32::MAX)) as u32;
+    sender
+        .startup
+        .scan_rate
+        .store(per_second, std::sync::atomic::Ordering::Release);
     sender
         .startup
         .phase
@@ -3465,6 +3503,14 @@ pub fn spawn_observed_scoped_mft(
                 let source = std::sync::Arc::new(crate::scan::PinnedScopedIndex::open_with_flow(
                     &root, &flow,
                 )?);
+                #[cfg(windows)]
+                if estimate_initial_rate && source.root_path().parent().is_none() && source.record_capacity() > 0 {
+                    let rate = estimated_direct_rate(per_second, estimate_initial_rate, true, source.record_capacity());
+                    startup.scan_rate.store(rate, std::sync::atomic::Ordering::Release);
+                    eprintln!("zdirstat: initial direct MFT pacing estimates {} record slots at {rate} work units/second for a 90-minute target; actual time depends on the filesystem and CPU limit", source.record_capacity());
+                }
+                #[cfg(not(windows))]
+                let _ = estimate_initial_rate;
                 let mut volume = [0u8; 16];
                 volume[..8].copy_from_slice(&source.native_volume().to_be_bytes());
                 let generation = Checkpoint {
@@ -3608,10 +3654,40 @@ pub fn direct_reply_channel<T>() -> (DirectReplySender<T>, DirectReplyReceiver<T
     tokio::sync::oneshot::channel()
 }
 
+struct DirectScanPacer {
+    next: std::time::Instant,
+}
+
+impl DirectScanPacer {
+    fn new() -> Self {
+        Self {
+            next: std::time::Instant::now(),
+        }
+    }
+
+    fn reserve(
+        &mut self,
+        work: usize,
+        children: usize,
+        rate: u32,
+        now: std::time::Instant,
+    ) -> (std::time::Instant, usize) {
+        if rate == 0 || work == 0 || children == 0 {
+            return (now, work);
+        }
+        let work = work.min(children).min(rate as usize);
+        let deadline = self.next.max(now);
+        let nanos = (work as u64 * 1_000_000_000).div_ceil(u64::from(rate));
+        self.next = deadline + std::time::Duration::from_nanos(nanos);
+        (deadline, work)
+    }
+}
+
 /// Run on the thread that opened the MFT handles. Dropped callers cannot
 /// block this loop, and scans observe the request's cancellation flag.
 pub fn serve_direct_requests(query: &mut dyn DirectQuery, requests: DirectRequests) {
     use std::sync::atomic::Ordering;
+    let mut scan_pacer = DirectScanPacer::new();
     while !requests.stopped.load(Ordering::Acquire) {
         let request = match requests
             .receiver
@@ -3665,7 +3741,24 @@ pub fn serve_direct_requests(query: &mut dyn DirectQuery, requests: DirectReques
                 cancelled,
                 reply,
             } => {
-                let result = if cancelled.load(Ordering::Acquire) || reply.is_closed() {
+                let rate = requests.startup.scan_rate.load(Ordering::Acquire);
+                let (deadline, max_work) =
+                    scan_pacer.reserve(max_work, max_children, rate, std::time::Instant::now());
+                while let Some(remaining) =
+                    deadline.checked_duration_since(std::time::Instant::now())
+                {
+                    if cancelled.load(Ordering::Acquire)
+                        || requests.stopped.load(Ordering::Acquire)
+                        || reply.is_closed()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+                }
+                let result = if cancelled.load(Ordering::Acquire)
+                    || reply.is_closed()
+                    || requests.stopped.load(Ordering::Acquire)
+                {
                     Err(io::Error::from(io::ErrorKind::Interrupted))
                 } else {
                     query.scan_next(max_work, max_children, &mut || {
@@ -3699,6 +3792,33 @@ mod tests {
     use super::*;
     use crate::scan::direct_mft::{Link, Record, Slot};
     use std::cell::Cell;
+
+    #[test]
+    fn direct_scan_pacer_limits_work_and_preserves_the_rate_budget() {
+        let now = std::time::Instant::now();
+        let mut pacer = DirectScanPacer { next: now };
+        let (first, work) = pacer.reserve(256, 64, 100, now);
+        assert_eq!((first, work), (now, 64));
+        let (second, work) = pacer.reserve(256, 64, 100, now);
+        assert_eq!(work, 64);
+        assert_eq!(
+            second.duration_since(now),
+            std::time::Duration::from_millis(640)
+        );
+        let later = now + std::time::Duration::from_secs(5);
+        let (third, work) = pacer.reserve(256, 64, 2, later);
+        assert_eq!((third, work), (later, 2));
+        let (unlimited, work) = pacer.reserve(256, 64, 0, later);
+        assert_eq!((unlimited, work), (later, 256));
+    }
+
+    #[test]
+    fn direct_estimate_preserves_explicit_and_nonvolume_rates() {
+        assert_eq!(estimated_direct_rate(1000, true, true, 540_000), 100);
+        assert_eq!(estimated_direct_rate(321, false, true, 540_000), 321);
+        assert_eq!(estimated_direct_rate(321, true, false, 540_000), 321);
+        assert_eq!(estimated_direct_rate(321, true, true, 0), 321);
+    }
 
     #[test]
     fn ntfs_special_index_names_do_not_become_children() {
@@ -5773,7 +5893,25 @@ mod tests {
         let worker = std::thread::spawn(move || serve_direct_requests(&mut Stub, receiver));
         let page = sender.page(1, None, 1, 1).await.unwrap();
         assert!(page.entries.is_empty());
+        sender
+            .startup
+            .scan_rate
+            .store(2, std::sync::atomic::Ordering::Release);
         assert!(sender.scan_next(1, 1).await.unwrap().is_none());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), sender.scan_next(1, 1))
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(300),
+                sender.page(1, None, 1, 1)
+            )
+            .await
+            .unwrap()
+            .is_ok()
+        );
         assert!(sender.directory_updates(1).await.unwrap().is_empty());
         assert_eq!(
             sender.lookup(1).await.unwrap_err().kind(),

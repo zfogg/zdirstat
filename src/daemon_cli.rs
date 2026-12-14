@@ -668,6 +668,7 @@ pub(super) async fn classify_managed_root(
     api: Api,
     walk: RefreshHandle,
     observations_per_second: usize,
+    estimate_initial_rate: bool,
     on_demand: bool,
     background: bool,
     mut stop: tokio::sync::watch::Receiver<bool>,
@@ -676,12 +677,13 @@ pub(super) async fn classify_managed_root(
     let fallback_stop = stop.clone();
     let fallback =
         |message: String| fallback_to_walk(&root, &api, &walk, on_demand, &fallback_stop, &message);
-    let mut candidate = match DirectCandidate::observed(
+    let mut candidate = match DirectCandidate::observed_with_policy(
         root.clone(),
         1_000_000,
         8,
         observations_per_second,
         Duration::from_secs(1),
+        estimate_initial_rate,
     ) {
         Ok(candidate) => candidate,
         Err(error) => {
@@ -872,6 +874,7 @@ async fn serve(
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     let classify = false;
     let rate = settings.observations_per_second.get() as usize;
+    let estimate_initial_rate = settings.estimate_initial_walk_rate;
     let read = index.read()?;
     let indexed_roots = read.roots()?;
     let mut candidates = Vec::new();
@@ -949,6 +952,7 @@ async fn serve(
                 api.clone(),
                 refresh.clone(),
                 rate,
+                estimate_initial_rate,
                 false,
                 true,
                 stopped.clone(),
@@ -1617,6 +1621,7 @@ mod tests {
             100,
             false,
             false,
+            false,
             stopped,
         )
         .await;
@@ -1653,8 +1658,18 @@ mod tests {
         .await
         .unwrap();
         assert!(result.is_none());
-        super::classify_managed_root(root, None, api, walk.clone(), 100, false, false, stopped)
-            .await;
+        super::classify_managed_root(
+            root,
+            None,
+            api,
+            walk.clone(),
+            100,
+            false,
+            false,
+            false,
+            stopped,
+        )
+        .await;
         assert!(walk.roots().is_empty());
     }
 
@@ -1683,6 +1698,7 @@ mod tests {
             api,
             walk.clone(),
             100,
+            false,
             false,
             false,
             stopped,

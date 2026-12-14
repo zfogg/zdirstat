@@ -42,6 +42,7 @@ struct ObservedSettings {
     stream_capacity: usize,
     startup_entries_per_window: usize,
     startup_window: Duration,
+    estimate_initial_rate: bool,
 }
 
 impl DirectCandidate {
@@ -67,16 +68,36 @@ impl DirectCandidate {
         startup_entries_per_window: usize,
         startup_window: Duration,
     ) -> io::Result<Self> {
+        Self::observed_with_policy(
+            root,
+            max_directories,
+            stream_capacity,
+            startup_entries_per_window,
+            startup_window,
+            false,
+        )
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub fn observed_with_policy(
+        root: PathBuf,
+        max_directories: usize,
+        stream_capacity: usize,
+        startup_entries_per_window: usize,
+        startup_window: Duration,
+        estimate_initial_rate: bool,
+    ) -> io::Result<Self> {
         #[cfg(windows)]
         let root = dunce::canonicalize(root)?;
         #[cfg(unix)]
         let root = std::fs::canonicalize(root)?;
-        let (sender, worker) = super::direct_mft::spawn_observed_scoped_mft(
+        let (sender, worker) = super::direct_mft::spawn_observed_scoped_mft_with_policy(
             root.clone(),
             max_directories,
             stream_capacity,
             startup_entries_per_window,
             startup_window,
+            estimate_initial_rate,
         )?;
         Ok(Self {
             root,
@@ -85,6 +106,7 @@ impl DirectCandidate {
                 stream_capacity,
                 startup_entries_per_window,
                 startup_window,
+                estimate_initial_rate,
             }),
             sender: Some(sender),
             worker: Some(worker),
@@ -249,12 +271,13 @@ impl DirectCandidate {
                 {
                     return Ok(worker);
                 }
-                super::direct_mft::spawn_observed_scoped_mft(
+                super::direct_mft::spawn_observed_scoped_mft_with_policy(
                     worker_root.clone(),
                     settings.max_directories,
                     settings.stream_capacity,
                     settings.startup_entries_per_window,
                     settings.startup_window,
+                    settings.estimate_initial_rate,
                 )
             },
         ))
@@ -1266,6 +1289,7 @@ mod tests {
                 stream_capacity: 1,
                 startup_entries_per_window: 100,
                 startup_window: Duration::from_millis(10),
+                estimate_initial_rate: false,
             }),
             sender: Some(sender.clone()),
             worker: Some(worker),

@@ -372,7 +372,7 @@ pub(super) fn server(
             if classify {
                 for (root, legacy) in candidates {
                     classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
-                        root, legacy, api.clone(), refresh.clone(), rate, false, true, stopped.clone(),
+                        root, legacy, api.clone(), refresh.clone(), rate, true, false, true, stopped.clone(),
                     )));
                 }
             }
