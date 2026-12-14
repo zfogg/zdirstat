@@ -17,30 +17,62 @@ impl<T: Read + Seek> ReadSeek for T {}
 
 // MftStream seeks to selected records. BufReader::seek discards its buffer,
 // even when the target is already buffered; seek_relative preserves it.
-pub(super) struct BufferedSeeker<R>(BufReader<R>);
+pub(super) struct BufferedSeeker<R> {
+    reader: BufReader<R>,
+    position: Option<u64>,
+}
 
 impl<R: Read> BufferedSeeker<R> {
     pub(super) fn new(capacity: usize, reader: R) -> Self {
-        Self(BufReader::with_capacity(capacity, reader))
+        Self {
+            reader: BufReader::with_capacity(capacity, reader),
+            position: None,
+        }
     }
 }
 
 impl<R: Read> Read for BufferedSeeker<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        self.0.read(output)
+        match self.reader.read(output) {
+            Ok(count) => {
+                self.position = self.position.and_then(|pos| pos.checked_add(count as u64));
+                Ok(count)
+            }
+            Err(error) => {
+                self.position = None;
+                Err(error)
+            }
+        }
     }
 }
 
 impl<R: Read + Seek> Seek for BufferedSeeker<R> {
+    fn stream_position(&mut self) -> io::Result<u64> {
+        if let Some(position) = self.position {
+            return Ok(position);
+        }
+        let position = self.reader.stream_position()?;
+        self.position = Some(position);
+        Ok(position)
+    }
+
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
         if let SeekFrom::Start(target) = position {
-            let current = self.0.stream_position()?;
+            let current = match self.position {
+                Some(current) => current,
+                None => self.reader.stream_position()?,
+            };
             if let Ok(delta) = i64::try_from(i128::from(target) - i128::from(current)) {
-                self.0.seek_relative(delta)?;
+                self.position = None;
+                self.reader.seek_relative(delta)?;
+                self.position = Some(target);
                 return Ok(target);
             }
         }
-        self.0.seek(position)
+        self.position = None;
+        let position = self.reader.seek(position)?;
+        self.position = Some(position);
+        Ok(position)
     }
 }
 
@@ -317,20 +349,39 @@ mod buffered_tests {
             bytes: Cursor::new((0..64).collect()),
             seeks: seeks.clone(),
         };
-        let mut reader = BufferedSeeker(BufReader::with_capacity(16, source));
+        let mut reader = BufferedSeeker::new(16, source);
         let mut byte = [0];
         reader.read_exact(&mut byte).unwrap();
         reader.seek(SeekFrom::Start(9)).unwrap();
         reader.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [9]);
-        // stream_position may query the underlying offset, but seeking within
-        // the buffer must not issue an additional underlying seek.
+        // Once initialized, seeking within the buffer requires no underlying seek.
         let before = seeks.get();
         reader.seek(SeekFrom::Start(4)).unwrap();
         let after = seeks.get();
         reader.read_exact(&mut byte).unwrap();
         assert_eq!(byte, [4]);
-        assert_eq!(after - before, 1);
+        assert_eq!(after - before, 0);
+    }
+
+    #[test]
+    fn buffered_position_tracks_nonzero_start_and_relative_seeks() {
+        let mut source = Cursor::new((0..64).collect::<Vec<u8>>());
+        source.set_position(7);
+        let mut reader = BufferedSeeker::new(16, source);
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [7]);
+        assert_eq!(reader.stream_position().unwrap(), 8);
+        assert_eq!(reader.seek(SeekFrom::Current(3)).unwrap(), 11);
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [11]);
+        assert_eq!(reader.seek(SeekFrom::End(-2)).unwrap(), 62);
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [62]);
+        assert_eq!(reader.seek(SeekFrom::Start(4)).unwrap(), 4);
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [4]);
     }
 }
 
