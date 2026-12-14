@@ -1358,6 +1358,7 @@ impl PagedFeed {
         request_refresh: bool,
         expected_initial: Option<Revision>,
     ) -> io::Result<Self> {
+        let interval = crate::flow::presentation_batch_interval(interval);
         let (request, requests) = watch::channel(request);
         let fresh_root_generation = Arc::new(AtomicU64::new(0));
         let worker_generation = Arc::clone(&fresh_root_generation);

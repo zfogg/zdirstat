@@ -26,7 +26,6 @@ use super::FrameError;
 mod metrics;
 
 const RETRY: Duration = Duration::from_millis(500);
-const MIN_MATERIALIZE_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Default)]
 pub(super) struct LiveView {
@@ -88,7 +87,7 @@ impl LiveFeed {
                 runtime.block_on(async {
                     tokio::select! {
                         _ = stopped.changed() => {}
-                        _ = follow(client, root, canonical, interval.max(MIN_MATERIALIZE_INTERVAL), updates, initial_only, request_refresh) => {}
+                        _ = follow(client, root, canonical, crate::flow::presentation_batch_interval(interval), updates, initial_only, request_refresh) => {}
                     }
                 }.with_context(operation.context().clone()));
                 metrics::connected(false);

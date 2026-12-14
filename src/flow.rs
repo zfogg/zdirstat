@@ -1,6 +1,12 @@
 //! Coalescing gates for input-driven presentation work.
 use std::time::{Duration, Instant};
 
+/// Bound input-driven snapshot and page materialization independently of the
+/// terminal's redraw rate. Explicit navigation can still request an immediate page.
+pub(crate) fn presentation_batch_interval(requested: Duration) -> Duration {
+    requested.max(Duration::from_millis(500))
+}
+
 /// Coalesce any number of input changes into a bounded stream of work requests.
 pub trait InputFlowThrottle {
     fn changed(&mut self);
@@ -166,7 +172,8 @@ mod tests {
     fn fast_input_respects_independent_render_and_materialization_limits() {
         let start = Instant::now();
         let mut render = TimedGate::new(Duration::from_millis(50), start);
-        let mut materialize = TimedGate::new(Duration::from_millis(500), start);
+        let mut materialize =
+            TimedGate::new(presentation_batch_interval(Duration::from_millis(8)), start);
         let (mut frames, mut batches) = (0, 0);
         for tick in 0..120 {
             let now = start + Duration::from_nanos(tick * 1_000_000_000 / 120);
@@ -179,5 +186,9 @@ mod tests {
         assert_eq!(batches, 2);
         assert!(render.take_ready(start + Duration::from_secs(1)));
         assert!(materialize.take_ready(start + Duration::from_secs(1)));
+        assert_eq!(
+            presentation_batch_interval(Duration::from_secs(1)),
+            Duration::from_secs(1)
+        );
     }
 }
