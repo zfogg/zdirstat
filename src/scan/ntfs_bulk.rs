@@ -335,6 +335,50 @@ mod buffered_tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod windows_image_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with allocated MFT records"]
+    fn scattered_selected_records_match_individual_reads() {
+        let image = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_fixture_image(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let mut expected = Vec::new();
+        for number in (24..mft.record_count()).step_by(97) {
+            if mft.bitmap_usage(number) == Some(true)
+                && let Some(entry) = mft.read_record(number).unwrap()
+                && entry.is_used
+                && entry.base_reference().is_none()
+            {
+                expected.push((
+                    entry.file_reference.get(),
+                    entry.is_directory,
+                    entry.file_name,
+                ));
+            }
+        }
+        assert!(expected.len() >= 100);
+        let references: Vec<_> = expected.iter().map(|entry| entry.0).collect();
+        let mut actual = Vec::new();
+        visit_selected(
+            &volume,
+            &mft,
+            mft.volume_serial(),
+            &references,
+            |reference, record| {
+                let entry = record?.entry;
+                actual.push((reference, entry.is_directory, entry.file_name));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(actual, expected);
+        eprintln!("matched {} scattered MFT records", actual.len());
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
