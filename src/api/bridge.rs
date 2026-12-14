@@ -1073,17 +1073,21 @@ where
             }
         }
     }));
+    async fn send_body(writer: &mut (impl AsyncWrite + Unpin), body: &[u8]) -> io::Result<()> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            writer.write_all(&(body.len() as u32).to_be_bytes()).await?;
+            writer.write_all(body).await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local bridge writer timed out"))?
+    }
     async fn send(
         writer: &mut (impl AsyncWrite + Unpin),
         id: u64,
         message: Response,
     ) -> io::Result<()> {
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            write_frame_async(writer, id, message),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "local bridge writer timed out"))?
+        let body = encode(id, message)?;
+        send_body(writer, &body).await
     }
     async {
         let roots = control.roots().into_iter().map(|root| RootRequest { root }).collect();
@@ -1353,7 +1357,20 @@ where
                             }
                             crate::daemon::Preview::RemotePaged { .. } => None,
                         };
-                        if let Some(event) = event { send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?; }
+                        if let Some(event) = event {
+                            let fallback = match &event {
+                                StreamEvent::Preview { generation, base, root, .. } => StreamEvent::Preview {
+                                    generation: *generation, instance: instance.clone(), base: *base, root: root.clone(),
+                                    snapshot: None, paged: None, problem: Some("Live preview exceeds the local bridge message limit".into()),
+                                },
+                                _ => unreachable!("bridge preview event"),
+                            };
+                            let reply = Response::Event { event: Box::new(event) };
+                            match encode(0, &reply) {
+                                Ok(body) => send_body(&mut writer, &body).await?,
+                                Err(_) => send(&mut writer, 0, Response::Event { event: Box::new(fallback) }).await?,
+                            }
+                        }
                     }
                 }
             }
@@ -2449,6 +2466,35 @@ mod tests {
         .await
         .expect("bridge omitted an active root");
         assert_eq!(generations, std::collections::BTreeSet::from([1, 2]));
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_preview_reports_error_without_disconnect() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (publisher, receiver) = PreviewPublisher::channel();
+        publisher.publish(crate::daemon::Preview::Failed {
+            generation: 5,
+            base: crate::index::Revision(0),
+            root: "/fixture".into(),
+            message: "x".repeat(MAX_FRAME_BYTES),
+        });
+        let (mut client, server) = tokio::io::duplex(65536);
+        let worker = tokio::spawn(serve_indexer(server, control, "a".repeat(32), receiver));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        let event = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert!(matches!(event.message, Response::Event { event }
+            if matches!(&*event, StreamEvent::Preview { generation: 5, problem: Some(message), .. } if message.contains("message limit"))));
+        write_frame_async(&mut client, 1, Request::Roots)
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame_async::<Response>(&mut client)
+                .await
+                .unwrap()
+                .message,
+            Response::Roots { .. }
+        ));
         worker.abort();
     }
 
