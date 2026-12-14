@@ -3308,6 +3308,42 @@ mod tests {
     }
 
     #[test]
+    fn fresh_managed_empty_root_publishes_preview() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("empty");
+        std::fs::create_dir(&root).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let expected_root = root.clone();
+        let runtime = Runtime::start_revisions_with_preview(
+            index,
+            Settings {
+                roots: vec![root],
+                ntfs_mft: false,
+                resumable_initial_walk: true,
+                observations_per_second: NonZeroU32::new(100_000).unwrap(),
+                ..Settings::default()
+            },
+            handle,
+            |_| Ok(()),
+            |_| {},
+            move |event| {
+                if let Preview::Paged(page) = event {
+                    let page = page.directory(None, None, None, 10).unwrap().unwrap();
+                    let _ = sender.send((page.directory.entry.path, page.children.len()));
+                }
+            },
+        )
+        .unwrap();
+        let (path, children) = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(path, expected_root);
+        assert_eq!(children, 0);
+        drop(runtime);
+    }
+
+    #[test]
     fn fresh_managed_walk_publishes_file_before_its_commit() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");

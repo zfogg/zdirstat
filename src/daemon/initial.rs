@@ -527,6 +527,7 @@ fn run_with_observer(
         let had_children = checkpoint.has_indexed_children(parent)?;
         let mut children = Vec::new();
         let mut seen = Vec::new();
+        let mut observed_child = false;
         let mut failed = false;
         let mut read = index.read()?;
         let entries = match fs::read_dir(&directory) {
@@ -544,6 +545,9 @@ fn run_with_observer(
                     path: &directory,
                     coverage: Coverage::Unobserved,
                 });
+                if directory == root {
+                    live.publish_if_due();
+                }
                 drop(read);
                 mark_stale(index, sender, root, &directory, shared)?;
                 checkpoint.defer_directory(&directory)?;
@@ -590,6 +594,7 @@ fn run_with_observer(
                     continue;
                 }
             };
+            observed_child = true;
             status.observed += 1;
             if child.kind == EntryKind::File {
                 if issues.is_empty() {
@@ -689,6 +694,9 @@ fn run_with_observer(
                 report(update);
                 last_report = Instant::now();
             }
+        }
+        if directory == root && !observed_child {
+            live.publish_if_due();
         }
         drop(read);
         // Leaves have no uncommitted child directories that must be available
