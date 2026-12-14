@@ -28,6 +28,51 @@ use tokio::sync::watch;
 const PREVIEW_LIMIT: usize = 100_000;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 
+enum DirectFeedError {
+    Retry(String),
+    Fatal(String),
+}
+
+struct DirectLiveTask(tokio::task::JoinHandle<()>);
+impl Drop for DirectLiveTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl From<String> for DirectFeedError {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
+impl From<&str> for DirectFeedError {
+    fn from(message: &str) -> Self {
+        Self::Fatal(message.to_owned())
+    }
+}
+
+fn direct_feed_error(error: crate::api::Error) -> DirectFeedError {
+    let retry = matches!(
+        &error,
+        crate::api::Error::DirectResnapshot
+            | crate::api::Error::DirectUnavailable
+            | crate::api::Error::DirectStarting { .. }
+            | crate::api::Error::Disconnected
+            | crate::api::Error::Timeout
+            | crate::api::Error::Transport(_)
+            | crate::api::Error::Response {
+                status: 409 | 429 | 503,
+                ..
+            }
+    );
+    if retry {
+        DirectFeedError::Retry(error.to_string())
+    } else {
+        DirectFeedError::Fatal(error.to_string())
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct LocalScanView {
     pub snapshot: Option<Arc<Snapshot>>,
@@ -307,15 +352,19 @@ impl LocalScanFeed {
         let remote_directory = Arc::new(Mutex::new(crate::api::PreviewBrowse::default()));
         let requested = remote_directory.clone();
         thread::Builder::new().name("zdirstat-direct-map".into()).spawn(move || {
-            let result = (|| -> Result<(), String> {
-                let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|error| error.to_string())?;
-                runtime.block_on(async {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => { updates.send_modify(|state| { state.active = false; state.problem = Some(error.to_string()); }); return; }
+            };
+            let mut backoff = Duration::from_millis(250);
+            loop {
+                let result: Result<(), DirectFeedError> = runtime.block_on(async {
                     let tracker = LoadingTracker::new(LoadingKind::RemoteMftRoot);
                     let opening = client.wait_for_direct_mft_directory(&root, 1_000_000, &tracker, || cancelled.load(Ordering::Acquire));
                     tokio::pin!(opening);
                     let handle = loop {
                         tokio::select! {
-                            result = &mut opening => break result.map_err(|error| error.to_string())?.ok_or_else(|| "direct MFT root is unavailable".to_owned())?,
+                            result = &mut opening => break result.map_err(direct_feed_error)?.ok_or_else(|| DirectFeedError::Retry("direct MFT root is unavailable".to_owned()))?,
                             _ = tokio::time::sleep(Duration::from_millis(100)) => {
                                 let progress = tracker.progress();
                                 updates.send_if_modified(|state| { if state.progress == progress { false } else { state.progress = progress; true } });
@@ -323,16 +372,16 @@ impl LocalScanFeed {
                         }
                     };
                     let base = handle.id;
-                    let mut subscription = client.subscribe_direct_mft(&handle.root, &handle.instance).await.map_err(|error| error.to_string())?;
+                    let mut subscription = client.subscribe_direct_mft(&handle.root, &handle.instance).await.map_err(direct_feed_error)?;
                     let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(2);
-                    tokio::spawn(async move {
+                    let _live_task = DirectLiveTask(tokio::spawn(async move {
                         loop {
                             let event = subscription.recv().await;
                             let terminal = event.is_err() || matches!(event, Ok(crate::api::direct_live::DirectLiveEvent::Finished { .. }));
                             if live_tx.send(event).await.is_err() || terminal { break; }
                         }
-                    });
-                    let mut source = DirectMftPageSource::new(client.clone(), handle, 256).map_err(|error| error.to_string())?;
+                    }));
+                    let mut source = DirectMftPageSource::new(client.clone(), handle, 256).map_err(direct_feed_error)?;
                     updates.send_modify(|state| {
                         state.progress = LoadingProgress { kind: LoadingKind::RemoteMftDirectory, completed: 0, total: None };
                     });
@@ -345,9 +394,9 @@ impl LocalScanFeed {
                         if cancelled.load(Ordering::Acquire) { return Ok(()); }
                         let event = queued.take().or_else(|| live_rx.try_recv().ok());
                         if let Some(event) = event {
-                            match event.map_err(|error: crate::api::Error| error.to_string())? {
+                            match event.map_err(direct_feed_error)? {
                                 crate::api::direct_live::DirectLiveEvent::Batch { entries, directories, .. } => {
-                                    if let Some(snapshot) = source.apply_live(entries, directories).await.map_err(|error| error.to_string())? {
+                                    if let Some(snapshot) = source.apply_live(entries, directories).await.map_err(direct_feed_error)? {
                                         let current = source.directory_id();
                                         let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
                                         updates.send_modify(|state| {
@@ -358,14 +407,14 @@ impl LocalScanFeed {
                                     }
                                 }
                                 crate::api::direct_live::DirectLiveEvent::Finished { .. } => stream_finished = true,
-                                crate::api::direct_live::DirectLiveEvent::Invalidated { .. } => return Err("direct MFT stream invalidated".into()),
+                                crate::api::direct_live::DirectLiveEvent::Invalidated { .. } => return Err(DirectFeedError::Retry("direct MFT stream invalidated".into())),
                             }
                         } else if !stream_finished && live_rx.is_closed() {
-                            return Err("direct MFT stream disconnected".into());
+                            return Err(DirectFeedError::Retry("direct MFT stream disconnected".into()));
                         }
                         let target = desired()?;
                         if target != source.directory_id() {
-                            source = source.navigate_to(target).map_err(|error| error.to_string())?.ok_or_else(|| "direct MFT navigation did not change".to_owned())?;
+                            source = source.navigate_to(target).map_err(direct_feed_error)?.ok_or_else(|| "direct MFT navigation did not change".to_owned())?;
                             finished = false;
                             updates.send_modify(|state| { state.active = true; state.problem = None; });
                         }
@@ -380,7 +429,7 @@ impl LocalScanFeed {
                             loop {
                                 tokio::select! {
                                     result = &mut verification => {
-                                        result.map_err(|_| "direct MFT verification timed out".to_owned())?.map_err(|error| error.to_string())?;
+                                        result.map_err(|_| DirectFeedError::Retry("direct MFT verification timed out".to_owned()))?.map_err(direct_feed_error)?;
                                         next_verify = tokio::time::Instant::now() + Duration::from_millis(500);
                                         break;
                                     }
@@ -392,7 +441,7 @@ impl LocalScanFeed {
                             }
                             continue;
                         }
-                        enum Step { Page(Result<Option<crate::api::source::DirectSnapshotPage>, crate::api::Error>), Navigate, Stop, StreamFailed(String) }
+                        enum Step { Page(Result<Option<crate::api::source::DirectSnapshotPage>, crate::api::Error>), Navigate, Stop, StreamFailed(DirectFeedError) }
                         let current = source.directory_id();
                         let step = {
                             let next = source.next_snapshot();
@@ -403,8 +452,8 @@ impl LocalScanFeed {
                                     event = live_rx.recv(), if !stream_finished && queued.is_none() => {
                                         match event {
                                             Some(Ok(event)) => queued = Some(Ok(event)),
-                                            Some(Err(error)) => break Step::StreamFailed(error.to_string()),
-                                            None => break Step::StreamFailed("direct MFT stream disconnected".into()),
+                                            Some(Err(error)) => break Step::StreamFailed(direct_feed_error(error)),
+                                            None => break Step::StreamFailed(DirectFeedError::Retry("direct MFT stream disconnected".into())),
                                         }
                                     }
                                     _ = tokio::time::sleep(Duration::from_millis(50)) => {
@@ -419,7 +468,7 @@ impl LocalScanFeed {
                             Step::StreamFailed(error) => return Err(error),
                             Step::Navigate => {
                                 let target = desired()?;
-                                source = if target == current { source.restart() } else { source.navigate_to(target).and_then(|next| next.ok_or_else(|| crate::api::Error::Protocol("direct MFT navigation did not change".into()))) }.map_err(|error| error.to_string())?;
+                                source = if target == current { source.restart() } else { source.navigate_to(target).and_then(|next| next.ok_or_else(|| crate::api::Error::Protocol("direct MFT navigation did not change".into()))) }.map_err(direct_feed_error)?;
                                 finished = false;
                                 updates.send_modify(|state| { state.active = true; state.problem = None; });
                             }
@@ -437,13 +486,31 @@ impl LocalScanFeed {
                                 if !page.has_more { finished = true; updates.send_modify(|state| { state.active = false; }); }
                             }
                             Step::Page(Ok(None)) => { finished = true; updates.send_modify(|state| { state.active = false; }); }
-                            Step::Page(Err(error)) => return Err(error.to_string()),
+                            Step::Page(Err(error)) => return Err(direct_feed_error(error)),
                         }
                     }
-                })
-            })();
-            if let Err(error) = result && !cancelled.load(Ordering::Acquire) {
-                updates.send_modify(|state| { state.snapshot = Some(placeholder); state.active = false; state.following = true; state.problem = Some(error); });
+                });
+                if cancelled.load(Ordering::Acquire) { break; }
+                match result {
+                    Ok(()) => break,
+                    Err(DirectFeedError::Fatal(error)) => {
+                        updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.active = false; state.following = true; state.problem = Some(error); });
+                        break;
+                    }
+                    Err(DirectFeedError::Retry(error)) => {
+                        if let Ok(mut selected) = requested.lock() { *selected = crate::api::PreviewBrowse::default(); }
+                        updates.send_modify(|state| {
+                            state.snapshot = Some(placeholder.clone()); state.active = true; state.following = true;
+                            state.progress = LoadingProgress { kind: LoadingKind::RemoteMftRoot, completed: 0, total: None };
+                            state.problem = Some(format!("Reconnecting: {error}"));
+                        });
+                        let deadline = Instant::now() + backoff;
+                        while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
+                            thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
+                        }
+                        backoff = (backoff * 2).min(Duration::from_secs(5));
+                    }
+                }
             }
         })?;
         Ok(Self {
@@ -1422,7 +1489,7 @@ mod tests {
         loop {
             let state = feed.view.borrow().clone();
             if state.problem.is_some() {
-                assert!(!state.active && state.following);
+                assert!(state.active && state.following);
                 assert_eq!(
                     state.snapshot.unwrap().entries().len(),
                     1,
@@ -1434,6 +1501,22 @@ mod tests {
                 Instant::now() < deadline,
                 "direct checkpoint invalidation was not observed"
             );
+            thread::sleep(Duration::from_millis(5));
+        }
+        valid.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = feed.view.borrow().clone();
+            if state.problem.is_none()
+                && !state.active
+                && state
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.entry(EntryId(2)).is_some())
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "direct view did not reconnect");
             thread::sleep(Duration::from_millis(5));
         }
         drop(feed);
