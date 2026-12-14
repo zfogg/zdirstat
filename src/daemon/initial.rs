@@ -1,8 +1,8 @@
 //! Incremental, restartable first traversal for a managed service.
 use super::{Pacer, Preview, Progress, Settings, Shared, is_internal_path};
 use crate::{
-    index::{Change, Error, Index},
-    scan::{ScanEvent, observe_file},
+    index::{Change, Error, Index, IndexedEntry},
+    scan::{Observation, ScanEvent, observe_file},
     snapshot::{Coverage, EntryKind, ObjectId},
 };
 use std::{
@@ -17,6 +17,20 @@ use std::{
 
 const BATCH: usize = 64;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+
+// Keep an unchanged stale directory stale until enumeration succeeds; a
+// failed retry should not publish a spurious fresh-then-stale transition.
+fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bool {
+    prior.entry.kind == EntryKind::Directory
+        && prior.entry.object.is_some()
+        && prior.entry.object == observed.object
+        && prior
+            .entry
+            .created_at
+            .zip(observed.created_at)
+            .is_none_or(|(old, new)| old == new)
+        && prior.direct_coverage == Coverage::Unobserved
+}
 
 /// A managed traversal shows its uncommitted observations without treating
 /// them as authoritative; resumed scans retain their committed baseline.
@@ -350,13 +364,7 @@ pub(super) fn run(
         let already_pending = index
             .read()?
             .by_path(root, &directory)?
-            .is_some_and(|prior| {
-                prior.entry.kind == EntryKind::Directory
-                    && prior.entry.object.is_some()
-                    && prior.entry.object == observation.object
-                    && prior.direct_coverage == Coverage::Unobserved
-                    && !prior.entry.stale
-            });
+            .is_some_and(|prior| already_pending_directory(&prior, &observation));
         let mut changes = if already_pending {
             Vec::new()
         } else {
@@ -695,5 +703,171 @@ mod tests {
                 .entry
                 .stale
         );
+    }
+
+    #[test]
+    fn repeated_failed_directory_does_not_republish_unchanged_stale_data() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("retained.txt");
+        std::fs::write(&file, b"retained").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let file = root.join("retained.txt");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let apply = |changes| {
+            let revision = index.read().unwrap().root_revision(&root).unwrap();
+            index
+                .commit_revision(&[Update::changes(root.clone(), revision, changes)])
+                .unwrap()
+        };
+        let stale = || Change::MarkStale {
+            path: root.clone(),
+            at: SystemTime::now(),
+        };
+        assert!(apply(vec![stale()]).is_some());
+        let before = index.read().unwrap().watermark();
+        let prior = index
+            .read()
+            .unwrap()
+            .by_path(&root, &root)
+            .unwrap()
+            .unwrap();
+        let (observed, issues) = observe_file(&root).unwrap();
+        assert!(issues.is_empty());
+        assert!(prior.entry.stale);
+        assert!(already_pending_directory(&prior, &observed));
+        let mut replaced = observed.clone();
+        let mut old = prior.clone();
+        old.entry.created_at = Some(SystemTime::UNIX_EPOCH);
+        replaced.created_at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        assert!(!already_pending_directory(&old, &replaced));
+        assert!(apply(vec![stale()]).is_none());
+        assert_eq!(index.read().unwrap().watermark(), before);
+
+        // A child can be observed while an earlier failed parent is pending.
+        // Reapplying staleness must still invalidate that fresh child.
+        let (child, issues) = observe_file(&file).unwrap();
+        assert!(issues.is_empty());
+        assert!(
+            apply(vec![Change::Put {
+                observation: child,
+                coverage: Coverage::Complete
+            }])
+            .is_some()
+        );
+        assert!(apply(vec![stale()]).is_some());
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .unwrap()
+                .entry
+                .stale
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_retries_do_not_toggle_stale_state() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid only reads the process identity.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let blocked = root.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("retained.txt"), b"retained").unwrap();
+        let handle = super::super::RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let blocked = root.join("blocked");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = Restore(blocked.clone());
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0)).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let runtime = super::super::Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                ntfs_mft: false,
+                resumable_initial_walk: true,
+                reconcile_interval: Duration::from_millis(200),
+                observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+                ..Settings::default()
+            },
+            handle,
+            |_| Ok(()),
+            move |status| {
+                if !status.active {
+                    let _ = sender.send(status.error.is_some());
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        assert!(
+            receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("first failed scan")
+        );
+        let first = index.read().unwrap().watermark();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &blocked)
+                .unwrap()
+                .unwrap()
+                .entry
+                .stale
+        );
+        assert!(
+            receiver
+                .recv_timeout(Duration::from_secs(10))
+                .expect("failed scan retry")
+        );
+        assert_eq!(index.read().unwrap().watermark(), first);
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &blocked.join("retained.txt"))
+                .unwrap()
+                .unwrap()
+                .entry
+                .stale
+        );
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("recovered scan")
+        {}
+        let read = index.read().unwrap();
+        assert!(!read.by_path(&root, &blocked).unwrap().unwrap().entry.stale);
+        assert!(
+            !read
+                .by_path(&root, &blocked.join("retained.txt"))
+                .unwrap()
+                .unwrap()
+                .entry
+                .stale
+        );
+        drop(read);
+        drop(runtime);
     }
 }
