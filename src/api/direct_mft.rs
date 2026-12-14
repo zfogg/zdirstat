@@ -805,6 +805,19 @@ impl<F: ChildStreamFactory> StreamDirectorySource<F> {
     }
 }
 
+/// Connect bounded directory streams to the same pinned source that validated
+/// the scoped root. The query session still needs a verified metadata reader
+/// and a real live-continuity checkpoint before this can serve production.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn pinned_scoped_directory_source(
+    source: std::sync::Arc<crate::scan::PinnedScopedIndex>,
+    capacity: usize,
+) -> io::Result<impl DirectorySource> {
+    let factory = NativeChildStreamFactory::new(move || source.open_index());
+    StreamDirectorySource::new(factory, capacity)
+}
+
 impl<F: ChildStreamFactory> DirectorySource for StreamDirectorySource<F> {
     type Position = StreamPosition;
 
