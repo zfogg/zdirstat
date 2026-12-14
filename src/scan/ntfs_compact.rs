@@ -532,8 +532,8 @@ pub(super) fn collect(
 
 /// Experimental parallel whole-MFT collector; kept test-only until the
 /// assembled snapshot and source identity are verified on Windows.
-#[cfg(all(test, target_os = "linux"))]
-fn collect_parallel<F>(
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(super) fn collect_parallel<F>(
     mft: &ntfs_mft::RawMft<'_>,
     serial: u64,
     workers: usize,
@@ -789,7 +789,7 @@ mod tests {
         let started = std::time::Instant::now();
         let parallel = collect_parallel(
             &mft,
-            0,
+            mft.volume_serial(),
             8,
             &|| ntfs_mft::Volume::from_device_path(&image).map_err(io::Error::other),
             |_, _| ControlFlow::Continue(()),

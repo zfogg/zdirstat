@@ -169,22 +169,6 @@ where
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn duplicate_names_are_scoped_to_parent_and_verify_reference() {
-        let mut names = HashMap::new();
-        assert!(accept_name(&mut names, &[120], 7).unwrap());
-        assert!(!accept_name(&mut names, &[120], 7).unwrap());
-        assert!(accept_name(&mut names, &[120], 8).is_err());
-        names.clear();
-        assert!(accept_name(&mut names, &[120], 8).unwrap());
-        assert!(accept_name(&mut names, &[121], 7).unwrap());
-    }
-}
-
 fn worker<F>(
     id: usize,
     tasks: mpsc::Receiver<Task>,
@@ -301,4 +285,20 @@ where
             .map_err(|_| interrupted())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_names_are_scoped_to_parent_and_verify_reference() {
+        let mut names = HashMap::new();
+        assert!(accept_name(&mut names, &[120], 7).unwrap());
+        assert!(!accept_name(&mut names, &[120], 7).unwrap());
+        assert!(accept_name(&mut names, &[120], 8).is_err());
+        names.clear();
+        assert!(accept_name(&mut names, &[120], 8).unwrap());
+        assert!(accept_name(&mut names, &[121], 7).unwrap());
+    }
 }

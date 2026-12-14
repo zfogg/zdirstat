@@ -152,3 +152,6 @@ prost = "0.14"
 rand = "0.10"
 rcgen = "0.14"
 reqwest = { version = "0.13", default-features = false }
+
+[patch.crates-io]
+ntfs-mft = { path = "third-party/ntfs-mft" }

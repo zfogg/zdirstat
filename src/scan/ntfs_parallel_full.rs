@@ -1,6 +1,6 @@
 //! Bounded independent readers for whole-MFT slot ranges.
 use std::{
-    io::{self, Read, Seek},
+    io,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -9,9 +9,6 @@ use std::{
 };
 
 use ntfs_mft::{MftRecord, Volume};
-
-trait ReadSeek: Read + Seek {}
-impl<T: Read + Seek> ReadSeek for T {}
 
 enum Message {
     Batch(Vec<(u64, Option<MftRecord>)>),
@@ -55,7 +52,7 @@ mod tests {
         visit(
             total,
             mft.file_record_size(),
-            0,
+            mft.volume_serial(),
             8,
             &|| Volume::from_device_path(&image).map_err(io::Error::other),
             |number, record| {
@@ -85,21 +82,65 @@ mod tests {
         let stream = ntfs_mft::MftStream::from_reader(mft.byte_reader().unwrap(), options).unwrap();
         let total = stream.record_count();
         let open = || Volume::from_device_path(&image).map_err(io::Error::other);
-        let cancelled = visit(total, mft.file_record_size(), 0, 8, &open, |_, _| {
-            Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"))
-        })
+        let cancelled = visit(
+            total,
+            mft.file_record_size(),
+            mft.volume_serial(),
+            8,
+            &open,
+            |_, _| Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
+        )
         .unwrap_err();
         assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
         let wrong_size = visit(
             total,
             mft.file_record_size() * 2,
-            0,
+            mft.volume_serial(),
             8,
             &open,
             |_, _| Ok(()),
         )
         .unwrap_err();
         assert_eq!(wrong_size.to_string(), "NTFS record size changed");
+        let wrong_volume = visit(
+            total,
+            mft.file_record_size(),
+            mft.volume_serial() ^ 1,
+            8,
+            &open,
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(wrong_volume.to_string(), "NTFS volume serial changed");
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn pinned_source_survives_path_replacement() {
+        let image = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("source.img");
+        std::fs::copy(image, &path).unwrap();
+        let volume = Volume::from_device_path(&path).unwrap();
+        let source = volume.pinned_source().unwrap();
+        let raw = volume.raw_mft().unwrap();
+        let serial = raw.volume_serial();
+        let expected = raw.read_record(0).unwrap().unwrap();
+        std::fs::rename(&path, temp.path().join("old.img")).unwrap();
+        std::fs::write(&path, b"not an NTFS volume").unwrap();
+        drop(raw);
+        drop(volume);
+        let duplicate = source.open().unwrap();
+        let raw = duplicate.raw_mft().unwrap();
+        assert_eq!(raw.volume_serial(), serial);
+        assert_eq!(raw.read_record(0).unwrap().unwrap(), expected);
+        let options = ntfs_mft::MftStreamOptions::new(raw.file_record_size()).unwrap();
+        let mut stream =
+            ntfs_mft::MftStream::from_reader(raw.byte_reader().unwrap(), options).unwrap();
+        assert_eq!(
+            stream.read_record(0).unwrap().entry.file_reference,
+            expected.file_reference
+        );
     }
 }
 
@@ -144,24 +185,17 @@ where
                         super::native::apply_worker_token(&token)?;
                         let volume = open_verified()?;
                         let mft = volume.raw_mft().map_err(io::Error::other)?;
+                        if mft.volume_serial() != serial {
+                            return Err(io::Error::other("NTFS volume serial changed"));
+                        }
                         if mft.file_record_size() != record_size {
                             return Err(io::Error::other("NTFS record size changed"));
                         }
-                        #[cfg(windows)]
-                        let source: Box<dyn ReadSeek> =
-                            match super::ntfs_extents::MftExtentReader::open(&volume, &mft, serial)
-                            {
-                                Ok(reader) => Box::new(reader),
-                                Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                                    Box::new(mft.byte_reader().map_err(io::Error::other)?)
-                                }
-                                Err(error) => return Err(error),
-                            };
-                        #[cfg(not(windows))]
-                        let source: Box<dyn ReadSeek> = {
-                            let _ = serial;
-                            Box::new(mft.byte_reader().map_err(io::Error::other)?)
-                        };
+                        const BUFFER_SIZE: std::num::NonZeroUsize =
+                            std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap();
+                        let source = mft
+                            .byte_reader_with_buffer_size(BUFFER_SIZE)
+                            .map_err(io::Error::other)?;
                         let reader = super::ntfs_bulk::BufferedSeeker::new(4 * 1024 * 1024, source);
                         let options = ntfs_mft::MftStreamOptions::new(record_size)
                             .map_err(io::Error::other)?;
