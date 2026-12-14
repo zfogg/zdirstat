@@ -262,15 +262,27 @@ impl DirectDirectoryPager {
             tokio::time::sleep_until(deadline).await;
             self.next_poll = None;
         }
-        let response = client
-            .direct_mft_directory(&super::direct_mft::DirectDirectoryRequest {
-                root: self.root.clone(),
-                instance: self.instance.clone(),
-                directory: self.directory,
-                cursor: self.cursor.clone(),
-                limit: self.limit,
-            })
-            .await?;
+        let request = super::direct_mft::DirectDirectoryRequest {
+            root: self.root.clone(),
+            instance: self.instance.clone(),
+            directory: self.directory,
+            cursor: self.cursor.clone(),
+            limit: self.limit,
+        };
+        let response = loop {
+            match client.direct_mft_directory(&request).await {
+                Err(Error::Response {
+                    status: 429,
+                    ref code,
+                    ..
+                }) if code == "direct_mft_busy" => {
+                    // Do not advance the cursor on contention. Dropping this
+                    // future cancels the wait without changing pager state.
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                result => break result?,
+            }
+        };
         if !response.provisional
             || response.instance.len() != 32
             || !response

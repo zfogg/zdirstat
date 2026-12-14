@@ -4588,6 +4588,96 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_pager_retries_busy_without_losing_its_cursor_and_can_be_cancelled() {
+        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use std::{
+            ops::ControlFlow,
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        struct Source {
+            busy: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl DirectQuery for Source {
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                if self.busy.load(Ordering::SeqCst) {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    Ok(QueryPage {
+                        entries: Vec::new(),
+                        next: None,
+                    })
+                }
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                Err(io::ErrorKind::NotFound.into())
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let busy = Arc::new(AtomicBool::new(true));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (sender, worker) = direct_mft::spawn_direct_worker(2, {
+            let busy = busy.clone();
+            let calls = calls.clone();
+            move |requests| {
+                direct_mft::serve_direct_requests(&mut Source { busy, calls }, requests);
+                Ok(())
+            }
+        })
+        .unwrap();
+        api.attach_direct(root.clone(), sender).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let mut pager =
+            crate::api::DirectDirectoryPager::new(root.clone(), None, None, 10).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), pager.next_page(&client))
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        busy.store(false, Ordering::SeqCst);
+        assert!(pager.next_page(&client).await.unwrap().is_some());
+        let mut pager =
+            crate::api::DirectDirectoryPager::new(root.clone(), None, None, 10).unwrap();
+        busy.store(true, Ordering::SeqCst);
+        let release = busy.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            release.store(false, Ordering::SeqCst);
+        });
+        let started = std::time::Instant::now();
+        assert!(pager.next_page(&client).await.unwrap().is_some());
+        assert!(started.elapsed() >= Duration::from_millis(450));
+        assert!(api.detach_direct(&root).unwrap());
+        worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn direct_pager_throttles_empty_continuations() {
         use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::ops::ControlFlow;
