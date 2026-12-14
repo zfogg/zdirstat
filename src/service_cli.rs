@@ -13,6 +13,23 @@ fn boolean(name: &'static str) -> Arg {
         .action(ArgAction::Set)
 }
 
+fn service_name(value: &str) -> Result<String, String> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty()
+        || bytes.len() > 40
+        || !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit()
+        || !bytes[bytes.len() - 1].is_ascii_lowercase() && !bytes[bytes.len() - 1].is_ascii_digit()
+        || bytes
+            .iter()
+            .any(|byte| !byte.is_ascii_lowercase() && !byte.is_ascii_digit() && *byte != b'-')
+    {
+        return Err(
+            "service name must contain 1–40 lowercase letters, digits or internal hyphens".into(),
+        );
+    }
+    Ok(value.to_owned())
+}
+
 pub fn command() -> Command {
     let scope = |command: Command| {
         command
@@ -25,6 +42,13 @@ pub fn command() -> Command {
                 boolean("system")
                     .conflicts_with("user")
                     .help("Manage the system service (default)"),
+            )
+            .arg(
+                Arg::new("name")
+                    .long("name")
+                    .default_value("zdirstat")
+                    .value_parser(service_name)
+                    .help("Manage a named service instance"),
             )
     };
     let install = scope(Command::new("install").about("Install the managed index and API"))
@@ -304,6 +328,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         return crate::daemon_cli::run(matches);
     }
     let scope = scope(options);
+    let name = options
+        .get_one::<String>("name")
+        .expect("service name has a default");
     if scope == "system" && !crate::local_input::is_elevated()? {
         #[cfg(windows)]
         return Err("System service operations require elevation. Press Windows+X, then A, approve the prompt, and rerun this command in the Administrator terminal. Sudo for Windows may also be used if enabled.".into());
@@ -395,6 +422,7 @@ pub fn run(matches: &ArgMatches) -> RunResult {
                 "-File",
             ])
             .arg(&*script);
+        child.arg("-Name").arg(name);
         if verb == "install" {
             child
                 .arg("-Install")
@@ -430,6 +458,7 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     let mut child = {
         let mut child = ProcessCommand::new("sh");
         child.arg(&*script);
+        child.arg(format!("--name={name}"));
         if verb == "install" {
             child
                 .arg(format!("--install={scope}"))
@@ -461,12 +490,12 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     }
     if verb == "install" && *options.get_one::<bool>("start").unwrap() {
         // Invoke the same implementation so status and failure handling are identical.
-        return execute_start(scope);
+        return execute_start(scope, name);
     }
     Ok(())
 }
 
-fn execute_start(scope: &str) -> Result<(), RunError> {
+fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
     let status = ProcessCommand::new(std::env::current_exe()?)
         .args([
             "service",
@@ -477,6 +506,7 @@ fn execute_start(scope: &str) -> Result<(), RunError> {
                 "--system"
             },
         ])
+        .args(["--name", name])
         .status()?;
     if status.success() {
         Ok(())

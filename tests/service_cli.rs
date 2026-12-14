@@ -19,11 +19,23 @@ fn service_help_lists_lifecycle_and_install_defaults() {
     let output = run(&["service", "install", "--help"]);
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(
-        text.contains("--root") && text.contains("--start") && text.contains("default: true"),
+        text.contains("--root")
+            && text.contains("--start")
+            && text.contains("default: true")
+            && text.contains("--name"),
         "{text}"
     );
     #[cfg(windows)]
     assert!(text.contains("--system-install-dir"), "{text}");
+}
+
+#[test]
+fn service_names_are_validated_before_lifecycle_operations() {
+    for verb in ["install", "start", "stop", "restart", "uninstall"] {
+        let output = run(&["service", verb, "--user", "--name", "Invalid/Name"]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("service name must"));
+    }
 }
 
 #[cfg(windows)]

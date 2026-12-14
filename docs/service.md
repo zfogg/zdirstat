@@ -23,6 +23,8 @@ using `--user` or `--system` consistently. System operations require an
 Administrator terminal on Windows or `sudo` on Unix. On Windows press
 Windows+X, then A, and approve the prompt to open an Administrator terminal.
 Stop and uninstall preserve configuration and index data.
+Use `--name NAME` on each lifecycle command to manage a separate named instance;
+the default name is `zdirstat`.
 
 On Windows the system executable defaults to
 `%ProgramFiles%\zdirstat\bin\zdirstat.exe`; `service install
