@@ -1370,19 +1370,18 @@ fn work(
                     let _attached = context.attach();
                     let mut retries = BTreeSet::new();
                     let initial_result = if resumable {
-                        inspect_root(&status.root)
-                            .map_err(Error::from)
-                            .and_then(|object| {
+                        match inspect_root(&status.root) {
+                            Err(_) => Ok(false),
+                            Ok(object) => (|| {
                                 let previous = index.read()?.by_path(&status.root, &status.root)?;
                                 if let Some(expected) =
                                     previous.and_then(|entry| entry.entry.object)
                                     && object
                                         .is_none_or(|current| current.volume != expected.volume)
                                 {
-                                    return Err(io::Error::other(
-                                        "indexed volume is unavailable at its configured path",
-                                    )
-                                    .into());
+                                    // The normal refresh path records the unavailable
+                                    // root as stale while retaining its data.
+                                    return Ok(false);
                                 }
                                 let root = status.root.clone();
                                 initial::run(
@@ -1391,7 +1390,8 @@ fn work(
                                     &mut status,
                                     progress,
                                 )
-                            })
+                            })(),
+                        }
                     } else {
                         Ok(false)
                     };
@@ -2166,6 +2166,55 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unavailable_managed_walk_root_retains_stale_entries() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("retained.txt"), b"data").unwrap();
+        let handle = RefreshHandle::new(vec![root.clone()]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap();
+        std::fs::rename(&root, temp.path().join("moved")).unwrap();
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            ..Settings::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            settings,
+            handle,
+            |_| Ok(()),
+            move |progress| {
+                if !progress.active {
+                    let _ = sender.send(progress);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        let progress = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(progress.error.is_some());
+        let read = index.read().unwrap();
+        assert!(
+            read.by_path(&root, &root.join("retained.txt"))
+                .unwrap()
+                .unwrap()
+                .entry
+                .stale
+        );
+        drop(read);
+        drop(runtime);
+    }
+
     #[test]
     fn forced_refresh_waits_for_managed_startup_and_emits_its_own_preview() {
         use super::*;

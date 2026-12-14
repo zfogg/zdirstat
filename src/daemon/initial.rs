@@ -73,6 +73,27 @@ fn commit(
     }
 }
 
+fn mark_stale(
+    index: &Index,
+    sender: &SyncSender<CommitRequest>,
+    root: &Path,
+    path: &Path,
+    shared: &Shared,
+) -> Result<(), Error> {
+    if index.read()?.by_path(root, path)?.is_some() {
+        commit(
+            sender,
+            root,
+            &mut vec![Change::MarkStale {
+                path: path.to_path_buf(),
+                at: SystemTime::now(),
+            }],
+            shared,
+        )?;
+    }
+    Ok(())
+}
+
 /// Returns false when the root already has a completed initial traversal.
 pub(super) fn run(
     scan: (&Index, &Path, Option<ObjectId>),
@@ -140,12 +161,14 @@ pub(super) fn run(
             Err(error) => {
                 status.issues += 1;
                 eprintln!("initial scan cannot inspect {directory:?}: {error}");
+                mark_stale(index, sender, root, &directory, shared)?;
                 checkpoint.defer_directory(&directory)?;
                 continue;
             }
         };
         if observation.kind != EntryKind::Directory || !errors.is_empty() {
             status.issues += 1;
+            mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
             continue;
         }
@@ -193,6 +216,8 @@ pub(super) fn run(
             Err(error) => {
                 status.issues += 1;
                 eprintln!("initial scan cannot read {directory:?}: {error}");
+                drop(read);
+                mark_stale(index, sender, root, &directory, shared)?;
                 checkpoint.defer_directory(&directory)?;
                 continue;
             }
@@ -269,11 +294,18 @@ pub(super) fn run(
             }
             if changes.len() >= BATCH || children.len() >= BATCH || seen.len() >= BATCH {
                 drop(read);
-                let (current, errors) = observe_file(&directory)?;
+                let (current, errors) = match observe_file(&directory) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        mark_stale(index, sender, root, &directory, shared)?;
+                        return Err(error.into());
+                    }
+                };
                 if !errors.is_empty()
                     || current.kind != EntryKind::Directory
                     || current.object != observation.object
                 {
+                    mark_stale(index, sender, root, &directory, shared)?;
                     return Err(io::Error::other(format!(
                         "directory {directory:?} changed during initial scan"
                     ))
@@ -304,15 +336,23 @@ pub(super) fn run(
         checkpoint.record_seen(&directory, &seen)?;
         children.clear();
         if failed {
+            mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
             continue;
         }
-        let (after, errors) = observe_file(&directory)?;
+        let (after, errors) = match observe_file(&directory) {
+            Ok(value) => value,
+            Err(error) => {
+                mark_stale(index, sender, root, &directory, shared)?;
+                return Err(error.into());
+            }
+        };
         if !errors.is_empty()
             || after.object != observation.object
             || after.modified_at != observation.modified_at
         {
             status.issues += 1;
+            mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
             continue;
         }
@@ -346,10 +386,76 @@ pub(super) fn run(
             completed_paths.clear();
         }
     }
-    let (current, errors) = observe_file(root)?;
+    let (current, errors) = match observe_file(root) {
+        Ok(value) => value,
+        Err(error) => {
+            mark_stale(index, sender, root, root, shared)?;
+            return Err(error.into());
+        }
+    };
     if !errors.is_empty() || current.object != root_object {
+        mark_stale(index, sender, root, root, shared)?;
         return Err(io::Error::other("initial scan root changed before completion").into());
     }
     checkpoint.finish_root()?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::Update;
+    use std::ops::ControlFlow;
+
+    #[test]
+    fn failed_walk_branch_marks_retained_entries_stale() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let branch = root.join("branch");
+        std::fs::create_dir_all(&branch).unwrap();
+        std::fs::write(branch.join("retained.txt"), b"retained").unwrap();
+        std::fs::write(root.join("unaffected.txt"), b"unaffected").unwrap();
+        let handle = super::super::RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let branch = root.join("branch");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let (sender, receiver) = mpsc::sync_channel::<CommitRequest>(1);
+        std::thread::scope(|scope| {
+            let index = &index;
+            scope.spawn(move || {
+                let request = receiver.recv().unwrap();
+                let revision = index.read().unwrap().root_revision(&request.root).unwrap();
+                let result = index.commit_revision(&[Update::changes(
+                    request.root,
+                    revision,
+                    request.changes,
+                )]);
+                request
+                    .reply
+                    .send(result.map(|_| ()).map_err(|error| error.to_string()))
+                    .unwrap();
+            });
+            mark_stale(&index, &sender, &root, &branch, &handle.0).unwrap();
+        });
+        let read = index.read().unwrap();
+        assert!(
+            read.by_path(&root, &branch.join("retained.txt"))
+                .unwrap()
+                .unwrap()
+                .entry
+                .stale
+        );
+        assert!(
+            !read
+                .by_path(&root, &root.join("unaffected.txt"))
+                .unwrap()
+                .unwrap()
+                .entry
+                .stale
+        );
+    }
 }
