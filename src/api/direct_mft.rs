@@ -1482,17 +1482,27 @@ fn require_temporary_space(directory: &std::path::Path) -> io::Result<()> {
     crate::index::preview::require_preview_space(crate::volumes::available_space(directory)?, 0)
 }
 
+fn temporary_sqlite_error(error: rusqlite::Error) -> io::Error {
+    let kind = if matches!(&error, rusqlite::Error::SqliteFailure(code, _) if code.code == rusqlite::ErrorCode::DiskFull)
+    {
+        io::ErrorKind::StorageFull
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(kind, error)
+}
+
 impl TemporaryFrontier {
     pub fn new() -> io::Result<Self> {
         let directory = crate::index::preview::PreviewDirectory::create(None)?;
         require_temporary_space(directory.path())?;
         let connection = rusqlite::Connection::open(directory.path().join("frontier.sqlite"))
-            .map_err(io::Error::other)?;
+            .map_err(temporary_sqlite_error)?;
         connection.execute_batch(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
              CREATE TABLE directories (sequence INTEGER PRIMARY KEY, reference BLOB NOT NULL UNIQUE, entry_id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, pending INTEGER NOT NULL);\
              CREATE INDEX pending_directories ON directories(pending, sequence);"
-        ).map_err(io::Error::other)?;
+        ).map_err(temporary_sqlite_error)?;
         Ok(Self {
             connection,
             _directory: directory,
@@ -1523,7 +1533,7 @@ impl DirectoryFrontier for TemporaryFrontier {
         let inserted = self.connection.execute(
             "INSERT OR IGNORE INTO directories(reference, entry_id, path, pending) VALUES (?1, ?2, ?3, 1)",
             rusqlite::params![directory.reference.to_be_bytes().as_slice(), directory.id.to_be_bytes().as_slice(), path],
-        ).map_err(io::Error::other)?;
+        ).map_err(temporary_sqlite_error)?;
         if inserted != 1 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1541,7 +1551,7 @@ impl DirectoryFrontier for TemporaryFrontier {
             "SELECT sequence, reference, entry_id, path FROM directories WHERE pending=1 ORDER BY sequence LIMIT 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).optional().map_err(io::Error::other)?;
+        ).optional().map_err(temporary_sqlite_error)?;
         let Some((sequence, reference, id, path)) = row else {
             return Ok(None);
         };
@@ -1568,7 +1578,7 @@ impl DirectoryFrontier for TemporaryFrontier {
                 "UPDATE directories SET pending=0 WHERE sequence=?1 AND pending=1",
                 [sequence],
             )
-            .map_err(io::Error::other)?
+            .map_err(temporary_sqlite_error)?
             != 1
         {
             return Err(io::Error::other("temporary MFT directory frontier changed"));
@@ -1590,7 +1600,7 @@ impl DirectoryFrontier for TemporaryFrontier {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
-            .map_err(io::Error::other)?;
+            .map_err(temporary_sqlite_error)?;
         let Some((reference, path)) = row else {
             return Ok(None);
         };
@@ -1625,7 +1635,7 @@ impl DirectoryFrontier for TemporaryFrontier {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(io::Error::other)?;
+            .map_err(temporary_sqlite_error)?;
         let Some(id) = id else {
             return Ok(None);
         };
@@ -1765,7 +1775,9 @@ impl TotalsStore {
             if sql == "BEGIN" {
                 require_temporary_space(_directory.path())?;
             }
-            connection.execute_batch(sql).map_err(io::Error::other)?;
+            connection
+                .execute_batch(sql)
+                .map_err(temporary_sqlite_error)?;
         }
         Ok(())
     }
@@ -1782,7 +1794,7 @@ impl TotalsStore {
                         |row| row.get(0),
                     )
                     .optional()
-                    .map_err(io::Error::other)?;
+                    .map_err(temporary_sqlite_error)?;
                 bytes
                     .map(|value| serde_json::from_slice(&value).map_err(io::Error::other))
                     .transpose()
@@ -1804,13 +1816,13 @@ impl TotalsStore {
             }
             Self::Temporary { connection, .. } => {
                 let value = serde_json::to_vec(&value).map_err(io::Error::other)?;
-                connection.execute("INSERT INTO totals(id,value) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value", rusqlite::params![id.to_be_bytes().as_slice(), value]).map_err(io::Error::other)?;
+                connection.execute("INSERT INTO totals(id,value) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value", rusqlite::params![id.to_be_bytes().as_slice(), value]).map_err(temporary_sqlite_error)?;
                 connection
                     .execute(
                         "INSERT OR IGNORE INTO pending(id) VALUES(?1)",
                         [id.to_be_bytes().as_slice()],
                     )
-                    .map_err(io::Error::other)?;
+                    .map_err(temporary_sqlite_error)?;
             }
         }
         Ok(())
@@ -1834,7 +1846,7 @@ impl TotalsStore {
                         |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()
-                    .map_err(io::Error::other)?;
+                    .map_err(temporary_sqlite_error)?;
                 let Some((sequence, bytes)) = row else {
                     return Ok(None);
                 };
@@ -1843,7 +1855,7 @@ impl TotalsStore {
                 })?;
                 connection
                     .execute("DELETE FROM pending WHERE sequence=?1", [sequence])
-                    .map_err(io::Error::other)?;
+                    .map_err(temporary_sqlite_error)?;
                 Ok(Some(u64::from_be_bytes(bytes)))
             }
         }
@@ -1854,7 +1866,7 @@ impl TotalsStore {
             Self::Memory { pending, .. } => Ok(!pending.is_empty()),
             Self::Temporary { connection, .. } => connection
                 .query_row("SELECT EXISTS(SELECT 1 FROM pending)", [], |row| row.get(0))
-                .map_err(io::Error::other),
+                .map_err(temporary_sqlite_error),
         }
     }
 }
@@ -1894,14 +1906,14 @@ impl ProvisionalTotals {
         let directory = crate::index::preview::PreviewDirectory::create(None)?;
         require_temporary_space(directory.path())?;
         let connection = rusqlite::Connection::open(directory.path().join("totals.sqlite"))
-            .map_err(io::Error::other)?;
+            .map_err(temporary_sqlite_error)?;
         connection
             .execute_batch(
                 "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
              CREATE TABLE totals(id BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;\
              CREATE TABLE pending(sequence INTEGER PRIMARY KEY, id BLOB NOT NULL UNIQUE);",
             )
-            .map_err(io::Error::other)?;
+            .map_err(temporary_sqlite_error)?;
         let mut store = TotalsStore::Temporary {
             connection,
             _directory: directory,
@@ -2898,8 +2910,20 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         if !self.update_gate.take_ready(now) {
             return Ok(Vec::new());
         }
-        let updates = self.totals.drain_updates(&self.source, limit)?;
-        if self.totals.store.has_pending()? {
+        let result = self.totals.drain_updates(&self.source, limit);
+        if let Err(error) = &result
+            && error.kind() == io::ErrorKind::StorageFull
+        {
+            self.storage_failure = Some(error.to_string());
+        }
+        let updates = result?;
+        let pending = self.totals.store.has_pending();
+        if let Err(error) = &pending
+            && error.kind() == io::ErrorKind::StorageFull
+        {
+            self.storage_failure = Some(error.to_string());
+        }
+        if pending? {
             self.update_gate.changed();
         }
         Ok(updates)
@@ -5352,6 +5376,32 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
         assert!(error.to_string().contains("directory limit (1)"));
         assert!(bounded.get(&source, 1).is_err());
+    }
+
+    #[test]
+    fn temporary_aggregate_preserves_sqlite_full_error() {
+        let source = source();
+        let mut totals = ProvisionalTotals::temporary(source.checkpoint().unwrap()).unwrap();
+        let TotalsStore::Temporary { connection, .. } = &totals.store else {
+            panic!("expected temporary aggregate store");
+        };
+        let pages: u32 = connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        connection
+            .pragma_update(None, "max_page_count", pages)
+            .unwrap();
+        let value = ProvisionalDirectory {
+            parent: Some(1),
+            files: 0,
+            directories: 0,
+            apparent: None,
+            allocated: None,
+        };
+        let error = (2..10_000)
+            .find_map(|id| totals.store.put(id, value).err())
+            .expect("bounded SQLite database should fill");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
     }
 
     #[test]
