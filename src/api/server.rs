@@ -2976,7 +2976,12 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
     };
     // Subscribing precedes the snapshot: the client buffers these events
     // while it loads pages, deduplicates IDs, and restarts if it sees a gap.
-    if terminal.borrow().is_some() || !current() {
+    let initial_status = terminal.borrow().clone();
+    if matches!(
+        initial_status.as_deref(),
+        Some(DirectLiveEvent::Invalidated { .. })
+    ) || !current()
+    {
         direct_stream_resnapshot(&mut socket, &request.instance).await?;
         return Ok(());
     }
@@ -2984,6 +2989,18 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
     send(&mut socket, Message::Text(ready.to_string().into())).await?;
     if let Some(start) = start {
         let _ = start.send(());
+    }
+    let mut sent_finished = false;
+    if let Some(event) =
+        initial_status.filter(|event| matches!(event.as_ref(), DirectLiveEvent::Finished { .. }))
+    {
+        let frame = serde_json::json!({"instance":request.instance, "event":event.as_ref()});
+        send(
+            &mut socket,
+            Message::Text(serde_json::to_string(&frame)?.into()),
+        )
+        .await?;
+        sent_finished = true;
     }
     let mut heartbeat = tokio::time::interval(Duration::from_secs(1));
     let mut next_ping = Instant::now() + HEARTBEAT;
@@ -2995,7 +3012,11 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
                         direct_stream_resnapshot(&mut socket, &request.instance).await?;
                         return Ok(());
                     }
-                    let terminal = matches!(event.as_ref(), DirectLiveEvent::Finished { .. } | DirectLiveEvent::Invalidated { .. });
+                    if matches!(event.as_ref(), DirectLiveEvent::Finished { .. }) {
+                        if sent_finished { continue; }
+                        sent_finished = true;
+                    }
+                    let terminal = matches!(event.as_ref(), DirectLiveEvent::Invalidated { .. });
                     let frame = serde_json::json!({"instance":request.instance, "event":event.as_ref()});
                     let frame = serde_json::to_string(&frame)?;
                     if frame.len() > MAX_STREAM_MESSAGE {
@@ -4279,6 +4300,23 @@ mod tests {
             direct.recv().await.unwrap(),
             super::super::direct_live::DirectLiveEvent::Finished { .. }
         ));
+        valid.store(false, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            timeout(Duration::from_secs(3), direct.recv())
+                .await
+                .unwrap(),
+            Err(super::super::Error::DirectResnapshot)
+        ));
+        let invalidated = timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let invalidated: serde_json::Value = serde_json::from_str(&invalidated).unwrap();
+        assert_eq!(invalidated["event"]["type"], "invalidated");
+        valid.store(true, std::sync::atomic::Ordering::Release);
         let progress =
             crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
         let snapshot = super::super::direct_snapshot::load(&client, &root, &progress)
@@ -4286,9 +4324,11 @@ mod tests {
             .unwrap();
         assert_eq!(snapshot.root().coverage, crate::snapshot::Coverage::Partial);
         assert_eq!(snapshot.root().descendants.directories, 1);
+        drop(direct);
+        drop(socket);
+        api.stop();
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
-        api.stop();
         worker.join().unwrap().unwrap();
     }
 

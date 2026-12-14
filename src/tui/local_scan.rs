@@ -527,7 +527,7 @@ impl LocalScanFeed {
                         Some(DirectLiveTask(tokio::spawn(async move {
                             loop {
                                 let event = subscription.recv().await;
-                                let terminal = event.is_err() || matches!(event, Ok(crate::api::direct_live::DirectLiveEvent::Finished { .. }));
+                                let terminal = event.is_err();
                                 if live_tx.send(event).await.is_err() || terminal { break; }
                             }
                         })))
@@ -542,13 +542,22 @@ impl LocalScanFeed {
                     let desired = || requested.lock().map(|value| value.directory.unwrap_or(base)).map_err(|_| "direct MFT navigation state is unavailable".to_owned());
                     let mut finished = false;
                     let mut stream_finished = false;
+                    let mut scan_complete = false;
                     let mut queued = None;
                     let mut next_verify = tokio::time::Instant::now() + Duration::from_millis(500);
                     loop {
                         if cancelled.load(Ordering::Acquire) { return Ok(()); }
                         let event = queued.take().or_else(|| live_rx.try_recv().ok());
                         if let Some(event) = event {
-                            match event.map_err(direct_feed_error)? {
+                            let event = match event {
+                                Err(crate::api::Error::Disconnected) if scan_complete => {
+                                    source.verify().await.map_err(direct_feed_error)?;
+                                    stream_finished = true;
+                                    continue;
+                                }
+                                other => other.map_err(direct_feed_error)?,
+                            };
+                            match event {
                                 crate::api::direct_live::DirectLiveEvent::Batch { entries, directories, .. } => {
                                     if let Some(snapshot) = source.apply_live(entries, directories).await.map_err(direct_feed_error)? {
                                         let current = source.directory_id();
@@ -560,7 +569,7 @@ impl LocalScanFeed {
                                         });
                                     }
                                 }
-                                crate::api::direct_live::DirectLiveEvent::Finished { .. } => stream_finished = true,
+                                crate::api::direct_live::DirectLiveEvent::Finished { .. } => { scan_complete = true; stream_finished = !live; },
                                 crate::api::direct_live::DirectLiveEvent::Invalidated { .. } => return Err(DirectFeedError::Retry("direct MFT stream invalidated".into())),
                             }
                         } else if !stream_finished && live_rx.is_closed() {
@@ -606,6 +615,7 @@ impl LocalScanFeed {
                                     event = live_rx.recv(), if !stream_finished && queued.is_none() => {
                                         match event {
                                             Some(Ok(event)) => queued = Some(Ok(event)),
+                                            Some(Err(crate::api::Error::Disconnected)) if scan_complete => queued = Some(Err(crate::api::Error::Disconnected)),
                                             Some(Err(error)) => break Step::StreamFailed(direct_feed_error(error)),
                                             None => break Step::StreamFailed(DirectFeedError::Retry("direct MFT stream disconnected".into())),
                                         }
@@ -778,10 +788,24 @@ impl LocalScanFeed {
                 }
                 // Keep the provisional result fenced to its source after the
                 // first scan finishes. A changed source invalidates the view.
+                let mut stream_open = true;
                 loop {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    if cancelled.load(Ordering::Acquire) { return Ok(()); }
-                    client.verify_direct_mft_root(&root, &instance).await?;
+                    tokio::select! {
+                        event = stream.recv(), if stream_open => {
+                            match event {
+                                Err(crate::api::Error::Disconnected) => {
+                                    client.verify_direct_mft_root(&root, &instance).await?;
+                                    stream_open = false;
+                                }
+                                Err(error) => return Err(error.into()),
+                                Ok(_) => return Err(crate::api::Error::DirectResnapshot.into()),
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                            if cancelled.load(Ordering::Acquire) { return Ok(()); }
+                            client.verify_direct_mft_root(&root, &instance).await?;
+                        }
+                    }
                 }
             });
             if cancelled.load(Ordering::Acquire) { return; }

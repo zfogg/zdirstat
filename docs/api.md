@@ -371,8 +371,9 @@ also report `continuity`: `fenced` requires a continuity proof, `observed` means
 change detection, and `unknown` makes no claim. Older advertisements default to `unknown`. A
 fenced worker requires independent proof; an observed worker uses pinned-volume and identity
 checks plus a watcher, but may miss changes. Text snapshots surface that limitation as a scan issue.
-Polling detects a change only after the next successful check and does not
-itself provide a live change stream. The production service does not yet register this backend.
+The managed service and foreground indexed server attempt this backend for eligible MFT roots,
+and use the walk index when it is unavailable. Observed continuity remains provisional: a watcher
+can miss a change, and polling detects a reported change only after the next successful check.
 
 `GET /v2/mft/stream` upgrades to a WebSocket using the same authentication and origin rules as the
 other API routes. The first client message is the JSON body accepted by `/v2/mft/verify`. A `ready`
@@ -382,8 +383,11 @@ pages, buffer subsequent events during that load, and deduplicate observations b
 provisional directory totals; the first
 sequence may be greater than one for a late subscriber. A sequence gap, `resnapshot` frame,
 `invalidated` event, unexpected disconnect, or instance change requires discarding the provisional
-view and starting again. `finished` marks the end of this scan, not a durable revision or proof that
-future filesystem changes will be observed. The server bounds each batch and disconnects lagging
+view and starting again. `finished` marks the end of initial discovery, not a durable revision or
+proof that future filesystem changes will be observed. The connection remains open and the server
+checks the source periodically, sending `invalidated` if its provisional view can no longer be used.
+Older servers close after `finished`; the TUI falls back to periodic verification for those peers.
+The server bounds each batch and disconnects lagging
 clients rather than silently dropping observations. `Client::subscribe_direct_mft` validates the
 instance, batch sequence, scope and provisional coverage; callers must still buffer and reconcile
 the initial snapshot. The live-server TUI selects this adapter when the service advertises a

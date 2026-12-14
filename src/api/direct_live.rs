@@ -28,18 +28,16 @@ pub enum DirectLiveEvent {
         entries: Vec<IndexedEntry>,
         directories: Vec<DirectoryProgress>,
     },
-    Finished {
-        sequence: u64,
-    },
-    Invalidated {
-        sequence: u64,
-    },
+    /// Initial discovery finished; the stream remains open for invalidation.
+    Finished { sequence: u64 },
+    /// The provisional view must be discarded and reopened.
+    Invalidated { sequence: u64 },
 }
 
 /// The receiver is created before the task starts, so the first subscriber
 /// cannot miss the first batch. Broadcast lag is an explicit error, not a
-/// request to skip forward. The terminal watch lets late subscribers detect
-/// a finished or invalidated producer even if its final event was missed.
+/// request to skip forward. The status watch lets late subscribers see that
+/// discovery finished and keeps tracking later invalidation.
 pub struct DirectLiveHub {
     events: broadcast::Sender<Arc<DirectLiveEvent>>,
     terminal: watch::Receiver<Option<Arc<DirectLiveEvent>>>,
@@ -47,7 +45,10 @@ pub struct DirectLiveHub {
 
 impl DirectLiveHub {
     pub fn is_terminal(&self) -> bool {
-        self.terminal.borrow().is_some()
+        matches!(
+            self.terminal.borrow().as_deref(),
+            Some(DirectLiveEvent::Invalidated { .. })
+        )
     }
 
     pub fn start(source: DirectRequestSender) -> (Self, broadcast::Receiver<Arc<DirectLiveEvent>>) {
@@ -103,11 +104,24 @@ async fn run(
 ) {
     let mut sequence = 0u64;
     let result = pump(&source, &events, &mut sequence).await;
-    let event = Arc::new(if result.is_ok() {
-        DirectLiveEvent::Finished { sequence }
-    } else {
-        DirectLiveEvent::Invalidated { sequence }
-    });
+    if result.is_ok() {
+        let event = Arc::new(DirectLiveEvent::Finished { sequence });
+        terminal.send_replace(Some(event.clone()));
+        let _ = events.send(event);
+        loop {
+            if events.receiver_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(INTERVAL).await;
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(5), source.verify()).await,
+                Ok(Ok(()))
+            ) {
+                break;
+            }
+        }
+    }
+    let event = Arc::new(DirectLiveEvent::Invalidated { sequence });
     terminal.send_replace(Some(event.clone()));
     let _ = events.send(event);
 }
@@ -314,10 +328,11 @@ mod tests {
     #[tokio::test]
     async fn producer_fans_out_ordered_provisional_observations_and_finishes() {
         let valid = Arc::new(AtomicBool::new(true));
+        let worker_valid = valid.clone();
         let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
             direct_mft::serve_direct_requests(
                 &mut Stub {
-                    valid,
+                    valid: worker_valid,
                     scanned: false,
                     updates_sent: false,
                 },
@@ -357,6 +372,17 @@ mod tests {
             terminal.borrow().as_deref(),
             Some(DirectLiveEvent::Finished { sequence: 1 })
         ));
+        assert!(!hub.is_terminal());
+        valid.store(false, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(3), terminal.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            terminal.borrow().as_deref(),
+            Some(DirectLiveEvent::Invalidated { sequence: 1 })
+        ));
+        assert!(hub.is_terminal());
         source.shutdown();
         worker.join().unwrap().unwrap();
     }

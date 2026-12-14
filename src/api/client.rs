@@ -1453,6 +1453,7 @@ impl Client {
                 continuity: ready.continuity,
                 sequence: from_start.then_some(0),
                 finished: false,
+                scan_finished: false,
             })
         })
         .await
@@ -1739,6 +1740,7 @@ pub struct DirectSubscription {
     continuity: super::direct_mft::DirectContinuity,
     sequence: Option<u64>,
     finished: bool,
+    scan_finished: bool,
 }
 
 impl DirectSubscription {
@@ -1748,19 +1750,15 @@ impl DirectSubscription {
     pub fn continuity(&self) -> super::direct_mft::DirectContinuity {
         self.continuity
     }
-    /// A returned batch is provisional. Any error requires discarding the
-    /// view and reopening both the stream and directory snapshot.
+    /// A returned batch is provisional. `Finished` marks the end of initial
+    /// discovery; keep receiving to detect later invalidation. Any error
+    /// requires reopening both the stream and directory snapshot.
     pub async fn recv(&mut self) -> Result<super::direct_live::DirectLiveEvent, Error> {
         if self.finished {
             return Err(Error::DirectResnapshot);
         }
         let result = self.receive().await;
-        if result.is_err()
-            || matches!(
-                result,
-                Ok(super::direct_live::DirectLiveEvent::Finished { .. })
-            )
-        {
+        if result.is_err() {
             self.finished = true;
         }
         result
@@ -1784,10 +1782,22 @@ impl DirectSubscription {
                         return Err(Error::DirectResnapshot);
                     }
                     validate_direct_live_event(&self.root, &mut self.sequence, &frame.event)?;
+                    if self.scan_finished {
+                        return Err(Error::DirectResnapshot);
+                    }
+                    if matches!(
+                        frame.event,
+                        super::direct_live::DirectLiveEvent::Finished { .. }
+                    ) {
+                        self.scan_finished = true;
+                    }
                     return Ok(frame.event);
                 }
                 Some(Message::Ping(_)) => self.stream.flush().await.map_err(websocket_error)?,
                 Some(Message::Pong(_)) => {}
+                // Older services close normally after their Finished frame.
+                // Let callers retain periodic verification for those peers.
+                Some(Message::Close(_)) if self.scan_finished => return Err(Error::Disconnected),
                 _ => return Err(Error::DirectResnapshot),
             }
         }
@@ -1990,6 +2000,41 @@ mod direct_page_validation_tests {
         scan::Observation,
         snapshot::{ByteSizes, Bytes, Coverage, EntryId, EntryKind},
     };
+
+    #[tokio::test]
+    async fn legacy_direct_server_close_after_finished_is_distinct_from_invalidation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let instance = "a".repeat(32);
+        let server_instance = instance.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+            let ready = serde_json::json!({"type":"ready", "instance":server_instance,
+                "resnapshot":true, "provisional":true, "continuity":"unknown"});
+            socket
+                .send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
+            let finished = serde_json::json!({"instance":server_instance, "event":{"type":"finished", "sequence":0}});
+            socket
+                .send(Message::Text(finished.to_string().into()))
+                .await
+                .unwrap();
+            socket.close(None).await.unwrap();
+        });
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let mut stream = client.subscribe_direct_mft(&root, &instance).await.unwrap();
+        assert!(matches!(
+            stream.recv().await.unwrap(),
+            super::super::direct_live::DirectLiveEvent::Finished { sequence: 0 }
+        ));
+        assert!(matches!(stream.recv().await, Err(Error::Disconnected)));
+        server.await.unwrap();
+    }
 
     #[test]
     fn refresh_scope_uses_the_deepest_configured_root() {
