@@ -157,6 +157,8 @@ fn windows_system_migration_prefers_registered_programdata_and_preserves_source(
     for path in [&root, &old, &profile, &legacy, &target] {
         fs::create_dir(path).unwrap();
     }
+    fs::create_dir(target.join("logs")).unwrap();
+    fs::write(target.join("logs/existing.log"), b"keep log").unwrap();
     fs::write(root.join("from-programdata"), b"data").unwrap();
     let root = dunce::canonicalize(root).unwrap();
     let old_index = Index::open(old.join("index.sqlite3")).unwrap();
@@ -213,6 +215,10 @@ if (!(Test-Path -LiteralPath (Join-Path $profileTarget 'index.sqlite3'))) { thro
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("not overwritten"));
+    assert_eq!(
+        fs::read(target.join("logs/existing.log")).unwrap(),
+        b"keep log"
+    );
     for database in [
         old.join("index.sqlite3"),
         target.join("index.sqlite3"),
