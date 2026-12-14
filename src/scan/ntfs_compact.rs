@@ -821,8 +821,32 @@ mod tests {
             assert!(single.len() >= minimum.to_string_lossy().parse::<usize>().unwrap());
         }
         assert_eq!(single, multiple);
+        let started = std::time::Instant::now();
+        let paths = parallel.paths_under(reference, root).unwrap();
+        let reconstruction = started.elapsed();
+        let started = std::time::Instant::now();
+        let mut callback = |_: super::super::ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = super::super::Scan::new(&mut callback);
+        for path in paths {
+            let observation =
+                parallel.bases[path.record_index].observation_owned(path.path, serial);
+            scan.add(path.parent, observation, Vec::new());
+        }
+        for node in &mut scan.nodes {
+            if node.entry.kind == EntryKind::Directory {
+                node.entry.coverage = crate::snapshot::Coverage::Partial;
+                node.retain_missing = true;
+            }
+        }
+        let snapshot = scan
+            .finish(None, std::time::SystemTime::now())
+            .unwrap()
+            .snapshot;
+        let snapshot_time = started.elapsed();
+        assert_eq!(snapshot.entries().len(), single.len());
+        assert_eq!(snapshot.root().coverage, crate::snapshot::Coverage::Partial);
         eprintln!(
-            "{} compact image paths: one worker {single_time:?}, eight workers {parallel_time:?}",
+            "{} compact image paths: one worker {single_time:?}, eight workers {parallel_time:?}, reconstruction {reconstruction:?}, snapshot {snapshot_time:?}",
             single.len()
         );
     }
