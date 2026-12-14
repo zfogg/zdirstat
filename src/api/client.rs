@@ -201,6 +201,10 @@ impl DirectDirectoryPager {
         self.instance.as_deref()
     }
 
+    pub fn is_finished(&self) -> bool {
+        self.done
+    }
+
     pub async fn next_page(
         &mut self,
         client: &Client,

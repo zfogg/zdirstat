@@ -2954,6 +2954,37 @@ mod tests {
         assert_eq!(handle.root, root);
         assert_eq!(tracker.progress().kind, LoadingKind::RemoteMftRoot);
         assert_eq!(tracker.progress().total, None);
+        use crate::api::source::{DirectMftPageSource, IncrementalDirectorySource};
+        let mut pages = DirectMftPageSource::new(client.clone(), handle, 1).unwrap();
+        let mut names = Vec::new();
+        let mut previous_page = None;
+        loop {
+            let page = tokio::time::timeout(Duration::from_secs(10), pages.next_snapshot())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let now = std::time::Instant::now();
+            if let Some(previous) = previous_page {
+                assert!(now.duration_since(previous) >= Duration::from_millis(450));
+            }
+            previous_page = Some(now);
+            if let Some(snapshot) = page.snapshot {
+                assert_eq!(snapshot.root().coverage, crate::snapshot::Coverage::Partial);
+                names.extend(
+                    snapshot
+                        .entries()
+                        .filter(|entry| entry.parent.is_some())
+                        .filter_map(|entry| entry.path.file_name().map(|name| name.to_owned())),
+                );
+            }
+            if !page.has_more {
+                break;
+            }
+        }
+        assert!(names.iter().any(|name| name == "hello.txt"));
+        assert!(names.iter().any(|name| name == "sub"));
+        assert!(pages.next_snapshot().await.unwrap().is_none());
         assert!(api.detach_direct(&root).unwrap());
         worker.join().unwrap().unwrap();
     }
