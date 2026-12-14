@@ -1,0 +1,320 @@
+//! Bounded fan-out of provisional observations from one direct MFT cursor.
+//!
+//! A subscription starts at the current cursor, not at the beginning of the
+//! scan. Consumers must obtain a directory snapshot before applying events and
+//! must discard their view on a gap, invalidation, or instance replacement.
+
+use std::{collections::VecDeque, io, sync::Arc, time::Duration};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, watch};
+
+use super::direct_mft::DirectRequestSender;
+use crate::{flow::ThrottledBatch, index::IndexedEntry};
+
+const MAX_BATCH_ITEMS: usize = 512;
+const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_WORK: usize = 256;
+const MAX_CHILDREN: usize = 64;
+const INTERVAL: Duration = Duration::from_millis(500);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// These are provisional observations, not committed index revisions.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DirectLiveEvent {
+    Batch {
+        sequence: u64,
+        entries: Vec<IndexedEntry>,
+    },
+    Finished {
+        sequence: u64,
+    },
+    Invalidated {
+        sequence: u64,
+    },
+}
+
+/// The receiver is created before the task starts, so the first subscriber
+/// cannot miss the first batch. Broadcast lag is an explicit error, not a
+/// request to skip forward. The terminal watch lets late subscribers detect
+/// a finished or invalidated producer even if its final event was missed.
+pub struct DirectLiveHub {
+    events: broadcast::Sender<Arc<DirectLiveEvent>>,
+    terminal: watch::Receiver<Option<Arc<DirectLiveEvent>>>,
+}
+
+impl DirectLiveHub {
+    pub fn start(source: DirectRequestSender) -> (Self, broadcast::Receiver<Arc<DirectLiveEvent>>) {
+        let (events, first) = broadcast::channel(8);
+        let (terminal_tx, terminal) = watch::channel(None);
+        tokio::spawn(run(source, events.clone(), terminal_tx));
+        (Self { events, terminal }, first)
+    }
+
+    pub fn subscribe(
+        &self,
+    ) -> (
+        broadcast::Receiver<Arc<DirectLiveEvent>>,
+        watch::Receiver<Option<Arc<DirectLiveEvent>>>,
+    ) {
+        (self.events.subscribe(), self.terminal.clone())
+    }
+}
+
+async fn request<T>(future: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
+    tokio::time::timeout(REQUEST_TIMEOUT, future)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct MFT live request timed out"))?
+}
+
+async fn run(
+    source: DirectRequestSender,
+    events: broadcast::Sender<Arc<DirectLiveEvent>>,
+    terminal: watch::Sender<Option<Arc<DirectLiveEvent>>>,
+) {
+    let mut sequence = 0u64;
+    let result = pump(&source, &events, &mut sequence).await;
+    let event = Arc::new(if result.is_ok() {
+        DirectLiveEvent::Finished { sequence }
+    } else {
+        DirectLiveEvent::Invalidated { sequence }
+    });
+    terminal.send_replace(Some(event.clone()));
+    let _ = events.send(event);
+}
+
+async fn pump(
+    source: &DirectRequestSender,
+    events: &broadcast::Sender<Arc<DirectLiveEvent>>,
+    sequence: &mut u64,
+) -> io::Result<()> {
+    let mut batch = ThrottledBatch::new(
+        INTERVAL,
+        std::time::Instant::now(),
+        MAX_BATCH_ITEMS,
+        MAX_BATCH_BYTES,
+    );
+    let mut pending = VecDeque::new();
+    let mut finished = false;
+    loop {
+        if events.receiver_count() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "direct MFT live subscribers disconnected",
+            ));
+        }
+        while let Some(entry) = pending.pop_front() {
+            // Include the comma between entries in the size bound. The frame
+            // envelope is accounted for separately by the transport.
+            let size = serde_json::to_vec(&entry)?
+                .len()
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("direct MFT observation size overflow"))?;
+            if size > MAX_BATCH_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "direct MFT observation exceeds live batch limit",
+                ));
+            }
+            if let Err(entry) = batch.push(entry, size) {
+                pending.push_front(entry);
+                break;
+            }
+        }
+        if let Some(entries) = batch.take_ready(std::time::Instant::now()) {
+            // Recheck immediately before publication: results buffered while a
+            // generation changes must never be presented as current.
+            request(source.verify()).await?;
+            *sequence = sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("direct MFT live sequence exhausted"))?;
+            let _ = events.send(Arc::new(DirectLiveEvent::Batch {
+                sequence: *sequence,
+                entries,
+            }));
+            continue;
+        }
+        if !pending.is_empty() || (finished && batch.delay(std::time::Instant::now()).is_some()) {
+            tokio::time::sleep(batch.delay(std::time::Instant::now()).unwrap_or(INTERVAL)).await;
+            continue;
+        }
+        if finished {
+            request(source.verify()).await?;
+            return Ok(());
+        }
+        match request(source.scan_next(MAX_WORK, MAX_CHILDREN)).await {
+            Ok(Some(entries)) => {
+                if entries.len() > MAX_CHILDREN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "direct MFT worker exceeded live batch limit",
+                    ));
+                }
+                if entries.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                pending.extend(entries);
+            }
+            Ok(None) => finished = true,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                tokio::time::sleep(Duration::from_millis(10)).await
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage},
+        scan::Observation,
+        snapshot::{ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind},
+    };
+    use std::{
+        ops::ControlFlow,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    fn entry(id: u64) -> IndexedEntry {
+        let sizes = ByteSizes {
+            apparent: Bytes::Unknown,
+            allocated: Bytes::Unknown,
+        };
+        IndexedEntry {
+            entry: Entry {
+                id: EntryId(id),
+                parent: Some(EntryId(1)),
+                path: format!("file-{id}").into(),
+                kind: EntryKind::File,
+                object: None,
+                observed_bytes: sizes,
+                subtree_bytes: sizes,
+                descendants: Counts::default(),
+                observed_at: None,
+                modified_at: None,
+                created_at: None,
+                coverage: Coverage::Partial,
+                stale: false,
+            },
+            links: None,
+            direct_coverage: Coverage::Partial,
+            newest_file_mtime: None,
+            earliest_file_birth: None,
+        }
+    }
+
+    struct Stub {
+        valid: Arc<AtomicBool>,
+        scanned: bool,
+    }
+    impl DirectQuery for Stub {
+        fn verify(&self) -> io::Result<()> {
+            if self.valid.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "changed"))
+            }
+        }
+        fn page(
+            &mut self,
+            _: u64,
+            _: Option<&str>,
+            _: usize,
+            _: usize,
+            _: &mut dyn FnMut() -> ControlFlow<()>,
+        ) -> io::Result<QueryPage> {
+            unreachable!()
+        }
+        fn scan_next(
+            &mut self,
+            _: usize,
+            _: usize,
+            _: &mut dyn FnMut() -> ControlFlow<()>,
+        ) -> io::Result<Option<Vec<IndexedEntry>>> {
+            if self.scanned {
+                Ok(None)
+            } else {
+                self.scanned = true;
+                Ok(Some(vec![entry(2), entry(3)]))
+            }
+        }
+        fn lookup(&self, _: u64) -> io::Result<Observation> {
+            unreachable!()
+        }
+        fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn producer_fans_out_ordered_provisional_observations_and_finishes() {
+        let valid = Arc::new(AtomicBool::new(true));
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut Stub {
+                    valid,
+                    scanned: false,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let (hub, mut first) = DirectLiveHub::start(source.clone());
+        let (mut second, mut terminal) = hub.subscribe();
+        for receiver in [&mut first, &mut second] {
+            let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let DirectLiveEvent::Batch { sequence, entries } = event.as_ref() else {
+                panic!("expected batch")
+            };
+            assert_eq!(*sequence, 1);
+            assert_eq!(
+                entries.iter().map(|e| e.entry.id.0).collect::<Vec<_>>(),
+                [2, 3]
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(2), terminal.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            terminal.borrow().as_deref(),
+            Some(DirectLiveEvent::Finished { sequence: 1 })
+        ));
+        source.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_continuity_invalidates_without_publishing_buffered_entries() {
+        let valid = Arc::new(AtomicBool::new(false));
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut Stub {
+                    valid,
+                    scanned: false,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut receiver) = DirectLiveHub::start(source.clone());
+        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event.as_ref(),
+            DirectLiveEvent::Invalidated { sequence: 0 }
+        ));
+        source.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+}
