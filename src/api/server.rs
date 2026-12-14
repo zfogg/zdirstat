@@ -4629,6 +4629,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn managed_refresh_continues_after_requesting_client_disconnects() {
+        managed_refresh_continues_after_disconnect(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn service_adopts_in_progress_direct_traversal() {
+        managed_refresh_continues_after_disconnect(false).await;
+    }
+
+    async fn managed_refresh_continues_after_disconnect(managed_before_claim: bool) {
         use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::{ops::ControlFlow, sync::atomic::AtomicBool};
 
@@ -4696,7 +4705,9 @@ mod tests {
             instance: None,
             expires: None,
         });
-        assert!(!api.start_background_direct(&root, &first).unwrap());
+        if managed_before_claim {
+            assert!(!api.start_background_direct(&root, &first).unwrap());
+        }
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let (sender, worker) = direct_mft::spawn_direct_worker(2, {
@@ -4727,6 +4738,12 @@ mod tests {
         })
         .await
         .unwrap();
+        if !managed_before_claim {
+            // A subscriber won the startup race. The service must adopt its
+            // existing hub instead of leaving it tied to that subscriber.
+            assert!(api.start_background_direct(&root, &replacement).unwrap());
+            assert!(api.start_background_direct(&root, &replacement).unwrap());
+        }
         drop(stream);
         tokio::time::sleep(Duration::from_millis(200)).await;
         release.store(true, Ordering::Release);
