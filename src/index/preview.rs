@@ -39,6 +39,7 @@ pub(crate) struct PreviewIndex {
     files_found: u64,
     files_sized: u64,
     discovery_complete: bool,
+    published: Option<(u64, Revision)>,
 }
 
 pub(crate) struct PreviewDirectory {
@@ -634,6 +635,7 @@ impl PreviewIndex {
             files_found: 0,
             files_sized: 0,
             discovery_complete: false,
+            published: None,
         })
     }
 
@@ -654,8 +656,26 @@ impl PreviewIndex {
     }
 
     pub fn publish(&mut self, generation: u64, base: Revision) -> io::Result<PreviewHandle> {
+        if let Some((prior_generation, prior_base)) = self.published {
+            if generation < prior_generation
+                || (generation == prior_generation && base < prior_base)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "preview base regressed",
+                ));
+            }
+            if generation == prior_generation && base != prior_base {
+                self.epoch = NEXT_EPOCH
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                        value.checked_add(1)
+                    })
+                    .map_err(|_| io::Error::other("preview epoch exhausted"))?;
+            }
+        }
         let index = self.pinned_reader()?;
         let read = index.read().map_err(io::Error::other)?;
+        self.published = Some((generation, base));
         Ok(PreviewHandle {
             generation,
             epoch: self.epoch,
@@ -992,6 +1012,53 @@ mod tests {
             ),
             (0, 0, false)
         );
+    }
+
+    #[test]
+    fn advancing_committed_base_fences_old_published_pages() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let mut preview = PreviewIndex::new(root.clone()).unwrap();
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.clone(),
+                EntryKind::Directory,
+            )))
+            .unwrap();
+        let first = preview.publish(7, Revision(3)).unwrap();
+        preview.accept(ScanEvent::FileFound).unwrap();
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.join("new"),
+                EntryKind::File,
+            )))
+            .unwrap();
+        let next = preview.publish(7, Revision(4)).unwrap();
+        assert!(next.epoch > first.epoch);
+        assert_eq!(
+            first
+                .directory(None, None, None, 10)
+                .unwrap()
+                .unwrap()
+                .children
+                .len(),
+            0
+        );
+        assert_eq!(
+            next.directory(None, None, None, 10)
+                .unwrap()
+                .unwrap()
+                .children
+                .len(),
+            1
+        );
+        let registry = PreviewRegistry::default();
+        registry.publish(first.clone()).unwrap();
+        registry.publish(next.clone()).unwrap();
+        assert!(registry.publish(first).is_err());
+        assert!(preview.publish(7, Revision(3)).is_err());
+        let same_base = preview.publish(7, Revision(4)).unwrap();
+        assert_eq!(same_base.epoch, next.epoch);
     }
 
     #[test]
