@@ -619,6 +619,10 @@ struct LoopObservation {
     preview_tree_marks: usize,
     tracked: usize,
     quarantined: usize,
+    flags_changed: bool,
+    interest_blocked: bool,
+    quarantine_all: bool,
+    source_jump_pending: bool,
     history_forward: bool,
     capture_open: bool,
     capture_phase: Option<String>,
@@ -5301,6 +5305,10 @@ where
                 )).or_else(|| workspace.indexed_capture.as_ref().map(|_| "single capture".to_owned())),
                 review_source_admission_busy: workspace.proof_admission.is_busy(),
                 summary_source_admission_busy: workspace.summary_source_admission.is_busy(),
+                flags_changed: workspace.flags_changed,
+                interest_blocked: workspace.interest_blocked,
+                quarantine_all: workspace.quarantine_all_marks,
+                source_jump_pending: workspace.source_jump.is_some(),
 
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
@@ -7234,7 +7242,7 @@ where
                 continue;
             }
             if plain_map
-                && matches!(event, Event::Key(key) if key.code == KeyCode::Tab && key.modifiers.is_empty())
+                && matches!(event, Event::Key(key) if key.code == KeyCode::Char(' ') && key.modifiers.is_empty())
                 && let (Some(workspace), Some(map)) = (&mut workspace, &app)
             {
                 let selected = map.active_entry().map(|entry| entry.path.clone());

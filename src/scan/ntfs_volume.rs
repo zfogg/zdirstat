@@ -395,10 +395,10 @@ mod tests {
         assert!(AlignedReader::new(io::Cursor::new(Vec::<u8>::new()), 0).is_err());
         assert!(AlignedReader::new(io::Cursor::new(Vec::<u8>::new()), 2 * 1024 * 1024).is_err());
         let mut reader =
-            AlignedReader::new(io::Cursor::new(vec![7u8; 2 * 1024 * 1024]), 4096).unwrap();
-        let mut output = vec![0; 2 * 1024 * 1024];
-        assert_eq!(reader.read(&mut output).unwrap(), 1024 * 1024);
-        assert!(output[..1024 * 1024].iter().all(|&byte| byte == 7));
+            AlignedReader::new(io::Cursor::new(vec![7u8; 8 * 1024 * 1024]), 4096).unwrap();
+        let mut output = vec![0; 8 * 1024 * 1024];
+        assert_eq!(reader.read(&mut output).unwrap(), 4 * 1024 * 1024);
+        assert!(output[..4 * 1024 * 1024].iter().all(|&byte| byte == 7));
     }
 
     #[test]
