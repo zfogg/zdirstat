@@ -3302,6 +3302,51 @@ mod tests {
     use std::{path::Path, thread};
     use tokio::sync::{Notify, oneshot};
 
+    #[tokio::test]
+    async fn retiring_a_root_forces_live_clients_to_resnapshot_surviving_roots() {
+        use std::ops::ControlFlow;
+        let temp = tempfile::tempdir().unwrap();
+        let retired = temp.path().join("retired");
+        let retained = temp.path().join("retained");
+        std::fs::create_dir(&retired).unwrap();
+        std::fs::create_dir(&retained).unwrap();
+        std::fs::write(retired.join("old"), b"old").unwrap();
+        std::fs::write(retained.join("keep"), b"keep").unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let first = index.scan(&retired, |_| ControlFlow::Continue(())).unwrap();
+        let second = index
+            .scan(&retained, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[first, second]).unwrap();
+        let read = index.read().unwrap();
+        let before = read.watermark();
+        let expected = read.root_revision(&retired).unwrap();
+        drop(read);
+        let api = Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let mut stream = client.subscribe(before).await.unwrap();
+        assert!(matches!(
+            stream.recv().await.unwrap(),
+            StreamEvent::Ready { .. }
+        ));
+        let reset = index.retire_root(&retired, expected).unwrap();
+        api.publish_revisions(&[reset]).unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event, StreamEvent::Resnapshot { watermark, reason: Gap::Missing } if watermark == reset)
+        );
+        let snapshot = client.snapshot(&retained).await.unwrap().snapshot.unwrap();
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .any(|entry| entry.path == retained.join("keep"))
+        );
+    }
+
     #[test]
     fn direct_stream_reservation_expires_only_after_source_is_ready() {
         let now = Instant::now();

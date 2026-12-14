@@ -2,7 +2,7 @@
 //! of the worker and submits a catch-up hint through `RefreshHandle`.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     num::{NonZeroU32, NonZeroUsize},
     ops::ControlFlow,
@@ -266,8 +266,22 @@ impl RootState {
 
 struct Shared {
     roots: Mutex<BTreeMap<PathBuf, RootState>>,
-    stop: AtomicBool,
+    retirements: Mutex<Retirements>,
+    stop: Arc<AtomicBool>,
     worker: Mutex<Option<Thread>>,
+}
+
+struct Retirement {
+    root: PathBuf,
+    guard: PathBuf,
+    expected: Revision,
+    completion: tokio::sync::oneshot::Sender<Result<Revision, String>>,
+}
+
+#[derive(Default)]
+struct Retirements {
+    queue: VecDeque<Retirement>,
+    active: BTreeSet<PathBuf>,
 }
 
 impl Shared {
@@ -353,13 +367,95 @@ impl RefreshHandle {
             .collect();
         Ok(Self(Arc::new(Shared {
             roots: Mutex::new(roots),
-            stop: AtomicBool::new(false),
+            retirements: Mutex::new(Retirements::default()),
+            stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
         })))
     }
 
     pub fn roots(&self) -> Vec<PathBuf> {
         self.0.roots.lock().unwrap().keys().cloned().collect()
+    }
+
+    /// Queue an exact legacy-root retirement on the same thread that commits
+    /// and publishes walk-index updates. The receiver may be dropped before
+    /// execution to cancel a queued retirement.
+    pub fn retire_root(
+        &self,
+        root: PathBuf,
+        expected: Revision,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<Result<Revision, String>>> {
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid retirement root",
+            ));
+        }
+        if self.0.stopping() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "refresh worker is stopping",
+            ));
+        }
+        if self
+            .0
+            .worker
+            .lock()
+            .map_err(|_| io::Error::other("refresh worker lock unavailable"))?
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "refresh worker is not running",
+            ));
+        }
+        let guard = dunce::canonicalize(&root)?
+            .components()
+            .collect::<PathBuf>();
+        let roots = self
+            .0
+            .roots
+            .lock()
+            .map_err(|_| io::Error::other("refresh roots lock unavailable"))?;
+        if roots.contains_key(&guard) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot retire an active walk root",
+            ));
+        }
+        let (completion, receiver) = tokio::sync::oneshot::channel();
+        let mut pending = self
+            .0
+            .retirements
+            .lock()
+            .map_err(|_| io::Error::other("retirement queue unavailable"))?;
+        if self.0.stopping() {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "refresh worker is stopping",
+            ));
+        }
+        if pending.active.len() >= 16 || pending.active.contains(&guard) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "retirement queue is full or root is pending",
+            ));
+        }
+        pending.active.insert(guard.clone());
+        pending.queue.push_back(Retirement {
+            root,
+            guard,
+            expected,
+            completion,
+        });
+        drop(pending);
+        drop(roots);
+        self.0.wake();
+        Ok(receiver)
     }
 
     /// Add a newly classified walk root to the running writer. Existing roots
@@ -401,6 +497,19 @@ impl RefreshHandle {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "refresh worker is stopping",
+            ));
+        }
+        if self
+            .0
+            .retirements
+            .lock()
+            .map_err(|_| io::Error::other("retirement queue unavailable"))?
+            .active
+            .contains(&root)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "root retirement is in progress",
             ));
         }
         if roots.contains_key(&root) {
@@ -1103,10 +1212,15 @@ fn work(
             }
             if shared.stopping() {
                 if active.iter().all(Option::is_none) {
+                    cancel_retirements(shared);
                     break;
                 }
                 thread::park_timeout(IDLE_WAIT);
                 continue;
+            }
+            let retirement = shared.retirements.lock().unwrap().queue.pop_front();
+            if let Some(retirement) = retirement {
+                process_retirement(index, shared, &publish, retirement);
             }
             let now = Instant::now();
             // Watch IDs remain stable for queued events; roots are only
@@ -1204,6 +1318,65 @@ fn work(
     if let Err(error) = result {
         eprintln!("could not drain index writer: {error}");
     }
+}
+
+fn cancel_retirements(shared: &Shared) {
+    let requests = {
+        let mut pending = shared.retirements.lock().unwrap();
+        pending.active.clear();
+        pending.queue.drain(..).collect::<Vec<_>>()
+    };
+    for request in requests {
+        let _ = request
+            .completion
+            .send(Err("refresh worker is stopping".into()));
+    }
+}
+
+fn process_retirement(
+    index: &Index,
+    shared: &Shared,
+    publication: &Publication,
+    request: Retirement,
+) {
+    let Retirement {
+        root,
+        guard,
+        expected,
+        completion,
+    } = request;
+    let result = if completion.is_closed() || shared.stopping() {
+        Err("root retirement was cancelled".to_owned())
+    } else if let Publication::Revisions(publish) = publication {
+        match index.retire_root_cancellable(&root, expected, Arc::clone(&shared.stop)) {
+            Ok(revision) => {
+                let mut delay = Duration::from_millis(200);
+                loop {
+                    match publish(&[revision]) {
+                        Ok(()) => break Ok(revision),
+                        Err(error) if !shared.stopping() => {
+                            eprintln!("could not publish index retirement; retrying: {error}");
+                            let until = Instant::now() + delay;
+                            while !shared.stopping() && Instant::now() < until {
+                                thread::park_timeout(
+                                    until
+                                        .saturating_duration_since(Instant::now())
+                                        .min(IDLE_WAIT),
+                                );
+                            }
+                            delay = (delay * 2).min(Duration::from_secs(5));
+                        }
+                        Err(error) => break Err(error.to_string()),
+                    }
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        }
+    } else {
+        Err("root retirement requires revision publication".into())
+    };
+    shared.retirements.lock().unwrap().active.remove(&guard);
+    let _ = completion.send(result);
 }
 
 fn drain_writer(writer: &mut RuntimeWriter, publish: &Publication) -> RunResult {
@@ -1879,6 +2052,115 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retirement_is_serialized_with_publication_and_cancels_queued_work() {
+        use super::*;
+        use crate::api::{self, Gap, StreamEvent};
+        struct NoRoots;
+        impl api::Refresh for NoRoots {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> api::RefreshReply {
+                api::RefreshReply::Busy
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        std::fs::write(first.join("old"), b"old").unwrap();
+        std::fs::write(second.join("keep"), b"keep").unwrap();
+        let first = dunce::canonicalize(first).unwrap();
+        let second = dunce::canonicalize(second).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let a = index.scan(&first, |_| ControlFlow::Continue(())).unwrap();
+        let b = index.scan(&second, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[a, b]).unwrap();
+        let read = index.read().unwrap();
+        let first_revision = read.root_revision(&first).unwrap();
+        let second_revision = read.root_revision(&second).unwrap();
+        let watermark = read.watermark();
+        drop(read);
+        let api = api::Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        let client = api::Client::in_process(api.clone());
+        let mut stream = client.subscribe(watermark).await.unwrap();
+        assert!(matches!(
+            stream.recv().await.unwrap(),
+            StreamEvent::Ready { .. }
+        ));
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        let (entered, entered_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings::default(),
+            handle.clone(),
+            move |revisions| {
+                entered.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5))?;
+                api.publish_revisions(revisions)?;
+                Ok(())
+            },
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        let retirement = handle.retire_root(first.clone(), first_revision).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            handle.add_root(first.clone()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let cancelled = handle.retire_root(second.clone(), second_revision).unwrap();
+        drop(cancelled);
+        release.send(()).unwrap();
+        let reset = tokio::time::timeout(Duration::from_secs(5), retirement)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = stream.recv().await.unwrap();
+                if matches!(event, StreamEvent::Resnapshot { .. }) {
+                    break event;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(event, StreamEvent::Resnapshot { watermark, reason: Gap::Missing } if watermark == reset)
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while handle
+            .0
+            .retirements
+            .lock()
+            .unwrap()
+            .active
+            .contains(&second)
+        {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let read = index.read().unwrap();
+        assert!(read.by_path(&first, &first.join("old")).unwrap().is_none());
+        assert!(
+            read.by_path(&second, &second.join("keep"))
+                .unwrap()
+                .is_some()
+        );
+        drop(read);
+        drop(runtime);
+    }
+
     #[test]
     fn service_internal_paths_are_exact_and_reject_overlapping_roots() {
         use super::*;

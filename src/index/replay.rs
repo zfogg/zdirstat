@@ -1,7 +1,7 @@
 use std::{
     cell::RefCell,
-    io::{self, Read, Write},
-    sync::Arc,
+    io::{self, Read, Seek, Write},
+    sync::{Arc, atomic::AtomicBool},
 };
 
 use bincode::Options;
@@ -32,6 +32,10 @@ const ITEM_BYTES: u64 = 1024 * 1024;
 const ISSUE_FRAGMENT_BYTES: usize = 64 * 1024;
 
 fn item<T: DeserializeOwned>(reader: &mut ChunkReader<'_>) -> Result<T, Error> {
+    bounded_item(reader)
+}
+
+fn bounded_item<T: DeserializeOwned>(reader: &mut impl Read) -> Result<T, Error> {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .with_limit(ITEM_BYTES)
@@ -42,6 +46,175 @@ fn item<T: DeserializeOwned>(reader: &mut ChunkReader<'_>) -> Result<T, Error> {
             }
             _ => Error::Encoding(error),
         })
+}
+
+fn copy_cancelled(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    cancelled: &AtomicBool,
+) -> Result<u64, Error> {
+    let mut buffer = [0_u8; 64 * 1024];
+    let mut copied = 0_u64;
+    loop {
+        super::retire::check_cancelled(cancelled)?;
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(copied);
+        }
+        writer.write_all(&buffer[..count])?;
+        copied = copied
+            .checked_add(count as u64)
+            .ok_or(Error::Invalid("journal copy size overflow"))?;
+    }
+}
+
+/// Rewrite a legacy inline journal through SQLite's incremental BLOB API.
+/// This retains the original format and copies unaffected roots byte-for-byte.
+pub(super) fn remove_legacy_root(
+    connection: &Connection,
+    revision: i64,
+    format: i64,
+    removed: &NativePath,
+    staging: &std::path::Path,
+    cancelled: &AtomicBool,
+) -> Result<bool, Error> {
+    if !matches!(format, 1 | 2) {
+        return Err(Error::Invalid("unsupported legacy journal format"));
+    }
+    let mut blob = connection.blob_open("main", "commits", "data", revision, true)?;
+    let size =
+        u64::try_from(blob.len()).map_err(|_| Error::Invalid("invalid legacy journal size"))?;
+    let roots: u64 = bounded_item(&mut blob)?;
+    if roots > 4096 {
+        return Err(Error::Invalid("too many legacy journal roots"));
+    }
+    let mut kept = Vec::new();
+    let mut changed = false;
+    for _ in 0..roots {
+        super::retire::check_cancelled(cancelled)?;
+        let start = blob.stream_position()?;
+        let root: NativePath = bounded_item(&mut blob)?;
+        let selected = root == *removed;
+        if selected && changed {
+            return Err(Error::Invalid("duplicate legacy journal root"));
+        }
+        changed |= selected;
+        let upserts: u64 = bounded_item(&mut blob)?;
+        if upserts > size {
+            return Err(Error::Invalid("invalid legacy journal entry count"));
+        }
+        for _ in 0..upserts {
+            super::retire::check_cancelled(cancelled)?;
+            let _: Record = bounded_item(&mut blob)?;
+        }
+        let removals: u64 = bounded_item(&mut blob)?;
+        if removals > size {
+            return Err(Error::Invalid("invalid legacy journal removal count"));
+        }
+        for _ in 0..removals {
+            super::retire::check_cancelled(cancelled)?;
+            let _: EntryId = bounded_item(&mut blob)?;
+        }
+        let _: Stamp = bounded_item(&mut blob)?;
+        match bounded_item::<u8>(&mut blob)? {
+            0 => {}
+            1 => skip_legacy_scan(&mut blob, size, cancelled)?,
+            _ => return Err(Error::Invalid("invalid legacy journal scan option")),
+        }
+        if format == 2 {
+            let subtrees: u64 = bounded_item(&mut blob)?;
+            if subtrees > size {
+                return Err(Error::Invalid("invalid legacy subtree count"));
+            }
+            for _ in 0..subtrees {
+                super::retire::check_cancelled(cancelled)?;
+                let _: EntryId = bounded_item(&mut blob)?;
+                let _: NativePath = bounded_item(&mut blob)?;
+                skip_legacy_scan(&mut blob, size, cancelled)?;
+            }
+        }
+        let end = blob.stream_position()?;
+        if end < start || end > size {
+            return Err(Error::Invalid("invalid legacy root range"));
+        }
+        if !selected {
+            kept.push((start, end));
+        }
+    }
+    if blob.stream_position()? != size {
+        return Err(Error::Invalid("legacy journal has trailing bytes"));
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let mut temporary = tempfile::tempfile_in(staging)?;
+    bincode::serialize_into(&mut temporary, &(kept.len() as u64))?;
+    for (start, end) in kept {
+        blob.seek(io::SeekFrom::Start(start))?;
+        let length = end - start;
+        if copy_cancelled(&mut (&mut blob).take(length), &mut temporary, cancelled)? != length {
+            return Err(Error::Invalid("truncated legacy journal root"));
+        }
+    }
+    drop(blob);
+    let size = temporary.stream_position()?;
+    let sqlite_size = i32::try_from(size)
+        .map_err(|_| Error::Invalid("legacy journal exceeds SQLite BLOB limit"))?;
+    temporary.rewind()?;
+    if connection.execute(
+        "UPDATE commits SET data = zeroblob(?1) WHERE revision = ?2 AND format = ?3",
+        rusqlite::params![sqlite_size, revision, format],
+    )? != 1
+    {
+        return Err(Error::Invalid("legacy journal changed while retiring root"));
+    }
+    let mut output = connection.blob_open("main", "commits", "data", revision, false)?;
+    if copy_cancelled(&mut temporary, &mut output, cancelled)? != size {
+        return Err(Error::Invalid("rewritten legacy journal size changed"));
+    }
+    output.flush()?;
+    Ok(true)
+}
+
+fn skip_legacy_scan(
+    reader: &mut impl Read,
+    size: u64,
+    cancelled: &AtomicBool,
+) -> Result<(), Error> {
+    let _: [Stamp; 3] = bounded_item(reader)?;
+    let issues: u64 = bounded_item(reader)?;
+    if issues > size {
+        return Err(Error::Invalid("invalid legacy issue count"));
+    }
+    for _ in 0..issues {
+        super::retire::check_cancelled(cancelled)?;
+        let _: NativePath = bounded_item(reader)?;
+        let _: String = bounded_item(reader)?;
+        let length: u64 = bounded_item(reader)?;
+        if length >= u64::from(MAX_PAYLOAD_BYTES) || length > size {
+            return Err(Error::limit(
+                "legacy scan issue",
+                MAX_PAYLOAD_BYTES,
+                "encoded bytes",
+            ));
+        }
+        let mut remaining = length;
+        let mut carry = [0; 3];
+        let mut carry_len = 0;
+        let mut buffer = [0; 8192];
+        while remaining != 0 {
+            super::retire::check_cancelled(cancelled)?;
+            let count = usize::try_from(remaining.min(buffer.len() as u64))
+                .map_err(|_| Error::Invalid("invalid issue length"))?;
+            reader.read_exact(&mut buffer[..count])?;
+            (carry, carry_len) = validate_issue_utf8(carry, carry_len, &buffer[..count])?;
+            remaining -= count as u64;
+        }
+        if carry_len != 0 {
+            return Err(Error::Invalid("invalid scan issue UTF-8"));
+        }
+    }
+    Ok(())
 }
 
 /// Locate removals without retaining upserts. The journal stores upserts first,
@@ -586,6 +759,100 @@ fn write_serialized<T: Serialize + ?Sized>(
         .flush()
         .map_err(|error| Error::Encoding(Box::new(bincode::ErrorKind::Io(error))))?;
     Ok(())
+}
+
+/// Remove one root from a chunked journal while preserving the exact bytes of
+/// every other root. Decoding and copying are bounded independently of the
+/// number of entries in the revision; the temporary file lives beside the DB.
+pub(super) fn remove_root(
+    connection: &Connection,
+    revision: i64,
+    size: usize,
+    removed: &NativePath,
+    staging: &std::path::Path,
+    cancelled: &AtomicBool,
+) -> Result<bool, Error> {
+    let decoder = SemanticDecoder::new(connection, revision, size);
+    let mut cursor = SemanticCursor::default();
+    let mut active: Option<(usize, bool)> = None;
+    let mut kept = Vec::new();
+    let mut changed = false;
+    let mut roots_seen = 0_usize;
+    loop {
+        super::retire::check_cancelled(cancelled)?;
+        let before = cursor.offset;
+        match decoder.step(&mut cursor, 256, true)? {
+            Some(SemanticEvent::Root { path }) => {
+                roots_seen += 1;
+                if active.is_some() || roots_seen > 4096 {
+                    return Err(Error::Invalid("invalid journal root sequence"));
+                }
+                let selected = NativePath::new(&path) == *removed;
+                if selected && changed {
+                    return Err(Error::Invalid("duplicate journal root"));
+                }
+                changed |= selected;
+                active = Some((before, selected));
+            }
+            Some(SemanticEvent::RootEnd) => {
+                let (start, selected) = active
+                    .take()
+                    .ok_or(Error::Invalid("invalid journal root boundary"))?;
+                if cursor.offset < start {
+                    return Err(Error::Invalid("invalid journal root range"));
+                }
+                if !selected {
+                    kept.push((start, cursor.offset));
+                }
+            }
+            Some(SemanticEvent::End) => {
+                if active.is_some() {
+                    return Err(Error::Invalid("unfinished journal root"));
+                }
+                break;
+            }
+            _ => {}
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let mut temporary = tempfile::tempfile_in(staging)?;
+    bincode::serialize_into(&mut temporary, &(kept.len() as u64))?;
+    for (start, end) in kept {
+        let length = end
+            .checked_sub(start)
+            .ok_or(Error::Invalid("invalid journal root range"))?;
+        let reader = ChunkReader::at(connection, revision, size, start)?;
+        let copied = copy_cancelled(&mut reader.take(length as u64), &mut temporary, cancelled)?;
+        if copied != length as u64 {
+            return Err(Error::Invalid("truncated journal root"));
+        }
+    }
+    let length = temporary.stream_position()?;
+    let length = i64::try_from(length)
+        .map_err(|_| Error::Invalid("rewritten journal exceeds SQLite integer range"))?;
+    temporary.rewind()?;
+    connection.execute("DELETE FROM commit_chunks WHERE revision = ?1", [revision])?;
+    if connection.execute(
+        "UPDATE commits SET payload_size = ?1 WHERE revision = ?2 AND format = 3",
+        rusqlite::params![length, revision],
+    )? != 1
+    {
+        return Err(Error::Invalid("journal changed while retiring root"));
+    }
+    let mut writer = ChunkWriter {
+        connection,
+        revision,
+        ordinal: 0,
+        buffer: Vec::with_capacity(CHUNK_BYTES),
+    };
+    let written = copy_cancelled(&mut temporary, &mut writer, cancelled)?;
+    writer.flush()?;
+    if written != length as u64 {
+        return Err(Error::Invalid("rewritten journal size changed"));
+    }
+    Ok(true)
 }
 
 struct StagedJournal<'a> {

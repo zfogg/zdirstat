@@ -73,9 +73,14 @@ For a managed daemon, an MFT request probes each root separately. A supported,
 accessible root without overlapping legacy index data uses the provisional
 direct-MFT source; unavailable or unsupported roots use the walk indexer.
 Slow probes remain pending rather than triggering a second indexer. Direct
-results use best-effort notifications, which can be delayed or missed. Roots
-with existing overlapping index data continue using the walk indexer until a
-safe migration is available; that data is not deleted automatically.
+results use best-effort notifications, which can be delayed or missed. Once a
+direct source for an exact indexed root is verified, the daemon retires that
+root's duplicate entries and removes its records from the replay journal. Other
+roots and their journal records are retained; live clients resnapshot across
+the transition. Ambiguous or overlapping indexed roots remain on walk.
+Retirement rewrites retained history in one transaction, during which other
+index writes wait. Stopping the daemon cancels and rolls back an unfinished
+retirement.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports

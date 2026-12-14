@@ -5,6 +5,7 @@ pub mod candidate_stage;
 mod generated;
 mod queries;
 mod replay;
+mod retire;
 pub mod source;
 pub(crate) use replay::SemanticCursor;
 
@@ -671,6 +672,32 @@ impl Index {
             updates.iter().map(|update| (0, update)),
             false,
         )?;
+        self.check_pinned()?;
+        Ok(revision)
+    }
+
+    /// Retire one indexed root and invalidate retained journal replay. The
+    /// caller must hold the index writer lease and serialize this operation
+    /// with both commits and publication of the returned reset watermark.
+    #[doc(hidden)]
+    pub fn retire_root(&self, root: &Path, expected: Revision) -> Result<Revision, Error> {
+        self.retire_root_cancellable(
+            root,
+            expected,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    /// Like `retire_root`, but rolls back when cancellation is requested.
+    #[doc(hidden)]
+    pub fn retire_root_cancellable(
+        &self,
+        root: &Path,
+        expected: Revision,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Revision, Error> {
+        self.check_pinned()?;
+        let revision = retire::root(&self.database, root, expected, cancelled)?;
         self.check_pinned()?;
         Ok(revision)
     }

@@ -59,7 +59,7 @@ ratatui-core = "0.1"
 rawzip = "0.5.3"
 rayon = "1"
 regex = "1"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["blob", "bundled", "hooks"] }
 russh = { version = "0.66.1", default-features = false, features = [
   "ring",
   "cipher-aes-ctr",

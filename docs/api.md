@@ -386,8 +386,9 @@ The direct worker supervisor can restart a failed source with a fresh instance w
 unavailable advertisement during recovery. A fenced source factory requires independent
 continuity evidence; supervision and filesystem notifications do not establish that evidence.
 An observed candidate distinguishes a still-running startup from a failed probe; only a ready
-candidate is adopted, without reopening its pinned root. Managed startup can select this source for
-roots without overlapping legacy index data and falls back to walking when the candidate fails.
+candidate is adopted, without reopening its pinned root. Managed startup can retire an exact legacy
+root after verifying its direct source; ambiguous overlaps remain on walk. Retirement preserves
+other roots' journal records and inserts a replay gap so connected clients resnapshot.
 `POST /v2/mft/restart` accepts an exact root and current source instance, and returns a bounded
 ticket. `/v2/mft/restart/status` reports pending, failure, or a new verified instance. Only one
 restart per root is admitted at a time. A ready ticket means the source is ready; it does not
