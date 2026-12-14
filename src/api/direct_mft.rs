@@ -1752,6 +1752,60 @@ pub struct DirectoryProgress {
     pub subtree_bytes: crate::snapshot::ByteSizes,
 }
 
+/// Sums for the regular files directly in one directory. No individual file
+/// observations are retained; multi-link files count but do not contribute
+/// bytes until their attribution is known.
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct DirectFileTotals {
+    files: u64,
+    apparent: u64,
+    apparent_known: u64,
+    allocated: u64,
+    allocated_known: u64,
+}
+
+impl DirectFileTotals {
+    fn observe(&mut self, observation: &crate::scan::Observation) -> io::Result<()> {
+        use crate::snapshot::{Bytes, EntryKind};
+        if observation.kind != EntryKind::File {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct file total requires a regular file",
+            ));
+        }
+        let mut next = *self;
+        next.files = next
+            .files
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("MFT file count overflow"))?;
+        if observation.links == Some(1) {
+            for (value, sum, known) in [
+                (
+                    observation.bytes.apparent,
+                    &mut next.apparent,
+                    &mut next.apparent_known,
+                ),
+                (
+                    observation.bytes.allocated,
+                    &mut next.allocated,
+                    &mut next.allocated_known,
+                ),
+            ] {
+                if let Bytes::Known(value) | Bytes::Partial(value) = value {
+                    *sum = sum
+                        .checked_add(value)
+                        .ok_or_else(|| io::Error::other("MFT byte total overflow"))?;
+                    *known = known
+                        .checked_add(1)
+                        .ok_or_else(|| io::Error::other("MFT known-size count overflow"))?;
+                }
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct ProvisionalDirectory {
     parent: Option<u64>,
@@ -1759,6 +1813,24 @@ struct ProvisionalDirectory {
     directories: u64,
     apparent: Option<u64>,
     allocated: Option<u64>,
+    apparent_known: u64,
+    allocated_known: u64,
+    direct_files: DirectFileTotals,
+}
+
+impl ProvisionalDirectory {
+    fn new(parent: Option<u64>) -> Self {
+        Self {
+            parent,
+            files: 0,
+            directories: 0,
+            apparent: None,
+            allocated: None,
+            apparent_known: 0,
+            allocated_known: 0,
+            direct_files: DirectFileTotals::default(),
+        }
+    }
 }
 
 enum TotalsStore {
@@ -1880,6 +1952,117 @@ impl TotalsStore {
 }
 
 impl ProvisionalTotals {
+    /// Replace the direct-file contribution of a completely re-enumerated
+    /// directory. The caller must verify directory identity and completeness;
+    /// a matching checkpoint alone does not establish journal continuity.
+    #[allow(dead_code)]
+    fn replace_direct_files(
+        &mut self,
+        source: &impl FencedMft,
+        id: u64,
+        replacement: DirectFileTotals,
+    ) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("MFT aggregate must be restarted"));
+        }
+        let result = (|| {
+            if source.checkpoint()? != self.checkpoint {
+                return Err(io::Error::other("MFT aggregate checkpoint changed"));
+            }
+            let old = self
+                .store
+                .get(id)?
+                .ok_or_else(|| io::Error::other("MFT aggregate directory missing"))?
+                .direct_files;
+            for totals in [old, replacement] {
+                if totals.apparent_known > totals.files
+                    || totals.allocated_known > totals.files
+                    || (totals.apparent_known == 0 && totals.apparent != 0)
+                    || (totals.allocated_known == 0 && totals.allocated != 0)
+                {
+                    return Err(io::Error::other("invalid MFT direct-file totals"));
+                }
+            }
+            let mut changes = Vec::new();
+            let mut seen = HashSet::new();
+            let mut current = Some(id);
+            while let Some(entry) = current {
+                if changes.len() >= 4096 || !seen.insert(entry) {
+                    return Err(io::Error::other("invalid MFT aggregate ancestry"));
+                }
+                let mut directory = self
+                    .store
+                    .get(entry)?
+                    .ok_or_else(|| io::Error::other("MFT aggregate parent missing"))?;
+                directory.files = directory
+                    .files
+                    .checked_sub(old.files)
+                    .and_then(|v| v.checked_add(replacement.files))
+                    .ok_or_else(|| io::Error::other("invalid MFT file total"))?;
+                for (sum, known, old_sum, old_known, new_sum, new_known) in [
+                    (
+                        &mut directory.apparent,
+                        &mut directory.apparent_known,
+                        old.apparent,
+                        old.apparent_known,
+                        replacement.apparent,
+                        replacement.apparent_known,
+                    ),
+                    (
+                        &mut directory.allocated,
+                        &mut directory.allocated_known,
+                        old.allocated,
+                        old.allocated_known,
+                        replacement.allocated,
+                        replacement.allocated_known,
+                    ),
+                ] {
+                    if sum.is_some() != (*known != 0) {
+                        return Err(io::Error::other("invalid MFT size evidence"));
+                    }
+                    let value = sum
+                        .unwrap_or(0)
+                        .checked_sub(old_sum)
+                        .and_then(|v| v.checked_add(new_sum))
+                        .ok_or_else(|| io::Error::other("invalid MFT byte total"))?;
+                    *known = known
+                        .checked_sub(old_known)
+                        .and_then(|v| v.checked_add(new_known))
+                        .ok_or_else(|| io::Error::other("invalid MFT size count"))?;
+                    if *known == 0 && value != 0 {
+                        return Err(io::Error::other("invalid MFT size evidence"));
+                    }
+                    *sum = (*known != 0).then_some(value);
+                }
+                current = directory.parent;
+                if entry == id {
+                    directory.direct_files = replacement;
+                }
+                changes.push((entry, directory));
+            }
+            if old == replacement {
+                return Ok(());
+            }
+            self.store.batch("BEGIN")?;
+            let write = (|| {
+                for (entry, directory) in changes {
+                    self.store.put(entry, directory)?;
+                }
+                if source.checkpoint()? != self.checkpoint {
+                    return Err(io::Error::other("MFT aggregate checkpoint changed"));
+                }
+                self.store.batch("COMMIT")
+            })();
+            if write.is_err() {
+                let _ = self.store.batch("ROLLBACK");
+            }
+            write
+        })();
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
     pub fn new(checkpoint: Checkpoint, max_directories: usize) -> io::Result<Self> {
         if !(1..=1_000_000).contains(&max_directories) {
             return Err(io::Error::new(
@@ -1887,13 +2070,7 @@ impl ProvisionalTotals {
                 "invalid MFT aggregate bound",
             ));
         }
-        let root = ProvisionalDirectory {
-            parent: None,
-            files: 0,
-            directories: 0,
-            apparent: None,
-            allocated: None,
-        };
+        let root = ProvisionalDirectory::new(None);
         Ok(Self {
             store: TotalsStore::Memory {
                 directories: HashMap::from([(1, root)]),
@@ -1926,16 +2103,7 @@ impl ProvisionalTotals {
             connection,
             _directory: directory,
         };
-        store.put(
-            1,
-            ProvisionalDirectory {
-                parent: None,
-                files: 0,
-                directories: 0,
-                apparent: None,
-                allocated: None,
-            },
-        )?;
+        store.put(1, ProvisionalDirectory::new(None))?;
         Ok(Self {
             store,
             max_directories: usize::MAX,
@@ -1992,6 +2160,16 @@ impl ProvisionalTotals {
             (is_file && item.observation.links == Some(1)).then_some(item.observation.bytes);
         let apparent = sizes.and_then(|s| contribution(s.apparent));
         let allocated = sizes.and_then(|s| contribution(s.allocated));
+        let mut direct = self
+            .store
+            .get(item.parent_id)?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "MFT aggregate parent missing")
+            })?
+            .direct_files;
+        if is_file {
+            direct.observe(&item.observation)?;
+        }
         let mut chain = Vec::new();
         let mut parent = Some(item.parent_id);
         while let Some(id) = parent {
@@ -2012,6 +2190,14 @@ impl ProvisionalTotals {
                 .directories
                 .checked_add(u64::from(is_directory))
                 .ok_or_else(|| io::Error::other("MFT directory count overflow"))?;
+            directory
+                .apparent_known
+                .checked_add(u64::from(apparent.is_some()))
+                .ok_or_else(|| io::Error::other("MFT known-size count overflow"))?;
+            directory
+                .allocated_known
+                .checked_add(u64::from(allocated.is_some()))
+                .ok_or_else(|| io::Error::other("MFT known-size count overflow"))?;
             for (total, added) in [
                 (directory.apparent, apparent),
                 (directory.allocated, allocated),
@@ -2034,23 +2220,20 @@ impl ProvisionalTotals {
             directory.directories += u64::from(is_directory);
             if let Some(value) = apparent {
                 directory.apparent = Some(directory.apparent.unwrap_or(0) + value);
+                directory.apparent_known += 1;
             }
             if let Some(value) = allocated {
                 directory.allocated = Some(directory.allocated.unwrap_or(0) + value);
+                directory.allocated_known += 1;
+            }
+            if id == item.parent_id && is_file {
+                directory.direct_files = direct;
             }
             self.store.put(id, directory)?;
         }
         if is_directory {
-            self.store.put(
-                item.id,
-                ProvisionalDirectory {
-                    parent: Some(item.parent_id),
-                    files: 0,
-                    directories: 0,
-                    apparent: None,
-                    allocated: None,
-                },
-            )?;
+            self.store
+                .put(item.id, ProvisionalDirectory::new(Some(item.parent_id)))?;
             self.directory_count = self
                 .directory_count
                 .checked_add(1)
@@ -5678,6 +5861,24 @@ mod tests {
             totals.drain_updates(&source, 4).unwrap()
         );
         assert!(!temporary.store.has_pending().unwrap());
+        let mut replacement = DirectFileTotals::default();
+        replacement
+            .observe(&make(9, 2, EntryKind::File, Some(1), Bytes::Known(0)).observation)
+            .unwrap();
+        for aggregate in [&mut totals, &mut temporary] {
+            aggregate
+                .replace_direct_files(&source, 2, replacement)
+                .unwrap();
+            let (counts, bytes) = aggregate.get(&source, 1).unwrap().unwrap();
+            assert_eq!((counts.files, counts.directories), (1, 1));
+            assert_eq!(bytes.apparent, Bytes::Partial(0));
+            aggregate
+                .replace_direct_files(&source, 2, DirectFileTotals::default())
+                .unwrap();
+            let (counts, bytes) = aggregate.get(&source, 2).unwrap().unwrap();
+            assert_eq!(counts.files, 0);
+            assert_eq!(bytes.apparent, Bytes::Unknown);
+        }
         temporary
             .apply(4, &make(5, 2, EntryKind::File, Some(1), Bytes::Known(3)))
             .unwrap();
@@ -5712,6 +5913,19 @@ mod tests {
     }
 
     #[test]
+    fn replacement_rejects_a_changed_checkpoint_and_poisoned_aggregate() {
+        let source = source();
+        let mut totals = ProvisionalTotals::new(source.checkpoint().unwrap(), 4).unwrap();
+        source.generation.set(source.generation.get() + 1);
+        assert!(
+            totals
+                .replace_direct_files(&source, 1, DirectFileTotals::default())
+                .is_err()
+        );
+        assert!(totals.get(&source, 1).is_err());
+    }
+
+    #[test]
     fn temporary_aggregate_preserves_sqlite_full_error() {
         let source = source();
         let mut totals = ProvisionalTotals::temporary(source.checkpoint().unwrap()).unwrap();
@@ -5726,10 +5940,7 @@ mod tests {
             .unwrap();
         let value = ProvisionalDirectory {
             parent: Some(1),
-            files: 0,
-            directories: 0,
-            apparent: None,
-            allocated: None,
+            ..ProvisionalDirectory::new(None)
         };
         let error = (2..10_000)
             .find_map(|id| totals.store.put(id, value).err())
