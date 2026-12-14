@@ -131,7 +131,15 @@ impl Proxy {
         .await?;
         let mut events = 0usize;
         let replacement = loop {
-            let reply = read_frame_async::<Response>(&mut stream).await?;
+            let reply = tokio::select! {
+                reply = read_frame_async::<Response>(&mut stream) => reply?,
+                _ = async {
+                    loop {
+                        if self.session.read().ok().and_then(|current| current.clone()).as_ref() != Some(&session) { break; }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                } => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "direct restart owner disconnected")),
+            };
             match reply.message {
                 Response::Event { .. } if reply.id == 0 && events < 64 => events += 1,
                 Response::DirectRestart {
@@ -1704,6 +1712,10 @@ mod tests {
         struct Control {
             root: PathBuf,
             source: std::sync::Mutex<super::super::DirectSource>,
+            stall_restart: Arc<AtomicBool>,
+            restart_entered: Arc<AtomicBool>,
+            pending_restart:
+                std::sync::Mutex<Option<tokio::sync::oneshot::Sender<io::Result<String>>>>,
         }
         impl IndexerControl for Control {
             fn roots(&self) -> Vec<PathBuf> {
@@ -1735,6 +1747,12 @@ mod tests {
                 if root != self.root || source.instance != expected {
                     return Err(io::ErrorKind::NotFound.into());
                 }
+                if self.stall_restart.load(Ordering::Acquire) {
+                    let (reply, received) = tokio::sync::oneshot::channel();
+                    *self.pending_restart.lock().unwrap() = Some(reply);
+                    self.restart_entered.store(true, Ordering::Release);
+                    return Ok(received);
+                }
                 source.instance = match expected.as_bytes().first() {
                     Some(b'b') => "c".repeat(32),
                     Some(b'c') => "d".repeat(32),
@@ -1756,6 +1774,8 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
         let block_scan = Arc::new(AtomicBool::new(false));
+        let stall_restart = Arc::new(AtomicBool::new(false));
+        let restart_entered = Arc::new(AtomicBool::new(false));
         let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, {
             let root = root.clone();
             let entered = entered.clone();
@@ -1788,6 +1808,9 @@ mod tests {
                     instance: "b".repeat(32),
                     sender: sender.clone(),
                 }),
+                stall_restart: stall_restart.clone(),
+                restart_entered: restart_entered.clone(),
+                pending_restart: std::sync::Mutex::new(None),
             }),
             previews,
         )
@@ -2129,10 +2152,34 @@ mod tests {
         })
         .await
         .unwrap();
-        recovery_monitor.abort();
-        let _ = recovery_monitor.await;
+        stall_restart.store(true, Ordering::Release);
+        let current = recovery_api.bridge_direct_source(&root).unwrap().instance;
+        let pending_restart = recovery_api.bridge_restart_direct(&root, &current).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !restart_entered.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
         recovery_actor.abort();
         let _ = recovery_actor.await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), pending_restart)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while recovery_api.bridge_direct_source(&root).is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        recovery_monitor.abort();
+        let _ = recovery_monitor.await;
         sender.shutdown();
         worker.join().unwrap().unwrap();
     }
