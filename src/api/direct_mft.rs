@@ -3446,6 +3446,24 @@ impl DirectRequests {
 }
 
 impl DirectRequestSender {
+    pub(super) fn continuous_hints(
+        &self,
+    ) -> io::Result<Option<std::sync::Arc<super::direct_changes::ContinuousHints>>> {
+        self.startup
+            .continuous_hints
+            .lock()
+            .map(|watch| watch.clone())
+            .map_err(|_| io::Error::other("continuous MFT watch unavailable"))
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_continuous_hints(
+        &self,
+        watch: std::sync::Arc<super::direct_changes::ContinuousHints>,
+    ) {
+        *self.startup.continuous_hints.lock().unwrap() = Some(watch);
+    }
+
     pub(super) fn mark_traversal_finished(&self) {
         self.startup
             .traversal_finished
@@ -3988,6 +4006,20 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
                 let source = std::sync::Arc::new(crate::scan::PinnedScopedIndex::open_with_flow(
                     &root, &flow,
                 )?);
+                if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                // Only register a recursive watch after the NTFS probe succeeds.
+                // Unsupported roots fall back without watching the entire tree.
+                let mut continuous = startup.continuous_hints.lock()
+                    .map_err(|_| io::Error::other("continuous MFT watch unavailable"))?;
+                if continuous.is_none() {
+                    match super::direct_changes::ContinuousHints::open(source.root_path()) {
+                        Ok(watch) => *continuous = Some(std::sync::Arc::new(watch)),
+                        Err(error) => eprintln!("zdirstat: continuous MFT change hints unavailable: {error}; replacement scans remain full"),
+                    }
+                }
+                drop(continuous);
                 #[cfg(windows)]
                 if estimate_initial_rate && source.root_path().parent().is_none() && source.record_capacity() > 0 {
                     let rate = estimated_direct_rate(per_second, estimate_initial_rate, true, source.record_capacity());
