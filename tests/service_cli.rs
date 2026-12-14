@@ -46,6 +46,42 @@ fn scopes_are_mutually_exclusive_and_bad_roots_fail_before_install() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("State installed"));
 }
 
+#[cfg(unix)]
+#[test]
+fn unreadable_user_root_is_rejected_before_installation() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return;
+    }
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("restricted");
+    let config = temporary.path().join("config");
+    let state = temporary.path().join("state");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .args(["service", "install", "--user", "--start=false", "--root"])
+        .arg(&root)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_STATE_HOME", &state)
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read service root"));
+    assert!(
+        !config.exists(),
+        "installer wrote configuration for an unreadable root"
+    );
+    assert!(
+        !state.join("zdirstat/zdirstat").exists(),
+        "installer created service state for an unreadable root"
+    );
+}
+
 #[test]
 fn standalone_server_and_indexer_expose_root_and_database_options() {
     let server = run(&["server", "--help"]);
