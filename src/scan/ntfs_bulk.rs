@@ -75,9 +75,10 @@ pub(super) fn visit_selected(
     let source = mft
         .byte_reader_with_buffer_size(BUFFER)
         .map_err(io::Error::other)?;
-    let reader = BufferedSeeker::new(4 * 1024 * 1024, source);
     let options = MftStreamOptions::new(mft.file_record_size()).map_err(io::Error::other)?;
-    let mut stream = MftStream::from_reader(reader, options).map_err(io::Error::other)?;
+    // The volume reader already caches 4 MiB. A second 4 MiB BufReader adds
+    // another copy while providing no additional read-ahead.
+    let mut stream = MftStream::from_reader(source, options).map_err(io::Error::other)?;
     for &reference in references {
         let number = reference & RECORD_MASK;
         if number >= mft.record_count() {

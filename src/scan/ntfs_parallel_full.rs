@@ -200,10 +200,9 @@ where
                         let source = mft
                             .byte_reader_with_buffer_size(BUFFER_SIZE)
                             .map_err(io::Error::other)?;
-                        let reader = super::ntfs_bulk::BufferedSeeker::new(4 * 1024 * 1024, source);
                         let options = ntfs_mft::MftStreamOptions::new(record_size)
                             .map_err(io::Error::other)?;
-                        let mut stream = ntfs_mft::MftStream::from_reader(reader, options)
+                        let mut stream = ntfs_mft::MftStream::from_reader(source, options)
                             .map_err(io::Error::other)?;
                         if stream.record_count() != total {
                             return Err(io::Error::other("NTFS MFT length changed"));
