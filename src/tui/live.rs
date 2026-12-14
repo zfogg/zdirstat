@@ -569,19 +569,38 @@ impl LiveView {
                     } else {
                         "First scan"
                     };
+                    let detail = progress
+                        .message
+                        .as_deref()
+                        .filter(|message| progress.issues > 0 && !message.is_empty())
+                        .map(|message| {
+                            let mut chars = message.chars();
+                            let bounded: String = chars.by_ref().take(512).collect();
+                            let truncated = chars.next().is_some();
+                            let glyphs = if unicode {
+                                crate::map::Glyphs::Utf8
+                            } else {
+                                crate::map::Glyphs::Ascii
+                            };
+                            let escaped = crate::map::escape_label(bounded.as_ref(), glyphs);
+                            format!(" | {escaped}{}", if truncated { "..." } else { "" })
+                        })
+                        .unwrap_or_default();
                     if let Some(loading) = progress.loading {
                         return format!(
-                            "{} | {} | {} issues",
+                            "{} | {} | {} issues{}",
                             caption(stage),
                             crate::loading::progress_line(loading, frame, unicode),
-                            progress.issues
+                            progress.issues,
+                            detail
                         );
                     }
                     return format!(
-                        "{} | {} observed | {} issues",
+                        "{} | {} observed | {} issues{}",
                         caption(stage),
                         progress.observed,
-                        progress.issues
+                        progress.issues,
+                        detail
                     );
                 }
                 RefreshPhase::Complete => {}

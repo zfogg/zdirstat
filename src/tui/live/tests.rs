@@ -86,6 +86,43 @@ async fn websocket_progress_preserves_file_and_mft_counts() {
         assert!(first.contains(&format!("{}/{}", loading.completed, loading.total.unwrap())));
         assert_ne!(first, second);
     }
+    api.progress(Progress {
+        root: root.clone(),
+        phase: RefreshPhase::Scanning,
+        observed: 10,
+        issues: 1,
+        message: Some("Scan issues: bad\nname: PermissionDenied".into()),
+        loading: None,
+    });
+    let view = until(&mut feed, |view| {
+        view.progress
+            .as_ref()
+            .is_some_and(|progress| progress.issues == 1)
+    })
+    .await;
+    let status = view.status_with_loading(None, 0, true);
+    assert!(
+        status.contains("Scan issues: bad\\nname: PermissionDenied"),
+        "{status}"
+    );
+    assert!(!status.contains('\n'));
+    api.progress(Progress {
+        root: root.clone(),
+        phase: RefreshPhase::Scanning,
+        observed: 11,
+        issues: 2,
+        message: Some("x".repeat(1024)),
+        loading: None,
+    });
+    let view = until(&mut feed, |view| {
+        view.progress
+            .as_ref()
+            .is_some_and(|progress| progress.issues == 2)
+    })
+    .await;
+    let status = view.status_with_loading(None, 0, false);
+    assert!(status.ends_with("..."));
+    assert!(status.len() < 600);
     drop(feed);
     server.abort();
 }
