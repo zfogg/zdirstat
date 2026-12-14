@@ -1405,6 +1405,202 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn background_restarts_after_refresh_subscriber_disconnects() {
+        use std::{
+            io,
+            ops::ControlFlow,
+            path::PathBuf,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+        use zdirstat::api::{
+            self,
+            direct_mft::{DirectQuery, DirectRestartState, DirectoryProgress, QueryPage},
+        };
+        struct Source {
+            root: PathBuf,
+            sent: bool,
+            scans: Arc<AtomicUsize>,
+        }
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<zdirstat::index::IndexedEntry>>> {
+                if self.sent {
+                    return Ok(None);
+                }
+                self.sent = true;
+                self.scans.fetch_add(1, Ordering::AcqRel);
+                Ok(Some(vec![
+                    api::direct_mft::ObservedLink {
+                        id: 2,
+                        parent_id: 1,
+                        link: api::direct_mft::LinkIdentity {
+                            parent: 1,
+                            reference: 2,
+                            name: "fresh".into(),
+                        },
+                        observation: zdirstat::scan::Observation {
+                            path: self.root.join("fresh"),
+                            kind: zdirstat::snapshot::EntryKind::File,
+                            object: None,
+                            links: Some(1),
+                            bytes: zdirstat::snapshot::ByteSizes {
+                                apparent: zdirstat::snapshot::Bytes::Known(1),
+                                allocated: zdirstat::snapshot::Bytes::Known(1),
+                            },
+                            observed_at: std::time::SystemTime::UNIX_EPOCH,
+                            modified_at: None,
+                            created_at: None,
+                        },
+                    }
+                    .into_provisional_indexed(),
+                ]))
+            }
+            fn lookup(&self, _: u64) -> io::Result<zdirstat::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let api = api::Api::new(index.clone(), Arc::new(super::ManagedRefresh(walk))).unwrap();
+        let starts = Arc::new(AtomicUsize::new(0));
+        let scans = Arc::new(AtomicUsize::new(0));
+        let supervisor =
+            api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+                let root = root.clone();
+                let starts = starts.clone();
+                let scans = scans.clone();
+                move || {
+                    starts.fetch_add(1, Ordering::AcqRel);
+                    let root = root.clone();
+                    let scans = scans.clone();
+                    api::direct_mft::spawn_direct_worker(2, move |requests| {
+                        api::direct_mft::serve_direct_requests(
+                            &mut Source {
+                                root,
+                                sent: false,
+                                scans,
+                            },
+                            requests,
+                        );
+                        Ok(())
+                    })
+                }
+            });
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let monitor_api = api.clone();
+        let monitor_root = root.clone();
+        let monitor = tokio::spawn(async move {
+            super::monitor_managed_direct(
+                supervisor,
+                &monitor_root,
+                &monitor_api,
+                &mut stopped,
+                Duration::from_secs(15),
+                true,
+            )
+            .await
+        });
+        let client = api::Client::in_process(api.clone());
+        let first =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let roots = client.direct_mft_roots().await.unwrap();
+                    if let Some(source) = roots.first()
+                        && client.status().await.unwrap().progress.iter().any(|item| {
+                            item.root == root && item.phase == api::RefreshPhase::Complete
+                        })
+                    {
+                        break source.instance.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        let ticket = client.restart_direct_mft(&root, &first).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match client
+                    .direct_mft_restart_status(&ticket)
+                    .await
+                    .unwrap()
+                    .state
+                {
+                    DirectRestartState::Ready { instance } => break instance,
+                    DirectRestartState::Pending => {
+                        tokio::time::sleep(Duration::from_millis(20)).await
+                    }
+                    DirectRestartState::Failed { message } => panic!("refresh failed: {message}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let mut stream = client
+            .subscribe_restarted_direct_mft(&root, &second, &ticket)
+            .await
+            .unwrap();
+        assert!(matches!(
+            stream.recv().await.unwrap(),
+            api::direct_live::DirectLiveEvent::Batch { .. }
+        ));
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let roots = client.direct_mft_roots().await.unwrap();
+                if roots
+                    .first()
+                    .is_some_and(|source| source.instance != second)
+                    && scans.load(Ordering::Acquire) >= 3
+                    && client
+                        .status()
+                        .await
+                        .unwrap()
+                        .progress
+                        .iter()
+                        .any(|item| item.root == root && item.phase == api::RefreshPhase::Complete)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("background traversal did not restart after refresh disconnect");
+        assert!(starts.load(Ordering::Acquire) >= 3);
+        assert!(index.read().unwrap().roots().unwrap().is_empty());
+        stop.send(true).unwrap();
+        assert!(monitor.await.unwrap().is_none());
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn failed_direct_candidate_is_added_to_walk_backend() {
         use std::sync::Arc;
         let temp = tempfile::tempdir().unwrap();
