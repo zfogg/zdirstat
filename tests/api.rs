@@ -1014,10 +1014,7 @@ async fn standalone_mft_index_reports_walk_fallback() {
     indexer.kill().unwrap();
     let output = indexer.wait_with_output().unwrap();
     finished.expect("standalone walk fallback did not finish");
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("standalone direct MFT indexing is unavailable; using filesystem walk")
-    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("direct MFT unavailable"));
 }
 
 #[tokio::test]

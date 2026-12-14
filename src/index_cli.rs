@@ -168,12 +168,48 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let lease = Arc::new(lease);
     let index = Index::open(&database)?;
     let roots = vec![root.clone()];
-    if matches
+    let requested_mft = matches
         .get_one::<String>("scan-method")
-        .is_some_and(|value| value == "mft")
-    {
-        eprintln!("standalone direct MFT indexing is unavailable; using filesystem walk");
+        .is_some_and(|value| value == "mft");
+    let configured = RefreshHandle::new(roots.clone())?.roots();
+    let internal_paths = if requested_mft {
+        match zdirstat::daemon::ServiceInternalPaths::register(
+            &data,
+            &crate::process_log::directory(),
+            &database,
+            &configured,
+        ) {
+            Ok(paths) => paths,
+            Err(error) => {
+                eprintln!("direct MFT unavailable: cannot protect indexer paths: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let classify = requested_mft
+        && internal_paths.is_some()
+        && cfg!(any(windows, target_os = "linux", target_os = "macos"));
+    let mut candidates = Vec::new();
+    let mut walk_roots = Vec::new();
+    let read = index.read()?;
+    let indexed_roots = read.roots()?;
+    for configured_root in &configured {
+        match classify
+            .then(|| crate::daemon_cli::legacy_direct_candidate(configured_root, &indexed_roots))
+            .flatten()
+        {
+            Some(legacy) => {
+                let legacy = legacy
+                    .map(|path| read.root_revision(&path).map(|revision| (path, revision)))
+                    .transpose()?;
+                candidates.push((configured_root.clone(), legacy));
+            }
+            None => walk_roots.push(configured_root.clone()),
+        }
     }
+    drop(read);
     let settings = Settings {
         roots: roots.clone(),
         ntfs_mft: false,
@@ -181,15 +217,21 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         index_file: Some(database.clone()),
         ..Settings::default()
     };
-    let handle = RefreshHandle::new(roots)?;
-    let direct_api = Api::new(
-        index.clone(),
-        Arc::new(crate::daemon_cli::ManagedRefresh(handle.clone())),
-    )?;
+    let rate = settings.observations_per_second.get() as usize;
+    let handle = RefreshHandle::new(walk_roots)?;
+    let refresh: Arc<dyn api::Refresh> = if classify {
+        Arc::new(crate::daemon_cli::ClassifiedRefresh {
+            roots: configured.clone(),
+            walk: crate::daemon_cli::ManagedRefresh(handle.clone()),
+        })
+    } else {
+        Arc::new(crate::daemon_cli::ManagedRefresh(handle.clone()))
+    };
+    let direct_api = Api::new(index.clone(), refresh)?;
     let control = IndexerBridgeControl {
-        roots: handle.roots(),
+        roots: configured,
         walk: handle.clone(),
-        api: direct_api,
+        api: direct_api.clone(),
     };
     crate::api_cli::runtime()?.block_on(async {
         let (previews, receiver) = zdirstat::api::bridge::PreviewPublisher::channel();
@@ -201,11 +243,12 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
             receiver,
             Some(progress_receiver),
         )?;
-        let indexer = Runtime::start_with_preview(
+        let commit_api = direct_api.clone();
+        let indexer = Runtime::start_revisions_with_preview(
             index,
             settings,
-            handle,
-            |_| Ok(()),
+            handle.clone(),
+            move |revisions| Ok(commit_api.publish_revisions(revisions)?),
             move |status| {
                 let phase = if status.committing {
                     zdirstat::api::RefreshPhase::Committing
@@ -228,14 +271,38 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                 previews.publish(preview);
             },
         )?;
+        let (classification_stop, stopped) = tokio::sync::watch::channel(false);
+        let mut classifications = Vec::new();
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        for (root, legacy) in candidates {
+            classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
+                root,
+                legacy,
+                direct_api.clone(),
+                handle.clone(),
+                rate,
+                false,
+                stopped.clone(),
+            )));
+        }
         eprintln!(
             "zdirstat indexing {root:?}; database {}",
             database.display()
         );
         let mut interrupt = crate::api_cli::interrupt_signal()?;
         interrupt.wait().await;
+        classification_stop.send_replace(true);
+        for mut task in classifications {
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
+                .await
+                .is_err()
+            {
+                task.abort();
+            }
+        }
         drop(indexer);
         drop(bridge);
+        drop(internal_paths);
         Ok::<(), std::io::Error>(())
     })?;
     Ok(())
