@@ -80,10 +80,15 @@ case "$(uname -s)" in
             data=/var/lib/zdirstat/$name
             definition=/etc/systemd/system/$unit
         else
-            program=${XDG_DATA_HOME:-$HOME/.local/share}/zdirstat/$name/bin
-            config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/zdirstat/$name
-            data=${XDG_STATE_HOME:-$HOME/.local/state}/zdirstat/$name
-            definition=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit
+            # The XDG base-directory specification requires absolute paths;
+            # ignore relative values and use the corresponding home default.
+            case ${XDG_DATA_HOME:-} in /*) data_home=$XDG_DATA_HOME ;; *) data_home=$HOME/.local/share ;; esac
+            case ${XDG_CONFIG_HOME:-} in /*) config_home=$XDG_CONFIG_HOME ;; *) config_home=$HOME/.config ;; esac
+            case ${XDG_STATE_HOME:-} in /*) state_home=$XDG_STATE_HOME ;; *) state_home=$HOME/.local/state ;; esac
+            program=$data_home/zdirstat/$name/bin
+            config_dir=$config_home/zdirstat/$name
+            data=$state_home/zdirstat/$name
+            definition=$config_home/systemd/user/$unit
         fi
         journal_scope=; [ "$scope" = system ] || journal_scope="--user "
         logs="$data/logs/service.<pid>.log (or journalctl ${journal_scope}-u $unit)"

@@ -220,6 +220,68 @@ fn user_install_without_start_registers_and_preserves_existing_config() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn user_install_ignores_relative_xdg_paths() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    let commands = temporary.path().join("commands");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&commands).unwrap();
+    let systemctl = commands.join("systemctl");
+    fs::write(&systemctl, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(commands).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .args(["service", "install", "--user", "--start=false", "--root"])
+        .arg(&root)
+        .env("HOME", temporary.path())
+        .env("XDG_CONFIG_HOME", "relative-config")
+        .env("XDG_DATA_HOME", "relative-data")
+        .env("XDG_STATE_HOME", "relative-state")
+        .env("PATH", path)
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        temporary
+            .path()
+            .join(".config/zdirstat/zdirstat/config.toml")
+            .is_file()
+    );
+    assert!(
+        temporary
+            .path()
+            .join(".config/systemd/user/zdirstat.service")
+            .is_file()
+    );
+    assert!(
+        temporary
+            .path()
+            .join(".local/share/zdirstat/zdirstat/bin/zdirstat")
+            .is_file()
+    );
+    assert!(
+        temporary
+            .path()
+            .join(".local/state/zdirstat/zdirstat")
+            .is_dir()
+    );
+}
+
 #[test]
 fn standalone_server_and_indexer_expose_root_and_database_options() {
     let server = run(&["server", "--help"]);
