@@ -282,9 +282,6 @@ impl IncrementalDirectorySource for DirectMftPageSource {
         if self.pager.is_finished() {
             return Ok(None);
         }
-        if let Some(deadline) = self.next_materialize {
-            tokio::time::sleep_until(deadline).await;
-        }
         // A cancelled request may have consumed a single-use server cursor.
         // Poison this source if the future is dropped in flight; retrying it
         // could otherwise silently skip a page.
@@ -299,30 +296,82 @@ impl IncrementalDirectorySource for DirectMftPageSource {
                 }
             }
         }
-        let response = {
+        let deadline = self
+            .next_materialize
+            .unwrap_or_else(tokio::time::Instant::now);
+        let pager = &mut self.pager;
+        let client = &self.client;
+        let response: Result<_, Error> = {
             let mut guard = ReadGuard {
                 failed: &mut self.failed,
                 complete: false,
             };
-            let result = self.pager.next_page(&self.client).await;
+            let result = async {
+                const TARGET_ENTRIES: usize = 4096;
+                const MAX_ENTRIES: usize = TARGET_ENTRIES + super::MAX_QUERY_PAGE as usize;
+                const TARGET_PATH_BYTES: usize = 8 * 1024 * 1024;
+                const MAX_PATH_BYTES: usize = 16 * 1024 * 1024;
+                let mut entries = Vec::new();
+                let mut path_bytes = 0usize;
+                let mut has_more = true;
+                while has_more {
+                    let Some(page) = pager.next_page(client).await? else {
+                        has_more = false;
+                        break;
+                    };
+                    has_more = page.next.is_some();
+                    if entries
+                        .len()
+                        .checked_add(page.entries.len())
+                        .is_none_or(|count| count > MAX_ENTRIES)
+                    {
+                        return Err(Error::Protocol(
+                            "direct MFT batch entry limit exceeded".into(),
+                        ));
+                    }
+                    for child in &page.entries {
+                        path_bytes = path_bytes
+                            .checked_add(child.entry.path.as_os_str().len().saturating_mul(4))
+                            .ok_or_else(|| {
+                                Error::Protocol("direct MFT batch path limit exceeded".into())
+                            })?;
+                        if path_bytes > MAX_PATH_BYTES {
+                            return Err(Error::Protocol(
+                                "direct MFT batch path limit exceeded".into(),
+                            ));
+                        }
+                    }
+                    entries.extend(page.entries);
+                    if !has_more
+                        || tokio::time::Instant::now() >= deadline
+                        || entries.len() >= TARGET_ENTRIES
+                        || path_bytes >= TARGET_PATH_BYTES
+                    {
+                        break;
+                    }
+                }
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+                Ok((entries, has_more))
+            }
+            .await;
             guard.complete = true;
             result
         };
-        let page = match response {
-            Ok(Some(page)) => page,
-            Ok(None) => return Ok(None),
+        let (entries, has_more) = match response {
+            Ok(value) => value,
             Err(error) => {
                 self.failed = true;
                 return Err(error);
             }
         };
-        let has_more = page.next.is_some();
-        let snapshot = if page.entries.is_empty() && has_more {
+        let snapshot = if entries.is_empty() && has_more {
             None
         } else {
             match self
                 .accumulated
-                .accept(page.entries)
+                .accept(entries)
                 .and_then(|snapshot| self.with_ancestors(snapshot))
             {
                 Ok(snapshot) => Some(snapshot),
@@ -630,5 +679,125 @@ mod direct_page_tests {
         assert!(parent.open_parent().unwrap().is_none());
         nested.failed = true;
         assert!(nested.open_parent().is_err());
+    }
+
+    #[tokio::test]
+    async fn fetching_pages_continues_before_the_next_render_deadline() {
+        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct NoRoots;
+        impl crate::api::Refresh for NoRoots {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &std::path::Path) -> crate::api::RefreshReply {
+                unreachable!()
+            }
+        }
+        struct Pages {
+            root: PathBuf,
+            calls: Arc<AtomicUsize>,
+        }
+        impl DirectQuery for Pages {
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> std::io::Result<QueryPage> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                let name = format!("file{n}");
+                let entry = ObservedLink {
+                    id: n as u64 + 2,
+                    parent_id: 1,
+                    link: LinkIdentity {
+                        parent: 1,
+                        reference: n as u64 + 2,
+                        name: name.clone().into(),
+                    },
+                    observation: Observation {
+                        path: self.root.join(name),
+                        kind: EntryKind::File,
+                        object: None,
+                        links: Some(1),
+                        bytes: ByteSizes {
+                            apparent: Bytes::Known(3),
+                            allocated: Bytes::Known(4),
+                        },
+                        observed_at: SystemTime::UNIX_EPOCH,
+                        modified_at: None,
+                        created_at: None,
+                    },
+                }
+                .into_provisional_indexed();
+                Ok(QueryPage {
+                    entries: vec![entry],
+                    next: (n < 2).then(|| format!("{:048x}", n + 1)),
+                })
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> std::io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> std::io::Result<Observation> {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+            fn take_directory_updates(
+                &mut self,
+                _: usize,
+            ) -> std::io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = crate::api::Api::new(index, Arc::new(NoRoots)).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let worker_calls = calls.clone();
+        let worker_root = root.clone();
+        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut Pages {
+                    root: worker_root,
+                    calls: worker_calls,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let instance = api.attach_direct(root.clone(), sender).unwrap();
+        let client = Client::in_process(api.clone());
+        let handle = super::super::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root.clone(),
+            instance,
+            id: EntryId(1),
+        };
+        let mut source = DirectMftPageSource::new(client, handle, 1).unwrap();
+        source.next_materialize = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), source.next_snapshot())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            3,
+            "page reads should not wait for rendering"
+        );
+        assert!(source.failed, "cancelled buffered pages must not be reused");
+        assert!(api.detach_direct(&root).unwrap());
+        worker.join().unwrap().unwrap();
     }
 }
