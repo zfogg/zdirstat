@@ -317,6 +317,9 @@ impl PinnedScopedIndex {
             self.object,
             flow,
         )?;
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         if native::observe(&self.root)?.0.object != Some(self.object) {
             return Err(io::Error::other(
                 "NTFS worker root changed during verification",
