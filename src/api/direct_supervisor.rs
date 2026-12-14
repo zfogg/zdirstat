@@ -301,10 +301,9 @@ impl DirectCandidate {
                     .continuous_hints()?
                     .filter(|watch| watch.signal().generation().is_ok());
                 let hints = match continuous.as_ref() {
-                    Some(watch) => watch.drain().and_then(|hints| match worker_hints {
-                        Some(other) => hints.merge(other),
-                        None => Some(hints),
-                    }),
+                    Some(watch) => {
+                        super::direct_changes::merge_complete_batches(worker_hints, watch.drain())
+                    }
                     None => worker_hints,
                 };
                 let worker = super::direct_mft::spawn_observed_scoped_mft_with_policy(

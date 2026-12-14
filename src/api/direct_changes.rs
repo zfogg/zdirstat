@@ -50,6 +50,15 @@ impl ChangeHints {
     }
 }
 
+/// Both intervals must be complete. A later valid batch cannot repair a lost
+/// earlier interval; callers must use an unprioritized full traversal.
+pub(super) fn merge_complete_batches(
+    earlier: Option<ChangeHints>,
+    later: Option<ChangeHints>,
+) -> Option<ChangeHints> {
+    earlier?.merge(later?)
+}
+
 pub(super) struct PendingChanges {
     root: PathBuf,
     state: Mutex<Option<(ChangeHints, usize)>>,
@@ -396,6 +405,25 @@ mod tests {
                 .collect(),
         };
         assert!(ChangeHints::default().merge(oversized).is_none());
+    }
+
+    #[test]
+    fn lost_interval_cannot_be_repaired_by_a_later_valid_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let earlier = PendingChanges::new(&root);
+        let later = PendingChanges::new(&root);
+        earlier.record(&Event::new(EventKind::Any));
+        later.record(&Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("later")));
+        assert!(merge_complete_batches(earlier.take(), later.take()).is_none());
+
+        let earlier = PendingChanges::new(&root);
+        let later = PendingChanges::new(&root);
+        earlier.record(
+            &Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("earlier")),
+        );
+        later.record(&Event::new(EventKind::Any));
+        assert!(merge_complete_batches(earlier.take(), later.take()).is_none());
     }
 
     #[test]

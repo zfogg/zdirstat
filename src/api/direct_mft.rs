@@ -4285,10 +4285,7 @@ where
     // Include notifications seen while the volume was reopening. If that
     // interval lost coverage, discard ordering hints and scan normally.
     let hints = match &continuous_owner {
-        Some(watch) => watch.drain().and_then(|new| match hints {
-            Some(previous) => new.merge(previous),
-            None => Some(new),
-        }),
+        Some(watch) => super::direct_changes::merge_complete_batches(hints, watch.drain()),
         None => hints,
     };
     let frontier = TemporaryFrontier::with_hints(hints)?;
