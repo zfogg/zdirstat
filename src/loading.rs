@@ -126,14 +126,14 @@ pub fn progress_line(progress: LoadingProgress, frame: usize, unicode: bool) -> 
     )
 }
 
-/// Keep the count visible when a terminal row is too narrow for the full
-/// phase label and bar. The caller still clips exceptionally small rows.
+/// Keep the count visible when possible and never exceed the available cells.
 pub fn progress_line_for_width(
     progress: LoadingProgress,
     frame: usize,
     unicode: bool,
     width: usize,
 ) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
     use unicode_width::UnicodeWidthStr;
     let full = progress_line(progress, frame, unicode);
     if full.width() <= width {
@@ -149,11 +149,30 @@ pub fn progress_line_for_width(
     let total = progress
         .total
         .map_or_else(|| "?".to_owned(), |total| total.to_string());
-    format!(
-        "{label} {}/{total}  {}",
-        progress.completed,
-        animation_icon(frame, unicode)
-    )
+    let count = format!("{}/{total}", progress.completed);
+    let short = format!("{label} {count}  {}", animation_icon(frame, unicode));
+    if short.width() <= width {
+        return short;
+    }
+    let plain = format!("{label} {count}");
+    if plain.width() <= width {
+        return plain;
+    }
+    if count.width() <= width {
+        return count;
+    }
+    let mut used = 0;
+    count
+        .graphemes(true)
+        .take_while(|grapheme| {
+            let next = used + grapheme.width();
+            if next > width {
+                return false;
+            }
+            used = next;
+            true
+        })
+        .collect()
 }
 
 /// Implemented by every producer that can report work in progress.
@@ -262,8 +281,13 @@ impl TerminalLoading {
                         }
                         if now.duration_since(start) >= Duration::from_millis(150) {
                             let mut stderr = io::stderr().lock();
-                            let _ =
-                                write!(stderr, "\r\x1b[2K{}", progress_line(view, frame, unicode));
+                            // Reserve the final column: some terminals wrap as
+                            // soon as it is filled, leaving an uncleared row.
+                            let width = crossterm::terminal::size()
+                                .map(|(columns, _)| usize::from(columns).saturating_sub(1))
+                                .unwrap_or(79);
+                            let line = progress_line_for_width(view, frame, unicode, width);
+                            let _ = write!(stderr, "\r\x1b[2K{line}");
                             let _ = stderr.flush();
                             shown = true;
                             frame += 1;
@@ -316,6 +340,29 @@ mod tests {
         assert!(narrow.contains("Scanning 42/123"));
         assert!(unicode_width::UnicodeWidthStr::width(narrow.as_str()) <= 24);
         assert_ne!(narrow, progress_line_for_width(progress, 1, true, 24));
+    }
+
+    #[test]
+    fn progress_fits_even_extremely_narrow_rows() {
+        use unicode_width::UnicodeWidthStr;
+        for unicode in [false, true] {
+            for width in 0..80 {
+                let progress = LoadingProgress {
+                    kind: LoadingKind::Files,
+                    completed: u64::MAX,
+                    total: Some(u64::MAX),
+                };
+                let line = progress_line_for_width(progress, 3, unicode, width);
+                assert!(line.width() <= width, "{width}: {line:?}");
+                assert!(!line.contains(['\r', '\n']));
+            }
+        }
+        let progress = LoadingProgress {
+            kind: LoadingKind::Files,
+            completed: 42,
+            total: Some(123),
+        };
+        assert_eq!(progress_line_for_width(progress, 0, true, 6), "42/123");
     }
 
     #[test]
