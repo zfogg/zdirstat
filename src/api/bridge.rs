@@ -238,7 +238,9 @@ impl SharedDirectCursor {
                     directories,
                     ..
                 } => {
-                    if entries.len() > 512 || directories.len() > 512 {
+                    if entries.len() > super::direct_live::MAX_BATCH_ITEMS
+                        || directories.len() > super::direct_live::MAX_DIRECTORY_UPDATES
+                    {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             "direct feed batch exceeds its bound",
@@ -2595,11 +2597,11 @@ mod tests {
         events
             .send(Arc::new(DirectLiveEvent::Batch {
                 sequence: 1,
-                entries: vec![entry(2), entry(3), entry(4)],
+                entries: (2..1026).map(entry).collect(),
                 directories: vec![DirectoryProgress {
                     id: EntryId(1),
                     descendants: Counts {
-                        files: 3,
+                        files: 1024,
                         directories: 0,
                     },
                     subtree_bytes: ByteSizes {
@@ -2609,9 +2611,11 @@ mod tests {
                 }],
             }))
             .unwrap();
-        assert_eq!(cursor.scan(2).await.unwrap().unwrap().len(), 2);
+        assert_eq!(cursor.scan(64).await.unwrap().unwrap().len(), 64);
         assert!(cursor.updates(4).unwrap().is_empty());
-        assert_eq!(cursor.scan(2).await.unwrap().unwrap().len(), 1);
+        for _ in 0..15 {
+            assert_eq!(cursor.scan(64).await.unwrap().unwrap().len(), 64);
+        }
         assert_eq!(cursor.updates(4).unwrap().len(), 1);
         terminal.send_replace(Some(Arc::new(DirectLiveEvent::Finished { sequence: 1 })));
         assert!(cursor.scan(2).await.unwrap().is_none());

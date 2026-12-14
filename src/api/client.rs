@@ -1826,8 +1826,8 @@ fn validate_direct_live_event(
         } => {
             if *sequence == 0
                 || (entries.is_empty() && directories.is_empty())
-                || entries.len() > 512
-                || directories.len() > 512
+                || entries.len() > super::direct_live::MAX_BATCH_ITEMS
+                || directories.len() > super::direct_live::MAX_DIRECTORY_UPDATES
                 || last.is_some_and(|last| last.checked_add(1) != Some(*sequence))
             {
                 return Err(Error::DirectResnapshot);
@@ -2225,5 +2225,47 @@ mod direct_page_validation_tests {
             ),
             Err(Error::DirectResnapshot)
         ));
+    }
+
+    #[test]
+    fn direct_live_accepts_large_bounded_batches_and_rejects_oversized_batches() {
+        use super::super::direct_live::{DirectLiveEvent, MAX_BATCH_ITEMS};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let entries: Vec<_> = (2..1026)
+            .map(|id| {
+                let mut entry = fixture(&root);
+                entry.entry.id = EntryId(id);
+                entry.entry.path = root.join(format!("child-{id}"));
+                entry
+            })
+            .collect();
+        let mut sequence = Some(0);
+        assert!(
+            validate_direct_live_event(
+                &root,
+                &mut sequence,
+                &DirectLiveEvent::Batch {
+                    sequence: 1,
+                    entries: entries.clone(),
+                    directories: Vec::new(),
+                }
+            )
+            .is_ok()
+        );
+        let oversized = vec![entries[0].clone(); MAX_BATCH_ITEMS + 1];
+        assert!(
+            validate_direct_live_event(
+                &root,
+                &mut sequence,
+                &DirectLiveEvent::Batch {
+                    sequence: 2,
+                    entries: oversized,
+                    directories: Vec::new(),
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(sequence, Some(1));
     }
 }

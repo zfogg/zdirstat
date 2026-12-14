@@ -1699,15 +1699,20 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_bridge_forced_refresh_preserves_first_fresh_batch() {
-        shared_bridge_forced_refresh_first_batch(false).await;
+        shared_bridge_forced_refresh_first_batch(false, 1).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_bridge_forced_refresh_streams_directory_only_batch() {
-        shared_bridge_forced_refresh_first_batch(true).await;
+        shared_bridge_forced_refresh_first_batch(true, 1).await;
     }
 
-    async fn shared_bridge_forced_refresh_first_batch(directory_only: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_bridge_forced_refresh_streams_large_batches() {
+        shared_bridge_forced_refresh_first_batch(false, 1024).await;
+    }
+
+    async fn shared_bridge_forced_refresh_first_batch(directory_only: bool, count: u64) {
         use crate::api::direct_mft::{
             self, DirectQuery, DirectRestartState, DirectoryProgress, QueryPage,
         };
@@ -1718,6 +1723,8 @@ mod tests {
         struct Source {
             root: PathBuf,
             emitted: bool,
+            next: u64,
+            count: u64,
             directory_only: bool,
             directory_sent: bool,
             scans: Arc<AtomicUsize>,
@@ -1739,10 +1746,10 @@ mod tests {
             fn scan_next(
                 &mut self,
                 _: usize,
-                _: usize,
+                limit: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
-                if self.emitted {
+                if (self.directory_only && self.emitted) || self.next >= self.count {
                     return Ok(None);
                 }
                 self.emitted = true;
@@ -1750,31 +1757,42 @@ mod tests {
                 if self.directory_only {
                     return Ok(Some(Vec::new()));
                 }
-                Ok(Some(vec![
-                    direct_mft::ObservedLink {
-                        id: 2,
-                        parent_id: 1,
-                        link: direct_mft::LinkIdentity {
-                            parent: 1,
-                            reference: 2,
-                            name: "fresh".into(),
-                        },
-                        observation: crate::scan::Observation {
-                            path: self.root.join("fresh"),
-                            kind: crate::snapshot::EntryKind::File,
-                            object: None,
-                            links: Some(1),
-                            bytes: crate::snapshot::ByteSizes {
-                                apparent: crate::snapshot::Bytes::Known(1),
-                                allocated: crate::snapshot::Bytes::Known(1),
+                let end = (self.next + limit as u64).min(self.count);
+                let entries = (self.next..end)
+                    .map(|offset| {
+                        let id = offset + 2;
+                        let name = if self.count == 1 {
+                            "fresh".to_owned()
+                        } else {
+                            format!("fresh-{offset}")
+                        };
+                        direct_mft::ObservedLink {
+                            id,
+                            parent_id: 1,
+                            link: direct_mft::LinkIdentity {
+                                parent: 1,
+                                reference: id,
+                                name: name.clone().into(),
                             },
-                            observed_at: std::time::SystemTime::UNIX_EPOCH,
-                            modified_at: None,
-                            created_at: None,
-                        },
-                    }
-                    .into_provisional_indexed(),
-                ]))
+                            observation: crate::scan::Observation {
+                                path: self.root.join(name),
+                                kind: crate::snapshot::EntryKind::File,
+                                object: None,
+                                links: Some(1),
+                                bytes: crate::snapshot::ByteSizes {
+                                    apparent: crate::snapshot::Bytes::Known(1),
+                                    allocated: crate::snapshot::Bytes::Known(1),
+                                },
+                                observed_at: std::time::SystemTime::UNIX_EPOCH,
+                                modified_at: None,
+                                created_at: None,
+                            },
+                        }
+                        .into_provisional_indexed()
+                    })
+                    .collect();
+                self.next = end;
+                Ok(Some(entries))
             }
             fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
                 unreachable!()
@@ -1872,6 +1890,8 @@ mod tests {
                             &mut Source {
                                 root,
                                 emitted: false,
+                                next: 0,
+                                count,
                                 directory_only,
                                 directory_sent: false,
                                 scans,
@@ -1955,10 +1975,32 @@ mod tests {
             assert!(
                 matches!(batch, crate::api::direct_live::DirectLiveEvent::Batch { sequence: 1, entries, directories } if entries.is_empty() && directories.len() == 1 && directories[0].id == crate::snapshot::EntryId(1))
             );
-        } else {
+        } else if count == 1 {
             assert!(
                 matches!(batch, crate::api::direct_live::DirectLiveEvent::Batch { sequence: 1, entries, .. } if entries.len() == 1 && entries[0].entry.path == root.join("fresh"))
             );
+        } else {
+            let mut ids = Vec::new();
+            let mut largest = 0;
+            let mut next = batch;
+            loop {
+                match next {
+                    crate::api::direct_live::DirectLiveEvent::Batch { entries, .. } => {
+                        largest = largest.max(entries.len());
+                        ids.extend(entries.into_iter().map(|entry| entry.entry.id.0));
+                    }
+                    crate::api::direct_live::DirectLiveEvent::Finished { .. } => break,
+                    crate::api::direct_live::DirectLiveEvent::Invalidated { .. } => {
+                        panic!("unexpected invalidation")
+                    }
+                }
+                next = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            }
+            assert_eq!(ids, (2..count + 2).collect::<Vec<_>>());
+            assert!(largest > 512, "largest batch: {largest}");
         }
         assert!(scans.load(Ordering::Acquire) >= 2);
         assert!(index.read().unwrap().roots().unwrap().is_empty());
