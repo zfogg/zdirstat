@@ -62,6 +62,57 @@ fn standalone_server_and_indexer_expose_root_and_database_options() {
     }
 }
 
+#[test]
+fn argument_errors_are_logged_without_argument_values() {
+    let temp = tempfile::tempdir().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .arg("--unrecognized-option=private-sentinel")
+        .env("TMP", temp.path())
+        .env("TEMP", temp.path())
+        .env("XDG_STATE_HOME", temp.path())
+        .env("OTEL_SDK_DISABLED", "true")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(!child.wait_with_output().unwrap().status.success());
+    let directory = if cfg!(windows) {
+        temp.path().join("zdirstat")
+    } else {
+        temp.path().join("zdirstat/logs")
+    };
+    let log = std::fs::read_to_string(directory.join(format!("cli.{pid}.log"))).unwrap();
+    assert!(log.contains("argument error: UnknownArgument"), "{log}");
+    assert!(!log.contains("private-sentinel"));
+}
+
+#[cfg(unix)]
+#[test]
+fn relative_xdg_state_directory_falls_back_to_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let work = temp.path().join("work");
+    std::fs::create_dir(&work).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .arg("--help")
+        .current_dir(&work)
+        .env("HOME", temp.path())
+        .env("XDG_STATE_HOME", "relative-state")
+        .env("OTEL_SDK_DISABLED", "true")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert!(
+        temp.path()
+            .join(".local/state/zdirstat/logs")
+            .join(format!("cli.{pid}.log"))
+            .is_file()
+    );
+    assert!(!work.join("relative-state").exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn cli_and_tui_create_pid_named_logs_in_user_temp() {

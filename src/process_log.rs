@@ -14,6 +14,7 @@ pub fn directory() -> PathBuf {
     #[cfg(not(windows))]
     let directory = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
         .or_else(|| std::env::home_dir().map(|home| home.join(".local/state")))
         .unwrap_or_else(std::env::temp_dir)
         .join("zdirstat/logs");

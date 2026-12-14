@@ -346,8 +346,8 @@ fn escape_controls(message: &str) -> String {
 }
 
 fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
-    process_log::record(&format!("error: {message}"));
     let safe_message = escape_controls(message);
+    process_log::record(&format!("error: {safe_message}"));
     let stderr = io::stderr();
     let palette = appearance.palette(&stderr);
     let style = palette.anstyle(role);
@@ -532,6 +532,7 @@ fn main() -> ExitCode {
                 .styles(error_palette.clap_styles())
                 .try_get_matches_from(&args)
                 .expect_err("same command with different styles must return the same error");
+            let error_kind = error.kind();
             // Escape user input before Clap adds styles and diagnostic newlines.
             let escaped: Vec<_> = error
                 .context()
@@ -556,7 +557,10 @@ fn main() -> ExitCode {
                 "{}",
                 error.render().ansi()
             );
-            return launch(Mode::Cli, "argument_error", started, || ExitCode::from(2));
+            return launch(Mode::Cli, "argument_error", started, || {
+                process_log::record(&format!("argument error: {error_kind:?}"));
+                ExitCode::from(2)
+            });
         }
     };
     let (mode, route) = route(&matches);
