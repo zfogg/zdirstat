@@ -85,9 +85,20 @@ impl ScanCounts {
 
 fn animation_icon(frame: usize, unicode: bool) -> &'static str {
     let icons = if unicode {
-        ["ᗧ···", "ᗣ ··", "· ᗧ·", "·· ᗣ"]
+        [
+            "ᗧ···",
+            "ᗣ ··",
+            "·ᗧ ·",
+            "··ᗣ ",
+            "···ᗤ",
+            "·· ᗣ",
+            "· ᗤ·",
+            " ᗣ··",
+        ]
     } else {
-        [">...", "> ..", ". >.", ".. >"]
+        [
+            ">...", "> ..", ".> .", "..> ", "...<", ".. <", ". <.", " <..",
+        ]
     };
     icons[frame % icons.len()]
 }
@@ -535,5 +546,15 @@ mod tests {
         assert!(
             progress_line(remote_root, 0, true).contains("Checking server MFT root entries 12/?")
         );
+    }
+
+    #[test]
+    fn animation_moves_in_both_directions_and_loops() {
+        assert!(animation_icon(0, true).contains('ᗧ'));
+        assert!(animation_icon(4, true).contains('ᗤ'));
+        assert!(animation_icon(0, false).contains('>'));
+        assert!(animation_icon(4, false).contains('<'));
+        assert_eq!(animation_icon(0, true), animation_icon(8, true));
+        assert_eq!(animation_icon(0, false), animation_icon(8, false));
     }
 }
