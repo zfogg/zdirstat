@@ -288,7 +288,30 @@ async fn pump(
                     ));
                 }
                 if entries.is_empty() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    if let Some(delay) = batch.delay(std::time::Instant::now()) {
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    let directories = request(source.directory_updates(MAX_BATCH_ITEMS)).await?;
+                    if directories.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    } else {
+                        tokio::time::sleep_until(next_publication).await;
+                        request(source.verify()).await?;
+                        *sequence = sequence.checked_add(1).ok_or_else(|| {
+                            io::Error::other("direct MFT live sequence exhausted")
+                        })?;
+                        let event = Arc::new(DirectLiveEvent::Batch {
+                            sequence: *sequence,
+                            entries: Vec::new(),
+                            directories,
+                        });
+                        if let Some(observer) = observer {
+                            observer(&event);
+                        }
+                        let _ = events.send(event);
+                        next_publication = tokio::time::Instant::now() + INTERVAL;
+                    }
                 }
                 pending.extend(entries);
             }
@@ -398,6 +421,78 @@ mod tests {
                 },
             }])
         }
+    }
+
+    #[tokio::test]
+    async fn directory_only_updates_are_published_before_scan_finishes() {
+        struct DirectoryOnly(Stub);
+        impl DirectQuery for DirectoryOnly {
+            fn verify(&self) -> io::Result<()> {
+                self.0.verify()
+            }
+            fn page(
+                &mut self,
+                id: u64,
+                cursor: Option<&str>,
+                work: usize,
+                limit: usize,
+                cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                self.0.page(id, cursor, work, limit, cancelled)
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                if self.0.scanned {
+                    Ok(None)
+                } else {
+                    self.0.scanned = true;
+                    Ok(Some(Vec::new()))
+                }
+            }
+            fn lookup(&self, id: u64) -> io::Result<Observation> {
+                self.0.lookup(id)
+            }
+            fn take_directory_updates(
+                &mut self,
+                limit: usize,
+            ) -> io::Result<Vec<DirectoryProgress>> {
+                self.0.take_directory_updates(limit)
+            }
+        }
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut DirectoryOnly(Stub {
+                    valid: Arc::new(AtomicBool::new(true)),
+                    scanned: false,
+                    updates_sent: false,
+                }),
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut receiver) = DirectLiveHub::start(source.clone());
+        let event = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(event.as_ref(), DirectLiveEvent::Batch { entries, directories, .. } if entries.is_empty() && directories.len() == 1)
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            DirectLiveEvent::Finished { .. }
+        ));
+        source.shutdown();
+        worker.join().unwrap().unwrap();
     }
 
     #[tokio::test]

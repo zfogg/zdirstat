@@ -57,9 +57,23 @@ pub struct DirectFeed {
     terminal:
         tokio::sync::watch::Receiver<Option<std::sync::Arc<super::direct_live::DirectLiveEvent>>>,
     finished: bool,
+    pending: Option<std::sync::Arc<super::direct_live::DirectLiveEvent>>,
 }
 
 impl DirectFeed {
+    fn check_valid(&self) -> io::Result<()> {
+        if matches!(
+            self.terminal.borrow().as_deref(),
+            Some(super::direct_live::DirectLiveEvent::Invalidated { .. })
+        ) {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "direct MFT feed invalidated",
+            ))
+        } else {
+            Ok(())
+        }
+    }
     pub(crate) fn new(
         events: tokio::sync::broadcast::Receiver<
             std::sync::Arc<super::direct_live::DirectLiveEvent>,
@@ -72,6 +86,7 @@ impl DirectFeed {
             events,
             terminal,
             finished: false,
+            pending: None,
         }
     }
 
@@ -81,7 +96,20 @@ impl DirectFeed {
         use super::direct_live::DirectLiveEvent;
         use tokio::sync::broadcast::error::TryRecvError;
         loop {
-            match self.events.try_recv() {
+            if matches!(
+                self.terminal.borrow().as_deref(),
+                Some(DirectLiveEvent::Invalidated { .. })
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "direct MFT feed invalidated",
+                ));
+            }
+            match self
+                .pending
+                .take()
+                .map_or_else(|| self.events.try_recv(), Ok)
+            {
                 Ok(event) => {
                     if matches!(event.as_ref(), DirectLiveEvent::Invalidated { .. }) {
                         return Err(io::Error::new(
@@ -120,6 +148,22 @@ impl DirectFeed {
                     ));
                 }
                 Some(DirectLiveEvent::Finished { .. }) if !self.finished => {
+                    // The publisher stores Finished after sending all batches.
+                    // Drain anything that arrived between the first empty
+                    // check and observing the terminal watch.
+                    match self.events.try_recv() {
+                        Ok(event) => {
+                            self.pending = Some(event);
+                            continue;
+                        }
+                        Err(TryRecvError::Lagged(_)) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "direct MFT feed fell behind",
+                            ));
+                        }
+                        Err(TryRecvError::Closed) | Err(TryRecvError::Empty) => {}
+                    }
                     self.finished = true;
                     return Ok(terminal.expect("checked terminal"));
                 }
@@ -141,6 +185,92 @@ impl DirectFeed {
                 changed = self.terminal.changed() => if changed.is_err() { return Err(io::Error::new(io::ErrorKind::BrokenPipe, "direct MFT feed closed")); },
             }
         }
+    }
+}
+
+/// Split a publisher batch into bounded bridge replies without allowing a
+/// second consumer to advance the underlying MFT cursor.
+#[allow(dead_code, reason = "bridge adapter is wired in a follow-up")]
+struct SharedDirectCursor {
+    feed: DirectFeed,
+    entries: std::collections::VecDeque<crate::index::IndexedEntry>,
+    directories: std::collections::VecDeque<super::direct_mft::DirectoryProgress>,
+    finished: bool,
+}
+
+#[allow(dead_code, reason = "bridge adapter is wired in a follow-up")]
+impl SharedDirectCursor {
+    fn new(feed: DirectFeed) -> Self {
+        Self {
+            feed,
+            entries: Default::default(),
+            directories: Default::default(),
+            finished: false,
+        }
+    }
+
+    async fn scan(&mut self, limit: usize) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        use super::direct_live::DirectLiveEvent;
+        self.feed.check_valid()?;
+        if !(1..=1024).contains(&limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid direct feed batch limit",
+            ));
+        }
+        if self.entries.is_empty() && !self.directories.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        if self.entries.is_empty() && !self.finished {
+            match self.feed.next().await?.as_ref() {
+                DirectLiveEvent::Batch {
+                    entries,
+                    directories,
+                    ..
+                } => {
+                    if entries.len() > 512 || directories.len() > 512 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "direct feed batch exceeds its bound",
+                        ));
+                    }
+                    self.entries.extend(entries.iter().cloned());
+                    self.directories.extend(directories.iter().cloned());
+                }
+                DirectLiveEvent::Finished { .. } => self.finished = true,
+                DirectLiveEvent::Invalidated { .. } => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "direct feed invalidated",
+                    ));
+                }
+            }
+        }
+        if self.entries.is_empty() && self.directories.is_empty() && self.finished {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.entries
+                .drain(..limit.min(self.entries.len()))
+                .collect(),
+        ))
+    }
+
+    fn updates(&mut self, limit: usize) -> io::Result<Vec<super::direct_mft::DirectoryProgress>> {
+        self.feed.check_valid()?;
+        if !(1..=1024).contains(&limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid direct update limit",
+            ));
+        }
+        if !self.entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .directories
+            .drain(..limit.min(self.directories.len()))
+            .collect())
     }
 }
 
@@ -1819,6 +1949,74 @@ mod tests {
         terminal.send_replace(Some(Arc::new(DirectLiveEvent::Invalidated { sequence: 3 })));
         assert_eq!(
             feed.next().await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_direct_cursor_splits_entries_before_directory_updates() {
+        use crate::{
+            api::{
+                direct_live::DirectLiveEvent,
+                direct_mft::{DirectoryProgress, LinkIdentity, ObservedLink},
+            },
+            snapshot::{ByteSizes, Bytes, Counts, EntryId, EntryKind},
+        };
+        use std::sync::Arc;
+        let (events, receiver) = tokio::sync::broadcast::channel(8);
+        let (terminal, terminal_receiver) = tokio::sync::watch::channel(None);
+        let mut cursor = SharedDirectCursor::new(DirectFeed::new(receiver, terminal_receiver));
+        let entry = |id| {
+            ObservedLink {
+                id,
+                parent_id: 1,
+                link: LinkIdentity {
+                    parent: 1,
+                    reference: id,
+                    name: format!("f{id}").into(),
+                },
+                observation: crate::scan::Observation {
+                    path: std::env::temp_dir().join(format!("f{id}")),
+                    kind: EntryKind::File,
+                    object: None,
+                    links: Some(1),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(1),
+                        allocated: Bytes::Known(1),
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                },
+            }
+            .into_provisional_indexed()
+        };
+        events
+            .send(Arc::new(DirectLiveEvent::Batch {
+                sequence: 1,
+                entries: vec![entry(2), entry(3), entry(4)],
+                directories: vec![DirectoryProgress {
+                    id: EntryId(1),
+                    descendants: Counts {
+                        files: 3,
+                        directories: 0,
+                    },
+                    subtree_bytes: ByteSizes {
+                        apparent: Bytes::Partial(3),
+                        allocated: Bytes::Partial(3),
+                    },
+                }],
+            }))
+            .unwrap();
+        assert_eq!(cursor.scan(2).await.unwrap().unwrap().len(), 2);
+        assert!(cursor.updates(4).unwrap().is_empty());
+        assert_eq!(cursor.scan(2).await.unwrap().unwrap().len(), 1);
+        assert_eq!(cursor.updates(4).unwrap().len(), 1);
+        terminal.send_replace(Some(Arc::new(DirectLiveEvent::Finished { sequence: 1 })));
+        assert!(cursor.scan(2).await.unwrap().is_none());
+        terminal.send_replace(Some(Arc::new(DirectLiveEvent::Invalidated { sequence: 1 })));
+        assert_eq!(
+            cursor.updates(4).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
     }
