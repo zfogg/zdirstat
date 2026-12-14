@@ -2167,6 +2167,67 @@ fn submit(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn slow_managed_walk_publishes_partial_files_before_completion() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        for number in 0..20 {
+            std::fs::write(root.join(format!("{number}.txt")), b"data").unwrap();
+        }
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            index_file: Some(database),
+            observations_per_second: NonZeroU32::new(20).unwrap(),
+            ..Settings::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let (resume, continue_scan) = mpsc::sync_channel(1);
+        let continue_scan = Mutex::new(continue_scan);
+        let paused = AtomicBool::new(false);
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            settings,
+            handle,
+            |_| Ok(()),
+            move |progress| {
+                if progress.active && progress.observed >= 8 && !paused.swap(true, Ordering::AcqRel)
+                {
+                    let _ = sender.send(());
+                    let _ = continue_scan
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(10));
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        let read = index.read().unwrap();
+        let visible = (0..20)
+            .filter(|number| {
+                read.by_path(&root, &root.join(format!("{number}.txt")))
+                    .unwrap()
+                    .is_some()
+            })
+            .count();
+        assert!(
+            visible > 0 && visible < 20,
+            "visible files during scan: {visible}"
+        );
+        drop(read);
+        resume.send(()).unwrap();
+        drop(runtime);
+    }
+
+    #[test]
     fn unavailable_managed_walk_root_retains_stale_entries() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();

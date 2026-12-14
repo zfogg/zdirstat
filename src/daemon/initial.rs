@@ -16,6 +16,7 @@ use std::{
 };
 
 const BATCH: usize = 64;
+const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(super) struct CommitRequest {
     pub root: PathBuf,
@@ -121,9 +122,16 @@ pub(super) fn run(
         initial_pacer
     };
     let mut last_report = Instant::now();
+    let mut last_flush = Instant::now();
     let mut completed_changes = Vec::new();
     let mut completed_paths: Vec<PathBuf> = Vec::new();
     loop {
+        if !completed_changes.is_empty() && last_flush.elapsed() >= FLUSH_INTERVAL {
+            commit(sender, root, &mut completed_changes, shared)?;
+            checkpoint.finish_directories(&completed_paths)?;
+            completed_paths.clear();
+            last_flush = Instant::now();
+        }
         let Some(directory) = checkpoint.next_directory_excluding(&completed_paths)? else {
             if !completed_changes.is_empty() {
                 commit(sender, root, &mut completed_changes, shared)?;
@@ -292,7 +300,12 @@ pub(super) fn run(
                     },
                 });
             }
-            if changes.len() >= BATCH || children.len() >= BATCH || seen.len() >= BATCH {
+            if changes.len() >= BATCH
+                || children.len() >= BATCH
+                || seen.len() >= BATCH
+                || (last_flush.elapsed() >= FLUSH_INTERVAL
+                    && (!changes.is_empty() || !children.is_empty() || !seen.is_empty()))
+            {
                 drop(read);
                 let (current, errors) = match observe_file(&directory) {
                     Ok(value) => value,
@@ -316,6 +329,7 @@ pub(super) fn run(
                 checkpoint.record_seen(&directory, &seen)?;
                 children.clear();
                 seen.clear();
+                last_flush = Instant::now();
                 read = index.read()?;
             }
             if last_report.elapsed() >= Duration::from_millis(500) {
@@ -384,6 +398,7 @@ pub(super) fn run(
             commit(sender, root, &mut completed_changes, shared)?;
             checkpoint.finish_directories(&completed_paths)?;
             completed_paths.clear();
+            last_flush = Instant::now();
         }
     }
     let (current, errors) = match observe_file(root) {
