@@ -54,7 +54,7 @@ fn worker(
         let path = &job.node.entry.path;
         let mut children = Vec::new();
         let mut listing_error = None;
-        let mut failure = None;
+        let failure;
         let reader = job
             .node
             .entry
@@ -85,9 +85,9 @@ fn worker(
                     }
                 }
                 reusable_buffer = Some(reader.into_buffer());
-                // The coordinator checks this directory immediately before
-                // and after publishing its children. Reopening it here adds
-                // no identity evidence between those two checks.
+                // Validate in the worker so directory reopens can overlap.
+                // The coordinator checks again after publishing children.
+                failure = verify_directory(&job.node.entry).err();
             }
             Err(error) => failure = Some(error),
         }
@@ -117,8 +117,7 @@ fn publish_directory<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
     } = result;
     let Job { parent, mut node } = job;
     let path = node.entry.path.clone();
-    let initial = failure.or_else(|| verify_directory(&node.entry).err());
-    if let Some(error) = initial {
+    if let Some(error) = failure {
         node.entry.stale = error.kind() != io::ErrorKind::PermissionDenied;
         node.entry.coverage = Coverage::Unobserved;
         node.retain_missing = true;

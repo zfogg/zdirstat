@@ -21,8 +21,9 @@ use std::{
 use windows_sys::Win32::{
     Foundation::ERROR_NO_MORE_FILES,
     Storage::FileSystem::{
-        FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
+        FILE_ATTRIBUTE_TAG_INFO, FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
+        FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
     },
 };
 
@@ -53,9 +54,26 @@ impl DirectoryReader {
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
             .open(path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_dir()
-            || metadata.file_attributes() & REPARSE != 0
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: the handle is live and the output points to a correctly
+        // sized writable FILE_ATTRIBUTE_TAG_INFO.
+        let attributes = if unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileAttributeTagInfo,
+                (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } == 0
+        {
+            // Some providers lack this information class while still
+            // supporting the ordinary metadata query.
+            file.metadata()?.file_attributes()
+        } else {
+            tag.FileAttributes
+        };
+        if attributes & DIRECTORY == 0
+            || attributes & REPARSE != 0
             || native::file_identity(&file)? != Some(expected)
         {
             return Err(io::Error::other("directory changed during scan"));
