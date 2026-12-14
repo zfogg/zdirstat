@@ -645,6 +645,95 @@ impl Client {
         self.post("/v2/preview/directory", request, false).await
     }
 
+    /// Resolve a directory inside one provisional publication with bounded
+    /// paging. `None` means it has not been observed in this publication.
+    pub async fn resolve_preview_scope(
+        &self,
+        request: &super::PreviewDirectoryRequest,
+        scope: &Path,
+        max_pages: usize,
+    ) -> Result<Option<crate::snapshot::EntryId>, Error> {
+        use std::path::Component;
+        if !request.root.is_absolute()
+            || !(1..=1_000_000).contains(&max_pages)
+            || scope
+                .components()
+                .any(|part| matches!(part, Component::ParentDir))
+        {
+            return Err(protocol("invalid preview scope or page budget"));
+        }
+        let relative = scope
+            .strip_prefix(&request.root)
+            .map_err(|_| protocol("preview scope is outside its root"))?;
+        if relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+        {
+            return Err(protocol("invalid preview scope"));
+        }
+        let mut page_request = request.clone();
+        page_request.directory = None;
+        page_request.after = None;
+        page_request.before = None;
+        page_request.limit = super::MAX_QUERY_PAGE;
+        let mut remaining = max_pages;
+        let mut parent_path = request.root.clone();
+        let mut parent_id = None;
+        let mut components = relative.components().peekable();
+        loop {
+            let Some(component) = components.next() else {
+                if let Some(id) = parent_id {
+                    return Ok(Some(id));
+                }
+                if remaining == 0 {
+                    return Err(protocol("preview scope page budget exhausted"));
+                }
+                let page = self.preview_directory(&page_request).await?;
+                if !super::bridge::proxy::valid_preview_page(&page_request, &page) {
+                    return Err(protocol("invalid preview scope page"));
+                }
+                return Ok(Some(page.page.directory.entry.id));
+            };
+            let child_path = parent_path.join(component.as_os_str());
+            let mut after = None;
+            let found = loop {
+                if remaining == 0 {
+                    return Err(protocol("preview scope page budget exhausted"));
+                }
+                remaining -= 1;
+                page_request.directory = parent_id;
+                page_request.after = after;
+                let page = self.preview_directory(&page_request).await?;
+                if !super::bridge::proxy::valid_preview_page(&page_request, &page)
+                    || page.page.directory.entry.path != parent_path
+                {
+                    return Err(protocol("invalid preview scope page"));
+                }
+                if let Some(child) = page
+                    .page
+                    .children
+                    .iter()
+                    .find(|child| child.entry.path == child_path)
+                {
+                    if child.entry.kind != crate::snapshot::EntryKind::Directory {
+                        return Ok(None);
+                    }
+                    break Some(child.entry.id);
+                }
+                match page.page.next {
+                    Some(next) if after.is_none_or(|old| next > old) => after = Some(next),
+                    Some(_) => return Err(protocol("preview scope cursor did not advance")),
+                    None => break None,
+                }
+            };
+            let Some(id) = found else {
+                return Ok(None);
+            };
+            parent_id = Some(id);
+            parent_path = child_path;
+        }
+    }
+
     /// Read a provisional direct-MFT directory page with an opaque cursor.
     pub async fn direct_mft_directory(
         &self,

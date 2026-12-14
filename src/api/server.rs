@@ -3418,6 +3418,22 @@ mod tests {
         builder
             .accept(crate::scan::ScanEvent::Observed(&observed))
             .unwrap();
+        for number in 0..513 {
+            let mut child = observed.clone();
+            child.path = root.join(format!("sibling-{number:04}"));
+            builder
+                .accept(crate::scan::ScanEvent::Observed(&child))
+                .unwrap();
+        }
+        let mut child = observed.clone();
+        child.path = root.join("selected");
+        builder
+            .accept(crate::scan::ScanEvent::Observed(&child))
+            .unwrap();
+        child.path = child.path.join("nested");
+        builder
+            .accept(crate::scan::ScanEvent::Observed(&child))
+            .unwrap();
         let handle = builder.publish(4, Revision(0)).unwrap();
         let mut request = super::super::PreviewDirectoryRequest {
             instance: api.inner.force_instance.clone(),
@@ -3435,11 +3451,55 @@ mod tests {
         let page = client.preview_directory(&request).await.unwrap();
         assert_eq!(page.page.directory.entry.path, root);
         assert_eq!(page.ancestors.len(), 1);
+        let scope = root.join("selected").join("nested");
+        assert!(
+            client
+                .resolve_preview_scope(&request, &scope, 1)
+                .await
+                .is_err()
+        );
+        let resolved = client
+            .resolve_preview_scope(&request, &scope, 4)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut scoped_request = request.clone();
+        scoped_request.directory = Some(resolved);
+        assert_eq!(
+            client
+                .preview_directory(&scoped_request)
+                .await
+                .unwrap()
+                .page
+                .directory
+                .entry
+                .path,
+            scope
+        );
+        assert!(
+            client
+                .resolve_preview_scope(&request, &root.join("not-observed"), 4)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            client
+                .resolve_preview_scope(&request, &root.join("..").join("outside"), 4)
+                .await
+                .is_err()
+        );
         request.instance = "different".into();
         assert!(client.preview_directory(&request).await.is_err());
         request.instance = api.inner.force_instance.clone();
         api.preview(crate::daemon::Preview::Clear { generation: 4 });
         assert!(client.preview_directory(&request).await.is_err());
+        assert!(
+            client
+                .resolve_preview_scope(&request, &scope, 4)
+                .await
+                .is_err()
+        );
         assert_eq!(index.read().unwrap().watermark(), Revision(0));
     }
 
