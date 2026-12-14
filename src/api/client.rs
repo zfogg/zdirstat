@@ -133,6 +133,41 @@ pub struct DirectDirectoryHandle {
     pub id: crate::snapshot::EntryId,
 }
 
+fn validate_direct_entries(
+    root: &Path,
+    parent: crate::snapshot::EntryId,
+    entries: &[crate::index::IndexedEntry],
+) -> Result<(), Error> {
+    use crate::snapshot::{Bytes, Coverage};
+    let mut ids = std::collections::HashSet::with_capacity(entries.len());
+    let mut paths = std::collections::HashSet::with_capacity(entries.len());
+    for indexed in entries {
+        let entry = &indexed.entry;
+        let malformed = entry.id.0 == 0
+            || entry.id == parent
+            || entry.parent != Some(parent)
+            || !entry.path.is_absolute()
+            || !entry.path.starts_with(root)
+            || entry.path == root
+            || entry
+                .path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || (parent.0 == 1 && entry.path.parent() != Some(root))
+            || entry.stale
+            || entry.coverage == Coverage::Complete
+            || indexed.direct_coverage == Coverage::Complete
+            || matches!(entry.subtree_bytes.apparent, Bytes::Known(_))
+            || matches!(entry.subtree_bytes.allocated, Bytes::Known(_))
+            || !ids.insert(entry.id)
+            || !paths.insert(&entry.path);
+        if malformed {
+            return Err(Error::Protocol("invalid direct MFT page entry".into()));
+        }
+    }
+    Ok(())
+}
+
 impl DirectDirectoryPager {
     pub fn new(
         root: std::path::PathBuf,
@@ -205,6 +240,11 @@ impl DirectDirectoryPager {
         {
             return Err(Error::Protocol("invalid or stale direct MFT page".into()));
         }
+        validate_direct_entries(
+            &self.root,
+            self.directory.unwrap_or(crate::snapshot::EntryId(1)),
+            &response.page.entries,
+        )?;
         self.instance = Some(response.instance);
         self.cursor = response.page.next.clone();
         self.done = self.cursor.is_none();
@@ -1289,5 +1329,62 @@ impl Subscription {
                 Some(_) => return Err(protocol("expected a JSON text frame")),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_page_validation_tests {
+    use super::*;
+    use crate::{
+        api::direct_mft::{LinkIdentity, ObservedLink},
+        scan::Observation,
+        snapshot::{ByteSizes, Bytes, Coverage, EntryId, EntryKind},
+    };
+
+    fn fixture(root: &Path) -> crate::index::IndexedEntry {
+        ObservedLink {
+            id: 2,
+            parent_id: 1,
+            link: LinkIdentity {
+                parent: 1,
+                reference: 2,
+                name: "child".into(),
+            },
+            observation: Observation {
+                path: root.join("child"),
+                kind: EntryKind::File,
+                object: None,
+                links: None,
+                bytes: ByteSizes {
+                    apparent: Bytes::Known(3),
+                    allocated: Bytes::Known(4),
+                },
+                observed_at: std::time::SystemTime::UNIX_EPOCH,
+                modified_at: None,
+                created_at: None,
+            },
+        }
+        .into_provisional_indexed()
+    }
+
+    #[test]
+    fn rejects_out_of_scope_duplicate_and_falsely_complete_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let valid = fixture(&root);
+        assert!(validate_direct_entries(&root, EntryId(1), std::slice::from_ref(&valid)).is_ok());
+        let mut bad = valid.clone();
+        bad.entry.path = root.join("..").join("outside");
+        assert!(validate_direct_entries(&root, EntryId(1), &[bad]).is_err());
+        let mut bad = valid.clone();
+        bad.entry.parent = Some(EntryId(7));
+        assert!(validate_direct_entries(&root, EntryId(1), &[bad]).is_err());
+        let mut bad = valid.clone();
+        bad.entry.coverage = Coverage::Complete;
+        assert!(validate_direct_entries(&root, EntryId(1), &[bad]).is_err());
+        let mut bad = valid.clone();
+        bad.entry.subtree_bytes.apparent = Bytes::Known(3);
+        assert!(validate_direct_entries(&root, EntryId(1), &[bad]).is_err());
+        assert!(validate_direct_entries(&root, EntryId(1), &[valid.clone(), valid]).is_err());
     }
 }
