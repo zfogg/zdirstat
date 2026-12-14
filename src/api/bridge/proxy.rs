@@ -73,6 +73,18 @@ impl Proxy {
         source_instance: &str,
         lease: &super::ScanToken,
     ) -> io::Result<String> {
+        self.restart_direct_for(database, root, source_instance, lease, None)
+            .await
+    }
+
+    async fn restart_direct_for(
+        &self,
+        database: &Path,
+        root: &Path,
+        source_instance: &str,
+        lease: &super::ScanToken,
+        owner: Option<&(String, u64)>,
+    ) -> io::Result<String> {
         if !(self.roots)().iter().any(|configured| configured == root)
             || source_instance.len() != 32
             || !source_instance.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -91,6 +103,12 @@ impl Proxy {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "indexer bridge disconnected")
             })?;
+        if owner.is_some_and(|owner| owner != &session) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "direct restart owner changed",
+            ));
+        }
         let _slot = self
             .direct_slots
             .clone()
@@ -748,7 +766,7 @@ async fn prepare_remote_restart(
     owner: (String, u64),
 ) -> io::Result<PreparedRemote> {
     let source = proxy
-        .restart_direct(&database, &root, &remote, &lease)
+        .restart_direct_for(&database, &root, &remote, &lease, Some(&owner))
         .await?;
     let (sender, worker, lease) =
         spawn_remote_with_lease(proxy, database, root, source.clone(), Some(owner)).await?;
@@ -949,7 +967,7 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
                         let owner = session.clone();
                         recovery_tasks.push(async move {
                             let result = tokio::select! {
-                                result = proxy.restart_direct(&database, &source.root, &source.instance, &token) => result,
+                                result = proxy.restart_direct_for(&database, &source.root, &source.instance, &token, owner.as_ref()) => result,
                                 _ = async {
                                     while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
                                         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1708,6 +1726,7 @@ mod tests {
             sources: Mutex<BTreeMap<PathBuf, super::super::DirectSource>>,
             slow: PathBuf,
             entered: Arc<AtomicBool>,
+            admissions: Arc<std::sync::atomic::AtomicUsize>,
             pending: Mutex<Option<tokio::sync::oneshot::Sender<io::Result<String>>>>,
         }
         impl IndexerControl for Control {
@@ -1745,6 +1764,7 @@ mod tests {
                     .get_mut(root)
                     .filter(|source| source.instance == expected)
                     .ok_or(io::ErrorKind::NotFound)?;
+                self.admissions.fetch_add(1, Ordering::AcqRel);
                 let (send, receive) = tokio::sync::oneshot::channel();
                 if root == self.slow {
                     *self.pending.lock().unwrap() = Some(send);
@@ -1787,15 +1807,24 @@ mod tests {
             workers.push((sender, worker));
         }
         let entered = Arc::new(AtomicBool::new(false));
+        let admissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let control = Arc::new(Control {
             sources: Mutex::new(sources),
             slow: slow.clone(),
             entered: entered.clone(),
+            admissions: admissions.clone(),
             pending: Mutex::new(None),
         });
         let (_publisher, previews) = super::super::PreviewPublisher::channel();
-        let _listener =
-            super::super::endpoint::listen(&database, Arc::new(lease), control, previews).unwrap();
+        let (progress, progress_receiver) = tokio::sync::watch::channel(None);
+        let _listener = super::super::endpoint::listen_with_progress(
+            &database,
+            Arc::new(lease),
+            control.clone(),
+            previews,
+            Some(progress_receiver),
+        )
+        .unwrap();
         let stream = super::super::endpoint::connect(&database).await.unwrap();
         let (proxy, commands) = channel_discovered(Vec::new);
         let actor = tokio::spawn(run(stream, commands, |_| {}));
@@ -1845,13 +1874,22 @@ mod tests {
         monitor.abort();
         let _ = monitor.await;
         entered.store(false, Ordering::Release);
-        let stream = super::super::endpoint::connect(&database).await.unwrap();
         let (proxy, commands) = channel_discovered(Vec::new);
-        let actor = tokio::spawn(run(stream, commands, |_| {}));
+        let disconnects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let actor = tokio::spawn(supervise(database.clone(), commands, |_| {}, {
+            let disconnects = disconnects.clone();
+            move || {
+                disconnects.fetch_add(1, Ordering::AcqRel);
+            }
+        }));
         let api =
             crate::api::Api::new(crate::index::Index::open(&database).unwrap(), proxy.clone())
                 .unwrap();
-        let monitor = tokio::spawn(supervise_remote_direct(proxy, database, api.clone()));
+        let monitor = tokio::spawn(supervise_remote_direct(
+            proxy.clone(),
+            database.clone(),
+            api.clone(),
+        ));
         tokio::time::timeout(Duration::from_secs(5), async {
             while !entered.load(Ordering::Acquire) || api.bridge_direct_source(&fast).is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1860,6 +1898,68 @@ mod tests {
         .await
         .unwrap();
         assert!(api.bridge_direct_source(&slow).is_none());
+        let old_session = proxy.session.read().unwrap().clone().unwrap();
+        let old_completion = control.pending.lock().unwrap().take().unwrap();
+        let stale_token: super::super::ScanToken =
+            serde_json::from_str(&format!("\"{}\"", "f".repeat(32))).unwrap();
+        let old_source = "b".repeat(32);
+        // Construct the future under the old session but do not poll it yet.
+        let stale = proxy.restart_direct_for(
+            &database,
+            &slow,
+            &old_source,
+            &stale_token,
+            Some(&old_session),
+        );
+        entered.store(false, Ordering::Release);
+        progress.send_replace(Some(crate::api::Progress {
+            root: temp.path().join("unconfigured"),
+            phase: crate::api::RefreshPhase::Scanning,
+            observed: 0,
+            issues: 0,
+            message: None,
+        }));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while disconnects.load(Ordering::Acquire) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        progress.send_replace(None);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let current = proxy.session.read().unwrap().clone();
+                if current
+                    .as_ref()
+                    .is_some_and(|session| session != &old_session)
+                    && entered.load(Ordering::Acquire)
+                    && api.bridge_direct_source(&fast).is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let before = admissions.load(Ordering::Acquire);
+        assert!(stale.await.is_err());
+        assert_eq!(admissions.load(Ordering::Acquire), before);
+        {
+            let mut sources = control.sources.lock().unwrap();
+            sources.get_mut(&slow).unwrap().instance = "d".repeat(32);
+        }
+        // A restart accepted before disconnect may still finish. The new
+        // session must discard its old reply and attach the new generation.
+        let _ = old_completion.send(Ok("d".repeat(32)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while api.bridge_direct_source(&slow).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         actor.abort();
         let _ = actor.await;
         monitor.abort();
