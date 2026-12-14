@@ -204,21 +204,23 @@ and any console or askpass prompt to your explicitly invoked sudo.
 
 ## macOS launchd
 
-User installs use a LaunchAgent in the user's `gui/<uid>` domain.
-Install and start from that user's signed-in graphical session. A headless SSH
-session may have a background user domain without an accessible GUI domain;
-the installer reports that condition before copying files. Use system scope for
-an unattended headless service. System scope uses a
-LaunchDaemon in the system domain, installed with explicit sudo. The `service`
+User installs use a LaunchAgent in the user's `user/<uid>` background domain
+when it is available, including in an SSH session. Existing GUI-domain agents
+retain their `gui/<uid>` domain; they require that graphical session to be
+available. The selected domain must exist before installation or startup.
+The background domain's lifetime depends on macOS user-session management;
+use system scope when the service must run independently of user sessions.
+System scope uses a LaunchDaemon in the system domain, installed with explicit
+sudo. The `service`
 command runs system scope as root; the lower-level script also accepts
 `--run-as=USER`. The program, config and instance state
 live below the scope's `Library/Application Support/zdirstat` directory.
 Follow the printed `logs/service.<pid>.log` path for both stdout and stderr.
 The default system plist is `/Library/LaunchDaemons/gg.zfo.zdirstat.plist`.
 
-LaunchAgents start at login and enabled LaunchDaemons load at boot. Stop
-disables and unloads a job. Start enables and loads it again. User Agents
-inherit the account's filesystem access and macOS privacy restrictions.
+LaunchAgents load in their applicable user session; enabled LaunchDaemons load
+at boot. Stop disables and unloads a job. Start enables and loads it again.
+User Agents inherit the account's filesystem access and macOS privacy restrictions.
 
 ## Windows
 

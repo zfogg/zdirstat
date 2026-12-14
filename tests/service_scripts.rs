@@ -36,7 +36,7 @@ fn help_and_invalid_scope_return_the_expected_status() {
 
 #[cfg(unix)]
 #[test]
-fn mac_user_install_checks_graphical_domain_before_copying() {
+fn mac_user_install_checks_launchd_domain_before_copying() {
     use std::os::unix::fs::PermissionsExt;
     // The user-scope manager intentionally rejects root before domain checks.
     // SAFETY: geteuid only reads the process identity.
@@ -67,8 +67,120 @@ fn mac_user_install_checks_graphical_domain_before_copying() {
         .unwrap();
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("accessible graphical login"), "{error}");
+    assert!(error.contains("accessible gui/"), "{error}");
     assert!(!error.contains("Executable unavailable"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_user_install_accepts_headless_background_domain() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid only reads the process identity.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    for (name, body) in [
+        ("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n"),
+        (
+            "launchctl",
+            "#!/bin/sh\ncase \"$*\" in 'print user/'*/*) exit 1 ;; 'print user/'*) exit 0 ;; *) exit 1 ;; esac\n",
+        ),
+    ] {
+        let executable = fixture.path().join(name);
+        fs::write(&executable, body).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut paths = vec![fixture.path().to_owned()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let output = script()
+        .args([
+            "--install=user",
+            "--binary=/no-such-zdirstat-binary",
+            "--name=zdirstat-headless-test",
+        ])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("HOME", fixture.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("Executable unavailable"), "{error}");
+    assert!(!error.contains("accessible"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn mac_user_install_uses_background_for_new_and_preserves_existing_gui() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: geteuid only reads the process identity.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for existing_gui in [false, true] {
+        let fixture = tempfile::tempdir().unwrap();
+        for (name, body) in [
+            ("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n"),
+            ("plutil", "#!/bin/sh\nexit 0\n"),
+            ("zdirstat-fixture", "#!/bin/sh\nexit 0\n"),
+            (
+                "launchctl",
+                "#!/bin/sh\ncase \"$1:$2\" in print:gui/*/*|print:user/*/*) exit 1 ;; print:gui/*|print:user/*) exit 0 ;; enable:*) printf '%s\\n' \"$2\" >> \"$LAUNCH_LOG\"; exit 0 ;; *) exit 1 ;; esac\n",
+            ),
+        ] {
+            let executable = fixture.path().join(name);
+            fs::write(&executable, body).unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let definition = fixture
+            .path()
+            .join("Library/LaunchAgents/gg.zfo.zdirstat.zdirstat-fixture.plist");
+        if existing_gui {
+            fs::create_dir_all(definition.parent().unwrap()).unwrap();
+            fs::write(&definition, "existing GUI agent").unwrap();
+        }
+        let mut paths = vec![fixture.path().to_owned()];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let output = script()
+            .args(["--install=user", "--name=zdirstat-fixture"])
+            .arg(format!(
+                "--binary={}",
+                fixture.path().join("zdirstat-fixture").display()
+            ))
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("HOME", fixture.path())
+            .env("LAUNCH_LOG", fixture.path().join("launch.log"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let plist = fs::read_to_string(definition).unwrap();
+        assert_eq!(
+            plist.contains("<key>LimitLoadToSessionType</key><string>Background</string>"),
+            !existing_gui
+        );
+        let domain = fs::read_to_string(fixture.path().join("launch.log")).unwrap();
+        assert!(
+            domain.starts_with(if existing_gui { "gui/" } else { "user/" }),
+            "{domain}"
+        );
+        let output = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.contains(if existing_gui {
+                "Domain gui/"
+            } else {
+                "Domain user/"
+            }),
+            "{output}"
+        );
+    }
 }
 
 #[cfg(windows)]

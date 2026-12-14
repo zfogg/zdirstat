@@ -107,6 +107,27 @@ case "$(uname -s)" in
             data="$HOME/Library/Application Support/zdirstat/$name/state"
             definition="$HOME/Library/LaunchAgents/$label.plist"
             domain=gui/$uid
+            session_type=Aqua
+            if [ -z "$stage" ]; then
+                gui_loaded= user_loaded=
+                launchctl print "gui/$uid/$label" >/dev/null 2>&1 && gui_loaded=1
+                launchctl print "user/$uid/$label" >/dev/null 2>&1 && user_loaded=1
+                [ -z "$gui_loaded" ] || [ -z "$user_loaded" ] ||
+                    die "The user service is loaded in both gui/$uid and user/$uid. Remove the duplicate before continuing."
+                if [ -n "$user_loaded" ]; then
+                    domain=user/$uid; session_type=Background
+                elif [ -n "$gui_loaded" ]; then
+                    domain=gui/$uid
+                elif [ -f "$definition" ]; then
+                    # Preserve a previously installed job's session type.
+                    if [ -x /usr/libexec/PlistBuddy ] &&
+                        [ "$(/usr/libexec/PlistBuddy -c 'Print :LimitLoadToSessionType' "$definition" 2>/dev/null || :)" = Background ]; then
+                        domain=user/$uid; session_type=Background
+                    fi
+                elif launchctl print "user/$uid" >/dev/null 2>&1; then
+                    domain=user/$uid; session_type=Background
+                fi
+            fi
         fi
         logs="$data/logs/service.<pid>.log"
         ;;
@@ -132,16 +153,16 @@ for path in "$program" "$config_dir" "$data" "$definition"; do absolute "$path";
 if [ "$action" = install ] || [ "$action" = status ]; then
     printf 'Backend %s | scope %s | instance %s\nDefinition %s\nConfig %s\nData %s\nLogs %s\n' \
         "$backend" "$scope" "$name" "$definition" "$config" "$data" "$logs"
+    if [ "$backend" = launchctl ]; then printf 'Domain %s\n' "$domain"; fi
 fi
 
-# LaunchAgents need the intended user's GUI domain. Check before copying an
-# executable or writing configuration, so a headless SSH install does not
-# leave a half-installed service behind. Staged definitions remain inspectable.
+# Check the selected launchd domain before copying or writing configuration.
+# Staged definitions remain inspectable without a running launchd session.
 if [ "$backend" = launchctl ] && [ "$scope" = user ] && [ -z "$stage" ]; then
     case "$action" in
         install|start|restart)
             launchctl print "$domain" >/dev/null 2>&1 ||
-                die "The macOS user service needs an accessible graphical login for $identity. Sign in to the Mac desktop and rerun this command in that session. For a headless machine, use a system service with sudo."
+                die "The macOS user service needs an accessible $domain launchd domain for $identity. Sign in to that user session and rerun this command, or use a system service with sudo."
             ;;
     esac
 fi
@@ -189,6 +210,9 @@ write_definition() {
 <key>ExitTimeOut</key><integer>45</integer>
 EOF
         if [ "$scope" = system ]; then printf '<key>UserName</key>'; xml_string "$identity"; fi
+        if [ "$scope" = user ] && [ "$session_type" = Background ]; then
+            printf '<key>LimitLoadToSessionType</key>'; xml_string Background
+        fi
         printf '<key>WorkingDirectory</key>'; xml_string "$data"
         printf '<key>ProgramArguments</key><array>\n'
         for argument in "$@"; do xml_string "$argument"; done
