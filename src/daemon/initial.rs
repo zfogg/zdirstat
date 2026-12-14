@@ -953,7 +953,7 @@ mod tests {
             }
         }
         let _restore = Restore(blocked.clone());
-        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0)).unwrap();
         let (sender, receiver) = mpsc::channel();
         let runtime = super::super::Runtime::start_revisions_with_preview(
             index.clone(),

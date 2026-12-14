@@ -334,6 +334,50 @@ impl Drop for RedirectGuard {
     }
 }
 
+#[cfg(unix)]
+fn redirect(writer: &os_pipe::PipeWriter) -> io::Result<RedirectGuard> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    fn duplicate(fd: i32) -> io::Result<OwnedFd> {
+        // SAFETY: dup creates an independently owned descriptor on success.
+        let copy = unsafe { libc::dup(fd) };
+        if copy < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(copy) })
+    }
+    let saved = RedirectGuard {
+        stdout: duplicate(libc::STDOUT_FILENO)?,
+        stderr: duplicate(libc::STDERR_FILENO)?,
+    };
+    // SAFETY: all descriptors remain alive for the duration of dup2.
+    unsafe {
+        if libc::dup2(writer.as_raw_fd(), libc::STDOUT_FILENO) < 0
+            || libc::dup2(writer.as_raw_fd(), libc::STDERR_FILENO) < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(saved)
+}
+
+#[cfg(unix)]
+struct RedirectGuard {
+    stdout: std::os::fd::OwnedFd,
+    stderr: std::os::fd::OwnedFd,
+}
+
+#[cfg(unix)]
+impl Drop for RedirectGuard {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: saved descriptors are owned by this guard and still open.
+        unsafe {
+            libc::dup2(self.stdout.as_raw_fd(), libc::STDOUT_FILENO);
+            libc::dup2(self.stderr.as_raw_fd(), libc::STDERR_FILENO);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,49 +527,5 @@ mod tests {
         prune(dir.path(), &dir.path().join("unrelated.log")).unwrap();
         assert!(log.path.exists(), "an active log must stay linked");
         assert!(!dir.path().join("service.100000.log").exists());
-    }
-}
-
-#[cfg(unix)]
-fn redirect(writer: &os_pipe::PipeWriter) -> io::Result<RedirectGuard> {
-    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    fn duplicate(fd: i32) -> io::Result<OwnedFd> {
-        // SAFETY: dup creates an independently owned descriptor on success.
-        let copy = unsafe { libc::dup(fd) };
-        if copy < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(unsafe { OwnedFd::from_raw_fd(copy) })
-    }
-    let saved = RedirectGuard {
-        stdout: duplicate(libc::STDOUT_FILENO)?,
-        stderr: duplicate(libc::STDERR_FILENO)?,
-    };
-    // SAFETY: all descriptors remain alive for the duration of dup2.
-    unsafe {
-        if libc::dup2(writer.as_raw_fd(), libc::STDOUT_FILENO) < 0
-            || libc::dup2(writer.as_raw_fd(), libc::STDERR_FILENO) < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(saved)
-}
-
-#[cfg(unix)]
-struct RedirectGuard {
-    stdout: std::os::fd::OwnedFd,
-    stderr: std::os::fd::OwnedFd,
-}
-
-#[cfg(unix)]
-impl Drop for RedirectGuard {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        // SAFETY: saved descriptors are owned by this guard and still open.
-        unsafe {
-            libc::dup2(self.stdout.as_raw_fd(), libc::STDOUT_FILENO);
-            libc::dup2(self.stderr.as_raw_fd(), libc::STDERR_FILENO);
-        }
     }
 }
