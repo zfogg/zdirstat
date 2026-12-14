@@ -353,6 +353,69 @@ mod tests {
         NonZeroUsize::new(value).expect("test buffer size must be non-zero")
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn duplicated_windows_handles_keep_independent_overlapped_offsets() {
+        use std::io::Write;
+        use std::os::windows::{
+            fs::OpenOptionsExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        };
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ntfs-mft-overlapped-{}-{unique}",
+            std::process::id()
+        ));
+        let expected: Vec<u8> = (0..16384).map(|n| (n % 251) as u8).collect();
+        let mut writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        writer.write_all(&expected).unwrap();
+        drop(writer);
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x40000000)
+            .open(&path)
+            .unwrap();
+        let duplicate = file.try_clone().unwrap();
+        let make_reader = |handle| {
+            let event = unsafe { CreateEventW(None, true, false, None) }.unwrap();
+            VolumeReader {
+                sparse_fixture: None,
+                handle: HANDLE(handle),
+                event: unsafe { OwnedHandle::from_raw_handle(event.0) },
+                sector_size: 512,
+                position: 0,
+                buf: vec![0; 512],
+                buf_pos: 0,
+                buf_len: 0,
+                record_scratch: Vec::new(),
+            }
+        };
+        let mut first = make_reader(file.as_raw_handle());
+        let mut second = make_reader(duplicate.as_raw_handle());
+        let mut bytes = [0; 1024];
+        for offset in [4093u64, 5, 1025, 512] {
+            second.seek(SeekFrom::Start(offset + 8192)).unwrap();
+            second.read_exact(&mut bytes).unwrap();
+            assert_eq!(
+                &bytes,
+                &expected[offset as usize + 8192..offset as usize + 9216]
+            );
+            first.seek(SeekFrom::Start(offset)).unwrap();
+            first.read_exact(&mut bytes).unwrap();
+            assert_eq!(&bytes, &expected[offset as usize..offset as usize + 1024]);
+        }
+        drop((first, second, file, duplicate));
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn positional_readers_keep_independent_cursors_and_own_their_files() {
