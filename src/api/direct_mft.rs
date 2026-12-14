@@ -3118,6 +3118,101 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
+    fn credited_native_stream_matches_ntfs_image_links() {
+        use crate::scan::ntfs_index::{DirectoryIndex, Namespace};
+        use std::{fs::File, path::PathBuf};
+
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let mut index = DirectoryIndex::new(File::open(&image).unwrap()).unwrap();
+        let root = index.root_reference().unwrap();
+        let mut sample = None;
+        index
+            .visit_children(
+                root,
+                || false,
+                |child| {
+                    if child.directory
+                        && String::from_utf16(&child.name).ok().as_deref() == Some("sample")
+                    {
+                        sample = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let sample = sample.expect("sample directory missing");
+        let mut hello = None;
+        let mut sub = None;
+        index
+            .visit_children(
+                sample,
+                || false,
+                |child| {
+                    match String::from_utf16(&child.name).ok().as_deref() {
+                        Some("hello.txt") => hello = Some(child.reference),
+                        Some("sub") if child.directory => sub = Some(child.reference),
+                        _ => {}
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let hello = hello.expect("fixture file missing");
+        let sub = sub.expect("fixture subdirectory missing");
+        let mut expected = Vec::new();
+        index
+            .visit_children(
+                sub,
+                || false,
+                |child| {
+                    if child.namespace != Namespace::Dos && !special_index_name(&child.name) {
+                        expected.push((child.reference, String::from_utf16(&child.name).unwrap()));
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        expected.sort();
+        expected.dedup();
+        let factory =
+            NativeChildStreamFactory::new(move || DirectoryIndex::new(File::open(&image)?));
+        let source = StreamDirectorySource::new(factory, 1).unwrap();
+        let mut position = None;
+        let mut actual = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "NTFS stream did not finish"
+            );
+            let page = source
+                .page(sub, position.as_ref(), 128, 64, &mut || {
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+            actual.extend(
+                page.children
+                    .into_iter()
+                    .map(|child| (child.reference, child.name.into_string().unwrap())),
+            );
+            position = page.next;
+            if position.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        actual.sort();
+        assert_eq!(actual, expected);
+        assert!(
+            actual
+                .iter()
+                .any(|(reference, name)| *reference == hello && name == "hardlink.txt")
+        );
+    }
+
     #[test]
     fn streamed_directory_pages_are_bounded_single_use_and_cancellable() {
         struct Factory(std::sync::Arc<std::sync::atomic::AtomicUsize>);
