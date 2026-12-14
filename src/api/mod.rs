@@ -39,6 +39,7 @@ pub use candidate_sessions::{
     CandidateSearchToken, CandidateSession, CandidateSessionRef, CandidateSessionStart,
 };
 pub use client::{Client, Error, Subscription};
+pub(crate) use forced_refresh::preview_scope_current;
 pub use forced_refresh::{
     ForcedRefreshUpdate, stream_forced_refresh, stream_forced_refresh_indexed,
 };

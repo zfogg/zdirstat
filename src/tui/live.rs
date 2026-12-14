@@ -214,43 +214,45 @@ async fn follow(
         tokio::pin!(refresh);
         let mut admitted = initial_only || !request_refresh;
         loop {
-            let event = stream.recv();
-            tokio::pin!(event);
-            let event = loop {
-                tokio::select! {
-                    reply = &mut refresh, if !admitted => {
-                        admitted = true;
-                        match reply {
-                            Ok(()) => {}
-                            Err(Error::Response { message, .. }) => state.refresh_problem = Some(message),
-                            Err(error) => {
-                                disconnected(&mut state, &updates, &mut disconnected_at, Recovery::RefreshFailure, error.to_string());
-                                needs_snapshot = false;
-                                time::sleep(RETRY).await;
+            let event = {
+                let event = stream.recv();
+                tokio::pin!(event);
+                loop {
+                    tokio::select! {
+                        reply = &mut refresh, if !admitted => {
+                            admitted = true;
+                            match reply {
+                                Ok(()) => {}
+                                Err(Error::Response { message, .. }) => state.refresh_problem = Some(message),
+                                Err(error) => {
+                                    disconnected(&mut state, &updates, &mut disconnected_at, Recovery::RefreshFailure, error.to_string());
+                                    needs_snapshot = false;
+                                    time::sleep(RETRY).await;
+                                    continue 'connect;
+                                }
+                            }
+                            state.catching_up = replica.dirty || replica.revision.0 < replay_to.0;
+                            replica.publish(&mut state, &updates);
+                        }
+                        _ = time::sleep_until(next_materialize), if replica.dirty => {
+                            let started = time::Instant::now();
+                            let result = replica.materialize();
+                            metrics::materialized(started.elapsed(), result.is_ok());
+                            if let Err(error) = result {
+                                disconnected(&mut state, &updates, &mut disconnected_at, Recovery::MaterializeFailure, error.to_string());
+                                needs_snapshot = true;
                                 continue 'connect;
                             }
+                            if replica.snapshot.is_some() {
+                                metrics::snapshot(replica.entries.len(), "stream");
+                            }
+                            next_materialize = time::Instant::now() + interval;
+                            state.catching_up = !admitted || replica.revision.0 < replay_to.0;
+                            replica.publish(&mut state, &updates);
+                            observe_view(&state, &replica, &mut first_snapshot);
                         }
-                        state.catching_up = replica.dirty || replica.revision.0 < replay_to.0;
-                        replica.publish(&mut state, &updates);
+                        result = &mut event => break result,
                     }
-                    _ = time::sleep_until(next_materialize), if replica.dirty => {
-                        let started = time::Instant::now();
-                        let result = replica.materialize();
-                        metrics::materialized(started.elapsed(), result.is_ok());
-                        if let Err(error) = result {
-                            disconnected(&mut state, &updates, &mut disconnected_at, Recovery::MaterializeFailure, error.to_string());
-                            needs_snapshot = true;
-                            continue 'connect;
-                        }
-                        if replica.snapshot.is_some() {
-                            metrics::snapshot(replica.entries.len(), "stream");
-                        }
-                        next_materialize = time::Instant::now() + interval;
-                        state.catching_up = !admitted || replica.revision.0 < replay_to.0;
-                        replica.publish(&mut state, &updates);
-                        observe_view(&state, &replica, &mut first_snapshot);
-                    }
-                    result = &mut event => break result,
                 }
             };
             match event {
@@ -287,7 +289,7 @@ async fn follow(
                     if let Some(descriptor) = paged {
                         if initial_only
                             && preview_root == root
-                            && replica.revision == base
+                            && base <= replica.revision
                             && !replica.dirty
                             && descriptor.instance == instance
                             && descriptor.root == root
@@ -328,7 +330,7 @@ async fn follow(
                         );
                     }
                     if preview_root == root
-                        && replica.revision == base
+                        && (replica.revision == base || (initial_only && base <= replica.revision))
                         && !replica.dirty
                         && let Some(problem) = problem
                     {
@@ -343,7 +345,11 @@ async fn follow(
                     }
                 }
                 Ok(StreamEvent::Commit { commit }) => {
-                    if initial_only && commit.roots.iter().any(|delta| delta.root == root) {
+                    let affected = commit.roots.iter().any(|delta| {
+                        crate::query::scope_in_root(&delta.root, &root).is_some()
+                            || crate::query::scope_in_root(&root, &delta.root).is_some()
+                    });
+                    if initial_only && affected {
                         state.snapshot = None;
                         state.preview = None;
                         state.paged_preview = None;
@@ -351,10 +357,14 @@ async fn follow(
                         updates.send_replace(state);
                         return std::future::pending().await;
                     }
-                    // A preview is based on the global watermark, so any commit
-                    // invalidates it, including one for another configured root.
-                    let had_preview =
-                        state.preview.take().is_some() | state.paged_preview.take().is_some();
+                    // Paged preview requests are fenced against changes to this
+                    // root and overlapping roots. An unrelated commit need not
+                    // erase an initial scan that is still in progress.
+                    let had_preview = if initial_only && !affected {
+                        false
+                    } else {
+                        state.preview.take().is_some() | state.paged_preview.take().is_some()
+                    };
                     if had_preview {
                         state.snapshot = None;
                         state.revision = None;
@@ -387,6 +397,37 @@ async fn follow(
                         );
                         needs_snapshot = true;
                         break;
+                    }
+                }
+                Ok(StreamEvent::CommitPaged { revision }) if initial_only => {
+                    // A large commit has no root list in the stream event. Ask
+                    // the pinned status for overlapping root revisions before
+                    // acknowledging it without materializing its contents.
+                    let safe = if revision.0 == replica.revision.0.saturating_add(1) {
+                        if let Some(preview) = &state.paged_preview {
+                            client.status().await.is_ok_and(|status| {
+                                crate::api::preview_scope_current(
+                                    &status,
+                                    &root,
+                                    preview.base,
+                                    revision,
+                                )
+                            })
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if safe && stream.acknowledge(revision).await.is_ok() {
+                        replica.revision = revision;
+                    } else {
+                        state.snapshot = None;
+                        state.preview = None;
+                        state.paged_preview = None;
+                        state.revision = None;
+                        updates.send_replace(state);
+                        return std::future::pending().await;
                     }
                 }
                 Ok(StreamEvent::CommitPaged { .. } | StreamEvent::Resnapshot { .. })

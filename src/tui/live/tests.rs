@@ -150,7 +150,7 @@ async fn initial_feed_tracks_and_retires_paged_scan_preview() {
             panic!("initial preview must not request refresh")
         }
     }
-    let api = Api::new(index, Arc::new(NoRefresh(root.clone()))).unwrap();
+    let api = Api::new(index.clone(), Arc::new(NoRefresh(root.clone()))).unwrap();
     let listener = ListenerConfig {
         port: 0,
         ..ListenerConfig::default()
@@ -198,8 +198,61 @@ async fn initial_feed_tracks_and_retires_paged_scan_preview() {
     })
     .await
     .unwrap();
+    // Advance a different root, then retire the old preview so the feed
+    // exposes its committed cursor before the next descriptor arrives.
+    let other = temp.path().join("other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("file"), b"other").unwrap();
+    let other = dunce::canonicalize(other).unwrap();
+    let update = index
+        .scan(&other, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit = index.commit(&[update]).unwrap().unwrap();
+    api.publish(&[commit]).unwrap();
     api.preview(crate::daemon::Preview::Finished {
         generation: 44,
+        root: root.clone(),
+    });
+    time::timeout(WAIT, async {
+        loop {
+            let state = feed.view.borrow_and_update().clone();
+            if state.paged_preview.is_none() && state.revision == Some(Revision(1)) {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // A new preview from the original scan base is still usable after that
+    // unrelated commit; page retrieval is checked against current root fences.
+    api.preview(crate::daemon::Preview::Paged(
+        scan.publish(45, 0, Revision(0)).unwrap().unwrap(),
+    ));
+    time::timeout(WAIT, async {
+        loop {
+            if feed
+                .view
+                .borrow_and_update()
+                .paged_preview
+                .as_ref()
+                .is_some_and(|preview| preview.generation == 45)
+            {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    let commit = index.commit(&[update]).unwrap().unwrap();
+    api.publish(&[commit]).unwrap();
+    api.preview(crate::daemon::Preview::Finished {
+        generation: 45,
         root,
     });
     time::timeout(WAIT, async {
@@ -215,6 +268,162 @@ async fn initial_feed_tracks_and_retires_paged_scan_preview() {
     drop(feed);
     server.abort();
     let _ = server.await;
+}
+
+#[tokio::test]
+async fn initial_preview_survives_unrelated_paged_commit_but_not_overlapping_commit() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let sibling = temp.path().join("sibling");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&sibling).unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let sibling = dunce::canonicalize(sibling).unwrap();
+    let observed = Arc::new(AtomicU64::new(0));
+    let (first_release, first_gate) = tokio::sync::oneshot::channel();
+    let (second_release, second_gate) = tokio::sync::oneshot::channel();
+    let first_gate = Arc::new(tokio::sync::Mutex::new(Some(first_gate)));
+    let second_gate = Arc::new(tokio::sync::Mutex::new(Some(second_gate)));
+    let (acknowledged, mut acks) = mpsc::unbounded_channel();
+    let status_root = root.clone();
+    let status_other = sibling.clone();
+    let status_revision = observed.clone();
+    let stream_root = root.clone();
+    let stream_revision = observed.clone();
+    let routes = Router::new()
+        .route(
+            "/v1/snapshot",
+            post(|| async {
+                Json(SnapshotResponse {
+                    watermark: Revision(0),
+                    snapshot: None,
+                })
+            }),
+        )
+        .route(
+            "/v1/status",
+            get(move || {
+                let root = status_root.clone();
+                let sibling = status_other.clone();
+                let revision = status_revision.load(Ordering::SeqCst);
+                async move {
+                    Json(crate::api::Status {
+                        pid: 1,
+                        watermark: Revision(revision),
+                        progress: Vec::new(),
+                        roots: vec![
+                            crate::api::RootStatus {
+                                root,
+                                configured: Some(true),
+                                revision: Revision(if revision >= 2 { 2 } else { 0 }),
+                                reference_at: None,
+                            },
+                            crate::api::RootStatus {
+                                root: sibling,
+                                configured: Some(true),
+                                revision: Revision(if revision >= 1 { 1 } else { 0 }),
+                                reference_at: None,
+                            },
+                        ],
+                    })
+                }
+            }),
+        )
+        .route(
+            "/v1/stream",
+            get(move |ws: WebSocketUpgrade| {
+                let root = stream_root.clone();
+                let observed = stream_revision.clone();
+                let first_gate = first_gate.clone();
+                let second_gate = second_gate.clone();
+                let acknowledged = acknowledged.clone();
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let descriptor = |revision| crate::api::ScanPreviewDescriptor {
+                            instance: "fixture".into(),
+                            producer: 1,
+                            generation: 44,
+                            epoch: 0,
+                            base: Revision(0),
+                            revision: Revision(revision),
+                            root: root.clone(),
+                        };
+                        let preview = |revision| StreamEvent::Preview {
+                            generation: 44,
+                            instance: "fixture".into(),
+                            base: Revision(0),
+                            root: root.clone(),
+                            snapshot: None,
+                            paged: Some(descriptor(revision)),
+                            problem: None,
+                        };
+                        let send = |event: StreamEvent| {
+                            Message::Text(serde_json::to_string(&event).unwrap().into())
+                        };
+                        socket
+                            .send(send(StreamEvent::Ready {
+                                watermark: Revision(0),
+                            }))
+                            .await
+                            .unwrap();
+                        socket.send(send(preview(1))).await.unwrap();
+                        first_gate.lock().await.take().unwrap().await.unwrap();
+                        observed.store(1, Ordering::SeqCst);
+                        socket
+                            .send(send(StreamEvent::CommitPaged {
+                                revision: Revision(1),
+                            }))
+                            .await
+                            .unwrap();
+                        if let Some(Ok(Message::Text(ack))) = socket.recv().await {
+                            acknowledged.send(ack.to_string()).unwrap();
+                        }
+                        socket.send(send(preview(2))).await.unwrap();
+                        second_gate.lock().await.take().unwrap().await.unwrap();
+                        observed.store(2, Ordering::SeqCst);
+                        socket
+                            .send(send(StreamEvent::CommitPaged {
+                                revision: Revision(2),
+                            }))
+                            .await
+                            .unwrap();
+                        std::future::pending::<()>().await;
+                    })
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let mut feed = LiveFeed::start_initial(
+        Client::new(&endpoint, None, None).unwrap(),
+        root.clone(),
+        root,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    until(&mut feed, |view| {
+        view.paged_preview
+            .as_ref()
+            .is_some_and(|preview| preview.revision == Revision(1))
+    })
+    .await;
+    first_release.send(()).unwrap();
+    let ack = time::timeout(WAIT, acks.recv()).await.unwrap().unwrap();
+    assert_eq!(ack, "{\"ack\":1}");
+    until(&mut feed, |view| {
+        view.paged_preview
+            .as_ref()
+            .is_some_and(|preview| preview.revision == Revision(2))
+    })
+    .await;
+    second_release.send(()).unwrap();
+    until(&mut feed, |view| view.paged_preview.is_none()).await;
+    drop(feed);
+    server.abort();
 }
 
 #[tokio::test]
