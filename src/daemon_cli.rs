@@ -4,7 +4,7 @@ use std::{
     num::{NonZeroU16, NonZeroU32},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use clap_builder::{Arg, ArgMatches, Command, builder::PathBufValueParser};
@@ -428,6 +428,83 @@ pub(super) fn direct_candidate(
     legacy_direct_candidate(root, indexed)
 }
 
+/// Allow transient direct-source failures to recover, but don't leave a root
+/// unavailable forever if its raw device or permissions remain unavailable.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[derive(Default)]
+struct DirectRecovery {
+    since: Option<Instant>,
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+impl DirectRecovery {
+    fn failed(&mut self, now: Instant, limit: Duration) -> bool {
+        now.saturating_duration_since(*self.since.get_or_insert(now)) >= limit
+    }
+
+    fn ready(&mut self) {
+        self.since = None;
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+async fn monitor_managed_direct(
+    supervisor: api::direct_supervisor::DirectSupervisor,
+    root: &Path,
+    api: &Api,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    limit: Duration,
+) -> Option<String> {
+    use api::direct_supervisor::DirectSupervisorStatus;
+    let mut status = supervisor.subscribe();
+    let mut recovery = DirectRecovery::default();
+    loop {
+        let current = status.borrow_and_update().clone();
+        match current {
+            DirectSupervisorStatus::Starting => {}
+            DirectSupervisorStatus::Ready { .. } => {
+                recovery.ready();
+                api.progress(api::Progress {
+                    root: root.to_owned(),
+                    phase: RefreshPhase::Complete,
+                    observed: 0,
+                    issues: 0,
+                    message: Some(
+                        "Direct MFT ready; data is provisional and changes may be missed".into(),
+                    ),
+                    loading: None,
+                });
+            }
+            DirectSupervisorStatus::Recovering { message } => {
+                if recovery.failed(Instant::now(), limit) {
+                    supervisor.shutdown().await;
+                    return Some(format!("direct MFT recovery did not succeed: {message}"));
+                }
+                api.progress(api::Progress {
+                    root: root.to_owned(),
+                    phase: RefreshPhase::Scanning,
+                    observed: 0,
+                    issues: 1,
+                    message: Some(format!("Restarting direct MFT: {message}")),
+                    loading: None,
+                });
+            }
+            DirectSupervisorStatus::Stopped => {
+                return Some("direct MFT supervisor stopped".into());
+            }
+        }
+        tokio::select! {
+            _ = stop.changed() => { supervisor.shutdown().await; return None; }
+            changed = status.changed() => {
+                if changed.is_err() {
+                    supervisor.shutdown().await;
+                    return Some("direct MFT supervisor stopped".into());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 struct DirectStartupRegistration {
     api: Api,
@@ -492,7 +569,7 @@ pub(super) async fn classify_managed_root(
     on_demand: bool,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    use api::direct_supervisor::{DirectCandidate, DirectCandidateState, DirectSupervisorStatus};
+    use api::direct_supervisor::{DirectCandidate, DirectCandidateState};
     let fallback = |message: String| {
         eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
         api.progress(api::Progress {
@@ -654,42 +731,10 @@ pub(super) async fn classify_managed_root(
                 return;
             }
         };
-    let mut status = supervisor.subscribe();
-    loop {
-        let current = status.borrow_and_update().clone();
-        match current {
-            DirectSupervisorStatus::Starting => {}
-            DirectSupervisorStatus::Ready { .. } => {
-                api.progress(api::Progress {
-                    root: root.clone(),
-                    phase: RefreshPhase::Complete,
-                    observed: 0,
-                    issues: 0,
-                    message: Some(
-                        "Direct MFT ready; data is provisional and changes may be missed".into(),
-                    ),
-                    loading: None,
-                });
-            }
-            DirectSupervisorStatus::Recovering { message } => {
-                api.progress(api::Progress {
-                    root: root.clone(),
-                    phase: RefreshPhase::Scanning,
-                    observed: 0,
-                    issues: 1,
-                    message: Some(format!("Restarting direct MFT: {message}")),
-                    loading: None,
-                });
-            }
-            DirectSupervisorStatus::Stopped => {
-                fallback("direct MFT supervisor stopped".into());
-                return;
-            }
-        }
-        tokio::select! {
-            _ = stop.changed() => { supervisor.shutdown().await; return; }
-            changed = status.changed() => { if changed.is_err() { fallback("direct MFT supervisor stopped".into()); return; } }
-        }
+    if let Some(message) =
+        monitor_managed_direct(supervisor, &root, &api, &mut stop, Duration::from_secs(15)).await
+    {
+        fallback(message);
     }
 }
 
@@ -1050,6 +1095,137 @@ mod tests {
             super::direct_candidate(&sibling, &[], &[sibling.clone(), root.join("missing")])
                 .is_none()
         );
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn repeated_direct_failures_fall_back_but_recovery_resets_the_window() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut recovery = super::DirectRecovery::default();
+        let limit = Duration::from_secs(15);
+        assert!(!recovery.failed(start, limit));
+        assert!(!recovery.failed(start + Duration::from_secs(14), limit));
+        recovery.ready();
+        assert!(!recovery.failed(start + Duration::from_secs(15), limit));
+        assert!(!recovery.failed(start + Duration::from_secs(29), limit));
+        assert!(recovery.failed(start + Duration::from_secs(30), limit));
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn managed_direct_source_is_detached_after_persistent_recovery_failure() {
+        use std::{
+            io,
+            ops::ControlFlow,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+        use zdirstat::api::{
+            self,
+            direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
+        };
+
+        struct Source(Arc<AtomicBool>);
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                if self.0.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("device unavailable"))
+                }
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<zdirstat::index::IndexedEntry>>> {
+                unreachable!()
+            }
+            fn lookup(&self, _: u64) -> io::Result<zdirstat::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                unreachable!()
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let supervisor =
+            api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+                let valid = valid.clone();
+                let attempts = attempts.clone();
+                move || {
+                    if attempts.fetch_add(1, Ordering::AcqRel) != 0 {
+                        return Err(io::Error::other("device unavailable"));
+                    }
+                    let valid = valid.clone();
+                    api::direct_mft::spawn_direct_worker(2, move |requests| {
+                        api::direct_mft::serve_direct_requests(&mut Source(valid), requests);
+                        Ok(())
+                    })
+                }
+            });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    *status.borrow_and_update(),
+                    api::direct_supervisor::DirectSupervisorStatus::Ready { .. }
+                ) {
+                    break;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        valid.store(false, Ordering::Release);
+        let (_stop, mut stopped) = tokio::sync::watch::channel(false);
+        let message = tokio::time::timeout(
+            Duration::from_secs(3),
+            super::monitor_managed_direct(
+                supervisor,
+                &root,
+                &api,
+                &mut stopped,
+                Duration::from_millis(10),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(message.contains("recovery did not succeed"));
+        assert!(
+            api::Client::in_process(api)
+                .direct_mft_roots()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        walk.add_root(root.clone()).unwrap();
+        assert_eq!(walk.roots(), vec![root]);
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

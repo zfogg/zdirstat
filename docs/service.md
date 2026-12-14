@@ -106,7 +106,9 @@ not prove that every filesystem change was observed. A matching Windows USN
 journal position by itself also cannot prove an unchanged live snapshot,
 because repeated writes through an open handle may be coalesced. If the root
 or its backing device cannot be accessed, the indexer reports the reason and
-uses walk.
+uses walk. A running direct source retries transient failures; if recovery
+continues to fail for at least 15 seconds, it detaches the direct source and
+returns the root to the walk indexer.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports
