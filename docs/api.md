@@ -370,6 +370,7 @@ view and starting again. `finished` marks the end of this scan, not a durable re
 future filesystem changes will be observed. The server bounds each batch and disconnects lagging
 clients rather than silently dropping observations. `Client::subscribe_direct_mft` validates the
 instance, batch sequence, scope and provisional coverage; callers must still buffer and reconcile
-the initial snapshot. This experimental endpoint is not yet wired to the production service or
-production CLI/TUI entry points. The experimental TUI adapter consumes this stream while paging;
-it clears its provisional view if the stream fails.
+the initial snapshot. The live-server TUI selects this adapter when the service advertises a
+matching direct scope; it clears its provisional view if the stream fails. Explicit existing-index
+and forced-refresh modes retain their own routing. The production service does not yet register a
+direct backend, and the ordinary text CLI does not yet select this source.

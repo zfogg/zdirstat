@@ -415,14 +415,39 @@ pub(super) fn service_is_live(config: &Config, args: &ArgMatches, requested: &Pa
         return false;
     };
     runtime.block_on(async {
-        match tokio::time::timeout(Duration::from_millis(750), client.status()).await {
+        let (status, direct) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(750), client.status()),
+            tokio::time::timeout(
+                Duration::from_millis(750),
+                client.has_direct_mft_scope(&root)
+            ),
+        );
+        let indexed = match status {
             Ok(Ok(status)) => status.roots.iter().any(|entry| {
                 entry.configured != Some(false)
                     && (dunce::simplified(&entry.root) == dunce::simplified(&root)
                         || dunce::simplified(&entry.root) == dunce::simplified(&canonical))
             }),
             _ => false,
-        }
+        };
+        indexed || (args.get_flag("tui") && matches!(direct, Ok(Ok(true))))
+    })
+}
+
+/// Discovery is bounded and read-only. Older servers without the direct API
+/// continue through the regular indexed path.
+pub(super) fn direct_service_supports(client: &Client, root: &Path) -> bool {
+    runtime().is_ok_and(|runtime| {
+        runtime.block_on(async {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(750),
+                    client.has_direct_mft_scope(root)
+                )
+                .await,
+                Ok(Ok(true))
+            )
+        })
     })
 }
 

@@ -3473,6 +3473,19 @@ mod tests {
         assert_eq!(roots[0].root, root);
         assert_eq!(roots[0].instance, instance);
         assert!(roots[0].provisional);
+        assert!(client.has_direct_mft_scope(&root).await.unwrap());
+        assert!(
+            client
+                .has_direct_mft_scope(&root.join("child"))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .has_direct_mft_scope(&temp.path().join("other-root"))
+                .await
+                .unwrap()
+        );
         client
             .verify_direct_mft_root(&root, &instance)
             .await

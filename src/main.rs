@@ -988,6 +988,35 @@ fn dispatch(
             let client = api_cli::client(&config, options)?;
             let root = std::path::absolute(local_input::expand_home(root)?)?;
             let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let direct_root = if api_cli::direct_service_supports(&client, &root) {
+                Some(root.clone())
+            } else if canonical != root && api_cli::direct_service_supports(&client, &canonical) {
+                Some(canonical.clone())
+            } else {
+                None
+            };
+            if let Some(direct_root) = direct_root {
+                if options.get_flag("local-file-actions")
+                    || options.get_flag("trust-local-cleanup-index")
+                    || options.contains_id("trust-local-cleanup-root")
+                {
+                    return Err(
+                        "direct MFT views do not grant local file actions or cleanup authority"
+                            .into(),
+                    );
+                }
+                return tui::run_direct_appearance(
+                    client,
+                    direct_root,
+                    map_options,
+                    TerminalMapSource::new(output_palette),
+                    config,
+                    config_cli::scope(options),
+                    output_palette,
+                    fps,
+                    appearance,
+                );
+            }
             let local_files = options
                 .get_flag("local-file-actions")
                 .then(|| local_input::resolve_directory(&root))

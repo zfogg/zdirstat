@@ -355,6 +355,22 @@ impl Client {
         Ok(roots)
     }
 
+    /// Check advertisements only; this does not scan or resolve a directory.
+    pub async fn has_direct_mft_scope(&self, path: &Path) -> Result<bool, Error> {
+        if !path.is_absolute()
+            || path
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(protocol("invalid direct MFT scope"));
+        }
+        Ok(self
+            .direct_mft_roots()
+            .await?
+            .iter()
+            .any(|root| crate::query::scope_in_root(path, &root.root).is_some()))
+    }
+
     /// Resolve a native path within a registered direct-MFT root without
     /// consulting the client's filesystem. Each directory page is bounded;
     /// `max_pages` bounds the whole operation and returns an explicit error
