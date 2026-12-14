@@ -1398,36 +1398,45 @@ pub fn children<S: FencedMft>(
         max_children,
         &mut cancelled,
     )?;
-    if page.children.len() > max_children
-        || cursor.is_some_and(|cursor| page.next.as_ref() == Some(&cursor.next))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "MFT directory source violated its page bounds",
-        ));
-    }
-    if page.children.iter().any(|child| !valid_name(&child.name)) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid or oversized MFT name",
-        ));
-    }
-    let mut names = HashSet::with_capacity(page.children.len());
-    if page
-        .children
-        .iter()
-        .any(|child| !names.insert(child.name.as_os_str()))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "MFT directory page contains duplicate names",
-        ));
-    }
-    if source.checkpoint()? != before {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "MFT changed during query",
-        ));
+    let validation = (|| {
+        if page.children.len() > max_children
+            || cursor.is_some_and(|cursor| page.next.as_ref() == Some(&cursor.next))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT directory source violated its page bounds",
+            ));
+        }
+        if page.children.iter().any(|child| !valid_name(&child.name)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid or oversized MFT name",
+            ));
+        }
+        let mut names = HashSet::with_capacity(page.children.len());
+        if page
+            .children
+            .iter()
+            .any(|child| !names.insert(child.name.as_os_str()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT directory page contains duplicate names",
+            ));
+        }
+        if source.checkpoint()? != before {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT changed during query",
+            ));
+        }
+        Ok(())
+    })();
+    if let Err(error) = validation {
+        if let Some(position) = &page.next {
+            source.release_position(position);
+        }
+        return Err(error);
     }
     let next = page.next.map(|next| DirectoryCursor {
         checkpoint: before.clone(),
@@ -5707,6 +5716,47 @@ mod tests {
             raw.page(2, None, 1, 1, &mut || ControlFlow::Continue(()))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn rejected_first_page_releases_its_stream() {
+        struct Factory(std::rc::Rc<Cell<usize>>);
+        struct Stream(std::rc::Rc<Cell<usize>>);
+        impl Drop for Stream {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        impl ChildStreamFactory for Factory {
+            type Stream = Stream;
+            fn open(&self, _: u64) -> io::Result<Stream> {
+                Ok(Stream(self.0.clone()))
+            }
+        }
+        impl BoundedChildStream for Stream {
+            fn poll(&mut self, _: usize) -> io::Result<ChildStreamPoll> {
+                Ok(ChildStreamPoll::Child(Child {
+                    reference: 1,
+                    directory: false,
+                    name: "..".into(),
+                }))
+            }
+        }
+        let dropped = std::rc::Rc::new(Cell::new(0));
+        let checkpoint = Checkpoint {
+            instance: [1; 16],
+            volume: [2; 16],
+            journal: 1,
+            generation: 1,
+            continuity: DirectContinuity::Observed,
+        };
+        let raw = StreamDirectorySource::new(Factory(dropped.clone()), 1).unwrap();
+        let source = Guarded::new(raw, move || Ok(checkpoint.clone()), |_, _: &Path| Ok(()));
+        let result = children(&source, 1, &std::env::temp_dir(), None, 1, 1, || {
+            ControlFlow::Continue(())
+        });
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(dropped.get(), 1);
     }
 
     #[test]
