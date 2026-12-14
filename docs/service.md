@@ -160,7 +160,9 @@ previews retain the latest state independently for up to 64 roots; if
 their estimated retained size exceeds the bridge's 63 MiB budget, the affected
 preview reports a memory-limit error while indexing continues. A preview that
 exceeds the 16 MiB bridge message limit reports an error without disconnecting
-the indexer and server.
+the indexer and server. Forced walk refreshes use disk-backed paged previews
+from their first root observation when temporary storage is available, avoiding
+a large in-memory snapshot frame and exposing only newly scanned results.
 Direct results remain provisional, including after reconnect: notifications alone do
 not prove that every filesystem change was observed. A matching Windows USN
 journal position by itself also cannot prove an unchanged live snapshot,

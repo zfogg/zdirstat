@@ -2123,8 +2123,12 @@ fn refresh(
     let mut changed = false;
     let generation =
         forced_generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
-    let new_builder = || {
+    let new_builder = |paged_available: bool| {
         if !preview_enabled || subtree.is_some() {
+            None
+        } else if forced_generation.is_some() && paged_available {
+            // Forced refreshes must stream fresh data without first building a
+            // large in-memory frame that can exceed the bridge message limit.
             None
         } else if forced_generation.is_some() {
             Some(ProgressiveSnapshot::new(preview_limit))
@@ -2137,7 +2141,6 @@ fn refresh(
             first_scan.then(|| ProgressiveSnapshot::new(preview_limit))
         }
     };
-    let mut builder = new_builder();
     let new_paged = || {
         if preview_enabled && subtree.is_none() {
             match crate::index::preview::PreviewIndex::new_in(
@@ -2155,11 +2158,12 @@ fn refresh(
         }
     };
     let mut paged_builder = new_paged();
+    let mut builder = new_builder(paged_builder.is_some());
     let mut paged_published = false;
+    let mut paged_root_observed = false;
     let mut next_paged = Instant::now();
     let mut next_preview = Instant::now();
-    let mut preview_failed =
-        preview_enabled && subtree.is_none() && !first_scan && builder.is_none();
+    let mut preview_failed = preview_enabled && subtree.is_none() && builder.is_none();
     if preview_failed && paged_builder.is_none() {
         preview(Preview::Failed {
             generation,
@@ -2202,9 +2206,10 @@ fn refresh(
         }
         if matches!(event, ScanEvent::Fallback) {
             preview(Preview::Clear { generation });
-            builder = new_builder();
             paged_builder = new_paged();
+            builder = new_builder(paged_builder.is_some());
             paged_published = false;
+            paged_root_observed = false;
             next_paged = Instant::now();
             preview_failed = preview_enabled && subtree.is_none() && builder.is_none();
         }
@@ -2263,7 +2268,16 @@ fn refresh(
                     });
                 }
                 paged_builder = None;
-            } else if preview_failed && Instant::now() >= next_paged {
+            } else {
+                paged_root_observed |=
+                    matches!(&event, ScanEvent::Observed(observation) if observation.path == root);
+            }
+            if preview_failed
+                && paged_root_observed
+                && paged_builder.is_some()
+                && Instant::now() >= next_paged
+            {
+                let current = paged_builder.as_mut().expect("paged builder checked above");
                 match current.publish(generation, base) {
                     Ok(handle) => {
                         preview(Preview::Paged(handle));
@@ -3134,19 +3148,21 @@ mod tests {
             }
         }
         let events: Vec<_> = preview_rx.try_iter().collect();
-        assert!(events.iter().any(|event| matches!(event, Preview::Snapshot { generation: actual, .. } if *actual == generation)));
+        assert!(
+            events.iter().any(
+                |event| matches!(event, Preview::Paged(page) if page.generation == generation)
+            )
+        );
         for event in &events {
-            if let Preview::Snapshot {
-                generation: actual,
-                snapshot,
-                ..
-            } = event
-                && *actual == generation
+            if let Preview::Paged(page) = event
+                && page.generation == generation
             {
+                let page = page.directory(None, None, None, 50).unwrap().unwrap();
                 assert!(
-                    !snapshot
-                        .entries()
-                        .any(|entry| entry.path == root.join("0.txt"))
+                    !page
+                        .children
+                        .iter()
+                        .any(|entry| entry.entry.path == root.join("0.txt"))
                 );
             }
         }
@@ -3825,7 +3841,7 @@ mod tests {
         let mut retries = BTreeSet::new();
         let events = std::sync::Mutex::new(Vec::new());
         let preview = |event: Preview| {
-            if matches!(event, Preview::Snapshot { .. }) {
+            if matches!(event, Preview::Paged(_)) {
                 handle.0.stop.store(true, Ordering::Release);
             }
             events.lock().unwrap().push(event);
@@ -3846,7 +3862,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, Preview::Snapshot { generation: 43, .. }))
+                .any(|event| matches!(event, Preview::Paged(page) if page.generation == 43))
         );
         assert!(matches!(
             events.last(),
@@ -3857,7 +3873,7 @@ mod tests {
         assert!(read.snapshot(&root).unwrap().is_none());
     }
     #[test]
-    fn forced_refresh_switches_to_paged_preview_without_old_entries() {
+    fn forced_refresh_starts_with_paged_preview_without_old_entries() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -3922,16 +3938,8 @@ mod tests {
         )
         .unwrap();
         let events = events.lock().unwrap();
-        let snapshot = events
-            .iter()
-            .position(|(kind, _)| *kind == "snapshot")
-            .expect("initial in-memory preview");
-        let paged = events
-            .iter()
-            .position(|(kind, _)| *kind == "paged")
-            .expect("paged preview after the limit");
-        assert!(snapshot < paged);
-        assert!(events[paged].1 >= 3);
+        assert!(events.iter().any(|(kind, _)| *kind == "paged"));
+        assert!(events.iter().all(|(kind, _)| *kind != "snapshot"));
         assert_eq!(events.last(), Some(&("clear", 0)));
         drop(events);
         index.commit_revision(&[update]).unwrap();
@@ -3970,7 +3978,7 @@ mod tests {
         let mut retries = BTreeSet::new();
         let events = std::sync::Mutex::new(Vec::new());
         let preview = |event: Preview| {
-            if matches!(event, Preview::Snapshot { .. }) {
+            if matches!(event, Preview::Paged(_)) {
                 handle.0.stop.store(true, Ordering::Release);
             }
             events.lock().unwrap().push(event);
@@ -3991,7 +3999,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, Preview::Snapshot { generation: 42, .. }))
+                .any(|event| matches!(event, Preview::Paged(page) if page.generation == 42))
         );
         assert!(matches!(
             events.last(),
