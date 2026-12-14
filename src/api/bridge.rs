@@ -19,6 +19,115 @@ pub trait IndexerControl: Send + Sync + 'static {
     fn roots(&self) -> Vec<std::path::PathBuf>;
     fn refresh(&self, root: &std::path::Path) -> RefreshReply;
     fn force(&self, root: &std::path::Path, completion: super::ReconcileCompletion) -> Option<u64>;
+    /// Return the current direct source for a configured root. The generation
+    /// must change whenever its worker or underlying volume changes.
+    fn direct_source(&self, _root: &std::path::Path) -> Option<DirectSource> {
+        None
+    }
+}
+
+#[derive(Clone)]
+pub struct DirectSource {
+    pub instance: String,
+    pub sender: super::direct_mft::DirectRequestSender,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DirectOperation {
+    Verify,
+    Page {
+        directory: u64,
+        cursor: Option<String>,
+        max_work: usize,
+        limit: usize,
+    },
+    Scan {
+        max_work: usize,
+        limit: usize,
+    },
+    Updates {
+        limit: usize,
+    },
+    Lookup {
+        id: u64,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DirectResult {
+    Verified,
+    Page {
+        page: super::direct_mft::QueryPage,
+    },
+    Scan {
+        entries: Option<Vec<crate::index::IndexedEntry>>,
+    },
+    Updates {
+        directories: Vec<super::direct_mft::DirectoryProgress>,
+    },
+    Lookup {
+        observation: WireObservation,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WireObservation {
+    #[serde(with = "crate::api::codec::path")]
+    pub path: std::path::PathBuf,
+    pub kind: crate::snapshot::EntryKind,
+    pub object: Option<crate::snapshot::ObjectId>,
+    pub links: Option<u64>,
+    pub bytes: crate::snapshot::ByteSizes,
+    #[serde(with = "crate::api::codec::time")]
+    pub observed_at: std::time::SystemTime,
+    #[serde(with = "crate::api::codec::optional_time")]
+    pub modified_at: Option<std::time::SystemTime>,
+    #[serde(with = "crate::api::codec::optional_time")]
+    pub created_at: Option<std::time::SystemTime>,
+}
+
+impl From<crate::scan::Observation> for WireObservation {
+    fn from(value: crate::scan::Observation) -> Self {
+        Self {
+            path: value.path,
+            kind: value.kind,
+            object: value.object,
+            links: value.links,
+            bytes: value.bytes,
+            observed_at: value.observed_at,
+            modified_at: value.modified_at,
+            created_at: value.created_at,
+        }
+    }
+}
+
+impl From<WireObservation> for crate::scan::Observation {
+    fn from(value: WireObservation) -> Self {
+        Self {
+            path: value.path,
+            kind: value.kind,
+            object: value.object,
+            links: value.links,
+            bytes: value.bytes,
+            observed_at: value.observed_at,
+            modified_at: value.modified_at,
+            created_at: value.created_at,
+        }
+    }
+}
+
+impl std::fmt::Debug for DirectResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Verified => "Verified",
+            Self::Page { .. } => "Page",
+            Self::Scan { .. } => "Scan",
+            Self::Updates { .. } => "Updates",
+            Self::Lookup { .. } => "Lookup",
+        })
+    }
 }
 
 impl IndexerControl for crate::daemon::RefreshHandle {
@@ -245,6 +354,11 @@ pub enum Request {
     PreviewPage {
         request: super::PreviewDirectoryRequest,
     },
+    Direct {
+        root: RootRequest,
+        instance: String,
+        operation: DirectOperation,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -280,6 +394,10 @@ pub enum Response {
     },
     PreviewPage {
         page: Option<super::PreviewDirectoryPage>,
+        error: Option<String>,
+    },
+    Direct {
+        result: Option<DirectResult>,
         error: Option<String>,
     },
 }
@@ -376,6 +494,35 @@ pub async fn read_frame_async<T: DeserializeOwned>(
     read_limited_async(reader, MAX_FRAME_BYTES).await
 }
 
+async fn execute_direct(
+    sender: super::direct_mft::DirectRequestSender,
+    operation: DirectOperation,
+) -> io::Result<DirectResult> {
+    sender.verify().await?;
+    let result = match operation {
+        DirectOperation::Verify => DirectResult::Verified,
+        DirectOperation::Page {
+            directory,
+            cursor,
+            max_work,
+            limit,
+        } => DirectResult::Page {
+            page: sender.page(directory, cursor, max_work, limit).await?,
+        },
+        DirectOperation::Scan { max_work, limit } => DirectResult::Scan {
+            entries: sender.scan_next(max_work, limit).await?,
+        },
+        DirectOperation::Updates { limit } => DirectResult::Updates {
+            directories: sender.directory_updates(limit).await?,
+        },
+        DirectOperation::Lookup { id } => DirectResult::Lookup {
+            observation: sender.lookup(id).await?.into(),
+        },
+    };
+    sender.verify().await?;
+    Ok(result)
+}
+
 async fn read_limited_async<T: DeserializeOwned>(
     reader: &mut (impl AsyncRead + Unpin),
     max_bytes: usize,
@@ -463,6 +610,7 @@ where
         let mut active = BTreeSet::new();
         let mut completions = FuturesUnordered::new();
         let mut pages = FuturesUnordered::new();
+        let mut direct = FuturesUnordered::new();
         let mut last_preview = BTreeMap::<u64, (crate::index::Revision, std::path::PathBuf)>::new();
         let mut last_sequence = None;
         loop {
@@ -524,7 +672,34 @@ where
                                 (id, page)
                             });
                         }
+                        Request::Direct { root, instance: source_instance, operation } => {
+                            let source = control.direct_source(&root.root);
+                            if active.len() >= MAX_PENDING || !control.roots().contains(&root.root)
+                                || source_instance.len() != 32 || !source_instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+                                || source.as_ref().is_none_or(|source| source.instance != source_instance)
+                            {
+                                send(&mut writer, request.id, Response::Direct { result: None, error: Some("direct source unavailable".into()) }).await?;
+                                continue;
+                            }
+                            active.insert(request.id);
+                            let source = source.expect("checked above");
+                            direct.push(async move {
+                                let result = execute_direct(source.sender, operation).await;
+                                (request.id, root.root, source_instance, result)
+                            });
+                        }
                     }
+                }
+                Some((id, root, source_instance, result)) = direct.next(), if !direct.is_empty() => {
+                    active.remove(&id);
+                    let still_current = control.roots().contains(&root)
+                        && control.direct_source(&root).is_some_and(|source| source.instance == source_instance);
+                    let result = if still_current { result.ok() } else { None };
+                    let error = result.is_none().then(|| "direct source changed or request failed".into());
+                    let reply = Response::Direct { result, error };
+                    if encode(id, &reply).is_err() {
+                        send(&mut writer, id, Response::Direct { result: None, error: Some("direct reply exceeds the bridge size limit".into()) }).await?;
+                    } else { send(&mut writer, id, reply).await?; }
                 }
                 Some((id, generation, completed)) = completions.next(), if !completions.is_empty() => {
                     active.remove(&id);
@@ -611,6 +786,330 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_requests_are_bounded_and_fenced_to_the_source() {
+        use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
+        use std::{
+            ops::ControlFlow,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+        };
+        struct Source {
+            root: std::path::PathBuf,
+            valid: Arc<AtomicBool>,
+            entered: Arc<AtomicBool>,
+            cancelled: Arc<AtomicBool>,
+            release: Arc<AtomicBool>,
+        }
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                if self.valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("changed"))
+                }
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                stop: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                self.entered.store(true, Ordering::Release);
+                while !self.release.load(Ordering::Acquire) && stop().is_continue() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                if self.release.load(Ordering::Acquire) {
+                    return Ok(QueryPage {
+                        entries: Vec::new(),
+                        next: None,
+                    });
+                }
+                self.cancelled.store(true, Ordering::Release);
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                Ok(crate::scan::Observation {
+                    path: self.root.join("child"),
+                    kind: crate::snapshot::EntryKind::File,
+                    object: None,
+                    links: None,
+                    bytes: crate::snapshot::ByteSizes {
+                        apparent: crate::snapshot::Bytes::Known(1),
+                        allocated: crate::snapshot::Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        struct Control {
+            root: std::path::PathBuf,
+            source: std::sync::Mutex<DirectSource>,
+        }
+        impl IndexerControl for Control {
+            fn roots(&self) -> Vec<std::path::PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn refresh(&self, _: &std::path::Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn force(
+                &self,
+                _: &std::path::Path,
+                _: super::super::ReconcileCompletion,
+            ) -> Option<u64> {
+                None
+            }
+            fn direct_source(&self, root: &std::path::Path) -> Option<DirectSource> {
+                (root == self.root).then(|| self.source.lock().unwrap().clone())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let entered = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(2, {
+            let root = root.clone();
+            let valid = valid.clone();
+            let entered = entered.clone();
+            let cancelled = cancelled.clone();
+            let release = release.clone();
+            move |requests| {
+                crate::api::direct_mft::serve_direct_requests(
+                    &mut Source {
+                        root,
+                        valid,
+                        entered,
+                        cancelled,
+                        release,
+                    },
+                    requests,
+                );
+                Ok(())
+            }
+        })
+        .unwrap();
+        let source = DirectSource {
+            instance: "b".repeat(32),
+            sender: sender.clone(),
+        };
+        let (_publisher, previews) = PreviewPublisher::channel();
+        let (mut client, server) = tokio::io::duplex(65536);
+        let control = Arc::new(Control {
+            root: root.clone(),
+            source: std::sync::Mutex::new(source),
+        });
+        let task = tokio::spawn(serve_indexer(
+            server,
+            control.clone(),
+            "a".repeat(32),
+            previews,
+        ));
+        let _hello = read_frame_async::<Response>(&mut client).await.unwrap();
+        for (id, instance, operation, success) in [
+            (1, "b".repeat(32), DirectOperation::Verify, true),
+            (2, "b".repeat(32), DirectOperation::Lookup { id: 1 }, true),
+            (
+                3,
+                "b".repeat(32),
+                DirectOperation::Page {
+                    directory: 1,
+                    cursor: None,
+                    max_work: 0,
+                    limit: 1,
+                },
+                false,
+            ),
+            (4, "c".repeat(32), DirectOperation::Verify, false),
+            (
+                8,
+                "b".repeat(32),
+                DirectOperation::Scan {
+                    max_work: 1,
+                    limit: 1,
+                },
+                true,
+            ),
+            (
+                9,
+                "b".repeat(32),
+                DirectOperation::Updates { limit: 1 },
+                true,
+            ),
+        ] {
+            write_frame_async(
+                &mut client,
+                id,
+                Request::Direct {
+                    root: RootRequest { root: root.clone() },
+                    instance,
+                    operation,
+                },
+            )
+            .await
+            .unwrap();
+            let response = read_frame_async::<Response>(&mut client).await.unwrap();
+            assert_eq!(response.id, id);
+            assert!(
+                matches!(response.message, Response::Direct { result: Some(_), error: None } if success)
+                    || matches!(response.message, Response::Direct { result: None, error: Some(_) } if !success)
+            );
+        }
+        valid.store(false, Ordering::Release);
+        write_frame_async(
+            &mut client,
+            5,
+            Request::Direct {
+                root: RootRequest { root: root.clone() },
+                instance: "b".repeat(32),
+                operation: DirectOperation::Verify,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame_async::<Response>(&mut client)
+                .await
+                .unwrap()
+                .message,
+            Response::Direct {
+                result: None,
+                error: Some(_)
+            }
+        ));
+        valid.store(true, Ordering::Release);
+        write_frame_async(
+            &mut client,
+            6,
+            Request::Direct {
+                root: RootRequest { root: root.clone() },
+                instance: "b".repeat(32),
+                operation: DirectOperation::Page {
+                    directory: 1,
+                    cursor: None,
+                    max_work: 1,
+                    limit: 1,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        control.source.lock().unwrap().instance = "c".repeat(32);
+        release.store(true, Ordering::Release);
+        assert!(matches!(
+            read_frame_async::<Response>(&mut client)
+                .await
+                .unwrap()
+                .message,
+            Response::Direct {
+                result: None,
+                error: Some(_)
+            }
+        ));
+        control.source.lock().unwrap().instance = "b".repeat(32);
+        entered.store(false, Ordering::Release);
+        release.store(false, Ordering::Release);
+        write_frame_async(
+            &mut client,
+            7,
+            Request::Direct {
+                root: RootRequest { root },
+                instance: "b".repeat(32),
+                operation: DirectOperation::Page {
+                    directory: 1,
+                    cursor: None,
+                    max_work: 1,
+                    limit: 1,
+                },
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        let _ = task.await;
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !cancelled.load(Ordering::Acquire) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        sender.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_lookup_preserves_non_utf8_native_paths() {
+        use std::os::unix::ffi::OsStringExt;
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/\xff".to_vec()));
+        let observation = crate::scan::Observation {
+            path: path.clone(),
+            kind: crate::snapshot::EntryKind::File,
+            object: None,
+            links: None,
+            bytes: crate::snapshot::ByteSizes {
+                apparent: crate::snapshot::Bytes::Known(0),
+                allocated: crate::snapshot::Bytes::Unknown,
+            },
+            observed_at: std::time::SystemTime::UNIX_EPOCH,
+            modified_at: None,
+            created_at: None,
+        };
+        let bytes = encode(
+            1,
+            Response::Direct {
+                result: Some(DirectResult::Lookup {
+                    observation: observation.into(),
+                }),
+                error: None,
+            },
+        )
+        .unwrap();
+        let decoded: Envelope<Response> = decode(&bytes).unwrap();
+        let Response::Direct {
+            result: Some(DirectResult::Lookup { observation }),
+            ..
+        } = decoded.message
+        else {
+            panic!("wrong direct response")
+        };
+        assert_eq!(observation.path, path);
+    }
 
     #[tokio::test]
     async fn paged_preview_crosses_bridge_and_closes_on_clear() {
