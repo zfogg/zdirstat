@@ -274,6 +274,7 @@ pub enum DirectSupervisorStatus {
     Starting,
     Ready { instance: String },
     Recovering { message: String },
+    StorageExhausted { message: String },
     Stopped,
 }
 
@@ -460,6 +461,7 @@ async fn run<F>(
     let mut instance = initial_registration.clone();
     let mut backoff = Duration::from_millis(250);
     let mut restarting: Option<RestartRequest> = None;
+    let mut storage_failure = None;
     while !*stop.borrow() {
         let (sender, worker) = match factory() {
             Ok(worker) => worker,
@@ -468,6 +470,10 @@ async fn run<F>(
                     request.finish(Err(io::Error::other(format!(
                         "could not start direct MFT replacement: {error}"
                     ))));
+                }
+                if error.kind() == io::ErrorKind::StorageFull {
+                    storage_failure = Some(error.to_string());
+                    break;
                 }
                 status.send_replace(DirectSupervisorStatus::Recovering {
                     message: error.to_string(),
@@ -552,6 +558,10 @@ async fn run<F>(
                         }
                     }
                     Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::StorageFull => {
+                        storage_failure = Some(error.to_string());
+                        break;
+                    }
                     Ok(Err(error)) => {
                         status.send_replace(DirectSupervisorStatus::Recovering {
                             message: error.to_string(),
@@ -591,10 +601,16 @@ async fn run<F>(
                 break;
             }
         }
-        if worker.is_finished() {
-            let _ = worker.join();
+        if worker.is_finished()
+            && let Ok(Err(error)) = worker.join()
+            && error.kind() == io::ErrorKind::StorageFull
+        {
+            storage_failure = Some(error.to_string());
         }
         if *stop.borrow() {
+            break;
+        }
+        if storage_failure.is_some() {
             break;
         }
         if requested_restart {
@@ -618,7 +634,10 @@ async fn run<F>(
     if let Some(instance) = instance {
         let _ = api.detach_direct_instance(&root, &instance);
     }
-    status.send_replace(DirectSupervisorStatus::Stopped);
+    status.send_replace(match storage_failure {
+        Some(message) => DirectSupervisorStatus::StorageExhausted { message },
+        None => DirectSupervisorStatus::Stopped,
+    });
 }
 
 #[cfg(test)]
@@ -688,7 +707,12 @@ mod tests {
     }
     impl DirectQuery for Fake {
         fn verify(&self) -> io::Result<()> {
-            if self.generation == 0 && !self.first_valid.load(Ordering::Acquire) {
+            if self.generation == usize::MAX && !self.first_valid.load(Ordering::Acquire) {
+                Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected reserve failure",
+                ))
+            } else if self.generation == 0 && !self.first_valid.load(Ordering::Acquire) {
                 Err(io::Error::new(io::ErrorKind::InvalidData, "changed"))
             } else {
                 Ok(())
@@ -718,6 +742,62 @@ mod tests {
         fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
             Ok(Vec::new())
         }
+    }
+
+    #[tokio::test]
+    async fn storage_exhaustion_detaches_without_retrying() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), {
+            let valid = valid.clone();
+            let attempts = attempts.clone();
+            move || {
+                attempts.fetch_add(1, Ordering::AcqRel);
+                let valid = valid.clone();
+                api::direct_mft::spawn_direct_worker(2, move |requests| {
+                    api::direct_mft::serve_direct_requests(
+                        &mut Fake {
+                            generation: usize::MAX,
+                            first_valid: valid,
+                        },
+                        requests,
+                    );
+                    Ok(())
+                })
+            }
+        });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(
+                *status.borrow_and_update(),
+                DirectSupervisorStatus::Ready { .. }
+            ) {
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        valid.store(false, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let DirectSupervisorStatus::StorageExhausted { message } =
+                    status.borrow_and_update().clone()
+                {
+                    assert!(message.contains("reserve failure"));
+                    break;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
+        assert!(api.bridge_direct_source(&root).is_none());
+        supervisor.shutdown().await;
     }
 
     #[tokio::test]

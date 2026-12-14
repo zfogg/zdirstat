@@ -2574,6 +2574,7 @@ pub struct QuerySession<S: MetadataSource, Q: DirectoryFrontier> {
     totals: ProvisionalTotals,
     cursors: CursorStore<S::Position>,
     update_gate: crate::flow::TimedGate,
+    storage_failure: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -2786,6 +2787,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             totals: ProvisionalTotals::temporary(checkpoint.clone())?,
             cursors: CursorStore::new(checkpoint, 1024)?,
             update_gate,
+            storage_failure: None,
             source,
         })
     }
@@ -2797,14 +2799,20 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         max_children: usize,
         cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
-        let batch = self.traversal.next_batch_with_totals(
+        let result = self.traversal.next_batch_with_totals(
             &self.source,
             &mut self.identities,
             &mut self.totals,
             max_work,
             max_children,
             cancelled,
-        )?;
+        );
+        if let Err(error) = &result
+            && error.kind() == io::ErrorKind::StorageFull
+        {
+            self.storage_failure = Some(error.to_string());
+        }
+        let batch = result?;
         if batch.as_ref().is_some_and(|entries| !entries.is_empty()) {
             self.update_gate.changed();
         }
@@ -2828,7 +2836,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         let cursor = continuation
             .map(|token| self.cursors.resolve(&self.source, token))
             .transpose()?;
-        let page = self.traversal.observed_directory_page(
+        let result = self.traversal.observed_directory_page(
             &self.source,
             &mut self.identities,
             directory_id,
@@ -2836,7 +2844,13 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             max_work,
             max_children,
             cancelled,
-        )?;
+        );
+        if let Err(error) = &result
+            && error.kind() == io::ErrorKind::StorageFull
+        {
+            self.storage_failure = Some(error.to_string());
+        }
+        let page = result?;
         let (mut entries, next) = page.into_provisional_entries();
         for entry in &mut entries {
             if entry.entry.kind == crate::snapshot::EntryKind::Directory
@@ -2894,6 +2908,9 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
 
 impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q> {
     fn verify(&self) -> io::Result<()> {
+        if let Some(message) = &self.storage_failure {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, message.clone()));
+        }
         self.traversal
             .lookup_directory(&self.source, 1)?
             .ok_or_else(|| {

@@ -505,6 +505,10 @@ async fn monitor_managed_direct(
             DirectSupervisorStatus::Stopped => {
                 return Some("direct MFT supervisor stopped".into());
             }
+            DirectSupervisorStatus::StorageExhausted { message } => {
+                supervisor.shutdown().await;
+                return Some(format!("direct MFT temporary storage is full: {message}"));
+            }
         }
         tokio::select! {
             _ = stop.changed() => { supervisor.shutdown().await; return None; }
