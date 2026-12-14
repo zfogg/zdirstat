@@ -1744,6 +1744,13 @@ enum TotalsStore {
 }
 
 impl TotalsStore {
+    fn batch(&self, sql: &str) -> io::Result<()> {
+        if let Self::Temporary { connection, .. } = self {
+            connection.execute_batch(sql).map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     fn get(&self, id: u64) -> io::Result<Option<ProvisionalDirectory>> {
         use rusqlite::OptionalExtension;
         match self {
@@ -2372,11 +2379,23 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
         let result = self.next_batch(source, identities, max_work, max_children, cancelled);
         match result {
             Ok(Some(batch)) => {
+                if let Err(error) = totals.store.batch("BEGIN") {
+                    totals.failed = true;
+                    self.failed = true;
+                    return Err(error);
+                }
                 for item in &batch {
                     if let Err(error) = totals.apply(totals.next_sequence, item) {
+                        let _ = totals.store.batch("ROLLBACK");
                         self.failed = true;
                         return Err(error);
                     }
+                }
+                if let Err(error) = totals.store.batch("COMMIT") {
+                    let _ = totals.store.batch("ROLLBACK");
+                    totals.failed = true;
+                    self.failed = true;
+                    return Err(error);
                 }
                 Ok(Some(batch))
             }
@@ -5269,6 +5288,25 @@ mod tests {
             .apply(4, &make(5, 2, EntryKind::File, Some(1), Bytes::Known(3)))
             .unwrap();
         assert_eq!(temporary.drain_updates(&source, 4).unwrap().len(), 2);
+
+        let temporary_path = match &temporary.store {
+            TotalsStore::Temporary {
+                connection,
+                _directory,
+            } => {
+                connection.execute_batch("DROP TABLE pending").unwrap();
+                _directory.path().to_owned()
+            }
+            TotalsStore::Memory { .. } => panic!("expected temporary aggregate store"),
+        };
+        assert!(
+            temporary
+                .apply(5, &make(6, 2, EntryKind::File, Some(1), Bytes::Known(1)))
+                .is_err()
+        );
+        assert!(temporary.get(&source, 1).is_err());
+        drop(temporary);
+        assert!(!temporary_path.exists());
 
         let mut bounded = ProvisionalTotals::new(source.checkpoint().unwrap(), 1).unwrap();
         let error = bounded
