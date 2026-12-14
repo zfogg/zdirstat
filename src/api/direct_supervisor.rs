@@ -7,7 +7,191 @@ use super::{
     direct_mft::{DirectRequestSender, DirectStartupPhase},
 };
 
-type Worker = (DirectRequestSender, JoinHandle<io::Result<()>>);
+pub type DirectWorker = (DirectRequestSender, JoinHandle<io::Result<()>>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectCandidateState {
+    Starting,
+    Ready,
+    Failed { message: String },
+}
+
+/// Owns an in-progress capability probe. A timeout leaves the candidate
+/// running; it is not evidence that the volume is unsupported. A failed
+/// candidate is reported only after its worker has actually exited.
+pub struct DirectCandidate {
+    root: PathBuf,
+    settings: Option<ObservedSettings>,
+    sender: Option<DirectRequestSender>,
+    worker: Option<JoinHandle<io::Result<()>>>,
+    failure: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct ObservedSettings {
+    max_directories: usize,
+    stream_capacity: usize,
+    startup_entries_per_window: usize,
+    startup_window: Duration,
+}
+
+impl DirectCandidate {
+    pub fn startup_status(&self) -> Option<super::direct_mft::DirectStartupStatus> {
+        self.sender
+            .as_ref()
+            .map(DirectRequestSender::startup_status)
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub fn observed(
+        root: PathBuf,
+        max_directories: usize,
+        stream_capacity: usize,
+        startup_entries_per_window: usize,
+        startup_window: Duration,
+    ) -> io::Result<Self> {
+        #[cfg(windows)]
+        let root = dunce::canonicalize(root)?;
+        #[cfg(unix)]
+        let root = std::fs::canonicalize(root)?;
+        let (sender, worker) = super::direct_mft::spawn_observed_scoped_mft(
+            root.clone(),
+            max_directories,
+            stream_capacity,
+            startup_entries_per_window,
+            startup_window,
+        )?;
+        Ok(Self {
+            root,
+            settings: Some(ObservedSettings {
+                max_directories,
+                stream_capacity,
+                startup_entries_per_window,
+                startup_window,
+            }),
+            sender: Some(sender),
+            worker: Some(worker),
+            failure: None,
+        })
+    }
+
+    pub fn state(&mut self) -> DirectCandidateState {
+        if let Some(message) = &self.failure {
+            return DirectCandidateState::Failed {
+                message: message.clone(),
+            };
+        }
+        let Some(sender) = &self.sender else {
+            return DirectCandidateState::Failed {
+                message: "direct candidate already consumed".into(),
+            };
+        };
+        match sender.startup_status().phase {
+            DirectStartupPhase::Starting => DirectCandidateState::Starting,
+            DirectStartupPhase::Ready
+                if self
+                    .worker
+                    .as_ref()
+                    .is_some_and(|worker| !worker.is_finished()) =>
+            {
+                DirectCandidateState::Ready
+            }
+            _ => {
+                if !self.worker.as_ref().is_some_and(JoinHandle::is_finished) {
+                    return DirectCandidateState::Starting;
+                }
+                let result = self
+                    .worker
+                    .take()
+                    .expect("finished candidate worker")
+                    .join();
+                let message = match result {
+                    Ok(Err(error)) => error.to_string(),
+                    Ok(Ok(())) => "direct MFT worker stopped during startup".into(),
+                    Err(_) => "direct MFT worker panicked during startup".into(),
+                };
+                self.failure = Some(message.clone());
+                DirectCandidateState::Failed { message }
+            }
+        }
+    }
+
+    pub async fn wait_for(&mut self, limit: Duration) -> DirectCandidateState {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let state = self.state();
+            if state != DirectCandidateState::Starting || tokio::time::Instant::now() >= deadline {
+                return state;
+            }
+            tokio::time::sleep_until(
+                (tokio::time::Instant::now() + Duration::from_millis(25)).min(deadline),
+            )
+            .await;
+        }
+    }
+
+    /// Transfer a ready worker to its supervisor without reopening the volume.
+    pub fn take_ready(&mut self) -> Option<DirectWorker> {
+        if self.state() != DirectCandidateState::Ready {
+            return None;
+        }
+        Some((self.sender.take()?, self.worker.take()?))
+    }
+
+    /// Adopt this exact ready root and reuse its already-opened worker. Later
+    /// generations reopen the same scope with the same resource limits.
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    pub fn supervise_observed(&mut self, api: Api) -> io::Result<DirectSupervisor> {
+        let settings = self.settings.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "candidate is not an observed MFT worker",
+            )
+        })?;
+        if self
+            .startup_status()
+            .is_none_or(|status| status.continuity != super::direct_mft::DirectContinuity::Observed)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "candidate continuity is not observed",
+            ));
+        }
+        let initial = self.take_ready().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "direct MFT candidate is not ready",
+            )
+        })?;
+        let root = self.root.clone();
+        let worker_root = root.clone();
+        let initial = std::sync::Mutex::new(Some(initial));
+        Ok(DirectSupervisor::start(api, root, move || {
+            if let Some(worker) = initial
+                .lock()
+                .map_err(|_| io::Error::other("direct MFT startup state unavailable"))?
+                .take()
+            {
+                return Ok(worker);
+            }
+            super::direct_mft::spawn_observed_scoped_mft(
+                worker_root.clone(),
+                settings.max_directories,
+                settings.stream_capacity,
+                settings.startup_entries_per_window,
+                settings.startup_window,
+            )
+        }))
+    }
+}
+
+impl Drop for DirectCandidate {
+    fn drop(&mut self) {
+        if let Some(sender) = &self.sender {
+            sender.shutdown();
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirectSupervisorStatus {
@@ -28,7 +212,7 @@ pub struct DirectSupervisor {
 impl DirectSupervisor {
     pub fn start<F>(api: Api, root: PathBuf, factory: F) -> Self
     where
-        F: Fn() -> io::Result<Worker> + Send + Sync + 'static,
+        F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
     {
         let (stop, stopped) = watch::channel(false);
         let (updates, status) = watch::channel(DirectSupervisorStatus::Starting);
@@ -75,7 +259,7 @@ async fn run<F>(
     mut stop: watch::Receiver<bool>,
     status: watch::Sender<DirectSupervisorStatus>,
 ) where
-    F: Fn() -> io::Result<Worker> + Send + Sync + 'static,
+    F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
 {
     let mut instance: Option<String> = None;
     let mut backoff = Duration::from_millis(250);
@@ -336,5 +520,128 @@ mod tests {
         );
         assert_eq!(second.startup_status().phase, DirectStartupPhase::Ready);
         assert!(api.detach_direct_instance(&root, &second_id).unwrap());
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn failed_observed_candidate_is_joined_before_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(matches!(DirectCandidate::observed(
+            temp.path().join("missing"),
+            16,
+            1,
+            100,
+            Duration::from_millis(10),
+        ), Err(error) if error.kind() == io::ErrorKind::NotFound));
+        let (sender, worker) =
+            api::direct_mft::spawn_direct_worker(1, |_| Err(io::Error::other("unsupported")))
+                .unwrap();
+        while !worker.is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let mut candidate = DirectCandidate {
+            root: temp.path().to_owned(),
+            settings: None,
+            sender: Some(sender),
+            worker: Some(worker),
+            failure: None,
+        };
+        let state = candidate.wait_for(Duration::from_secs(3)).await;
+        assert!(matches!(state, DirectCandidateState::Failed { .. }));
+        assert!(candidate.worker.is_none());
+        assert!(candidate.take_ready().is_none());
+    }
+
+    #[test]
+    fn ready_candidate_transfers_ownership_without_stopping_worker() {
+        let valid = Arc::new(AtomicBool::new(true));
+        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
+            api::direct_mft::serve_direct_requests(
+                &mut Fake {
+                    generation: 0,
+                    first_valid: valid,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let mut candidate = DirectCandidate {
+            root: std::env::temp_dir(),
+            settings: None,
+            sender: Some(sender),
+            worker: Some(worker),
+            failure: None,
+        };
+        assert_eq!(candidate.state(), DirectCandidateState::Ready);
+        let (sender, worker) = candidate.take_ready().unwrap();
+        drop(candidate);
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Ready);
+        sender.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn observed_candidate_is_adopted_under_its_own_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
+            api::direct_mft::serve_direct_requests(
+                &mut Fake {
+                    generation: 0,
+                    first_valid: valid,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        sender.mark_test_observed();
+        let mut candidate = DirectCandidate {
+            root: root.clone(),
+            settings: Some(ObservedSettings {
+                max_directories: 16,
+                stream_capacity: 1,
+                startup_entries_per_window: 100,
+                startup_window: Duration::from_millis(10),
+            }),
+            sender: Some(sender.clone()),
+            worker: Some(worker),
+            failure: None,
+        };
+        let supervisor = candidate.supervise_observed(api.clone()).unwrap();
+        drop(candidate);
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(
+                    *status.borrow_and_update(),
+                    DirectSupervisorStatus::Ready { .. }
+                ) {
+                    break;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let roots = api::Client::in_process(api.clone())
+            .direct_mft_roots()
+            .await
+            .unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].root, root);
+        assert_eq!(
+            roots[0].startup.continuity,
+            api::direct_mft::DirectContinuity::Observed
+        );
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Ready);
+        supervisor.shutdown().await;
+        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Stopped);
     }
 }

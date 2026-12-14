@@ -382,3 +382,6 @@ while checking the stream; its current limits are one million entries and 256 Mi
 The direct worker supervisor can restart a failed source with a fresh instance while retaining an
 unavailable advertisement during recovery. A fenced source factory requires independent
 continuity evidence; supervision and filesystem notifications do not establish that evidence.
+An observed candidate distinguishes a still-running startup from a failed probe; only a ready
+candidate is adopted, without reopening its pinned root. These pieces are not yet selected by the
+managed service.

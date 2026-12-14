@@ -2773,6 +2773,13 @@ impl DirectRequests {
 }
 
 impl DirectRequestSender {
+    #[cfg(test)]
+    pub(super) fn mark_test_observed(&self) {
+        self.startup
+            .continuity
+            .store(CONTINUITY_OBSERVED, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn startup_status(&self) -> DirectStartupStatus {
         use std::sync::atomic::Ordering;
         let phase = match self.startup.phase.load(Ordering::Acquire) {
