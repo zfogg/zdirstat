@@ -18,9 +18,8 @@ use std::{
 const BATCH: usize = 64;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 
-/// A fresh managed traversal can show its uncommitted observations without
-/// treating them as authoritative. Resumed traversals need a committed-data
-/// overlay and must not use an incomplete fresh-only preview.
+/// A managed traversal shows its uncommitted observations without treating
+/// them as authoritative; resumed scans retain their committed baseline.
 struct InitialPreview<'a, F: Fn(Preview)> {
     builder: Option<crate::index::preview::PreviewIndex>,
     index: &'a Index,
@@ -28,6 +27,7 @@ struct InitialPreview<'a, F: Fn(Preview)> {
     generation: u64,
     next: Instant,
     published: bool,
+    seeded: bool,
 }
 
 impl<F: Fn(Preview)> InitialPreview<'_, F> {
@@ -35,7 +35,14 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
         let Some(builder) = &mut self.builder else {
             return;
         };
-        if let Err(error) = builder.accept(event) {
+        let result = match event {
+            ScanEvent::DirectoryFinished {
+                path,
+                coverage: Coverage::Unobserved,
+            } if self.seeded => builder.mark_stale(path),
+            _ => builder.accept(event),
+        };
+        if let Err(error) = result {
             eprintln!("zdirstat initial scan preview stopped: {error}");
             self.clear();
             self.builder = None;
@@ -208,11 +215,18 @@ pub(super) fn run(
     }
     let (publish_preview, preview_enabled) = preview;
     let fresh = index.read()?.by_path(root, root)?.is_none();
-    let builder = if preview_enabled && fresh {
-        match crate::index::preview::PreviewIndex::new_in(
-            root.to_path_buf(),
-            index.staging_directory(),
-        ) {
+    let builder = if preview_enabled {
+        let result = if fresh {
+            crate::index::preview::PreviewIndex::new_in(
+                root.to_path_buf(),
+                index.staging_directory(),
+            )
+        } else {
+            crate::index::preview::PreviewIndex::from_committed(root.to_path_buf(), index, || {
+                shared.stopping()
+            })
+        };
+        match result {
             Ok(builder) => Some(builder),
             Err(error) => {
                 eprintln!("zdirstat initial scan preview unavailable: {error}");
@@ -229,6 +243,7 @@ pub(super) fn run(
         generation: super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         next: Instant::now(),
         published: false,
+        seeded: !fresh,
     };
     let pacer = if completed {
         regular_pacer
@@ -546,6 +561,7 @@ pub(super) fn run(
             }
             cursor = missing.last().unwrap().0;
             for (_, path) in missing {
+                live.remove(&path);
                 changes.push(Change::Remove {
                     path,
                     at: SystemTime::now(),

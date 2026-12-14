@@ -62,7 +62,7 @@ rawzip = "0.5.3"
 rayon = "1"
 regex = "1"
 rolling-file = "0.2"
-rusqlite = { version = "0.43.0", features = ["blob", "bundled", "hooks"] }
+rusqlite = { version = "0.43.0", features = ["backup", "blob", "bundled", "hooks"] }
 russh = { version = "0.66.1", default-features = false, features = [
   "ring",
   "cipher-aes-ctr",

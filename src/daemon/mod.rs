@@ -2766,6 +2766,66 @@ mod tests {
     }
 
     #[test]
+    fn resumed_managed_walk_previews_existing_and_uncommitted_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old.txt"), b"old").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let private = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        let index = Index::open(private.database().parent().unwrap().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        std::fs::write(root.join("new.txt"), b"new").unwrap();
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            observations_per_second: NonZeroU32::new(4).unwrap(),
+            ..Settings::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let observed_index = index.clone();
+        let observed_root = root.clone();
+        let runtime = Runtime::start_revisions_with_preview(
+            index,
+            settings,
+            handle,
+            |_| Ok(()),
+            |_| {},
+            move |event| {
+                if let Preview::Paged(page) = event {
+                    let view = page.directory(None, None, None, 10).unwrap().unwrap();
+                    let old = view
+                        .children
+                        .iter()
+                        .any(|entry| entry.entry.path == observed_root.join("old.txt"));
+                    let new = view
+                        .children
+                        .iter()
+                        .any(|entry| entry.entry.path == observed_root.join("new.txt"));
+                    if new {
+                        let committed = observed_index
+                            .read()
+                            .unwrap()
+                            .by_path(&observed_root, &observed_root.join("new.txt"))
+                            .unwrap()
+                            .is_some();
+                        let _ = sender.send((old, committed));
+                    }
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+            (true, false)
+        );
+        drop(runtime);
+    }
+
+    #[test]
     fn pacing_stops_even_when_a_permit_is_immediately_available() {
         use super::*;
         let handle = RefreshHandle::new(Vec::new()).unwrap();

@@ -34,6 +34,7 @@ pub(crate) struct PreviewIndex {
     root: PathBuf,
     pending: Vec<Change>,
     revision: Revision,
+    root_revision: Revision,
     last_parent: Option<(PathBuf, bool)>,
     failed_directory: bool,
     files_found: u64,
@@ -630,6 +631,88 @@ impl PreviewIndex {
             root,
             pending: Vec::with_capacity(BATCH),
             revision: Revision(0),
+            root_revision: Revision(0),
+            last_parent: None,
+            failed_directory: false,
+            files_found: 0,
+            files_sized: 0,
+            discovery_complete: false,
+            published: None,
+        })
+    }
+
+    /// Seed a private temporary preview from one pinned committed revision.
+    /// SQLite copies bounded page batches and cancellation never changes the
+    /// authoritative index. The temporary copy is removed with the preview.
+    pub(crate) fn from_committed(
+        root: PathBuf,
+        source: &Index,
+        cancelled: impl Fn() -> bool,
+    ) -> io::Result<Self> {
+        use rusqlite::backup::{Backup, StepResult};
+
+        let epoch = NEXT_EPOCH
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| io::Error::other("preview epoch exhausted"))?;
+        let directory = Arc::new(PreviewDirectory::create(Some(source.staging_directory()))?);
+        let source_read = source.read().map_err(io::Error::other)?;
+        let revision = source_read.watermark();
+        let root_revision = source_read.root_revision(&root).map_err(io::Error::other)?;
+        let path = directory.path().join("preview.sqlite");
+        let mut destination = rusqlite::Connection::open(&path).map_err(io::Error::other)?;
+        {
+            let backup =
+                Backup::new(&source_read.connection, &mut destination).map_err(io::Error::other)?;
+            let mut busy_since = None;
+            loop {
+                if cancelled() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "preview copy cancelled",
+                    ));
+                }
+                match backup.step(128).map_err(io::Error::other)? {
+                    StepResult::Done => break,
+                    StepResult::More => {
+                        busy_since = None;
+                        // Leave room for the service's scanner and writer on
+                        // small machines while keeping cancellation responsive.
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    StepResult::Busy | StepResult::Locked => {
+                        let since = busy_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_secs(5) {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "preview copy is busy",
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => return Err(io::Error::other("unexpected preview copy state")),
+                }
+            }
+        }
+        drop(destination);
+        drop(source_read);
+        let index = Index::open(&path).map_err(io::Error::other)?;
+        let read = index.read().map_err(io::Error::other)?;
+        if read.watermark() != revision
+            || read.root_revision(&root).map_err(io::Error::other)? != root_revision
+        {
+            return Err(io::Error::other("preview copy revision changed"));
+        }
+        drop(read);
+        Ok(Self {
+            epoch,
+            index,
+            directory,
+            root,
+            pending: Vec::with_capacity(BATCH),
+            revision,
+            root_revision,
             last_parent: None,
             failed_directory: false,
             files_found: 0,
@@ -746,6 +829,18 @@ impl PreviewIndex {
         Ok(())
     }
 
+    /// Retain last-known data as stale when a resumed branch cannot be read.
+    pub(crate) fn mark_stale(&mut self, path: &Path) -> io::Result<()> {
+        self.flush()?;
+        self.last_parent = None;
+        self.failed_directory = true;
+        self.pending.push(Change::MarkStale {
+            path: path.to_owned(),
+            at: SystemTime::now(),
+        });
+        self.flush()
+    }
+
     fn accept_observation(
         &mut self,
         observation: &Observation,
@@ -849,13 +944,14 @@ impl PreviewIndex {
             return Ok(());
         }
         let changes = std::mem::replace(&mut self.pending, Vec::with_capacity(BATCH));
-        let update = Update::changes(self.root.clone(), self.revision, changes);
+        let update = Update::changes(self.root.clone(), self.root_revision, changes);
         if let Some(revision) = self
             .index
             .commit_revision(&[update])
             .map_err(io::Error::other)?
         {
             self.revision = revision;
+            self.root_revision = revision;
         }
         Ok(())
     }
@@ -1119,6 +1215,72 @@ mod tests {
             preview
                 .remove(&fixture.path().parent().unwrap().join("outside"))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn committed_seed_keeps_existing_entries_and_supports_divergent_root_revision() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        let other = fixture.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(root.join("old"), b"old").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let other = dunce::canonicalize(other).unwrap();
+        let private = PreviewIndex::new(root.clone()).unwrap();
+        let source =
+            Index::open(private.database().parent().unwrap().join("source.sqlite")).unwrap();
+        let scan = source
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        source.commit_revision(&[scan]).unwrap();
+        let scan = source
+            .scan(&other, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        source.commit_revision(&[scan]).unwrap();
+        let source_read = source.read().unwrap();
+        assert!(source_read.root_revision(&root).unwrap() < source_read.watermark());
+        let base = source_read.watermark();
+        drop(source_read);
+        let mut preview = PreviewIndex::from_committed(root.clone(), &source, || false).unwrap();
+        preview.accept(ScanEvent::FileFound).unwrap();
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.join("new"),
+                EntryKind::File,
+            )))
+            .unwrap();
+        let page = preview
+            .publish(1, base)
+            .unwrap()
+            .directory(None, None, None, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.children.len(), 2);
+        assert!(
+            source
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("new"))
+                .unwrap()
+                .is_none()
+        );
+        preview.mark_stale(&root).unwrap();
+        let stale = preview
+            .publish(1, base)
+            .unwrap()
+            .directory(None, None, None, 10)
+            .unwrap()
+            .unwrap();
+        assert!(stale.directory.entry.stale);
+        assert!(stale.children.iter().all(|entry| entry.entry.stale));
+        assert_eq!(
+            PreviewIndex::from_committed(root, &source, || true)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
         );
     }
 
