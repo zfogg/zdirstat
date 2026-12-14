@@ -203,6 +203,30 @@ mod tests {
         assert!(signal.generation().is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn watcher_observes_repeated_flushed_writes_before_handle_close() {
+        use std::io::Write;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("open-file");
+        let mut file = std::fs::File::create(&path).unwrap();
+        let watch = ProvisionalChangeWatch::open(temp.path()).unwrap();
+        for byte in [b'a', b'b'] {
+            let before = watch.generation().unwrap();
+            file.write_all(&[byte]).unwrap();
+            file.sync_all().unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while watch.generation().unwrap() == before {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "open-file write was not observed"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
     #[test]
     fn only_registered_internal_paths_are_ignored() {
         let temp = tempfile::tempdir().unwrap();

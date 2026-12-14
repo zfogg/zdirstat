@@ -102,8 +102,11 @@ sources through an authenticated local bridge. The bridge transfers bounded
 pages and fresh scan batches; a lost connection invalidates its active source,
 and a new connection starts a new generation before streaming again. Direct
 results remain provisional, including after reconnect: notifications alone do
-not prove that every filesystem change was observed. If the root or its backing
-device cannot be accessed, the indexer reports the reason and uses walk.
+not prove that every filesystem change was observed. A matching Windows USN
+journal position by itself also cannot prove an unchanged live snapshot,
+because repeated writes through an open handle may be coalesced. If the root
+or its backing device cannot be accessed, the indexer reports the reason and
+uses walk.
 
 The default listener uses IPv4 and IPv6 loopback on port 8118. Set different
 ports for simultaneously running user and system scopes. The helper reports
@@ -219,9 +222,11 @@ coalesces them for 200 ms. A changed branch on one root can refresh while
 a full reconciliation is in progress on another. Events on the same root
 wait for its active traversal to finish. File additions, changes and deletions
 can refresh without scanning siblings when their indexed ancestry is stable.
-On Windows, a readable NTFS volume with an active USN journal uses the journal;
-other volumes and unelevated processes use the native watcher. A journal gap,
-unresolvable event, or queue overflow schedules reconciliation.
+Managed walk-indexed roots use the native watcher. The indexing runtime also
+supports the Windows USN journal when its MFT preference is enabled and the
+journal is accessible; a gap, unresolvable event, or queue overflow schedules
+reconciliation. Direct-MFT roots use the provisional notifications described
+above.
 Move notifications reconcile both affected
 branches in one update when possible.
 Top-level changes, full queues or watcher gaps can require a full
