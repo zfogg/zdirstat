@@ -1612,6 +1612,8 @@ mod tests {
             sync::atomic::{AtomicBool, Ordering},
         };
         struct Source {
+            root: PathBuf,
+            scanned: bool,
             entered: Arc<AtomicBool>,
             cancelled: Arc<AtomicBool>,
             release: Arc<AtomicBool>,
@@ -1656,7 +1658,41 @@ mod tests {
                     self.cancelled.store(true, Ordering::Release);
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
                 }
-                Ok(None)
+                if self.scanned {
+                    return Ok(None);
+                }
+                self.scanned = true;
+                use crate::snapshot::{
+                    ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind,
+                };
+                let sizes = ByteSizes {
+                    apparent: Bytes::Known(42),
+                    allocated: Bytes::Unknown,
+                };
+                Ok(Some(vec![crate::index::IndexedEntry {
+                    entry: Entry {
+                        id: EntryId(2),
+                        parent: Some(EntryId(1)),
+                        path: self.root.join("fresh"),
+                        kind: EntryKind::File,
+                        object: None,
+                        observed_bytes: sizes,
+                        subtree_bytes: ByteSizes {
+                            apparent: Bytes::Partial(42),
+                            allocated: Bytes::Unknown,
+                        },
+                        descendants: Counts::default(),
+                        observed_at: None,
+                        modified_at: None,
+                        created_at: None,
+                        coverage: Coverage::Partial,
+                        stale: false,
+                    },
+                    links: None,
+                    direct_coverage: Coverage::Partial,
+                    newest_file_mtime: None,
+                    earliest_file_birth: None,
+                }]))
             }
             fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
                 Err(io::Error::from(io::ErrorKind::NotFound))
@@ -1699,10 +1735,10 @@ mod tests {
                 if root != self.root || source.instance != expected {
                     return Err(io::ErrorKind::NotFound.into());
                 }
-                source.instance = if expected == "b".repeat(32) {
-                    "c".repeat(32)
-                } else {
-                    "d".repeat(32)
+                source.instance = match expected.as_bytes().first() {
+                    Some(b'b') => "c".repeat(32),
+                    Some(b'c') => "d".repeat(32),
+                    _ => "e".repeat(32),
                 };
                 let (reply, received) = tokio::sync::oneshot::channel();
                 reply.send(Ok(source.instance.clone())).unwrap();
@@ -1721,6 +1757,7 @@ mod tests {
         let release = Arc::new(AtomicBool::new(false));
         let block_scan = Arc::new(AtomicBool::new(false));
         let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, {
+            let root = root.clone();
             let entered = entered.clone();
             let cancelled = cancelled.clone();
             let release = release.clone();
@@ -1728,6 +1765,8 @@ mod tests {
             move |requests| {
                 crate::api::direct_mft::serve_direct_requests(
                     &mut Source {
+                        root,
+                        scanned: false,
                         entered,
                         cancelled,
                         release,
@@ -1866,18 +1905,53 @@ mod tests {
         .await
         .unwrap();
         let old = monitor_api.bridge_direct_source(&root).unwrap().instance;
-        let restarted = monitor_api.bridge_restart_direct(&root, &old).unwrap();
-        let new = tokio::time::timeout(Duration::from_secs(5), restarted)
+        let listener = crate::api::ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(monitor_api.clone())
+        .await
+        .unwrap();
+        let address = *listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let (stop_http, shutdown_http) = tokio::sync::oneshot::channel();
+        let http = tokio::spawn(listener.serve(async {
+            let _ = shutdown_http.await;
+        }));
+        let client = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let progress =
+            crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftRoot);
+        let (_, _, mut subscription) = tokio::time::timeout(
+            Duration::from_secs(8),
+            client.start_fresh_direct_mft(&root, &progress, || false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let batch = tokio::time::timeout(Duration::from_secs(5), subscription.recv())
             .await
             .unwrap()
-            .unwrap()
             .unwrap();
-        assert_ne!(old, new);
-        assert_eq!(
-            monitor_api.bridge_direct_source(&root).unwrap().instance,
-            new
+        assert!(
+            matches!(batch, crate::api::direct_live::DirectLiveEvent::Batch { entries, .. }
+            if entries.len() == 1 && entries[0].entry.path == root.join("fresh"))
         );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            crate::api::direct_live::DirectLiveEvent::Finished { .. }
+        ));
+        let new = monitor_api.bridge_direct_source(&root).unwrap().instance;
+        assert_ne!(old, new);
         assert!(monitor_api.bridge_restart_direct(&root, &old).is_err());
+        drop(subscription);
+        let _ = stop_http.send(());
+        http.await.unwrap().unwrap();
         monitor_actor.abort();
         let _ = monitor_actor.await;
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1889,11 +1963,22 @@ mod tests {
         .unwrap();
         monitor.abort();
         let _ = monitor.await;
+        let token = proxy
+            .claim_scan_inner(&root, &"c".repeat(32), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            proxy
+                .restart_direct(&database, &root, &"c".repeat(32), &token)
+                .await
+                .unwrap(),
+            "d".repeat(32)
+        );
         let (relay, relay_worker) = spawn_remote_direct_worker(
             proxy.clone(),
             database.clone(),
             root.clone(),
-            "c".repeat(32),
+            "d".repeat(32),
         )
         .await
         .unwrap();
@@ -1906,7 +1991,7 @@ mod tests {
                 proxy.clone(),
                 database.clone(),
                 root.clone(),
-                "c".repeat(32)
+                "d".repeat(32)
             )
             .await
             .is_err()
@@ -1926,7 +2011,7 @@ mod tests {
                 other.clone(),
                 database.clone(),
                 root.clone(),
-                "c".repeat(32)
+                "d".repeat(32)
             )
             .await
             .is_err()
@@ -1940,7 +2025,7 @@ mod tests {
                 .direct(
                     &database,
                     &root,
-                    &"c".repeat(32),
+                    &"d".repeat(32),
                     DirectOperation::Scan {
                         max_work: 1,
                         limit: 1
@@ -1954,7 +2039,7 @@ mod tests {
                 proxy.clone(),
                 database.clone(),
                 root.clone(),
-                "c".repeat(32)
+                "d".repeat(32)
             )
             .await
             .is_err()
@@ -2009,7 +2094,7 @@ mod tests {
         relay_worker.join().unwrap().unwrap();
         assert!(
             proxy
-                .direct(&database, &root, &"c".repeat(32), DirectOperation::Verify)
+                .direct(&database, &root, &"d".repeat(32), DirectOperation::Verify)
                 .await
                 .is_err()
         );
@@ -2034,7 +2119,7 @@ mod tests {
                     .unwrap_or_default();
                 if sources
                     .iter()
-                    .any(|source| source.instance == "d".repeat(32))
+                    .any(|source| source.instance == "e".repeat(32))
                     && recovery_api.bridge_direct_source(&root).is_some()
                 {
                     break;
