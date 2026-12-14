@@ -42,6 +42,37 @@ impl Events {
         reason.bits() & !Reason::CLOSE.bits() != 0
     }
 
+    fn outside_file_fallback(root: &Path, attributes: u32) -> Option<Event> {
+        // A journal record identifies one name, not every hard link. A file
+        // named outside the scope can still share an object with a path in
+        // the scope, including when its data or metadata changes. Directory
+        // hard links are not supported by Windows.
+        (attributes & 0x10 == 0).then(|| {
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(root.to_owned())
+        })
+    }
+
+    fn translate_scoped(
+        &mut self,
+        root: &Path,
+        reason: Reason,
+        id: u128,
+        attributes: u32,
+        path: Option<PathBuf>,
+        excluded: &impl Fn(&Path) -> bool,
+    ) -> io::Result<Option<Event>> {
+        // Keep internal database and log writes from triggering the
+        // conservative outside-file reconciliation below.
+        if !Self::relevant(reason) || path.as_deref().is_some_and(excluded) {
+            return Ok(None);
+        }
+        if self.outside_scope(root, path.as_deref(), reason, id) {
+            return Ok(Self::outside_file_fallback(root, attributes));
+        }
+        self.translate(reason, id, attributes, path)
+    }
+
     fn translate(
         &mut self,
         reason: Reason,
@@ -205,7 +236,11 @@ impl JournalWatch {
     }
 
     /// Visits up to four pages without blocking; unresolved changes request a rescan.
-    pub(super) fn poll(&mut self, mut visit: impl FnMut(Event)) -> io::Result<()> {
+    pub(super) fn poll(
+        &mut self,
+        excluded: impl Fn(&Path) -> bool,
+        mut visit: impl FnMut(Event),
+    ) -> io::Result<()> {
         for _ in 0..MAX_PAGES {
             let page = self
                 .journal
@@ -217,24 +252,26 @@ impl JournalWatch {
                     continue;
                 }
                 let path = self.path(record);
-                if self.events.outside_scope(
-                    &self.root,
-                    path.as_deref(),
-                    reason,
-                    record.file_id.as_u128(),
-                ) {
-                    continue;
-                }
-                if reason.contains(Reason::RENAME_NEW_NAME) {
+                if reason.contains(Reason::RENAME_NEW_NAME)
+                    && !path.as_deref().is_some_and(&excluded)
+                    && !self.events.outside_scope(
+                        &self.root,
+                        path.as_deref(),
+                        reason,
+                        record.file_id.as_u128(),
+                    )
+                {
                     // The crate matcher returns the old leaf name; our state also
                     // retains its old parent, needed for directory moves.
                     let _old_name = self.journal.match_rename(record);
                 }
-                if let Some(event) = self.events.translate(
+                if let Some(event) = self.events.translate_scoped(
+                    &self.root,
                     reason,
                     record.file_id.as_u128(),
                     record.file_attributes,
                     path,
+                    &excluded,
                 )? {
                     visit(event);
                 }
@@ -411,6 +448,67 @@ mod tests {
     }
 
     #[test]
+    fn outside_file_changes_reconcile_root_for_possible_hard_links() {
+        let root = Path::new(r"C:\watched");
+        let outside = PathBuf::from(r"C:\other\file");
+        let internal = PathBuf::from(r"C:\state\index.sqlite3");
+        let excluded = |path: &Path| path == internal;
+        let mut events = Events::default();
+        for reason in [
+            Reason::HARD_LINK_CHANGE,
+            Reason::DATA_OVERWRITE,
+            Reason::FILE_DELETE,
+        ] {
+            let fallback = events
+                .translate_scoped(root, reason, 1, 0, Some(outside.clone()), &excluded)
+                .unwrap()
+                .unwrap();
+            assert_eq!(fallback.paths, [root.to_owned()]);
+            assert_eq!(
+                fallback.kind,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            );
+        }
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::DATA_OVERWRITE,
+                    1,
+                    0,
+                    Some(internal.clone()),
+                    &excluded
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::BASIC_INFO_CHANGE,
+                    1,
+                    0x10,
+                    Some(outside.clone()),
+                    &excluded
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            events
+                .translate_scoped(root, Reason::CLOSE, 1, 0, Some(outside), &excluded)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            events
+                .translate_scoped(root, Reason::DATA_OVERWRITE, 1, 0, None, &excluded)
+                .is_err()
+        );
+    }
+
+    #[test]
     #[ignore = "requires an Administrator token and an active NTFS USN journal"]
     fn reads_live_create_rename_and_delete() {
         use std::time::{Duration, Instant};
@@ -424,7 +522,9 @@ mod tests {
         let mut wait_for = |journal: &mut JournalWatch, predicate: &dyn Fn(&Event) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
-                journal.poll(|event| observed.push(event)).unwrap();
+                journal
+                    .poll(|_| false, |event| observed.push(event))
+                    .unwrap();
                 if observed.iter().any(predicate) {
                     return;
                 }

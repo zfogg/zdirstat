@@ -140,12 +140,14 @@ fn is_internal_path(
     if crate::scan::internal_paths::contains(path) {
         return true;
     }
-    if state_directory.is_some_and(|directory| path.starts_with(directory)) {
+    let path = dunce::simplified(path);
+    if state_directory.is_some_and(|directory| path.starts_with(dunce::simplified(directory))) {
         return true;
     }
     let Some(database) = index_file else {
         return false;
     };
+    let database = dunce::simplified(database);
     if path == database {
         return true;
     }
@@ -1013,27 +1015,30 @@ impl RootWatch {
         let Some((_, WatchBackend::Journal(journal))) = &mut self.current else {
             return;
         };
-        let result = journal.poll(|mut event| {
-            if !event.paths.iter().any(|path| path.starts_with(&self.path)) {
-                return;
-            }
-            if !event.paths.is_empty() {
-                event
-                    .paths
-                    .retain(|path| !is_internal_path(path, state_directory, index_file));
-                if event.paths.is_empty() {
+        let result = journal.poll(
+            |path| is_internal_path(path, state_directory, index_file),
+            |mut event| {
+                if !event.paths.iter().any(|path| path.starts_with(&self.path)) {
                     return;
                 }
-            }
-            if matches!(
-                sender.try_send((root_id, event)),
-                Err(TrySendError::Full(_))
-            ) {
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                self.overflow.store(true, Ordering::Release);
-            }
-            shared.wake();
-        });
+                if !event.paths.is_empty() {
+                    event
+                        .paths
+                        .retain(|path| !is_internal_path(path, state_directory, index_file));
+                    if event.paths.is_empty() {
+                        return;
+                    }
+                }
+                if matches!(
+                    sender.try_send((root_id, event)),
+                    Err(TrySendError::Full(_))
+                ) {
+                    self.dropped.fetch_add(1, Ordering::Relaxed);
+                    self.overflow.store(true, Ordering::Release);
+                }
+                shared.wake();
+            },
+        );
         if result.is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             self.overflow.store(true, Ordering::Release);
@@ -3451,6 +3456,28 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn internal_filter_accepts_equivalent_verbatim_windows_paths() {
+        let state = Path::new(r"C:\state");
+        let db = Path::new(r"C:\other\index.sqlite3");
+        assert!(is_internal_path(
+            Path::new(r"\\?\C:\state\log"),
+            Some(state),
+            Some(db)
+        ));
+        assert!(is_internal_path(
+            Path::new(r"\\?\C:\other\index.sqlite3-wal"),
+            Some(state),
+            Some(db)
+        ));
+        assert!(!is_internal_path(
+            Path::new(r"\\?\C:\other\index.sqlite3-backup"),
+            Some(state),
+            Some(db)
+        ));
     }
 
     #[test]
