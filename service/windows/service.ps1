@@ -44,6 +44,20 @@ function Ensure-Directory([string] $Path) {
     }
 }
 
+function Find-ConfigRoot([string[]] $Candidates, [string] $Scope, [string] $Name) {
+    # Prefer a location with real configuration over an empty directory, while
+    # honoring the requested priority when several configurations exist.
+    foreach ($candidate in $Candidates) {
+        $serviceConfig = Join-Path (Join-Path (Join-Path (Join-Path $candidate 'service') $Scope) $Name) 'config.toml'
+        if ((Test-Path -LiteralPath (Join-Path $candidate 'config.toml') -PathType Leaf) -or
+            (Test-Path -LiteralPath $serviceConfig -PathType Leaf)) { return $candidate }
+    }
+    foreach ($candidate in $Candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Container) { return $candidate }
+    }
+    return $Candidates[0]
+}
+
 function Assert-RegularFile([string] $Path) {
     if ((Test-Path -LiteralPath $Path) -and
         ((Get-Item -LiteralPath $Path -Force).Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory))) {
@@ -280,10 +294,7 @@ try {
         $appConfig = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'zdirstat'
         $profile = [Environment]::GetFolderPath('UserProfile')
         $candidates = @($appConfig, (Join-Path $profile '.config\zdirstat'), (Join-Path $profile '.zdirstat'))
-        $configRoot = $appConfig
-        foreach ($candidate in $candidates) {
-            if (Test-Path -LiteralPath (Join-Path $candidate 'config.toml') -PathType Leaf) { $configRoot = $candidate; break }
-        }
+        $configRoot = Find-ConfigRoot $candidates $scope $name
         $configDirectory = Join-Path (Join-Path (Join-Path $configRoot 'service') $scope) $name
         if ($scope -eq 'system') {
             $systemProfile = Join-Path $env:WINDIR 'System32\config\systemprofile\AppData\Local'

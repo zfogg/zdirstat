@@ -29,6 +29,8 @@ rotate at 4 MiB with one previous copy, and prune old service logs when their
 directory exceeds 128 files or 64 MiB. Active process logs are retained.
 User configuration is selected in order from `%APPDATA%\zdirstat`,
 `%USERPROFILE%\.config\zdirstat`, and `%USERPROFILE%\.zdirstat`.
+An existing top-level or scope-specific configuration takes precedence over
+an empty directory; otherwise the first existing directory is used.
 
 Build with `make build DEBUG=0`. The service scripts copy a built executable
 into the chosen scope's installation directory and make it the persistent

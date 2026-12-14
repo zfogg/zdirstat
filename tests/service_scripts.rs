@@ -56,6 +56,57 @@ fn windows_compatibility_entry_point_forwards_arguments_and_exit_status() {
 
 #[cfg(windows)]
 #[test]
+fn windows_config_selection_preserves_existing_service_settings() {
+    let temporary = tempfile::tempdir().unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_WINDOWS_SCRIPT, [ref]$tokens, [ref]$errors)
+if ($errors.Count -ne 0) { throw 'Could not parse service script' }
+$function = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Find-ConfigRoot' }, $true)
+if (!$function) { throw 'Config selection function missing' }
+Invoke-Expression $function.Extent.Text
+$app = Join-Path $env:ZDIRSTAT_FIXTURE 'app'
+$config = Join-Path $env:ZDIRSTAT_FIXTURE 'config'
+$legacy = Join-Path $env:ZDIRSTAT_FIXTURE 'legacy'
+$candidates = @($app, $config, $legacy)
+function Expect-Root($expected) {
+    $actual = Find-ConfigRoot $candidates 'system' 'zdirstat'
+    if ($actual -ne $expected) { throw "Expected $expected, got $actual" }
+}
+Expect-Root $app
+New-Item -ItemType Directory -Path $legacy | Out-Null
+Expect-Root $legacy
+New-Item -ItemType Directory -Path $config | Out-Null
+Expect-Root $config
+$legacyService = Join-Path $legacy 'service\system\zdirstat'
+New-Item -ItemType Directory -Path $legacyService -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $legacyService 'config.toml') -Value 'legacy'
+Expect-Root $legacy
+Set-Content -LiteralPath (Join-Path $config 'config.toml') -Value 'config'
+Expect-Root $config
+$appService = Join-Path $app 'service\system\zdirstat'
+New-Item -ItemType Directory -Path $appService -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $appService 'config.toml') -Value 'app'
+Expect-Root $app
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-Command", check])
+        .env("ZDIRSTAT_WINDOWS_SCRIPT", script)
+        .env("ZDIRSTAT_FIXTURE", temporary.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn embedded_windows_manager_is_self_contained() {
     let temp = tempfile::tempdir().unwrap();
     let embedded = temp.path().join("service.ps1");
