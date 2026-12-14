@@ -984,8 +984,26 @@ mod tests {
         let bulk_time = bulk_start.elapsed();
         bulk.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(single, bulk);
+        let parallel_bulk_start = std::time::Instant::now();
+        let records = super::super::ntfs_compact::collect_parallel(
+            &mft,
+            mft.volume_serial(),
+            8,
+            &|| Volume::from_device_path(&image).map_err(io::Error::other),
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let paths = records.paths_under(reference, &root).unwrap();
+        let mut parallel_bulk = Vec::new();
+        for path in paths.into_iter().skip(1) {
+            let observation = records.bases[path.record_index].observation_owned(path.path, 0);
+            parallel_bulk.push((observation.path, observation.object, observation.bytes));
+        }
+        let parallel_bulk_time = parallel_bulk_start.elapsed();
+        parallel_bulk.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(single, parallel_bulk);
         eprintln!(
-            "{} image entries: one worker {single_time:?} (discovery {single_discovery:?}), eight workers {parallel_time:?} (discovery {parallel_discovery:?}), bulk {bulk_time:?}",
+            "{} image entries: one worker {single_time:?} (discovery {single_discovery:?}), eight workers {parallel_time:?} (discovery {parallel_discovery:?}), bulk {bulk_time:?}, parallel bulk {parallel_bulk_time:?}",
             single.len()
         );
     }
