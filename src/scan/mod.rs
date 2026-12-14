@@ -833,6 +833,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         };
         let root_object = match self.enclosing.first() {
             Some(root) => root.object,
+            None if self.stage.is_none() => self.nodes.first().and_then(|node| node.entry.object),
             None if self.stage.as_ref().map_or(self.nodes.len(), DiskTree::len) > 0 => {
                 self.node(0)?.entry.object
             }
@@ -849,7 +850,10 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             return Ok(Some("directory repeats an ancestor filesystem object"));
         }
         while let Some(index) = parent {
-            let ancestor = self.node(index)?;
+            let ancestor = match &self.stage {
+                Some(stage) => Cow::Owned(stage.get(index)?),
+                None => Cow::Borrowed(&self.nodes[index]),
+            };
             if ancestor.entry.object == Some(object) {
                 return Ok(Some("directory repeats an ancestor filesystem object"));
             }
