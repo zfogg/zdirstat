@@ -41,6 +41,50 @@ impl Drop for DirectLiveTask {
     }
 }
 
+// Never let a slow directory page hide an invalidation behind a full batch
+// queue. If the consumer cannot keep up, discard the provisional generation
+// and reopen it rather than dropping observations or waiting indefinitely.
+async fn forward_direct_live<S>(
+    events: S,
+    sender: tokio::sync::mpsc::Sender<
+        Result<crate::api::direct_live::DirectLiveEvent, crate::api::Error>,
+    >,
+    invalid: Arc<AtomicBool>,
+) where
+    S: futures_util::Stream<
+            Item = Result<crate::api::direct_live::DirectLiveEvent, crate::api::Error>,
+        >,
+{
+    use crate::api::{Error, direct_live::DirectLiveEvent};
+    use futures_util::StreamExt;
+    futures_util::pin_mut!(events);
+    let mut finished = false;
+    while let Some(event) = events.next().await {
+        match &event {
+            Ok(DirectLiveEvent::Finished { .. }) => finished = true,
+            Err(Error::Disconnected) if finished => {
+                let _ = sender.send(event).await;
+                return;
+            }
+            Err(_) | Ok(DirectLiveEvent::Invalidated { .. }) => {
+                invalid.store(true, Ordering::Release);
+                let _ = sender.try_send(event);
+                return;
+            }
+            _ => {}
+        }
+        match sender.try_send(event) {
+            Ok(()) => {}
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                invalid.store(true, Ordering::Release);
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+        }
+    }
+    invalid.store(true, Ordering::Release);
+}
+
 /// Continue following the configured walk index when a pending direct source
 /// is withdrawn. Never reuse a direct provisional snapshot as committed data.
 fn follow_walk_fallback(
@@ -520,17 +564,16 @@ impl LocalScanFeed {
                         }
                     };
                     let base = handle.id;
-                    let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(2);
+                    let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(8);
+                    let invalid = Arc::new(AtomicBool::new(false));
                     let _live_task = if live {
-                        let mut subscription = client.subscribe_direct_mft(&handle.root, &handle.instance).await.map_err(direct_feed_error)?;
+                        let subscription = client.subscribe_direct_mft(&handle.root, &handle.instance).await.map_err(direct_feed_error)?;
                         if subscription.continuity() != handle.continuity { return Err(DirectFeedError::Retry("direct MFT continuity changed".into())); }
-                        Some(DirectLiveTask(tokio::spawn(async move {
-                            loop {
-                                let event = subscription.recv().await;
-                                let terminal = event.is_err();
-                                if live_tx.send(event).await.is_err() || terminal { break; }
-                            }
-                        })))
+                        let events = futures_util::stream::unfold(subscription, |mut subscription| async move {
+                            let event = subscription.recv().await;
+                            Some((event, subscription))
+                        });
+                        Some(DirectLiveTask(tokio::spawn(forward_direct_live(events, live_tx, invalid.clone()))))
                     } else {
                         let _ = live_tx.try_send(Ok(crate::api::direct_live::DirectLiveEvent::Finished { sequence: 0 }));
                         None
@@ -547,6 +590,7 @@ impl LocalScanFeed {
                     let mut next_verify = tokio::time::Instant::now() + Duration::from_millis(500);
                     loop {
                         if cancelled.load(Ordering::Acquire) { return Ok(()); }
+                        if invalid.load(Ordering::Acquire) { return Err(DirectFeedError::Retry("direct MFT stream invalidated or exceeded its bounded queue".into())); }
                         let event = queued.take().or_else(|| live_rx.try_recv().ok());
                         if let Some(event) = event {
                             let event = match event {
@@ -598,6 +642,7 @@ impl LocalScanFeed {
                                     }
                                     _ = tokio::time::sleep(Duration::from_millis(50)) => {
                                         if cancelled.load(Ordering::Acquire) { return Ok(()); }
+                                        if invalid.load(Ordering::Acquire) { return Err(DirectFeedError::Retry("direct MFT stream invalidated or exceeded its bounded queue".into())); }
                                         if desired()? != current { break; }
                                     }
                                 }
@@ -622,6 +667,7 @@ impl LocalScanFeed {
                                     }
                                     _ = tokio::time::sleep(Duration::from_millis(50)) => {
                                         if cancelled.load(Ordering::Acquire) { break Step::Stop; }
+                                        if invalid.load(Ordering::Acquire) { break Step::StreamFailed(DirectFeedError::Retry("direct MFT stream invalidated or exceeded its bounded queue".into())); }
                                         if desired()? != current { break Step::Navigate; }
                                     }
                                 }
@@ -1649,6 +1695,52 @@ impl Drop for LocalScanFeed {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn direct_live_errors_and_overflow_bypass_a_full_queue() {
+        use super::*;
+        use crate::api::{Error, direct_live::DirectLiveEvent};
+
+        let batch = || DirectLiveEvent::Batch {
+            sequence: 1,
+            entries: Vec::new(),
+            directories: Vec::new(),
+        };
+        for events in [
+            vec![Ok(batch()), Err(Error::DirectResnapshot)],
+            vec![Ok(batch()), Ok(batch())],
+        ] {
+            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            let invalid = Arc::new(AtomicBool::new(false));
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                forward_direct_live(futures_util::stream::iter(events), sender, invalid.clone()),
+            )
+            .await
+            .unwrap();
+            assert!(invalid.load(Ordering::Acquire));
+        }
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let invalid = Arc::new(AtomicBool::new(false));
+        forward_direct_live(
+            futures_util::stream::iter([
+                Ok(DirectLiveEvent::Finished { sequence: 0 }),
+                Err(Error::Disconnected),
+            ]),
+            sender,
+            invalid.clone(),
+        )
+        .await;
+        assert!(!invalid.load(Ordering::Acquire));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Ok(DirectLiveEvent::Finished { .. }))
+        ));
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Err(Error::Disconnected))
+        ));
+    }
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
