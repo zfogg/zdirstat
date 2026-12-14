@@ -416,6 +416,126 @@ mod paged_host_races {
         ui.join().unwrap();
     }
 
+    #[tokio::test]
+    async fn remote_existing_paged_view_opens_subdirectory_without_refresh() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct NoRefresh {
+            root: PathBuf,
+            calls: Arc<AtomicUsize>,
+        }
+        impl crate::api::Refresh for NoRefresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn request(&self, _: &std::path::Path) -> crate::api::RefreshReply {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                crate::api::RefreshReply::Busy
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("branch")).unwrap();
+        fs::write(root.join("branch/file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let branch = root.join("branch");
+        let database = temp.path().join("index.sqlite");
+        let writer = crate::index::Index::open(&database).unwrap();
+        let update = writer
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        writer.commit_revision(&[update]).unwrap();
+        let local = crate::api::LocalIndex::open(&database).unwrap();
+        let initial = local.resolve_directory(&branch).unwrap();
+        drop(local);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let api = crate::api::Api::new(
+            writer,
+            Arc::new(NoRefresh {
+                root: root.clone(),
+                calls: calls.clone(),
+            }),
+        )
+        .unwrap();
+        let listener = crate::api::ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let client = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let server = tokio::spawn(listener.serve(std::future::pending()));
+        let feed = PagedFeed::start_read_only(
+            client.clone(),
+            DirectoryRequest {
+                root: initial.source.path.clone(),
+                directory: Some(initial.directory.id),
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            None,
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let (events, input) = mpsc::channel();
+        let (observations, output) = mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                initial_local_directory: Some(initial),
+                paged: Some(feed),
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            )
+            .unwrap();
+        });
+        let observed = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut last = None;
+            loop {
+                let state = output.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| panic!("remote indexed view did not reach the requested directory: {error}; last={last:?}"));
+                if state.revision == Some(Revision(1)) && state.directory.as_ref() == Some(&branch)
+                    && state.browse_root.as_ref() == Some(&branch) { break; }
+                last = Some(state);
+            }
+            events.send(key(KeyCode::Char('q'), KeyModifiers::NONE)).unwrap();
+            ui.join().unwrap();
+        }).await;
+        server.abort();
+        let _ = server.await;
+        observed.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
     #[test]
     fn local_indexed_startup_rejects_replaced_directory() {
         let temp = tempfile::tempdir().unwrap();
