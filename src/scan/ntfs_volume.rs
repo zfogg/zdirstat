@@ -44,6 +44,63 @@ impl AlignedReader<File> {
     }
 }
 
+/// Independent logical cursors over one pinned device handle. Reads use a
+/// positional syscall, so one worker cannot move another worker's cursor.
+/// This anchors the index reader only; callers must separately prove that the
+/// MFT reader and the mounted root refer to the same volume.
+#[cfg(unix)]
+#[allow(dead_code)] // The direct service source is not wired into startup yet.
+#[derive(Clone)]
+pub(crate) struct PinnedReader {
+    file: std::sync::Arc<File>,
+    position: u64,
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+impl PinnedReader {
+    pub(crate) fn new(file: File) -> Self {
+        Self {
+            file: std::sync::Arc::new(file),
+            position: 0,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Read for PinnedReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let count = self.file.read_at(output, self.position)?;
+        self.position = self.position.checked_add(count as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "device position overflow")
+        })?;
+        Ok(count)
+    }
+}
+
+#[cfg(unix)]
+impl Seek for PinnedReader {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            // A block device's metadata length may be zero. Seek on a cloned
+            // descriptor instead; positional reads never use its shared offset.
+            SeekFrom::End(delta) => {
+                return self
+                    .file
+                    .try_clone()?
+                    .seek(SeekFrom::End(delta))
+                    .inspect(|&position| self.position = position);
+            }
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek"))?;
+        self.position = position;
+        Ok(position)
+    }
+}
+
 impl<R: Read + Seek> Read for AlignedReader<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         if output.is_empty() {
@@ -308,6 +365,25 @@ fn open_platform(_volume: &ntfs_mft::Volume) -> io::Result<(File, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn pinned_readers_keep_independent_positions_after_unlink() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"0123456789").unwrap();
+        let mut first = PinnedReader::new(file.reopen().unwrap());
+        let mut second = first.clone();
+        file.close().unwrap();
+        first.seek(SeekFrom::Start(2)).unwrap();
+        second.seek(SeekFrom::End(-2)).unwrap();
+        let mut bytes = [0; 2];
+        first.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"23");
+        second.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"89");
+        assert!(first.seek(SeekFrom::Current(-5)).is_err());
+        assert_eq!(first.stream_position().unwrap(), 4);
+    }
     #[test]
     fn aligned_reader_preserves_unaligned_offsets_and_end_of_file() {
         let mut reader =
