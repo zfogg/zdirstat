@@ -31,12 +31,121 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 enum DirectFeedError {
     Retry(String),
     Fatal(String),
+    Walk { root: PathBuf, scope: PathBuf },
 }
 
 struct DirectLiveTask(tokio::task::JoinHandle<()>);
 impl Drop for DirectLiveTask {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Continue following the configured walk index when a pending direct source
+/// is withdrawn. Never reuse a direct provisional snapshot as committed data.
+fn follow_walk_fallback(
+    client: &crate::api::Client,
+    root: &std::path::Path,
+    scope: &std::path::Path,
+    placeholder: &Arc<Snapshot>,
+    updates: &watch::Sender<LocalScanView>,
+    cancelled: &AtomicBool,
+) {
+    let mut feed = match super::live::LiveFeed::start(
+        client.clone(),
+        root.to_path_buf(),
+        root.to_path_buf(),
+        PREVIEW_INTERVAL,
+    ) {
+        Ok(feed) => feed,
+        Err(error) => {
+            updates.send_modify(|state| {
+                state.snapshot = Some(placeholder.clone());
+                state.active = false;
+                state.problem = Some(error.to_string());
+            });
+            return;
+        }
+    };
+    updates.send_modify(|state| {
+        state.snapshot = Some(placeholder.clone());
+        state.remote_revision = None;
+        state.progress = LoadingProgress {
+            kind: LoadingKind::RemoteIndex,
+            completed: 0,
+            total: None,
+        };
+        state.active = true;
+        state.problem = None;
+    });
+    while !cancelled.load(Ordering::Acquire) {
+        match feed.view.has_changed() {
+            Ok(true) => {
+                let view = feed.view.borrow_and_update().clone();
+                let snapshot = view
+                    .preview
+                    .as_ref()
+                    .map(|(_, snapshot)| snapshot)
+                    .or(view.snapshot.as_ref());
+                let scoped = snapshot.and_then(|snapshot| {
+                    if snapshot.root().path == scope {
+                        Some(snapshot.clone())
+                    } else {
+                        snapshot
+                            .entries()
+                            .find(|entry| entry.path == scope)
+                            .and_then(|entry| snapshot.subtree(entry.id))
+                            .map(Arc::new)
+                    }
+                });
+                let progress = view
+                    .progress
+                    .as_ref()
+                    .map(|progress| progress.observed)
+                    .unwrap_or(0);
+                updates.send_modify(|state| {
+                    state.snapshot = Some(scoped.clone().unwrap_or_else(|| placeholder.clone()));
+                    // A provisional scan frame is not the committed revision.
+                    state.remote_revision = if view.preview.is_none() && scoped.is_some() {
+                        view.revision
+                    } else {
+                        None
+                    };
+                    state.progress = LoadingProgress {
+                        kind: LoadingKind::RemoteIndex,
+                        completed: progress,
+                        total: None,
+                    };
+                    state.active = snapshot.is_none()
+                        || view.catching_up
+                        || view.progress.as_ref().is_some_and(|progress| {
+                            matches!(
+                                progress.phase,
+                                crate::api::RefreshPhase::Queued
+                                    | crate::api::RefreshPhase::Scanning
+                                    | crate::api::RefreshPhase::Committing
+                            )
+                        });
+                    state.problem = if view.snapshot_limit {
+                        state.active = false;
+                        Some("Indexed root exceeds the live snapshot limit".into())
+                    } else if snapshot.is_some() && scoped.is_none() && !state.active {
+                        Some("Requested directory is absent from the indexed root".into())
+                    } else {
+                        view.refresh_problem.clone().or(view.problem.clone())
+                    };
+                });
+            }
+            Ok(false) => {}
+            Err(_) => {
+                updates.send_modify(|state| {
+                    state.active = false;
+                    state.problem = Some("Walk index feed stopped unexpectedly".into());
+                });
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -323,11 +432,8 @@ impl LocalScanFeed {
         self.remote_directory.is_some()
     }
 
-    /// Display a direct-MFT directory while it loads. This feed preserves the
-    /// previous map during page fetches and revalidates the service instance
-    /// on navigation. It is not wired to the TUI until direct live invalidation
-    /// and a production continuity source are available.
-    #[allow(dead_code)]
+    /// Display a direct-MFT directory while it loads and revalidate the
+    /// service instance on navigation.
     pub fn start_direct(client: crate::api::Client, root: PathBuf, live: bool) -> io::Result<Self> {
         use crate::api::source::{DirectMftPageSource, IncrementalDirectorySource};
         let placeholder = Self::placeholder(&root)?;
@@ -363,7 +469,28 @@ impl LocalScanFeed {
                     tokio::pin!(opening);
                     let handle = loop {
                         tokio::select! {
-                            result = &mut opening => break result.map_err(direct_feed_error)?.ok_or_else(|| DirectFeedError::Retry("direct MFT root is unavailable".to_owned()))?,
+                            result = &mut opening => {
+                                match result.map_err(direct_feed_error)? {
+                                    Some(handle) => break handle,
+                                    None if live => {
+                                        let status = client.status().await.map_err(direct_feed_error)?;
+                                        let mut candidates = status.roots.into_iter()
+                                            .filter(|candidate| candidate.configured == Some(true))
+                                            .filter_map(|candidate| crate::query::scope_in_root(&root, &candidate.root)
+                                                .map(|scope| (candidate.root, scope)))
+                                            .collect::<Vec<_>>();
+                                        candidates.sort_by_key(|(root, _)| std::cmp::Reverse(root.components().count()));
+                                        if let Some((walk_root, scope)) = candidates.first() {
+                                            if candidates.get(1).is_some_and(|(other, _)| other != walk_root && other.components().count() == walk_root.components().count()) {
+                                                return Err(DirectFeedError::Fatal("ambiguous configured roots for walk fallback".into()));
+                                            }
+                                            return Err(DirectFeedError::Walk { root: walk_root.clone(), scope: scope.clone() });
+                                        }
+                                        return Err(DirectFeedError::Retry("direct MFT root is unavailable".into()));
+                                    }
+                                    None => return Err(DirectFeedError::Retry("direct MFT root is unavailable".into())),
+                                }
+                            },
                             _ = tokio::time::sleep(Duration::from_millis(100)) => {
                                 let progress = tracker.progress();
                                 updates.send_if_modified(|state| { if state.progress == progress { false } else { state.progress = progress; true } });
@@ -498,6 +625,10 @@ impl LocalScanFeed {
                 if cancelled.load(Ordering::Acquire) { break; }
                 match result {
                     Ok(()) => break,
+                    Err(DirectFeedError::Walk { root: walk_root, scope }) => {
+                        follow_walk_fallback(&client, &walk_root, &scope, &placeholder, &updates, &cancelled);
+                        break;
+                    }
                     Err(DirectFeedError::Fatal(error)) => {
                         updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.active = false; state.following = live; state.problem = Some(error); });
                         break;
@@ -1272,6 +1403,126 @@ impl Drop for LocalScanFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_live_view_follows_walk_after_source_is_withdrawn() {
+        use crate::api::{self, Refresh, RefreshReply};
+        use std::sync::atomic::AtomicUsize;
+
+        struct WalkRoot {
+            root: PathBuf,
+            requests: Arc<AtomicUsize>,
+        }
+        impl Refresh for WalkRoot {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn request(&self, _: &std::path::Path) -> RefreshReply {
+                self.requests.fetch_add(1, Ordering::AcqRel);
+                RefreshReply::Queued
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let scope = root.join("sub");
+        std::fs::create_dir_all(&scope).unwrap();
+        std::fs::write(scope.join("file"), b"hello").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let scope = dunce::canonicalize(scope).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let api = api::Api::new(
+            index.clone(),
+            Arc::new(WalkRoot {
+                root: root.clone(),
+                requests: requests.clone(),
+            }),
+        )
+        .unwrap();
+        let (direct, pending) = api::direct_mft::direct_request_channel(2).unwrap();
+        let instance = api.attach_direct(root.clone(), direct).unwrap();
+        let feed =
+            LocalScanFeed::start_direct(api::Client::in_process(api.clone()), scope.clone(), true)
+                .unwrap();
+        // Wait until the client actually has a direct request in flight, then
+        // withdraw that generation just as a failed candidate does.
+        let request_deadline = Instant::now() + Duration::from_secs(5);
+        let pending_request = loop {
+            match pending.try_recv() {
+                Ok(request) => break request,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < request_deadline,
+                        "direct request was not sent"
+                    );
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("direct request channel failed: {error}"),
+            }
+        };
+        assert!(api.detach_direct_instance(&root, &instance).unwrap());
+        drop(pending_request);
+        drop(pending);
+        let existing =
+            LocalScanFeed::start_direct(api::Client::in_process(api.clone()), scope.clone(), false)
+                .unwrap();
+        let existing_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = existing.view.borrow().clone();
+            if !state.active {
+                assert!(state.problem.is_some());
+                assert_eq!(requests.load(Ordering::Acquire), 0);
+                break;
+            }
+            assert!(
+                Instant::now() < existing_deadline,
+                "existing-only view did not stop"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(existing);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = feed.view.borrow().clone();
+            if state.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.root().path == scope
+                    && snapshot.entries().any(|entry| entry.path.ends_with("file"))
+            }) {
+                assert_eq!(state.progress.kind, LoadingKind::RemoteIndex);
+                assert_eq!(requests.load(Ordering::Acquire), 0);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "walk fallback did not load: {:?}",
+                state.problem
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::write(scope.join("new"), b"changed").unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let commit = index.commit(&[update]).unwrap().unwrap();
+        api.publish(&[commit]).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = feed.view.borrow().clone();
+            if state
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.entries().any(|entry| entry.path.ends_with("new")))
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "walk live update did not arrive: {:?}",
+                state.problem
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn direct_feed_navigates_and_cancels_an_inflight_child_read() {
