@@ -228,6 +228,12 @@ directory is still visible. It reconciles when the expected volume returns.
 Use a separate instance or data directory to index a replacement volume at
 the same path.
 
+For managed walk roots, watcher changes wait until the initial traversal
+finishes. The first accumulated batch runs immediately; subsequent batches
+start at least ten minutes apart. Changes arriving during a batch join the
+next batch. Explicit forced refreshes do not wait for this watcher schedule.
+Foreground and direct-MFT sources use their own refresh behavior.
+
 Each native scan uses one metadata worker. The full and changed traversal
 slots share the observation budget. Individual filesystem operations can
 block and each scanner can issue a burst of up to 32 metadata reads before

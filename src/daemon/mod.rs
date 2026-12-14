@@ -217,6 +217,9 @@ struct RootState {
     active_reconcile: Option<ReconcileCompletion>,
     request_parent: Option<Context>,
     on_demand: bool,
+    managed_initial_pending: bool,
+    managed_change_gate: Option<Instant>,
+    managed_batch: BTreeSet<PathBuf>,
 }
 
 struct ReconcileRequest {
@@ -228,6 +231,20 @@ struct ReconcileRequest {
 }
 
 impl RootState {
+    fn finish_managed(&mut self, root_scan: bool, now: Instant) {
+        if root_scan {
+            let first = self.managed_initial_pending;
+            self.managed_initial_pending = false;
+            self.managed_change_gate = Some(if first {
+                now
+            } else {
+                now + Duration::from_secs(600)
+            });
+        } else if !self.managed_initial_pending && self.managed_batch.is_empty() {
+            self.managed_change_gate = Some(now + Duration::from_secs(600));
+        }
+    }
+
     fn enqueue(&mut self, root: &Path, branch: PathBuf, now: Instant) {
         if self.pending.iter().any(|path| branch.starts_with(path)) {
             COALESCED.add(1, &[KeyValue::new("daemon.reason", "covered")]);
@@ -276,6 +293,7 @@ struct Shared {
     retirements: Mutex<Retirements>,
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<Thread>>,
+    managed_walk: AtomicBool,
 }
 
 struct Retirement {
@@ -368,6 +386,9 @@ impl RefreshHandle {
                     active_reconcile: None,
                     request_parent: None,
                     on_demand,
+                    managed_initial_pending: false,
+                    managed_change_gate: None,
+                    managed_batch: BTreeSet::new(),
                 };
                 (root, state)
             })
@@ -377,6 +398,7 @@ impl RefreshHandle {
             retirements: Mutex::new(Retirements::default()),
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
+            managed_walk: AtomicBool::new(false),
         })))
     }
 
@@ -553,6 +575,9 @@ impl RefreshHandle {
                 active_reconcile: None,
                 request_parent: None,
                 on_demand,
+                managed_initial_pending: self.0.managed_walk.load(Ordering::Acquire),
+                managed_change_gate: None,
+                managed_batch: BTreeSet::new(),
             },
         );
         drop(roots);
@@ -585,6 +610,7 @@ impl RefreshHandle {
         };
         if state.active
             || !state.pending.is_empty()
+            || !state.managed_batch.is_empty()
             || !state.retries.is_empty()
             || state.queued_reconcile.is_some()
             || state.active_reconcile.is_some()
@@ -611,6 +637,7 @@ impl RefreshHandle {
             || (state.last_completed.is_none() && !state.on_demand)
             || !state.retries.is_empty()
             || !state.pending.is_empty()
+            || !state.managed_batch.is_empty()
         {
             return RefreshRequest::AlreadyPending;
         }
@@ -777,7 +804,13 @@ impl Runtime {
         let read = index.read().map_err(io::Error::other)?;
         {
             let mut states = handle.0.roots.lock().unwrap();
+            handle.0.managed_walk.store(
+                settings.resumable_initial_walk && !settings.ntfs_mft,
+                Ordering::Release,
+            );
             for (root, state) in &mut *states {
+                state.managed_initial_pending =
+                    settings.resumable_initial_walk && !settings.ntfs_mft;
                 state.last_completed = read
                     .completed_scan(root)
                     .map_err(io::Error::other)?
@@ -1516,7 +1549,7 @@ fn sample_state(shared: &Shared, now: Instant) {
     let states = shared.roots.lock().unwrap();
     let pending = states
         .values()
-        .map(|state| state.pending.len() as u64)
+        .map(|state| (state.pending.len() + state.managed_batch.len()) as u64)
         .sum();
     let retry = states
         .values()
@@ -1578,6 +1611,12 @@ fn finish_scan(
         let state = states.get_mut(&status.root).unwrap();
         state.active = false;
         state.last_completed = status.last_completed;
+        if settings.resumable_initial_walk
+            && !settings.ntfs_mft
+            && (!state.managed_initial_pending || (status.error.is_none() && status.issues == 0))
+        {
+            state.finish_managed(status.path == status.root, now);
+        }
         if status.path == status.root && state.queued_reconcile.is_none() {
             state.reconcile_at = now + settings.reconcile_interval;
         }
@@ -1638,7 +1677,7 @@ fn take_job(
     watches: Option<&[RootWatch]>,
 ) -> Option<(Progress, Context, Option<u64>)> {
     let mut states = shared.roots.lock().unwrap();
-    let eligible = |state: &RootState| {
+    let eligible = |root: &PathBuf, state: &RootState| {
         !state.active
             && match class {
                 ScanClass::Reconcile => {
@@ -1646,8 +1685,17 @@ fn take_job(
                 }
                 ScanClass::Changed => {
                     state.queued_reconcile.is_none()
-                        && ((!state.pending.is_empty() && state.ready_at <= now)
-                            || state.retries.values().any(|deadline| *deadline <= now))
+                        && if state.managed_initial_pending {
+                            state
+                                .retries
+                                .get(root)
+                                .is_some_and(|deadline| *deadline <= now)
+                        } else {
+                            !state.managed_batch.is_empty()
+                                || (state.managed_change_gate.is_none_or(|gate| gate <= now)
+                                    && ((!state.pending.is_empty() && state.ready_at <= now)
+                                        || state.retries.values().any(|deadline| *deadline <= now)))
+                        }
                 }
             }
     };
@@ -1655,12 +1703,12 @@ fn take_job(
         .iter()
         .find(|(root, state)| {
             last_root.is_none_or(|last| root.as_path() > last)
-                && eligible(state)
+                && eligible(root, state)
                 && watches.is_none_or(|watches| watches.iter().any(|watch| watch.path == **root))
         })
         .or_else(|| {
             states.iter().find(|(root, state)| {
-                eligible(state)
+                eligible(root, state)
                     && watches
                         .is_none_or(|watches| watches.iter().any(|watch| watch.path == **root))
             })
@@ -1690,7 +1738,35 @@ fn take_job(
                 }
             }
             state.pending.retain(|pending| !pending.starts_with(&path));
+            state
+                .managed_batch
+                .retain(|pending| !pending.starts_with(&path));
             (path, ready_at, kind)
+        }
+        ScanClass::Changed if state.managed_initial_pending => {
+            let ready_at = *state.retries.get(&root)?;
+            (root.clone(), ready_at, "retry")
+        }
+        ScanClass::Changed if state.managed_change_gate.is_some() => {
+            if state.managed_batch.is_empty() {
+                if state.ready_at <= now {
+                    state.managed_batch.append(&mut state.pending);
+                }
+                let due: Vec<_> = state
+                    .retries
+                    .iter()
+                    .filter_map(|(path, deadline)| (*deadline <= now).then_some(path.clone()))
+                    .collect();
+                for path in due {
+                    state.retries.remove(&path);
+                    state.managed_batch.insert(path);
+                }
+            }
+            let path = state.managed_batch.pop_first()?;
+            state
+                .managed_batch
+                .retain(|branch| !branch.starts_with(&path));
+            (path, now, "changed")
         }
         ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => (
             state.pending.pop_first().unwrap(),
@@ -2167,6 +2243,133 @@ fn submit(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn managed_batch_excludes_events_arriving_while_it_runs() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_path_buf()]).unwrap();
+        let root = handle.roots()[0].clone();
+        let now = Instant::now();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.managed_change_gate = Some(now);
+            state.enqueue(&root, root.join("a"), now);
+            state.enqueue(&root, root.join("b"), now);
+            state.ready_at = now;
+        }
+        let (first, _, _) = take_job(&handle.0, None, now, ScanClass::Changed, None).unwrap();
+        assert_eq!(first.path, root.join("a"));
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.enqueue(&root, root.join("c"), now);
+            state.ready_at = now;
+            state.active = false;
+            state.finish_managed(false, now);
+        }
+        let (second, _, _) = take_job(&handle.0, None, now, ScanClass::Changed, None).unwrap();
+        assert_eq!(second.path, root.join("b"));
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.active = false;
+            state.finish_managed(false, now);
+        }
+        assert!(
+            take_job(
+                &handle.0,
+                None,
+                now + Duration::from_secs(599),
+                ScanClass::Changed,
+                None
+            )
+            .is_none()
+        );
+        let (next, _, _) = take_job(
+            &handle.0,
+            None,
+            now + Duration::from_secs(600),
+            ScanClass::Changed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(next.path, root.join("c"));
+    }
+
+    #[test]
+    fn managed_watcher_batches_wait_for_initial_scan_and_do_not_block_forced_refresh() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_path_buf()]).unwrap();
+        let root = handle.roots()[0].clone();
+        let now = Instant::now();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.managed_initial_pending = true;
+            state.enqueue(&root, root.join("first"), now);
+            state.ready_at = now;
+        }
+        assert!(take_job(&handle.0, None, now, ScanClass::Changed, None).is_none());
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            states
+                .get_mut(&root)
+                .unwrap()
+                .retry(&root, root.clone(), now);
+        }
+        let (retry, _, _) = take_job(&handle.0, None, now, ScanClass::Changed, None).unwrap();
+        assert_eq!(retry.path, root);
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.active = false;
+            state.managed_initial_pending = false;
+            state.managed_change_gate = Some(now);
+        }
+        let (first, _, _) = take_job(&handle.0, None, now, ScanClass::Changed, None).unwrap();
+        assert_eq!(first.path, root.join("first"));
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.active = false;
+            state.enqueue(&root, root.join("second"), now);
+            state.ready_at = now;
+            state.managed_change_gate = Some(now + Duration::from_secs(600));
+        }
+        assert!(
+            take_job(
+                &handle.0,
+                None,
+                now + Duration::from_secs(599),
+                ScanClass::Changed,
+                None
+            )
+            .is_none()
+        );
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        let generation = handle.force_refresh(&root, completion).unwrap();
+        let (_, _, selected) = take_job(&handle.0, None, now, ScanClass::Reconcile, None).unwrap();
+        assert_eq!(selected, Some(generation));
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.active = false;
+            state.enqueue(&root, root.join("second"), now);
+            state.ready_at = now;
+        }
+        let (second, _, _) = take_job(
+            &handle.0,
+            None,
+            now + Duration::from_secs(600),
+            ScanClass::Changed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(second.path, root.join("second"));
+    }
+
+    #[test]
     fn slow_managed_walk_publishes_partial_files_before_completion() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
@@ -2194,7 +2397,7 @@ mod tests {
         let runtime = Runtime::start_revisions_with_preview(
             index.clone(),
             settings,
-            handle,
+            handle.clone(),
             |_| Ok(()),
             move |progress| {
                 if progress.active && progress.observed >= 8 && !paused.swap(true, Ordering::AcqRel)
@@ -2406,7 +2609,7 @@ mod tests {
                 observations_per_second: NonZeroU32::new(100_000).unwrap(),
                 ..settings
             },
-            handle,
+            handle.clone(),
             |_| Ok(()),
             move |progress| {
                 if !progress.active {
@@ -2418,6 +2621,12 @@ mod tests {
         .unwrap();
         let progress = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(progress.error.is_none(), "{:?}", progress.error);
+        {
+            let states = handle.0.roots.lock().unwrap();
+            let state = states.get(&root).unwrap();
+            assert!(!state.managed_initial_pending);
+            assert!(state.managed_change_gate.is_some());
+        }
         let read = index.read().unwrap();
         for number in 0..20 {
             assert!(
