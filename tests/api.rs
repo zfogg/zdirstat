@@ -843,11 +843,26 @@ async fn standalone_server_forwards_reconciliation_to_indexer() {
     })
     .await
     .expect("bridge did not advertise the root");
+    let path = root.join("file");
+    fs::write(&path, b"updated content").unwrap();
     client
-        .reconcile_path_after_mutation(&root, &root.join("file"))
+        .reconcile_path_after_mutation(&root, &path)
         .await
         .unwrap();
+    let query = QueryRequest {
+        root: root.clone(),
+        watermark: None,
+        query: Query::ByPath { path: path.clone() },
+    };
+    let updated = client.query(&query).await.unwrap();
+    assert_eq!(updated.entries.len(), 1);
+    assert_eq!(
+        updated.entries[0].entry.observed_bytes.apparent,
+        zdirstat::snapshot::Bytes::Known(15)
+    );
+    fs::remove_file(path).unwrap();
     client.reconcile_after_mutation(&root).await.unwrap();
+    assert!(client.query(&query).await.unwrap().entries.is_empty());
 }
 
 #[tokio::test]
