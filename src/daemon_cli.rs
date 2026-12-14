@@ -484,19 +484,9 @@ async fn monitor_managed_direct(
         let current = status.borrow_and_update().clone();
         match current {
             DirectSupervisorStatus::Starting => {}
-            DirectSupervisorStatus::Ready { .. } => {
+            DirectSupervisorStatus::Ready { instance } => {
                 recovery.ready();
-                api.progress(api::Progress {
-                    root: root.to_owned(),
-                    phase: RefreshPhase::Queued,
-                    observed: 0,
-                    issues: 0,
-                    message: Some(
-                        "Direct MFT available for an on-demand scan; completion is not established"
-                            .into(),
-                    ),
-                    loading: None,
-                });
+                api.direct_ready_progress(root, &instance);
             }
             DirectSupervisorStatus::Recovering { message } => {
                 if recovery.failed(Instant::now(), limit) {
@@ -758,8 +748,14 @@ pub(super) async fn classify_managed_root(
                 return;
             }
         };
-    if let Some(message) =
-        monitor_managed_direct(supervisor, &root, &api, &mut stop, Duration::from_secs(15)).await
+    if let Some(message) = monitor_managed_direct(
+        supervisor,
+        &registration.root,
+        &api,
+        &mut stop,
+        Duration::from_secs(15),
+    )
+    .await
     {
         fallback(message);
     }

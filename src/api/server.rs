@@ -534,6 +534,41 @@ impl Api {
         }
     }
 
+    /// Announce an available source only while that exact instance has not
+    /// started a live traversal. A delayed supervisor notification must not
+    /// overwrite newer scan progress or another source generation.
+    #[doc(hidden)]
+    pub fn direct_ready_progress(&self, root: &std::path::Path, instance: &str) {
+        let Ok(roots) = self.inner.direct.lock() else {
+            return;
+        };
+        let Some(backend) = roots
+            .get(root)
+            .filter(|backend| backend.instance == instance)
+        else {
+            return;
+        };
+        let Ok(live) = backend.live.lock() else {
+            return;
+        };
+        if live.is_some() {
+            return;
+        }
+        let progress = Progress {
+            root: root.to_owned(),
+            phase: RefreshPhase::Queued,
+            observed: 0,
+            issues: 0,
+            message: Some(
+                "Direct MFT available for an on-demand scan; completion is not established".into(),
+            ),
+            loading: None,
+        };
+        self.inner.progress.send_modify(|roots| {
+            roots.insert(root.to_owned(), Arc::new(progress));
+        });
+    }
+
     /// Observe coalesced per-root progress without advancing the index.
     #[doc(hidden)]
     pub fn subscribe_progress(&self) -> watch::Receiver<BTreeMap<PathBuf, Arc<Progress>>> {
@@ -4397,6 +4432,8 @@ mod tests {
         assert_eq!(progress.phase, RefreshPhase::Complete);
         assert_eq!(progress.observed, 1);
         assert!(progress.message.as_deref().unwrap().contains("provisional"));
+        api.direct_ready_progress(&root, &instance);
+        api.direct_ready_progress(&root, "old-instance");
         let stale_observer =
             direct_live_observer(api.clone(), root.clone(), instance.clone(), Arc::new(()));
         stale_observer(&super::super::direct_live::DirectLiveEvent::Invalidated { sequence: 1 });
