@@ -74,6 +74,11 @@ pub struct DirectMftPageSource {
     client: Client,
     pager: super::DirectDirectoryPager,
     accumulated: DirectPageAccumulator,
+    scope_root: PathBuf,
+    instance: String,
+    page_limit: u32,
+    ancestors: Vec<crate::snapshot::Entry>,
+    current: crate::snapshot::Entry,
     next_materialize: Option<tokio::time::Instant>,
     failed: bool,
 }
@@ -105,21 +110,165 @@ impl DirectMftPageSource {
         {
             return Err(Error::Protocol("invalid direct MFT directory scope".into()));
         }
-        let accumulated =
-            DirectPageAccumulator::new(handle.path, handle.id, max_entries, max_path_bytes)?;
-        let pager = super::DirectDirectoryPager::new(
+        let current = direct_page_snapshot(&handle.path, handle.id, Vec::new())?
+            .root()
+            .clone();
+        Self::for_directory(
+            client,
             handle.root,
-            Some(handle.id),
-            Some(handle.instance),
+            handle.instance,
+            limit,
+            Vec::new(),
+            current,
+            max_entries,
+            max_path_bytes,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "source identity, location and explicit resource limits"
+    )]
+    fn for_directory(
+        client: Client,
+        scope_root: PathBuf,
+        instance: String,
+        limit: u32,
+        ancestors: Vec<crate::snapshot::Entry>,
+        current: crate::snapshot::Entry,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<Self, Error> {
+        let accumulated = DirectPageAccumulator::new(
+            current.path.clone(),
+            current.id,
+            max_entries,
+            max_path_bytes,
+        )?;
+        let pager = super::DirectDirectoryPager::new(
+            scope_root.clone(),
+            Some(current.id),
+            Some(instance.clone()),
             limit,
         )?;
         Ok(Self {
             client,
             pager,
             accumulated,
+            scope_root,
+            instance,
+            page_limit: limit,
+            ancestors,
+            current,
             next_materialize: None,
             failed: false,
         })
+    }
+
+    pub fn directory_id(&self) -> crate::snapshot::EntryId {
+        self.current.id
+    }
+
+    /// Open a directory already observed in this source. Its server identity
+    /// stays tied to the same instance and its ancestors remain available for
+    /// map navigation; the new directory is read from its first page.
+    pub fn open_child(&self, id: crate::snapshot::EntryId) -> Result<Self, Error> {
+        if self.failed {
+            return Err(Error::Protocol(
+                "direct MFT page source must be restarted".into(),
+            ));
+        }
+        let child = self
+            .accumulated
+            .entries
+            .get(&id)
+            .ok_or_else(|| Error::Protocol("direct MFT child is unavailable".into()))?;
+        if child.entry.kind != crate::snapshot::EntryKind::Directory
+            || child.entry.parent != Some(self.current.id)
+        {
+            return Err(Error::Protocol(
+                "direct MFT child is not a directory".into(),
+            ));
+        }
+        let mut ancestors = self.ancestors.clone();
+        ancestors.push(self.current.clone());
+        let path_bytes = ancestors.iter().try_fold(0usize, |sum, entry| {
+            sum.checked_add(entry.path.as_os_str().len().saturating_mul(4))
+        });
+        if ancestors.len() > 1024 || path_bytes.is_none_or(|bytes| bytes > 16 * 1024 * 1024) {
+            return Err(Error::Protocol("direct MFT ancestry limit exceeded".into()));
+        }
+        Self::for_directory(
+            self.client.clone(),
+            self.scope_root.clone(),
+            self.instance.clone(),
+            self.page_limit,
+            ancestors,
+            child.entry.clone(),
+            self.accumulated.max_entries,
+            self.accumulated.max_path_bytes,
+        )
+    }
+
+    /// Return to an ancestor by re-reading its pages under the same instance.
+    pub fn open_parent(&self) -> Result<Option<Self>, Error> {
+        if self.failed {
+            return Err(Error::Protocol(
+                "direct MFT page source must be restarted".into(),
+            ));
+        }
+        let mut ancestors = self.ancestors.clone();
+        let Some(parent) = ancestors.pop() else {
+            return Ok(None);
+        };
+        Self::for_directory(
+            self.client.clone(),
+            self.scope_root.clone(),
+            self.instance.clone(),
+            self.page_limit,
+            ancestors,
+            parent,
+            self.accumulated.max_entries,
+            self.accumulated.max_path_bytes,
+        )
+        .map(Some)
+    }
+
+    fn with_ancestors(&self, snapshot: Snapshot) -> Result<Snapshot, Error> {
+        use crate::snapshot::{ByteSizes, Bytes, Counts, Coverage};
+        let mut current = snapshot.root().clone();
+        current.parent = self.current.parent;
+        current.object = self.current.object;
+        current.observed_bytes = self.current.observed_bytes;
+        current.observed_at = self.current.observed_at;
+        current.modified_at = self.current.modified_at;
+        current.created_at = self.current.created_at;
+        let mut ancestors = self.ancestors.clone();
+        for ancestor in &mut ancestors {
+            ancestor.coverage = Coverage::Partial;
+            ancestor.subtree_bytes = ByteSizes {
+                apparent: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+            };
+            ancestor.descendants = Counts::default();
+        }
+        let root = ancestors.first().map_or(current.id, |entry| entry.id);
+        let current_id = current.id;
+        let children = snapshot
+            .entries()
+            .filter(|entry| entry.id != current_id)
+            .cloned();
+        Snapshot::new(
+            root,
+            ancestors
+                .into_iter()
+                .chain(std::iter::once(current))
+                .chain(children),
+            snapshot.times(),
+            snapshot.attribution(),
+            snapshot.issues().to_vec(),
+        )
+        .map_err(|error| Error::Protocol(format!("invalid direct MFT ancestry: {error}")))
     }
 }
 
@@ -171,7 +320,11 @@ impl IncrementalDirectorySource for DirectMftPageSource {
         let snapshot = if page.entries.is_empty() && has_more {
             None
         } else {
-            match self.accumulated.accept(page.entries) {
+            match self
+                .accumulated
+                .accept(page.entries)
+                .and_then(|snapshot| self.with_ancestors(snapshot))
+            {
                 Ok(snapshot) => Some(snapshot),
                 Err(error) => {
                     self.failed = true;
@@ -439,5 +592,43 @@ mod direct_page_tests {
         third.entry.path = directory.path().join("three");
         assert!(accumulator.accept(vec![third]).is_err());
         assert_eq!(accumulator.entries.len(), 2);
+    }
+
+    #[test]
+    fn child_and_parent_sources_preserve_ancestry_and_partial_totals() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_path_buf();
+        let client = Client::new("http://127.0.0.1:8118", None, None).unwrap();
+        let handle = super::super::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root.clone(),
+            instance: "a".repeat(32),
+            id: EntryId(1),
+        };
+        let mut source =
+            DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap();
+        let mut child_dir = child(&root);
+        child_dir.entry.kind = EntryKind::Directory;
+        child_dir.entry.subtree_bytes = ByteSizes {
+            apparent: Bytes::Unknown,
+            allocated: Bytes::Unknown,
+        };
+        source.accumulated.accept(vec![child_dir.clone()]).unwrap();
+        let mut nested = source.open_child(EntryId(2)).unwrap();
+        let mut leaf = child(&child_dir.entry.path);
+        leaf.entry.id = EntryId(3);
+        leaf.entry.parent = Some(EntryId(2));
+        let page = nested.accumulated.accept(vec![leaf]).unwrap();
+        let snapshot = nested.with_ancestors(page).unwrap();
+        assert_eq!(snapshot.root().id, EntryId(1));
+        assert_eq!(snapshot.root().coverage, Coverage::Partial);
+        assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Unknown);
+        assert_eq!(snapshot.entry(EntryId(2)).unwrap().parent, Some(EntryId(1)));
+        assert_eq!(snapshot.entry(EntryId(3)).unwrap().parent, Some(EntryId(2)));
+        let parent = nested.open_parent().unwrap().unwrap();
+        assert_eq!(parent.directory_id(), EntryId(1));
+        assert!(parent.open_parent().unwrap().is_none());
+        nested.failed = true;
+        assert!(nested.open_parent().is_err());
     }
 }

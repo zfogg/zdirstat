@@ -2957,6 +2957,7 @@ mod tests {
         use crate::api::source::{DirectMftPageSource, IncrementalDirectorySource};
         let mut pages = DirectMftPageSource::new(client.clone(), handle, 1).unwrap();
         let mut names = Vec::new();
+        let mut subdirectory = None;
         let mut previous_page = None;
         loop {
             let page = tokio::time::timeout(Duration::from_secs(10), pages.next_snapshot())
@@ -2971,6 +2972,10 @@ mod tests {
             previous_page = Some(now);
             if let Some(snapshot) = page.snapshot {
                 assert_eq!(snapshot.root().coverage, crate::snapshot::Coverage::Partial);
+                subdirectory = snapshot
+                    .entries()
+                    .find(|entry| entry.path.file_name().is_some_and(|name| name == "sub"))
+                    .map(|entry| entry.id);
                 names = snapshot
                     .entries()
                     .filter(|entry| entry.parent.is_some())
@@ -2984,6 +2989,31 @@ mod tests {
         assert!(names.iter().any(|name| name == "hello.txt"));
         assert!(names.iter().any(|name| name == "sub"));
         assert!(pages.next_snapshot().await.unwrap().is_none());
+        let mut nested = pages.open_child(subdirectory.unwrap()).unwrap();
+        let mut nested_names = Vec::new();
+        loop {
+            let page = tokio::time::timeout(Duration::from_secs(10), nested.next_snapshot())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Some(snapshot) = page.snapshot {
+                assert_eq!(snapshot.root().path, root);
+                nested_names = snapshot
+                    .entries()
+                    .filter(|entry| entry.parent == Some(nested.directory_id()))
+                    .filter_map(|entry| entry.path.file_name().map(|name| name.to_owned()))
+                    .collect();
+            }
+            if !page.has_more {
+                break;
+            }
+        }
+        assert!(nested_names.iter().any(|name| name == "hardlink.txt"));
+        assert_eq!(
+            nested.open_parent().unwrap().unwrap().directory_id(),
+            crate::snapshot::EntryId(1)
+        );
         assert!(api.detach_direct(&root).unwrap());
         worker.join().unwrap().unwrap();
     }
