@@ -23,6 +23,12 @@ mod ntfs_extents;
 pub mod ntfs_index;
 #[cfg(any(windows, test))]
 mod ntfs_parallel_discovery;
+#[cfg(test)]
+#[allow(
+    dead_code,
+    reason = "whole-MFT parallel reader is under fixture evaluation"
+)]
+mod ntfs_parallel_full;
 #[cfg(any(windows, test))]
 mod ntfs_parallel_records;
 mod ntfs_pipeline;
