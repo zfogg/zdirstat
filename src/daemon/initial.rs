@@ -215,7 +215,6 @@ pub(super) fn run(
     let (index, root, root_object) = scan;
     let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
     let checkpoint = index.initial_scan(root, root_object)?;
-    eprintln!("service initial scan: checkpoint ready for {root:?}");
     let completed = checkpoint.is_complete()?;
     if completed {
         return Ok(false);
@@ -366,13 +365,7 @@ pub(super) fn run(
                 coverage: Coverage::Unobserved,
             }]
         };
-        if directory == root {
-            eprintln!("service initial scan: committing root {root:?}");
-        }
         commit(sender, root, &mut changes, shared)?;
-        if directory == root {
-            eprintln!("service initial scan: root committed {root:?}");
-        }
         let parent = index
             .read()?
             .by_path(root, &directory)?

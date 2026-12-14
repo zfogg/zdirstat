@@ -561,6 +561,23 @@ impl PreviewHandle {
 }
 
 impl PreviewDirectory {
+    /// Prefer the index's filesystem, but do not place provisional copies in
+    /// a parent that fails the platform's replacement and permission checks.
+    fn for_service(parent: Option<&Path>) -> io::Result<Self> {
+        let Some(parent) = parent else {
+            return Self::create(None);
+        };
+        match Self::create(Some(parent)) {
+            Ok(directory) => Ok(directory),
+            Err(preferred) => Self::create(None).map_err(|fallback| {
+                io::Error::new(
+                    fallback.kind(),
+                    format!("preview staging directory unavailable: {preferred}; private fallback unavailable: {fallback}"),
+                )
+            }),
+        }
+    }
+
     pub fn acknowledge(&self) {
         self.installed.store(true, Ordering::Release);
     }
@@ -640,7 +657,7 @@ impl PreviewIndex {
                 value.checked_add(1)
             })
             .map_err(|_| io::Error::other("preview epoch exhausted"))?;
-        let directory = Arc::new(PreviewDirectory::create(parent)?);
+        let directory = Arc::new(PreviewDirectory::for_service(parent)?);
         let index =
             Index::open(directory.path().join("preview.sqlite")).map_err(io::Error::other)?;
         Ok(Self {
@@ -675,7 +692,9 @@ impl PreviewIndex {
                 value.checked_add(1)
             })
             .map_err(|_| io::Error::other("preview epoch exhausted"))?;
-        let directory = Arc::new(PreviewDirectory::create(Some(source.staging_directory()))?);
+        let directory = Arc::new(PreviewDirectory::for_service(Some(
+            source.staging_directory(),
+        ))?);
         let source_read = source.read().map_err(io::Error::other)?;
         let revision = source_read.watermark();
         let root_revision = source_read.root_revision(&root).map_err(io::Error::other)?;
@@ -1125,6 +1144,58 @@ mod tests {
         }
         drop(preview);
         assert!(!database.exists());
+    }
+
+    #[test]
+    fn unavailable_preferred_parent_uses_private_fallback() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let missing = fixture.path().join("missing");
+        let preview = PreviewIndex::new_in(root, &missing).unwrap();
+        assert!(!preview.database().starts_with(missing));
+        assert!(crate::scan::internal_paths::contains(&preview.database()));
+    }
+
+    #[test]
+    fn committed_custom_index_can_seed_a_private_preview() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let source = Index::open(fixture.path().join("custom.sqlite")).unwrap();
+        let scan = source
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        source.commit_revision(&[scan]).unwrap();
+        let base = source.read().unwrap().watermark();
+        let mut preview = PreviewIndex::from_committed(root.clone(), &source, || false).unwrap();
+        let page = preview
+            .publish(1, base)
+            .unwrap()
+            .directory(None, None, None, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.directory.entry.path, root);
+        assert!(crate::scan::internal_paths::contains(&preview.database()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_by_others_parent_uses_private_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir().unwrap();
+        let untrusted = fixture.path().join("shared");
+        std::fs::create_dir(&untrusted).unwrap();
+        std::fs::set_permissions(&untrusted, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let source = Index::open(untrusted.join("index.sqlite")).unwrap();
+        let preview = PreviewIndex::from_committed(root, &source, || false).unwrap();
+        assert!(!preview.database().starts_with(&untrusted));
+        let mode = std::fs::metadata(preview.database().parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

@@ -253,7 +253,7 @@ pub(super) fn server(
         walk_roots.clone_from(&roots);
     }
     let refresh = if runs_indexer {
-        Some(RefreshHandle::new_on_demand(walk_roots)?)
+        Some(RefreshHandle::new(walk_roots)?)
     } else {
         None
     };
@@ -345,6 +345,7 @@ pub(super) fn server(
                 // Direct MFT is classified separately; the durable writer is
                 // always the native walk fallback.
                 ntfs_mft: false,
+                resumable_initial_walk: true,
                 state_directory: Some(dunce::canonicalize(&data_dir)?),
                 index_file: Some(database.clone()),
                 ..WatchSettings::default()
@@ -380,7 +381,7 @@ pub(super) fn server(
             if classify {
                 for (root, legacy) in candidates {
                     classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
-                        root, legacy, api.clone(), refresh.clone(), rate, true, stopped.clone(),
+                        root, legacy, api.clone(), refresh.clone(), rate, false, stopped.clone(),
                     )));
                 }
             }
