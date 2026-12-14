@@ -159,6 +159,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
         .map_err(io::Error::other)?;
     for (position, job) in jobs.iter_mut().enumerate() {
         if job.vanished {
+            job.child.name = Vec::new();
             observations[position] = Some(ScanOutput::Vanished(
                 std::mem::take(&mut job.path),
                 io::Error::new(
@@ -198,6 +199,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     for &(_, position) in group {
                         let job = &mut jobs[position];
+                        job.child.name = Vec::new();
                         observations[position] = Some(ScanOutput::Vanished(
                             std::mem::take(&mut job.path),
                             io::Error::new(error.kind(), error.to_string()),
@@ -240,6 +242,9 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                         .unwrap()
                         .verify_extended_name(job.parent_reference, &job.child)?
                 };
+                // Only the directory bit is needed for later subtree suppression.
+                // Release this potentially long UTF-16 name once verified.
+                job.child.name = Vec::new();
                 if entry.is_directory != job.child.directory || !extended_match {
                     let error = io::Error::other("NTFS index and MFT names changed or disagree");
                     observations[position] =
