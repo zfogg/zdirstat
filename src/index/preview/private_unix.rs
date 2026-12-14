@@ -24,7 +24,9 @@ pub(super) fn trusted_parent(parent: &Path) -> io::Result<PathBuf> {
         let owner_trusted = metadata.uid() == 0 || metadata.uid() == uid;
         let mode = metadata.mode();
         let shared_write = mode & 0o022 != 0;
-        let sticky = mode & libc::S_ISVTX != 0;
+        // MetadataExt::mode returns u32, while libc's constant has
+        // platform-specific integer types (u16 on macOS).
+        let sticky = mode & 0o1000 != 0;
         // A trusted owner of a sticky directory can remove its entries, but
         // other writers cannot rename or replace a directory owned by us.
         if !owner_trusted || (shared_write && !sticky) {
