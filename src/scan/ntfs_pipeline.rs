@@ -785,8 +785,26 @@ mod windows_image_tests {
             assert_eq!(alias.3.apparent, crate::snapshot::Bytes::Known(5));
         }
         assert_eq!(single, parallel);
+        let started = std::time::Instant::now();
+        let records = super::super::ntfs_compact::collect_parallel(
+            &mft,
+            volume_id,
+            8,
+            &|| source.open().map_err(io::Error::other),
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let paths = records.paths_under(root_reference, &root).unwrap();
+        let mut bulk = Vec::new();
+        for path in paths.into_iter().skip(1) {
+            let entry = records.bases[path.record_index].observation_owned(path.path, volume_id);
+            bulk.push((entry.path, entry.kind, entry.object, entry.bytes));
+        }
+        let bulk_time = started.elapsed();
+        bulk.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(single, bulk);
         eprintln!(
-            "{} scoped entries: one worker {single_time:?}, eight workers {parallel_time:?}",
+            "{} scoped entries: one worker {single_time:?}, eight workers {parallel_time:?}, eight-worker bulk {bulk_time:?}",
             single.len()
         );
     }
