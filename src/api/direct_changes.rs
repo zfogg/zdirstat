@@ -34,6 +34,16 @@ impl State {
                 return;
             }
         };
+        // Only directories explicitly registered by this process are
+        // excluded. Mixed or pathless events still invalidate the view.
+        if !event.paths.is_empty()
+            && event
+                .paths
+                .iter()
+                .all(|path| crate::scan::internal_paths::contains(path))
+        {
+            return;
+        }
         // Reading the source itself should not continuously invalidate it.
         // Unknown access and close-after-write events remain invalidating.
         if matches!(
@@ -89,6 +99,19 @@ impl ProvisionalChangeSignal {
             ));
         }
         Ok(())
+    }
+
+    /// Add observed-change checks around an independent continuity proof.
+    /// This never upgrades the proof or manufactures one from notifications.
+    pub fn check_with<T>(
+        &self,
+        baseline: u64,
+        proof: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.ensure_unchanged(baseline)?;
+        let value = proof()?;
+        self.ensure_unchanged(baseline)?;
+        Ok(value)
     }
 }
 
@@ -177,5 +200,48 @@ mod tests {
         assert!(signal.ensure_unchanged(before).is_err());
         drop(watch);
         assert!(signal.generation().is_err());
+    }
+
+    #[test]
+    fn only_registered_internal_paths_are_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        let internal = temp.path().join("internal");
+        std::fs::create_dir(&internal).unwrap();
+        let _registration =
+            crate::scan::internal_paths::InternalDirectory::register(&internal).unwrap();
+        let state = State::default();
+        state.record(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(internal.join("staging"))
+        ));
+        assert_eq!(state.generation().unwrap(), 0);
+        state.record(Ok(Event::new(EventKind::Create(CreateKind::File))
+            .add_path(internal.join("staging"))
+            .add_path(temp.path().join("user-file"))));
+        assert_eq!(state.generation().unwrap(), 1);
+    }
+
+    #[test]
+    fn observed_events_revoke_but_do_not_replace_the_proof() {
+        let state = Arc::new(State::default());
+        let signal = ProvisionalChangeSignal(state.clone());
+        assert_eq!(signal.check_with(0, || Ok(7)).unwrap(), 7);
+        assert_eq!(
+            signal
+                .check_with::<()>(0, || Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "no proof"
+                )))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert!(
+            signal
+                .check_with(0, || {
+                    state.record(Ok(Event::new(EventKind::Create(CreateKind::File))));
+                    Ok(7)
+                })
+                .is_err()
+        );
     }
 }

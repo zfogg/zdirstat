@@ -3122,9 +3122,18 @@ where
     let scope = NativeScope::for_mft(root, root_reference, volume, mft, &verify_volume)?;
     let root_path = scope.root.clone();
     let metadata = VerifiedObservation::new(mft, index, volume, &verify_volume)?;
-    let guarded = Guarded::new(directory_source, checkpoint, |reference, path: &Path| {
-        scope.authorize(reference, path)
-    });
+    // Create our private frontier before starting the watcher, so its own
+    // temporary files cannot race registration and invalidate the scan.
+    let frontier = TemporaryFrontier::new()?;
+    let _watch = super::direct_changes::ProvisionalChangeWatch::open(root)?;
+    let signal = _watch.signal();
+    let baseline = signal.generation()?;
+    let checked_checkpoint = || signal.check_with(baseline, &checkpoint);
+    let guarded = Guarded::new(
+        directory_source,
+        checked_checkpoint,
+        |reference, path: &Path| scope.authorize(reference, path),
+    );
     let source = WithMetadata::new(
         guarded,
         |parent: &Path, link: &LinkIdentity| metadata.read(parent, link),
@@ -3137,7 +3146,7 @@ where
             id: 1,
             path: root_path,
         },
-        TemporaryFrontier::new()?,
+        frontier,
         max_directories,
     )?;
     requests.mark_ready();
