@@ -389,6 +389,9 @@ pub trait DirectorySource {
         Ok(())
     }
 
+    /// Release a traversal continuation when its scan fails or is cancelled.
+    fn release_position(&self, _position: &Self::Position) {}
+
     fn page(
         &self,
         parent: u64,
@@ -891,6 +894,15 @@ impl<F: ChildStreamFactory> DirectorySource for StreamDirectorySource<F> {
         Ok(())
     }
 
+    fn release_position(&self, position: &StreamPosition) {
+        if let Ok(mut state) = self.state.try_borrow_mut() {
+            // Tokens are never reused. The stream may already have advanced
+            // beyond this continuation when observation or cancellation fails.
+            state.open.remove(&position.token);
+            state.order.retain(|token| *token != position.token);
+        }
+    }
+
     fn page(
         &self,
         parent: u64,
@@ -1046,6 +1058,9 @@ impl<S: DirectorySource, M, A> DirectorySource for WithMetadata<S, M, A> {
     fn protect_position(&self, position: &Self::Position) -> io::Result<()> {
         self.source.protect_position(position)
     }
+    fn release_position(&self, position: &Self::Position) {
+        self.source.release_position(position);
+    }
     fn page(
         &self,
         parent: u64,
@@ -1191,6 +1206,9 @@ impl<S: DirectorySource, C, A> DirectorySource for Guarded<S, C, A> {
     type Position = S::Position;
     fn protect_position(&self, position: &Self::Position) -> io::Result<()> {
         self.source.protect_position(position)
+    }
+    fn release_position(&self, position: &Self::Position) {
+        self.source.release_position(position);
     }
     fn page(
         &self,
@@ -3049,6 +3067,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
         if self.failed {
             return Err(io::Error::other("MFT traversal must be restarted"));
         }
+        let mut pending_position = None;
         let result = (|| {
             if source.checkpoint()? != self.checkpoint {
                 return Err(io::Error::new(
@@ -3088,6 +3107,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                 page_children,
                 &mut cancelled,
             )?;
+            pending_position = page.next.as_ref().map(|next| next.next.clone());
             if page.checkpoint != self.checkpoint {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -3168,6 +3188,12 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
             Ok(Some(observations))
         })();
         if result.is_err() {
+            if let Some(position) = pending_position.as_ref() {
+                source.release_position(position);
+            }
+            if let Some((_, Some(cursor))) = &self.current {
+                source.release_position(&cursor.next);
+            }
             self.failed = true;
         }
         result
@@ -5606,6 +5632,79 @@ mod tests {
         assert!(
             query
                 .page(1, None, 1, 1, || ControlFlow::Continue(()))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn cancelled_scan_releases_reserved_stream_after_page_advances() {
+        struct Factory(std::rc::Rc<Cell<bool>>);
+        struct Stream {
+            cancel: std::rc::Rc<Cell<bool>>,
+            first: bool,
+        }
+        impl ChildStreamFactory for Factory {
+            type Stream = Stream;
+            fn open(&self, _: u64) -> io::Result<Stream> {
+                Ok(Stream {
+                    cancel: self.0.clone(),
+                    first: true,
+                })
+            }
+        }
+        impl BoundedChildStream for Stream {
+            fn poll(&mut self, _: usize) -> io::Result<ChildStreamPoll> {
+                if std::mem::replace(&mut self.first, false) {
+                    Ok(ChildStreamPoll::Pending)
+                } else {
+                    self.cancel.set(true);
+                    Ok(ChildStreamPoll::Child(Child {
+                        reference: (1_u64 << 48) + 1,
+                        directory: false,
+                        name: "file".into(),
+                    }))
+                }
+            }
+        }
+        let cancelled = std::rc::Rc::new(Cell::new(false));
+        let checkpoint = Checkpoint {
+            instance: [1; 16],
+            volume: [2; 16],
+            journal: 1,
+            generation: 1,
+            continuity: DirectContinuity::Observed,
+        };
+        let raw = StreamDirectorySource::new(Factory(cancelled.clone()), 1).unwrap();
+        let guarded = Guarded::new(raw, move || Ok(checkpoint.clone()), |_, _: &Path| Ok(()));
+        let source = WithMetadata::new(
+            guarded,
+            |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> { unreachable!() },
+            |_, _: &Path| Ok(()),
+        );
+        let mut query = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir(),
+            },
+            MemoryFrontier::new(2).unwrap(),
+            2,
+        )
+        .unwrap();
+        query.scan_next(1, 1, || ControlFlow::Continue(())).unwrap();
+        let result = query.scan_next(1, 1, || {
+            if cancelled.get() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        cancelled.set(false);
+        let raw = &query.source.source.source;
+        assert!(
+            raw.page(2, None, 1, 1, &mut || ControlFlow::Continue(()))
                 .is_ok()
         );
     }
