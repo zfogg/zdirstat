@@ -2845,40 +2845,42 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         max_children: usize,
         cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<QueryPage> {
-        let cursor = continuation
-            .map(|token| self.cursors.resolve(&self.source, token))
-            .transpose()?;
-        let result = self.traversal.observed_directory_page(
-            &self.source,
-            &mut self.identities,
-            directory_id,
-            cursor.as_ref(),
-            max_work,
-            max_children,
-            cancelled,
-        );
+        let result = (|| {
+            let cursor = continuation
+                .map(|token| self.cursors.resolve(&self.source, token))
+                .transpose()?;
+            let page = self.traversal.observed_directory_page(
+                &self.source,
+                &mut self.identities,
+                directory_id,
+                cursor.as_ref(),
+                max_work,
+                max_children,
+                cancelled,
+            )?;
+            let (mut entries, next) = page.into_provisional_entries();
+            for entry in &mut entries {
+                if entry.entry.kind == crate::snapshot::EntryKind::Directory
+                    && self.totals.get(&self.source, entry.entry.id.0)?.is_some()
+                {
+                    self.totals.annotate_directory(&self.source, entry)?;
+                }
+            }
+            let next = next.map(|cursor| self.cursors.insert(cursor)).transpose()?;
+            if self.source.checkpoint()? != self.traversal.checkpoint {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT changed while preparing query page",
+                ));
+            }
+            Ok(QueryPage { entries, next })
+        })();
         if let Err(error) = &result
             && error.kind() == io::ErrorKind::StorageFull
         {
             self.storage_failure = Some(error.to_string());
         }
-        let page = result?;
-        let (mut entries, next) = page.into_provisional_entries();
-        for entry in &mut entries {
-            if entry.entry.kind == crate::snapshot::EntryKind::Directory
-                && self.totals.get(&self.source, entry.entry.id.0)?.is_some()
-            {
-                self.totals.annotate_directory(&self.source, entry)?;
-            }
-        }
-        let next = next.map(|cursor| self.cursors.insert(cursor)).transpose()?;
-        if self.source.checkpoint()? != self.traversal.checkpoint {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MFT changed while preparing query page",
-            ));
-        }
-        Ok(QueryPage { entries, next })
+        result
     }
 
     pub fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
@@ -5451,6 +5453,52 @@ mod tests {
         let error = DirectQuery::verify(&session).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         assert!(error.to_string().contains("temporary storage exhaustion"));
+    }
+
+    #[test]
+    fn directory_page_storage_exhaustion_is_visible_to_supervisor() {
+        struct FullLookup(MemoryFrontier);
+        impl DirectoryFrontier for FullLookup {
+            fn enqueue(&mut self, directory: DirectoryNode) -> io::Result<()> {
+                self.0.enqueue(directory)
+            }
+            fn dequeue(&mut self) -> io::Result<Option<DirectoryNode>> {
+                self.0.dequeue()
+            }
+            fn lookup(&self, _: u64) -> io::Result<Option<DirectoryNode>> {
+                Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected page storage exhaustion",
+                ))
+            }
+            fn lookup_reference(&self, reference: u64) -> io::Result<Option<DirectoryNode>> {
+                self.0.lookup_reference(reference)
+            }
+        }
+        let source = WithMetadata::new(
+            source(),
+            |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> { unreachable!() },
+            |_, _: &Path| Ok(()),
+        );
+        let mut session = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir(),
+            },
+            FullLookup(MemoryFrontier::new(4).unwrap()),
+            4,
+        )
+        .unwrap();
+        let error = match session.page(1, None, 3, 1, || ControlFlow::Continue(())) {
+            Ok(_) => panic!("page should fail when its temporary store is full"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let error = DirectQuery::verify(&session).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        assert!(error.to_string().contains("page storage exhaustion"));
     }
 
     #[test]
