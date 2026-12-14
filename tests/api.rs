@@ -912,17 +912,30 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
                 generation,
                 instance,
                 root: source,
-                snapshot: Some(snapshot),
+                paged: Some(descriptor),
                 ..
             } = previews.recv().await.unwrap()
                 && generation == ticket.generation
                 && instance == ticket.instance
                 && source == stored_root
             {
-                let snapshot = snapshot.into_snapshot().unwrap();
-                assert_eq!(snapshot.root().path, stored_root);
+                let page = client
+                    .preview_directory(&zdirstat::api::PreviewDirectoryRequest {
+                        instance,
+                        root: source,
+                        generation,
+                        epoch: descriptor.epoch,
+                        revision: descriptor.revision,
+                        directory: None,
+                        after: None,
+                        before: None,
+                        limit: 50,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(page.page.directory.entry.path, stored_root);
                 assert!(
-                    snapshot.entries().all(|entry| !entry.stale),
+                    page.page.children.iter().all(|entry| !entry.entry.stale),
                     "a fresh cross-process preview must not relabel stale entries as current"
                 );
                 break;
@@ -1096,7 +1109,7 @@ async fn foreground_index_streams_a_fresh_forced_refresh() {
                 base,
                 generation,
                 instance,
-                snapshot: Some(data),
+                paged: Some(descriptor),
                 ..
             } = stream.recv().await.unwrap()
                 && source == root
@@ -1104,13 +1117,26 @@ async fn foreground_index_streams_a_fresh_forced_refresh() {
                 && generation == ticket.generation
                 && instance == ticket.instance
             {
-                break data.into_snapshot().unwrap();
+                let request = zdirstat::api::PreviewDirectoryRequest {
+                    instance,
+                    root: source,
+                    generation,
+                    epoch: descriptor.epoch,
+                    revision: descriptor.revision,
+                    directory: None,
+                    after: None,
+                    before: None,
+                    limit: 50,
+                };
+                if let Ok(page) = client.preview_directory(&request).await {
+                    break page;
+                }
             }
         }
     })
     .await
     .expect("refresh did not publish a preview");
-    assert_eq!(preview.root().id, committed.root().id);
+    assert_eq!(preview.page.directory.entry.id, committed.root().id);
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let status = client.force_refresh_status(&ticket).await.unwrap();
@@ -1145,12 +1171,24 @@ async fn foreground_index_streams_a_fresh_forced_refresh() {
     let refreshed = tokio::time::timeout(
         Duration::from_secs(30),
         zdirstat::api::stream_forced_refresh(&client, &root, |update| {
-            if let zdirstat::api::ForcedRefreshUpdate::Preview(snapshot) = update {
+            if let zdirstat::api::ForcedRefreshUpdate::Preview(snapshot) = &update {
                 assert!(
                     !snapshot
                         .entries()
                         .any(|entry| entry.path == root.join("file-0000"))
                 );
+                saw_fresh_preview = true;
+            }
+            if let zdirstat::api::ForcedRefreshUpdate::Paged { page, .. } = &update {
+                if let Some(page) = page {
+                    assert!(
+                        !page
+                            .page
+                            .children
+                            .iter()
+                            .any(|entry| entry.entry.path == root.join("file-0000"))
+                    );
+                }
                 saw_fresh_preview = true;
             }
         }),
