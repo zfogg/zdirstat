@@ -13,6 +13,7 @@ use crate::{
         SnapshotTimes,
     },
 };
+use futures_util::{Stream, StreamExt};
 
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_PATH_BYTES: usize = 256 * 1024 * 1024;
@@ -21,6 +22,32 @@ struct StreamTask(tokio::task::JoinHandle<Result<(), Error>>);
 impl Drop for StreamTask {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+// Discovery can finish before the directory pages have all been read. Keep
+// the subscription alive until then so an invalidated generation interrupts a
+// pending page request. Older servers close normally after Finished; in that
+// case the final root verification remains the compatibility fence.
+async fn monitor_direct_events<S>(events: S) -> Result<(), Error>
+where
+    S: Stream<Item = Result<DirectLiveEvent, Error>>,
+{
+    futures_util::pin_mut!(events);
+    let mut finished = false;
+    while let Some(event) = events.next().await {
+        match event {
+            Ok(DirectLiveEvent::Finished { .. }) => finished = true,
+            Ok(DirectLiveEvent::Invalidated { .. }) => return Err(Error::DirectResnapshot),
+            Ok(DirectLiveEvent::Batch { .. }) => {}
+            Err(Error::Disconnected) if finished => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    if finished {
+        Ok(())
+    } else {
+        Err(Error::DirectResnapshot)
     }
 }
 
@@ -64,19 +91,17 @@ async fn load_mode(
         }
     };
     let mut stream = if live {
-        let mut subscription = client
+        let subscription = client
             .subscribe_direct_mft(&handle.root, &handle.instance)
             .await?;
         if subscription.continuity() != handle.continuity {
             return Err(Error::DirectResnapshot);
         }
-        Some(StreamTask(tokio::spawn(async move {
-            loop {
-                if matches!(subscription.recv().await?, DirectLiveEvent::Finished { .. }) {
-                    return Ok(());
-                }
-            }
-        })))
+        let events = futures_util::stream::unfold(subscription, |mut subscription| async move {
+            let event = subscription.recv().await;
+            Some((event, subscription))
+        });
+        Some(StreamTask(tokio::spawn(monitor_direct_events(events))))
     } else {
         None
     };
@@ -164,8 +189,21 @@ async fn load_mode(
         (&mut task.0).await.map_err(|error| {
             Error::Protocol(format!("direct MFT stream task failed: {error}"))
         })??;
+        stream = None;
     }
     let snapshot = materialize(handle.id, entries, started, handle.continuity)?;
+    // Materializing a large tree can take time, too. Do not publish a view
+    // whose generation was revoked while calculating its aggregates.
+    client
+        .verify_direct_mft_root(&handle.root, &handle.instance)
+        .await?;
+    if let Some(task) = stream.as_mut()
+        && task.0.is_finished()
+    {
+        (&mut task.0).await.map_err(|error| {
+            Error::Protocol(format!("direct MFT stream task failed: {error}"))
+        })??;
+    }
     progress.finish();
     Ok(snapshot)
 }
@@ -271,6 +309,40 @@ fn partial(value: Bytes) -> Result<Option<u64>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn finished_discovery_keeps_monitoring_until_invalidation() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        let events = futures_util::stream::unfold(receiver, |mut receiver| async move {
+            receiver.recv().await.map(|event| (event, receiver))
+        });
+        let mut monitor = tokio::spawn(monitor_direct_events(events));
+        sender
+            .send(Ok(DirectLiveEvent::Finished { sequence: 0 }))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut monitor)
+                .await
+                .is_err()
+        );
+        sender.send(Err(Error::DirectResnapshot)).await.unwrap();
+        assert!(matches!(
+            monitor.await.unwrap(),
+            Err(Error::DirectResnapshot)
+        ));
+
+        let legacy = futures_util::stream::iter([
+            Ok(DirectLiveEvent::Finished { sequence: 0 }),
+            Err(Error::Disconnected),
+        ]);
+        assert!(monitor_direct_events(legacy).await.is_ok());
+        let premature = futures_util::stream::iter([Err(Error::Disconnected)]);
+        assert!(matches!(
+            monitor_direct_events(premature).await,
+            Err(Error::Disconnected)
+        ));
+    }
 
     fn entry(id: u64, parent: Option<u64>, path: &Path, kind: EntryKind, size: Bytes) -> Entry {
         let bytes = ByteSizes {
