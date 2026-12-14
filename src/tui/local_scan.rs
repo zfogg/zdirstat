@@ -2934,6 +2934,37 @@ mod tests {
         })
         .await
         .unwrap();
+        std::fs::write(root.join("selected/paged-only"), b"paged").unwrap();
+        let mut paged = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        for path in [
+            &root,
+            &root.join("selected"),
+            &root.join("selected/paged-only"),
+        ] {
+            let (observation, issues) = crate::scan::observe_file(path).unwrap();
+            assert!(issues.is_empty());
+            paged.accept(ScanEvent::Observed(&observation)).unwrap();
+        }
+        api.preview(Preview::Paged(paged.publish(77, base).unwrap()));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = feed.view.borrow_and_update().clone();
+                if state.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot
+                        .entries()
+                        .any(|entry| entry.path.ends_with("paged-only"))
+                }) {
+                    assert!(state.active);
+                    let snapshot = state.snapshot.unwrap();
+                    assert_eq!(snapshot.root().path, root.join("selected"));
+                    assert!(snapshot.entries().all(|entry| !entry.path.ends_with("old")));
+                    break;
+                }
+                feed.view.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("paged scan data did not reach the TUI feed");
         pending
             .completion
             .lock()
