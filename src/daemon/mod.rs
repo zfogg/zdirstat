@@ -2782,7 +2782,7 @@ mod tests {
             roots: vec![root.clone()],
             ntfs_mft: false,
             resumable_initial_walk: true,
-            observations_per_second: NonZeroU32::new(4).unwrap(),
+            observations_per_second: NonZeroU32::new(1).unwrap(),
             ..Settings::default()
         };
         let (sender, receiver) = mpsc::channel();
