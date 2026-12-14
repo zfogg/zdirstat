@@ -20,6 +20,25 @@ use crate::{
 };
 
 const BATCH: usize = 256;
+// Preview storage is disposable; leave room for the authoritative writer.
+const PREVIEW_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+const PREVIEW_WRITE_HEADROOM: u64 = 16 * 1024 * 1024;
+
+fn require_preview_space(available: u64, remaining: u64) -> io::Result<()> {
+    let required = remaining
+        .checked_add(PREVIEW_RESERVE_BYTES)
+        .and_then(|size| size.checked_add(PREVIEW_WRITE_HEADROOM))
+        .ok_or_else(|| io::Error::other("preview space estimate overflow"))?;
+    if available < required {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "scan preview needs {required} available bytes including reserve; {available} available"
+            ),
+        ));
+    }
+    Ok(())
+}
 #[cfg(unix)]
 mod private_unix;
 #[cfg(windows)]
@@ -660,6 +679,22 @@ impl PreviewIndex {
         let source_read = source.read().map_err(io::Error::other)?;
         let revision = source_read.watermark();
         let root_revision = source_read.root_revision(&root).map_err(io::Error::other)?;
+        let pages: i64 = source_read
+            .connection
+            .pragma_query_value(None, "page_count", |row| row.get(0))
+            .map_err(io::Error::other)?;
+        let page_size: i64 = source_read
+            .connection
+            .pragma_query_value(None, "page_size", |row| row.get(0))
+            .map_err(io::Error::other)?;
+        let pages =
+            u64::try_from(pages).map_err(|_| io::Error::other("invalid preview page count"))?;
+        let page_size =
+            u64::try_from(page_size).map_err(|_| io::Error::other("invalid preview page size"))?;
+        let bytes = pages
+            .checked_mul(page_size)
+            .ok_or_else(|| io::Error::other("preview space estimate overflow"))?;
+        require_preview_space(crate::volumes::available_space(directory.path())?, bytes)?;
         let path = directory.path().join("preview.sqlite");
         let mut destination = rusqlite::Connection::open(&path).map_err(io::Error::other)?;
         {
@@ -673,7 +708,16 @@ impl PreviewIndex {
                         "preview copy cancelled",
                     ));
                 }
-                match backup.step(128).map_err(io::Error::other)? {
+                let result = backup.step(128).map_err(io::Error::other)?;
+                let remaining = u64::try_from(backup.progress().remaining)
+                    .map_err(|_| io::Error::other("invalid preview copy progress"))?
+                    .checked_mul(page_size)
+                    .ok_or_else(|| io::Error::other("preview space estimate overflow"))?;
+                require_preview_space(
+                    crate::volumes::available_space(directory.path())?,
+                    remaining,
+                )?;
+                match result {
                     StepResult::Done => break,
                     StepResult::More => {
                         busy_since = None;
@@ -943,6 +987,7 @@ impl PreviewIndex {
         if self.pending.is_empty() {
             return Ok(());
         }
+        require_preview_space(crate::volumes::available_space(self.directory.path())?, 0)?;
         let changes = std::mem::replace(&mut self.pending, Vec::with_capacity(BATCH));
         let update = Update::changes(self.root.clone(), self.root_revision, changes);
         if let Some(revision) = self
@@ -1041,6 +1086,17 @@ mod tests {
             modified_at: None,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn preview_space_checks_preserve_writer_reserve_and_reject_overflow() {
+        let needed = PREVIEW_RESERVE_BYTES + PREVIEW_WRITE_HEADROOM + 4096;
+        assert!(require_preview_space(needed, 4096).is_ok());
+        assert_eq!(
+            require_preview_space(needed - 1, 4096).unwrap_err().kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert!(require_preview_space(u64::MAX, u64::MAX).is_err());
     }
 
     #[test]

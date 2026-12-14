@@ -32,7 +32,7 @@ mod provider;
     )
 ))]
 mod raw_extents;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
@@ -60,6 +60,25 @@ pub struct FilesystemSpace {
     pub capacity: u64,
     pub free: u64,
     pub available: u64,
+}
+
+/// Free space available to this process on the filesystem containing `path`.
+#[cfg(unix)]
+pub(crate) fn available_space(path: &Path) -> io::Result<u64> {
+    unix::space(path).map(|space| space.available)
+}
+
+#[cfg(windows)]
+pub(crate) fn available_space(path: &Path) -> io::Result<u64> {
+    windows::available_space(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn available_space(_: &Path) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "free-space query is unavailable",
+    ))
 }
 
 impl FilesystemSpace {

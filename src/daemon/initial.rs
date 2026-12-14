@@ -24,6 +24,7 @@ struct InitialPreview<'a, F: Fn(Preview)> {
     builder: Option<crate::index::preview::PreviewIndex>,
     index: &'a Index,
     publish: &'a F,
+    root: &'a Path,
     generation: u64,
     next: Instant,
     published: bool,
@@ -43,9 +44,7 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
             _ => builder.accept(event),
         };
         if let Err(error) = result {
-            eprintln!("zdirstat initial scan preview stopped: {error}");
-            self.clear();
-            self.builder = None;
+            self.fail(error);
         }
     }
 
@@ -54,9 +53,7 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
             return;
         };
         if let Err(error) = builder.accept_provisional(observation) {
-            eprintln!("zdirstat initial scan preview stopped: {error}");
-            self.clear();
-            self.builder = None;
+            self.fail(error);
         }
     }
 
@@ -65,9 +62,7 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
             return;
         };
         if let Err(error) = builder.remove(path) {
-            eprintln!("zdirstat initial scan preview stopped: {error}");
-            self.clear();
-            self.builder = None;
+            self.fail(error);
         }
     }
 
@@ -91,10 +86,22 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
                 self.next = Instant::now() + FLUSH_INTERVAL;
             }
             Err(error) => {
-                eprintln!("zdirstat initial scan preview stopped: {error}");
-                self.clear();
-                self.builder = None;
+                self.fail(error);
             }
+        }
+    }
+
+    fn fail(&mut self, error: io::Error) {
+        eprintln!("zdirstat initial scan preview stopped: {error}");
+        self.clear();
+        self.builder = None;
+        if let Ok(read) = self.index.read() {
+            (self.publish)(Preview::Failed {
+                generation: self.generation,
+                base: read.watermark(),
+                root: self.root.to_owned(),
+                message: format!("Live preview unavailable: {error}"),
+            });
         }
     }
 
@@ -214,6 +221,7 @@ pub(super) fn run(
         return Ok(false);
     }
     let (publish_preview, preview_enabled) = preview;
+    let generation = super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let fresh = index.read()?.by_path(root, root)?.is_none();
     let builder = if preview_enabled {
         let result = if fresh {
@@ -230,6 +238,16 @@ pub(super) fn run(
             Ok(builder) => Some(builder),
             Err(error) => {
                 eprintln!("zdirstat initial scan preview unavailable: {error}");
+                if !shared.stopping()
+                    && let Ok(read) = index.read()
+                {
+                    publish_preview(Preview::Failed {
+                        generation,
+                        base: read.watermark(),
+                        root: root.to_owned(),
+                        message: format!("Live preview unavailable: {error}"),
+                    });
+                }
                 None
             }
         }
@@ -240,7 +258,8 @@ pub(super) fn run(
         builder,
         index,
         publish: publish_preview,
-        generation: super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        root,
+        generation,
         next: Instant::now(),
         published: false,
         seeded: !fresh,
@@ -602,6 +621,36 @@ mod tests {
     use super::*;
     use crate::index::Update;
     use std::ops::ControlFlow;
+
+    #[test]
+    fn preview_storage_failure_is_reported_without_stopping_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let publish = |preview| {
+            sender.send(preview).unwrap();
+        };
+        let mut live = InitialPreview {
+            builder: None,
+            index: &index,
+            publish: &publish,
+            root: &root,
+            generation: 42,
+            next: Instant::now(),
+            published: false,
+            seeded: true,
+        };
+        live.fail(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "insufficient preview space",
+        ));
+        assert!(
+            matches!(receiver.recv().unwrap(), Preview::Failed { generation: 42, message, .. }
+            if message.contains("insufficient preview space"))
+        );
+        assert_eq!(index.read().unwrap().watermark(), crate::index::Revision(0));
+    }
 
     #[test]
     fn failed_walk_branch_marks_retained_entries_stale() {
