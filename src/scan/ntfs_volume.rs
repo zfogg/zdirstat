@@ -42,6 +42,13 @@ impl AlignedReader<File> {
     pub(crate) fn pin_device(&self) -> io::Result<File> {
         self.inner.try_clone()
     }
+
+    /// Anchor the selected handle and preserve the device's alignment for
+    /// independently positioned directory readers.
+    #[allow(dead_code)] // Used when the direct service source is connected.
+    pub(crate) fn pinned_reader(&self) -> io::Result<AlignedReader<PinnedReader>> {
+        AlignedReader::new(PinnedReader::new(self.pin_device()?), self.alignment)
+    }
 }
 
 /// Independent logical cursors over one pinned device handle. Reads use a
@@ -383,6 +390,22 @@ mod tests {
         assert_eq!(&bytes, b"89");
         assert!(first.seek(SeekFrom::Current(-5)).is_err());
         assert_eq!(first.stream_position().unwrap(), 4);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn aligned_pinned_reader_keeps_the_selected_handle_and_alignment() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"0123456789abcdef").unwrap();
+        let source = AlignedReader::new(file.reopen().unwrap(), 8).unwrap();
+        let mut pinned = source.pinned_reader().unwrap();
+        drop(source);
+        file.close().unwrap();
+        pinned.seek(SeekFrom::Start(3)).unwrap();
+        let mut bytes = [0; 4];
+        pinned.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"3456");
     }
     #[test]
     fn aligned_reader_preserves_unaligned_offsets_and_end_of_file() {
