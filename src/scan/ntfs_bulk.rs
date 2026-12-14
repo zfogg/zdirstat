@@ -71,7 +71,7 @@ pub(super) fn visit_selected(
     }
     #[cfg(not(windows))]
     let _ = serial;
-    const BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(256 * 1024).unwrap();
+    const BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap();
     let source = mft
         .byte_reader_with_buffer_size(BUFFER)
         .map_err(io::Error::other)?;
@@ -362,6 +362,7 @@ mod windows_image_tests {
         assert!(expected.len() >= 100);
         let references: Vec<_> = expected.iter().map(|entry| entry.0).collect();
         let mut actual = Vec::new();
+        let started = std::time::Instant::now();
         visit_selected(
             &volume,
             &mft,
@@ -374,8 +375,12 @@ mod windows_image_tests {
             },
         )
         .unwrap();
+        let elapsed = started.elapsed();
         assert_eq!(actual, expected);
-        eprintln!("matched {} scattered MFT records", actual.len());
+        eprintln!(
+            "matched {} scattered MFT records in {elapsed:?}",
+            actual.len()
+        );
     }
 }
 
