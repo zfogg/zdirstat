@@ -378,8 +378,8 @@ the initial snapshot. The live-server TUI selects this adapter when the service 
 matching direct scope; it clears its provisional view if the stream fails. Explicit existing-index
 mode reads direct directory pages without starting a background scan. A forced refresh consumes the
 reserved stream into temporary, paged preview databases and does not preload earlier observations.
-The TUI invalidates the preview if the source changes; automatic catch-up after that invalidation is
-not yet implemented. The live-server text CLI reads a bounded provisional tree through directory
+The TUI clears an invalidated preview and retries with a fresh source generation, with bounded
+backoff. The live-server text CLI reads a bounded provisional tree through directory
 pages while checking the stream; its current limits are one million entries and 256 MiB of native
 paths.
 The direct worker supervisor can restart a failed source with a fresh instance while retaining an

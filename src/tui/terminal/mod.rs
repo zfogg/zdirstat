@@ -4963,6 +4963,95 @@ where
             if let Some(feed) = workspace.local_scan.as_mut() {
                 let (latest, is_closed) = feed.poll();
                 if let Some(latest) = latest {
+                    // A new scan generation must not leave the old paged
+                    // preview visible while its replacement is opening.
+                    if latest.active
+                        && latest.paged_ready.is_none()
+                        && workspace.local_preview.is_some()
+                        && let Some(snapshot) = &latest.snapshot
+                    {
+                        let old_feed = workspace.paged.take();
+                        let old_index = workspace.local_index.take();
+                        let old_preview = workspace.local_preview.take();
+                        let previous = workspace.retired_paged.take();
+                        workspace.retired_paged =
+                            Some(RetiredPaged(Some(std::thread::spawn(move || {
+                                drop(old_feed);
+                                drop(old_index);
+                                drop(old_preview);
+                                drop(previous);
+                            }))));
+                        workspace.client.take();
+                        workspace.displayed_page = None;
+                        workspace.paged_view = PagedView::default();
+                        workspace.page_history = super::PagedHistory::default();
+                        workspace.pending_page = None;
+                        workspace.page_loading = false;
+                        workspace.initial_local_directory = None;
+                        workspace.local_scan_authority = None;
+                        workspace.local_file_root = None;
+                        workspace.trusted_cleanup_roots.clear();
+                        if workspace.pending_review.take().is_some() {
+                            workspace.popup = None;
+                        }
+                        workspace.page_transition = None;
+                        workspace.page_seek = None;
+                        workspace.refresh_probe = None;
+                        workspace.refresh_page = None;
+                        workspace.refresh_blocked = None;
+                        workspace.search_seek = None;
+                        cancel_source_jump(workspace);
+                        workspace.tree_requests.clear();
+                        workspace.tree_page = None;
+                        workspace.tree_rebuild_after = None;
+                        if let Some(search) = workspace.tree_search.take() {
+                            search.cancel.store(true, Ordering::Relaxed);
+                        }
+                        workspace.gap_barrier = None;
+                        workspace.source_roots.clear();
+                        workspace.source_roots_job = None;
+                        workspace.source_roots_requested = false;
+                        workspace.history_changes.clear();
+                        workspace.invalidated_page_ids.clear();
+                        workspace.invalidated_group_selection = None;
+                        workspace.mark_evidence.clear();
+                        workspace.type_marks.quarantine_all()?;
+                        workspace.type_worker = None;
+                        workspace.type_pending = None;
+                        workspace.type_cursors = None;
+                        workspace.type_failed = None;
+                        workspace.type_retry = None;
+                        if let Some(search) = &mut workspace.search {
+                            search.suspend_index();
+                        }
+                        workspace.search_source = None;
+                        workspace.search_revision = None;
+                        live_state = LiveView::default();
+                        if let Some(map) = &mut app {
+                            let marks = map.tree.take_selection();
+                            for mark in marks.filesystem() {
+                                workspace.selection.flag_filesystem(mark.clone());
+                            }
+                            for object in marks.docker() {
+                                workspace.selection.flag_docker(object.clone());
+                            }
+                            if let Some(review) = &mut map.tree.review {
+                                review.invalidate_scope();
+                            }
+                            map.state = super::MapState::new(snapshot);
+                            map.replace_snapshot(Arc::clone(snapshot));
+                            map.revision = None;
+                            map.input.set_workspace_available(false, false);
+                            map.invalidate_types_history();
+                            map.remote_tree = None;
+                        }
+                        workspace.quarantine_all_marks =
+                            !workspace.selection.filesystem().is_empty();
+                        workspace.selection_generation =
+                            workspace.selection_generation.wrapping_add(1);
+                        workspace.flags_changed = true;
+                        local_snapshot_applied = Some(snapshot.clone());
+                    }
                     if workspace.local_preview.is_none()
                         && workspace.local_scan_authority.is_none()
                         && let Some(authority) = &latest.authority
@@ -5015,6 +5104,23 @@ where
                 {
                     workspace.file_message = None;
                 }
+            }
+            // Keep at most one retirement chain alive. If the new generation
+            // is ready first, retry its installation after the old worker exits.
+            if workspace.local_preview.is_none() && paged_ready.is_none() {
+                paged_ready = local_scan_state
+                    .as_ref()
+                    .and_then(|state| state.paged_ready.clone());
+            }
+            if workspace.retired_paged.as_ref().is_some_and(|worker| {
+                worker
+                    .0
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_finished())
+            }) {
+                paged_ready = None;
+            } else {
+                drop(workspace.retired_paged.take());
             }
             if let Some(ready) = paged_ready
                 && ready.preview.as_ref().is_none_or(|preview| {

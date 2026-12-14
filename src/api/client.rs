@@ -69,6 +69,8 @@ pub enum Error {
     DirectStarting { entries_inspected: u64 },
     #[error("direct MFT root is unavailable")]
     DirectUnavailable,
+    #[error("direct MFT replacement failed: {0}")]
+    DirectRestartFailed(String),
     #[error("direct MFT stream requires a fresh snapshot")]
     DirectResnapshot,
     #[error("post-mutation reconciliation: {0}")]
@@ -972,7 +974,7 @@ impl Client {
             match status.state {
                 DirectRestartState::Pending => tokio::time::sleep(Duration::from_millis(100)).await,
                 DirectRestartState::Failed { message } => {
-                    return Err(protocol(format!("direct MFT refresh failed: {message}")));
+                    return Err(Error::DirectRestartFailed(message));
                 }
                 DirectRestartState::Ready { instance } => {
                     if instance == previous {

@@ -691,6 +691,8 @@ impl LocalScanFeed {
                 Ok(runtime) => runtime,
                 Err(error) => { state.active = false; state.problem = Some(error.to_string()); updates.send_replace(state); return; }
             };
+            let mut backoff = Duration::from_millis(250);
+            loop {
             let result: Result<(), Box<dyn std::error::Error + Send + Sync>> = runtime.block_on(async {
                 let tracker = LoadingTracker::new(LoadingKind::RemoteMftRoot);
                 let opening = client.start_fresh_direct_mft(&requested, &tracker, || cancelled.load(Ordering::Acquire));
@@ -708,6 +710,8 @@ impl LocalScanFeed {
                 if stream.continuity() == crate::api::direct_mft::DirectContinuity::Unknown {
                     return Err("direct MFT continuity is unavailable".into());
                 }
+                state.problem = None;
+                updates.send_replace(state.clone());
                 let instance = stream.instance().to_owned();
                 let mut preview = crate::api::direct_preview::DirectPreview::new(root.clone(), scope)?;
                 let mut next = Instant::now();
@@ -722,7 +726,7 @@ impl LocalScanFeed {
                     let finished = match event {
                         DirectLiveEvent::Batch { entries, directories, .. } => { preview.ingest(&entries, &directories)?; false }
                         DirectLiveEvent::Finished { .. } => true,
-                        DirectLiveEvent::Invalidated { .. } => return Err("direct MFT refresh was invalidated".into()),
+                        DirectLiveEvent::Invalidated { .. } => return Err(crate::api::Error::DirectResnapshot.into()),
                     };
                     if finished || Instant::now() >= next {
                         if finished { client.verify_direct_mft_root(&root, &instance).await?; }
@@ -755,12 +759,30 @@ impl LocalScanFeed {
             });
             if cancelled.load(Ordering::Acquire) { return; }
             if let Err(error) = result {
-                state.snapshot = Some(placeholder);
+                let retry = error.downcast_ref::<crate::api::Error>().is_some_and(|error| matches!(error,
+                    crate::api::Error::DirectUnavailable | crate::api::Error::DirectRestartFailed(_)
+                    | crate::api::Error::DirectResnapshot | crate::api::Error::DirectStarting { .. }
+                    | crate::api::Error::Disconnected | crate::api::Error::Timeout
+                    | crate::api::Error::Transport(_)
+                    | crate::api::Error::Response { status: 404 | 409 | 429 | 503, .. }
+                ));
+                state.snapshot = Some(placeholder.clone());
                 state.paged_ready = None;
-                state.active = false;
+                state.remote_revision = None;
+                state.active = retry;
                 state.following = false;
-                state.problem = Some(error.to_string());
-                updates.send_replace(state);
+                state.progress = LoadingProgress { kind: LoadingKind::RemoteMftRoot, completed: 0, total: None };
+                state.problem = Some(if retry { format!("Reconnecting: {error}") } else { error.to_string() });
+                updates.send_replace(state.clone());
+                if !retry { return; }
+                let deadline = Instant::now() + backoff;
+                while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
+                    thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(5));
+            } else {
+                return;
+            }
             }
         })?;
         Ok(Self {
@@ -1515,7 +1537,7 @@ mod tests {
     use super::*;
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn direct_refresh_previews_only_new_stream_and_clears_on_invalidation() {
+    async fn direct_refresh_previews_only_new_stream_and_recovers_after_invalidation() {
         use crate::api::{
             self,
             direct_mft::{DirectQuery, DirectoryProgress, LinkIdentity, ObservedLink, QueryPage},
@@ -1572,7 +1594,11 @@ mod tests {
                     return Err(io::Error::from(io::ErrorKind::WouldBlock));
                 }
                 self.sent = true;
-                let name = if self.generation == 0 { "old" } else { "fresh" };
+                let name = match self.generation {
+                    0 => "old",
+                    1 => "fresh",
+                    _ => "newer",
+                };
                 Ok(Some(vec![
                     ObservedLink {
                         id: 2,
@@ -1694,7 +1720,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let state = feed.view.borrow().clone();
-                if !state.active && state.problem.is_some() {
+                if state.active && state.problem.is_some() {
                     assert!(state.paged_ready.is_none());
                     break;
                 }
@@ -1703,6 +1729,23 @@ mod tests {
         })
         .await
         .unwrap();
+        invalid.store(false, Ordering::Release);
+        let recovered = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = feed.view.borrow().clone();
+                if let Some(next) = state.paged_ready {
+                    break next;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(ready.database, recovered.database);
+        let read = crate::index::Index::read_existing(&recovered.database).unwrap();
+        assert!(read.by_path(&root, &root.join("newer")).unwrap().is_some());
+        assert!(read.by_path(&root, &root.join("fresh")).unwrap().is_none());
+        drop(read);
         drop(feed);
         supervisor.shutdown().await;
         invalid.store(false, Ordering::Release);
@@ -1797,7 +1840,20 @@ mod tests {
                 let state = finished_feed.view.borrow().clone();
                 if state.problem.is_some() {
                     assert!(!state.following);
+                    assert!(state.active);
                     assert!(state.paged_ready.is_none());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        invalid.store(false, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let state = finished_feed.view.borrow().clone();
+                if !state.active && state.following && state.paged_ready.is_some() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
