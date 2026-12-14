@@ -46,13 +46,40 @@ fn scopes_are_mutually_exclusive_and_bad_roots_fail_before_install() {
     assert!(!String::from_utf8_lossy(&output.stdout).contains("State installed"));
 }
 
+#[test]
+fn system_install_requires_elevation_before_installing() {
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temporary = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .args(["service", "install", "--system", "--start=false"])
+        .env("TEMP", temporary.path())
+        .env("TMP", temporary.path())
+        .env("XDG_STATE_HOME", temporary.path())
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("require elevation"), "{error}");
+    if cfg!(windows) {
+        assert!(
+            error.contains("Windows+X") && error.contains("then A"),
+            "{error}"
+        );
+    } else {
+        assert!(error.contains("sudo"), "{error}");
+    }
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("State installed"));
+}
+
 #[cfg(unix)]
 #[test]
 fn unreadable_user_root_is_rejected_before_installation() {
     use std::{fs, os::unix::fs::PermissionsExt};
 
-    let uid = Command::new("id").arg("-u").output().unwrap();
-    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+    if zdirstat::util::elevation::is_elevated().unwrap() {
         return;
     }
     let temporary = tempfile::tempdir().unwrap();
