@@ -1727,9 +1727,13 @@ mod tests {
             slow: PathBuf,
             entered: Arc<AtomicBool>,
             admissions: Arc<std::sync::atomic::AtomicUsize>,
+            restart_frames: Arc<std::sync::atomic::AtomicUsize>,
             pending: Mutex<Option<tokio::sync::oneshot::Sender<io::Result<String>>>>,
         }
         impl IndexerControl for Control {
+            fn observe_restart_frame(&self) {
+                self.restart_frames.fetch_add(1, Ordering::AcqRel);
+            }
             fn roots(&self) -> Vec<PathBuf> {
                 self.sources.lock().unwrap().keys().cloned().collect()
             }
@@ -1808,11 +1812,13 @@ mod tests {
         }
         let entered = Arc::new(AtomicBool::new(false));
         let admissions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let restart_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let control = Arc::new(Control {
             sources: Mutex::new(sources),
             slow: slow.clone(),
             entered: entered.clone(),
             admissions: admissions.clone(),
+            restart_frames: restart_frames.clone(),
             pending: Mutex::new(None),
         });
         let (_publisher, previews) = super::super::PreviewPublisher::channel();
@@ -1944,8 +1950,20 @@ mod tests {
         .await
         .unwrap();
         let before = admissions.load(Ordering::Acquire);
+        let frames_before = restart_frames.load(Ordering::Acquire);
         assert!(stale.await.is_err());
         assert_eq!(admissions.load(Ordering::Acquire), before);
+        assert_eq!(restart_frames.load(Ordering::Acquire), frames_before);
+        // A current-session request with the same invalid token must reach
+        // the server and be rejected there, proving the frame counter works.
+        let current = proxy.session.read().unwrap().clone().unwrap();
+        assert!(
+            proxy
+                .restart_direct_for(&database, &slow, &old_source, &stale_token, Some(&current))
+                .await
+                .is_err()
+        );
+        assert_eq!(restart_frames.load(Ordering::Acquire), frames_before + 1);
         {
             let mut sources = control.sources.lock().unwrap();
             sources.get_mut(&slow).unwrap().instance = "d".repeat(32);

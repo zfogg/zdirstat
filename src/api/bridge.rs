@@ -16,6 +16,8 @@ use super::{RefreshReply, RootRequest, StreamEvent};
 /// Admission boundary implemented by the indexer. Completion is sent only
 /// after the requested scan has finished its commit or failed.
 pub trait IndexerControl: Send + Sync + 'static {
+    #[cfg(test)]
+    fn observe_restart_frame(&self) {}
     fn roots(&self) -> Vec<std::path::PathBuf>;
     fn refresh(&self, root: &std::path::Path) -> RefreshReply;
     fn force(&self, root: &std::path::Path, completion: super::ReconcileCompletion) -> Option<u64>;
@@ -750,6 +752,8 @@ where
                             send(&mut writer, request.id, Response::ScanClaim { token, error }).await?;
                         }
                         Request::RestartDirect { root, instance: source_instance, lease } => {
+                            #[cfg(test)]
+                            control.observe_restart_frame();
                             direct_only = true;
                             let allowed = active.len() < MAX_PENDING
                                 && control.roots().contains(&root.root)
