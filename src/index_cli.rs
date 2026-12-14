@@ -287,6 +287,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                 handle.clone(),
                 rate,
                 false,
+                false,
                 stopped.clone(),
             )));
         }

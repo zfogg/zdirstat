@@ -569,6 +569,49 @@ impl Api {
         });
     }
 
+    /// Start one shared traversal for a combined service. Subscribers join
+    /// this hub rather than competing for the underlying scan cursor.
+    #[doc(hidden)]
+    pub fn start_background_direct(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+    ) -> io::Result<()> {
+        let roots = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        let backend = roots
+            .get(root)
+            .filter(|backend| backend.instance == instance)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "direct MFT source changed"))?;
+        let mut live = backend
+            .live
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT live state unavailable"))?;
+        if live.is_some() {
+            return Ok(());
+        }
+        let identity = Arc::new(());
+        let observer = direct_live_observer(
+            self.clone(),
+            root.to_owned(),
+            instance.to_owned(),
+            identity.clone(),
+        );
+        let (mut hub, receiver, start) = super::direct_live::DirectLiveHub::start_paused_observed(
+            backend.sender.clone(),
+            identity,
+            Some(observer),
+        );
+        hub.keep_background_receiver(receiver);
+        *live = Some(hub);
+        start
+            .send(())
+            .map_err(|_| io::Error::other("direct MFT traversal did not start"))
+    }
+
     /// A remote indexer may resend an older per-root status when another root
     /// changes. An active local direct stream owns that root's progress until
     /// it invalidates or its source is detached.
@@ -4143,6 +4186,108 @@ mod tests {
         );
         assert!(start.elapsed() >= std::time::Duration::from_millis(45));
         assert!(pager.next_page(&client).await.unwrap().is_none());
+        assert!(api.detach_direct(&root).unwrap());
+        worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn combined_service_starts_one_background_direct_traversal() {
+        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use std::{
+            ops::ControlFlow,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+        struct Source(Arc<AtomicUsize>);
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source_calls = calls.clone();
+        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
+            direct_mft::serve_direct_requests(&mut Source(source_calls), requests);
+            Ok(())
+        })
+        .unwrap();
+        let instance = api.attach_direct(root.clone(), sender).unwrap();
+        api.start_background_direct(&root, &instance).unwrap();
+        api.start_background_direct(&root, &instance).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let status = client.status().await.unwrap();
+                if status
+                    .progress
+                    .iter()
+                    .any(|item| item.root == root && item.phase == RefreshPhase::Complete)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let listener = crate::api::ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = *listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(listener.serve(async {
+            let _ = shutdown.await;
+        }));
+        let client = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let mut late = client.subscribe_direct_mft(&root, &instance).await.unwrap();
+        assert!(matches!(
+            late.recv().await.unwrap(),
+            super::super::direct_live::DirectLiveEvent::Finished { .. }
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        drop(late);
+        stop.send(()).unwrap();
+        server.await.unwrap().unwrap();
         assert!(api.detach_direct(&root).unwrap());
         worker.join().unwrap().unwrap();
     }

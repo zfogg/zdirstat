@@ -472,6 +472,7 @@ async fn monitor_managed_direct(
     api: &Api,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     limit: Duration,
+    background: bool,
 ) -> Option<String> {
     use api::direct_supervisor::DirectSupervisorStatus;
     let mut status = supervisor.subscribe();
@@ -487,6 +488,10 @@ async fn monitor_managed_direct(
             DirectSupervisorStatus::Ready { instance } => {
                 recovery.ready();
                 api.direct_ready_progress(root, &instance);
+                if background && let Err(error) = api.start_background_direct(root, &instance) {
+                    supervisor.shutdown().await;
+                    return Some(format!("could not start direct MFT traversal: {error}"));
+                }
             }
             DirectSupervisorStatus::Recovering { message } => {
                 if recovery.failed(Instant::now(), limit) {
@@ -616,6 +621,10 @@ fn fallback_to_walk(
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "service mode and root policy are independent"
+)]
 pub(super) async fn classify_managed_root(
     root: PathBuf,
     legacy: Option<(PathBuf, zdirstat::index::Revision)>,
@@ -623,6 +632,7 @@ pub(super) async fn classify_managed_root(
     walk: RefreshHandle,
     observations_per_second: usize,
     on_demand: bool,
+    background: bool,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     use api::direct_supervisor::{DirectCandidate, DirectCandidateState};
@@ -769,6 +779,7 @@ pub(super) async fn classify_managed_root(
         &api,
         &mut stop,
         Duration::from_secs(15),
+        background,
     )
     .await
     {
@@ -918,6 +929,7 @@ async fn serve(
                 refresh.clone(),
                 rate,
                 false,
+                true,
                 stopped.clone(),
             )));
         }
@@ -1303,6 +1315,7 @@ mod tests {
                     &monitor_api,
                     &mut stopped,
                     Duration::from_millis(10),
+                    false,
                 )
                 .await
             });
@@ -1366,8 +1379,17 @@ mod tests {
         let api =
             zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
-        super::classify_managed_root(root.clone(), None, api, walk.clone(), 100, false, stopped)
-            .await;
+        super::classify_managed_root(
+            root.clone(),
+            None,
+            api,
+            walk.clone(),
+            100,
+            false,
+            false,
+            stopped,
+        )
+        .await;
         assert_eq!(walk.roots(), vec![root]);
     }
 
@@ -1395,12 +1417,14 @@ mod tests {
                 &api,
                 &mut stopped,
                 std::time::Duration::ZERO,
+                false,
             ),
         )
         .await
         .unwrap();
         assert!(result.is_none());
-        super::classify_managed_root(root, None, api, walk.clone(), 100, false, stopped).await;
+        super::classify_managed_root(root, None, api, walk.clone(), 100, false, false, stopped)
+            .await;
         assert!(walk.roots().is_empty());
     }
 
@@ -1429,6 +1453,7 @@ mod tests {
             api,
             walk.clone(),
             100,
+            false,
             false,
             stopped,
         )

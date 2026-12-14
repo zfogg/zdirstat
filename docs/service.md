@@ -101,6 +101,10 @@ For a managed daemon, foreground `server --index`, or separate `index` process,
 an MFT request probes each root separately. A supported,
 accessible root without overlapping legacy index data uses the provisional
 direct-MFT source; unavailable or unsupported roots use the walk indexer.
+The combined service and `server --index` start one shared direct traversal in
+the background; live clients join it and late clients load the current view.
+For a separate `index` process, direct traversal still starts when the server
+claims its cursor through the bridge.
 Slow probes remain pending rather than triggering a second indexer. Direct
 results use best-effort notifications, which can be delayed or missed. Once a
 direct source for an exact indexed root is verified, the daemon retires that

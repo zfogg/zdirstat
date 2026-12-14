@@ -42,6 +42,7 @@ pub struct DirectLiveHub {
     events: broadcast::Sender<Arc<DirectLiveEvent>>,
     terminal: watch::Receiver<Option<Arc<DirectLiveEvent>>>,
     identity: Arc<()>,
+    background: Option<broadcast::Receiver<Arc<DirectLiveEvent>>>,
 }
 
 type Observer = Arc<dyn Fn(&DirectLiveEvent) + Send + Sync>;
@@ -75,6 +76,13 @@ impl DirectLiveHub {
         Arc::ptr_eq(&self.identity, identity)
     }
 
+    pub(crate) fn keep_background_receiver(
+        &mut self,
+        receiver: broadcast::Receiver<Arc<DirectLiveEvent>>,
+    ) {
+        self.background = Some(receiver);
+    }
+
     pub(crate) fn start_paused_observed(
         source: DirectRequestSender,
         identity: Arc<()>,
@@ -102,6 +110,7 @@ impl DirectLiveHub {
                 events,
                 terminal,
                 identity,
+                background: None,
             },
             first,
             start,
