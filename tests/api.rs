@@ -727,13 +727,19 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
                 generation,
                 instance,
                 root: source,
-                snapshot: Some(_),
+                snapshot: Some(snapshot),
                 ..
             } = previews.recv().await.unwrap()
                 && generation == ticket.generation
                 && instance == ticket.instance
                 && source == stored_root
             {
+                let snapshot = snapshot.into_snapshot().unwrap();
+                assert_eq!(snapshot.root().path, stored_root);
+                assert!(
+                    snapshot.entries().all(|entry| !entry.stale),
+                    "a fresh cross-process preview must not relabel stale entries as current"
+                );
                 break;
             }
         }
