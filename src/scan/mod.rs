@@ -34,6 +34,8 @@ mod ntfs_pipeline;
 )]
 pub(crate) use ntfs_pipeline::verified_mft_link_observation;
 mod ntfs_provider;
+#[cfg(windows)]
+pub(crate) use ntfs_provider::full_volume_record_capacity;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[allow(unused_imports, reason = "direct-MFT service source integration")]
 pub(crate) use ntfs_provider::{PinnedScopedIndex, RootVerificationFlow};

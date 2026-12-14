@@ -44,6 +44,30 @@ fn volume_for(root: &Path) -> Result<Volume, MftError> {
     Volume::from_mount_point(mount)
 }
 
+/// Cheap capacity estimate for a drive-root walk. MFT slots include unused and
+/// extension records, so this is a pacing heuristic, not a file count.
+#[cfg(windows)]
+pub(crate) fn full_volume_record_capacity(root: &Path) -> io::Result<u64> {
+    if root.parent().is_some() {
+        return Err(io::Error::other("root is not a drive root"));
+    }
+    let (observation, issues) = native::observe(root)?;
+    let object = observation
+        .object
+        .filter(|_| issues.is_empty())
+        .ok_or_else(|| io::Error::other("root identity is unavailable"))?;
+    let volume = volume_for(root).map_err(io::Error::other)?;
+    let raw = volume.raw_mft().map_err(io::Error::other)?;
+    if raw.volume_serial() != object.volume || native::observe(root)?.0.object != Some(object) {
+        return Err(io::Error::other("root volume changed while estimating"));
+    }
+    let slots = raw.record_count();
+    if slots == 0 {
+        return Err(io::Error::other("MFT record capacity is unavailable"));
+    }
+    Ok(slots)
+}
+
 #[cfg(not(windows))]
 fn volume_for(root: &Path) -> Result<Volume, MftError> {
     use std::os::unix::fs::MetadataExt;

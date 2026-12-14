@@ -68,6 +68,9 @@ pub struct Settings {
     pub ntfs_mft: bool,
     pub reconcile_interval: Duration,
     pub observations_per_second: NonZeroU32,
+    /// Estimate an initial full-volume walk rate from the Windows MFT when no
+    /// observation rate was explicitly configured.
+    pub estimate_initial_walk_rate: bool,
     /// Resume an interrupted managed walk scan from its committed queue.
     pub resumable_initial_walk: bool,
     /// The daemon's own state (journal, logs, and control files) should not
@@ -125,6 +128,7 @@ impl Default for Settings {
             ntfs_mft: cfg!(windows),
             reconcile_interval: Duration::from_secs(15 * 60),
             observations_per_second: NonZeroU32::new(1000).unwrap(),
+            estimate_initial_walk_rate: false,
             resumable_initial_walk: false,
             state_directory: None,
             index_file: None,

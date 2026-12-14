@@ -77,6 +77,17 @@ port = 8118
 # tls_key_password_file = "/path/to/password-file"
 ```
 
+For an initial managed walk of a Windows drive root, when no observation rate
+is configured, the service attempts to estimate a 90-minute pace from that
+volume's MFT record capacity. This is an estimate: unused or extension records,
+hard links, filesystem speed, the shared observation budget, and the service
+CPU limit can change the actual duration. If the MFT cannot be read, the
+service keeps the default rate. An
+explicit `observations_per_second` or `ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND`
+always takes precedence. Subsequent updates retain the ordinary rate and
+batching policy. This estimate applies to the managed walk backend; direct MFT
+queries do not perform a full persistent per-file index.
+
 Use absolute scan roots and grant the service identity directory listing,
 traversal, and metadata access. On Windows TOML single quotes work for roots
 such as `'C:\Scan Fixture'`. Roots can overlap and each receives its own

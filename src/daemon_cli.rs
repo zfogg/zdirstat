@@ -203,6 +203,8 @@ impl FileConfig {
             observations_per_second: rate
                 .or(self.daemon.observations_per_second)
                 .unwrap_or(defaults.observations_per_second),
+            estimate_initial_walk_rate: rate.is_none()
+                && self.daemon.observations_per_second.is_none(),
             resumable_initial_walk: true,
         })
     }
@@ -1118,6 +1120,19 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
 mod tests {
     use super::FileConfig;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn explicit_managed_rate_disables_initial_estimation() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(&path, "[daemon]\nobservations_per_second = 321\n").unwrap();
+        let config = FileConfig::read(&path).unwrap();
+        let settings = config.refresh_settings(&path, temp.path()).unwrap();
+        assert!(!settings.estimate_initial_walk_rate);
+        if std::env::var_os("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND").is_none() {
+            assert_eq!(settings.observations_per_second.get(), 321);
+        }
+    }
 
     #[test]
     fn foreground_service_uses_defaults_only_for_an_implicit_missing_config() {

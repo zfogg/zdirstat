@@ -276,6 +276,12 @@ fn mark_stale(
     Ok(())
 }
 
+#[cfg(any(windows, test))]
+fn initial_rate_for_slots(slots: u64) -> std::num::NonZeroU32 {
+    let per_second = slots.div_ceil(90 * 60).clamp(1, u64::from(u32::MAX));
+    std::num::NonZeroU32::new(per_second as u32).unwrap()
+}
+
 /// Returns false when the root already has a completed initial traversal.
 pub(super) fn run(
     scan: (&Index, &Path, Option<ObjectId>),
@@ -341,11 +347,27 @@ pub(super) fn run(
         published: false,
         seeded: !fresh,
     };
-    let pacer = if completed {
-        regular_pacer
+    #[cfg(windows)]
+    let estimated_pacer = if settings.estimate_initial_walk_rate {
+        crate::scan::full_volume_record_capacity(root).ok().map(|slots| {
+            let rate = initial_rate_for_slots(slots);
+            eprintln!("zdirstat: initial walk pacing estimates {slots} MFT slots at {rate} observations/second for a 90-minute target; actual time depends on the filesystem and CPU limit");
+            Pacer::new(rate)
+        })
     } else {
-        initial_pacer
+        None
     };
+    let wait_for_credit = || {
+        if initial_pacer.wait(shared).is_break() {
+            return std::ops::ControlFlow::Break(());
+        }
+        #[cfg(windows)]
+        if let Some(pacer) = &estimated_pacer {
+            return pacer.wait(shared);
+        }
+        std::ops::ControlFlow::Continue(())
+    };
+    let _ = regular_pacer;
     let mut last_report = Instant::now();
     let mut last_flush = Instant::now();
     let mut found = 0_u64;
@@ -380,7 +402,7 @@ pub(super) fn run(
             }
             break;
         };
-        if pacer.wait(shared).is_break() {
+        if wait_for_credit().is_break() {
             return Err(
                 io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
             );
@@ -488,7 +510,7 @@ pub(super) fn run(
             checkpoint.begin_directory(&directory)?;
         }
         for entry in entries {
-            if pacer.wait(shared).is_break() {
+            if wait_for_credit().is_break() {
                 return Err(
                     io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
                 );
@@ -719,6 +741,16 @@ pub(super) fn run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn initial_rate_targets_ninety_minutes_without_zero_or_overflow() {
+        use super::initial_rate_for_slots;
+        assert_eq!(initial_rate_for_slots(0).get(), 1);
+        assert_eq!(initial_rate_for_slots(5400).get(), 1);
+        assert_eq!(initial_rate_for_slots(5401).get(), 2);
+        assert_eq!(initial_rate_for_slots(540_000).get(), 100);
+        assert_eq!(initial_rate_for_slots(u64::MAX).get(), u32::MAX);
+    }
+
     use super::*;
     use crate::index::Update;
     use std::ops::ControlFlow;
