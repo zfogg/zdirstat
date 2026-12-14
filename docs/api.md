@@ -354,8 +354,11 @@ report in bounded steps, so latency grows with report size even though memory do
 The experimental direct-MFT API advertises configured scopes at `GET /v2/mft/roots`. Its directory
 pages are provisional and carry a process-scoped instance identifier. `POST /v2/mft/verify` accepts
 the root and instance and checks the worker's established root identity and continuity checkpoint;
-a changed checkpoint or replaced instance is rejected. A provider that cannot establish continuity
-must fail verification. Polling detects a change only after the next successful check and does not
+a changed checkpoint or replaced instance is rejected. Startup status and the stream ready frame
+also report `continuity`: `fenced` requires a continuity proof, `observed` means only best-effort
+change detection, and `unknown` makes no claim. Older advertisements default to `unknown`. The
+current native worker requires a fenced source; it does not promote observed notifications into a
+proof. Polling detects a change only after the next successful check and does not
 itself provide a live change stream. The production service does not yet register this backend.
 
 `GET /v2/mft/stream` upgrades to a WebSocket using the same authentication and origin rules as the

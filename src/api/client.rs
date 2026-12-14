@@ -1072,6 +1072,7 @@ impl Client {
                 stream,
                 root: root.to_owned(),
                 instance: instance.to_owned(),
+                continuity: ready.continuity,
                 sequence: None,
                 finished: false,
             })
@@ -1342,6 +1343,8 @@ struct DirectReady {
     instance: String,
     resnapshot: bool,
     provisional: bool,
+    #[serde(default)]
+    continuity: super::direct_mft::DirectContinuity,
 }
 
 #[derive(Deserialize)]
@@ -1355,11 +1358,15 @@ pub struct DirectSubscription {
     stream: WebSocketStream<Socket>,
     root: std::path::PathBuf,
     instance: String,
+    continuity: super::direct_mft::DirectContinuity,
     sequence: Option<u64>,
     finished: bool,
 }
 
 impl DirectSubscription {
+    pub fn continuity(&self) -> super::direct_mft::DirectContinuity {
+        self.continuity
+    }
     /// A returned batch is provisional. Any error requires discarding the
     /// view and reopening both the stream and directory snapshot.
     pub async fn recv(&mut self) -> Result<super::direct_live::DirectLiveEvent, Error> {

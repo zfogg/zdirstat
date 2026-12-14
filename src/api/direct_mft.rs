@@ -40,15 +40,27 @@ fn internal_child(parent: &Path, name: &std::ffi::OsStr) -> bool {
     crate::scan::internal_paths::contains(&parent.join(name))
 }
 
-/// A source-defined, process-scoped revision. All fields participate in the
-/// comparison: a restarted provider, replaced volume, journal reset or any
-/// relevant change must invalidate previously issued cursors.
+/// Strength of the source's change detection. Observed notifications can be
+/// delayed or coalesced and do not prove a stable snapshot.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectContinuity {
+    #[default]
+    Unknown,
+    Fenced,
+    Observed,
+}
+
+/// A source-defined, process-scoped generation. All fields participate in the
+/// comparison; observed generations are not durable revisions or proof that
+/// no changes occurred.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Checkpoint {
     pub instance: [u8; 16],
     pub volume: [u8; 16],
     pub journal: u64,
     pub generation: u64,
+    pub continuity: DirectContinuity,
 }
 
 /// A directory link has its own identity even when another name points at the
@@ -941,9 +953,9 @@ impl<F: ChildStreamFactory> DirectorySource for StreamDirectorySource<F> {
     }
 }
 
-/// A source supplies bounded directory reads and a verified scope and continuity
-/// boundary. `checkpoint` must fail when continuity cannot be proven, rather
-/// than return a value representing an unfenced observation.
+/// A source supplies bounded directory reads and a verified scope. A fenced
+/// checkpoint requires proof of continuity; an observed checkpoint is only a
+/// best-effort invalidation generation and must stay explicitly provisional.
 pub trait FencedMft: DirectorySource {
     fn checkpoint(&self) -> io::Result<Checkpoint>;
 
@@ -2433,6 +2445,8 @@ pub struct DirectRoot {
 pub struct DirectStartupStatus {
     pub phase: DirectStartupPhase,
     pub entries_inspected: u64,
+    #[serde(default)]
+    pub continuity: DirectContinuity,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2449,10 +2463,13 @@ const DIRECT_STARTING: u8 = 0;
 const DIRECT_READY: u8 = 1;
 const DIRECT_FAILED: u8 = 2;
 const DIRECT_STOPPED: u8 = 3;
+const CONTINUITY_FENCED: u8 = 1;
+const CONTINUITY_OBSERVED: u8 = 2;
 
 struct DirectStartupState {
     phase: std::sync::atomic::AtomicU8,
     entries_inspected: std::sync::atomic::AtomicU64,
+    continuity: std::sync::atomic::AtomicU8,
 }
 
 struct DirectStartupCompletion {
@@ -2519,6 +2536,12 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         max_directories: usize,
     ) -> io::Result<Self> {
         let checkpoint = source.checkpoint()?;
+        if checkpoint.continuity == DirectContinuity::Unknown {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "direct MFT continuity is unknown",
+            ));
+        }
         source.authorize_directory(root.reference, &root.path)?;
         if source.checkpoint()? != checkpoint {
             return Err(io::Error::new(
@@ -2761,6 +2784,11 @@ impl DirectRequestSender {
         DirectStartupStatus {
             phase,
             entries_inspected: self.startup.entries_inspected.load(Ordering::Relaxed),
+            continuity: match self.startup.continuity.load(Ordering::Acquire) {
+                CONTINUITY_FENCED => DirectContinuity::Fenced,
+                CONTINUITY_OBSERVED => DirectContinuity::Observed,
+                _ => DirectContinuity::Unknown,
+            },
         }
     }
     pub fn try_send(&self, request: DirectRequest) -> io::Result<()> {
@@ -2930,6 +2958,7 @@ pub fn direct_request_channel(
     let startup = std::sync::Arc::new(DirectStartupState {
         phase: std::sync::atomic::AtomicU8::new(DIRECT_READY),
         entries_inspected: std::sync::atomic::AtomicU64::new(0),
+        continuity: std::sync::atomic::AtomicU8::new(0),
     });
     Ok((
         DirectRequestSender {
@@ -3070,6 +3099,10 @@ where
         .startup
         .phase
         .store(DIRECT_STARTING, std::sync::atomic::Ordering::Release);
+    sender
+        .startup
+        .continuity
+        .store(CONTINUITY_FENCED, std::sync::atomic::Ordering::Release);
     let startup = sender.startup.clone();
     let thread = std::thread::Builder::new()
         .name("zdirstat-direct-mft".into())
@@ -3156,6 +3189,21 @@ where
         frontier,
         max_directories,
     )?;
+    let advertised = match requests
+        .startup
+        .continuity
+        .load(std::sync::atomic::Ordering::Acquire)
+    {
+        CONTINUITY_FENCED => DirectContinuity::Fenced,
+        CONTINUITY_OBSERVED => DirectContinuity::Observed,
+        _ => DirectContinuity::Unknown,
+    };
+    if query.traversal.checkpoint.continuity != advertised {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "direct MFT continuity does not match advertisement",
+        ));
+    }
     requests.mark_ready();
     serve_direct_requests(&mut query, requests);
     Ok(())
@@ -3810,6 +3858,7 @@ mod tests {
             volume: [2; 16],
             journal: 1,
             generation: 1,
+            continuity: DirectContinuity::Fenced,
         };
         let (sender, thread) = spawn_pinned_scoped_mft(
             mount.join("sample"),
@@ -3972,6 +4021,7 @@ mod tests {
         change_during_read: Cell<bool>,
         allowed: Cell<bool>,
         continuity: Cell<bool>,
+        evidence: Cell<DirectContinuity>,
     }
 
     impl RecordSource for Source {
@@ -4041,6 +4091,7 @@ mod tests {
                 volume: [2; 16],
                 journal: 3,
                 generation: self.generation.get(),
+                continuity: self.evidence.get(),
             })
         }
         fn authorize_directory(&self, _: u64, _: &Path) -> io::Result<()> {
@@ -4058,7 +4109,30 @@ mod tests {
             change_during_read: Cell::new(false),
             allowed: Cell::new(true),
             continuity: Cell::new(true),
+            evidence: Cell::new(DirectContinuity::Fenced),
         }
+    }
+
+    #[test]
+    fn query_session_rejects_unknown_continuity() {
+        let base = source();
+        base.evidence.set(DirectContinuity::Unknown);
+        let source = WithMetadata::new(
+            base,
+            |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> { unreachable!() },
+            |_, _: &Path| Ok(()),
+        );
+        let result = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir().join("direct-unknown"),
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
     }
 
     #[test]
@@ -4280,6 +4354,7 @@ mod tests {
                     volume: [2; 16],
                     journal: 3,
                     generation: 4,
+                    continuity: DirectContinuity::Fenced,
                 })
             },
             |_: u64, _: &Path| Ok(()),
@@ -4321,6 +4396,9 @@ mod tests {
         let a_id = cache.intern(&checkpoint, a.clone()).unwrap();
         let b_id = cache.intern(&checkpoint, b.clone()).unwrap();
         assert_ne!(a_id, b_id);
+        let mut weaker = checkpoint.clone();
+        weaker.continuity = DirectContinuity::Observed;
+        assert!(cache.resolve(&weaker, a_id).is_err());
         assert_eq!(cache.resolve(&checkpoint, a_id).unwrap(), &a);
         assert_eq!(cache.intern(&checkpoint, a.clone()).unwrap(), a_id);
         let c_id = cache
@@ -4951,7 +5029,8 @@ mod tests {
             sender.startup_status(),
             DirectStartupStatus {
                 phase: DirectStartupPhase::Starting,
-                entries_inspected: 7
+                entries_inspected: 7,
+                continuity: DirectContinuity::Unknown,
             }
         );
         requests.mark_ready();
@@ -4970,6 +5049,7 @@ mod tests {
             startup: DirectStartupStatus {
                 phase: DirectStartupPhase::Starting,
                 entries_inspected: 7,
+                continuity: DirectContinuity::Fenced,
             },
         };
         let mut json = serde_json::to_value(root).unwrap();

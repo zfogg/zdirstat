@@ -2652,7 +2652,7 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
         direct_stream_resnapshot(&mut socket, &request.instance).await?;
         return Ok(());
     }
-    let ready = serde_json::json!({"type":"ready", "instance":request.instance, "resnapshot":true, "provisional":true});
+    let ready = serde_json::json!({"type":"ready", "instance":request.instance, "resnapshot":true, "provisional":true, "continuity":backend.sender.startup_status().continuity});
     send(&mut socket, Message::Text(ready.to_string().into())).await?;
     if let Some(start) = start {
         let _ = start.send(());
@@ -3192,6 +3192,7 @@ mod tests {
             volume: [2; 16],
             journal: 1,
             generation: 1,
+            continuity: direct_mft::DirectContinuity::Fenced,
         };
         let (sender, worker) = direct_mft::spawn_pinned_scoped_mft(
             root.clone(),
@@ -3699,6 +3700,7 @@ mod tests {
         assert_eq!(ready["type"], "ready");
         assert_eq!(ready["instance"], instance);
         assert_eq!(ready["resnapshot"], true);
+        assert_eq!(ready["continuity"], "unknown");
         let batch = timeout(Duration::from_secs(3), socket.next())
             .await
             .unwrap()
@@ -3720,6 +3722,7 @@ mod tests {
         let finished: serde_json::Value = serde_json::from_str(&finished).unwrap();
         assert_eq!(finished["event"]["type"], "finished");
         let mut direct = client.subscribe_direct_mft(&root, &instance).await.unwrap();
+        assert_eq!(direct.continuity(), direct_mft::DirectContinuity::Unknown);
         assert!(matches!(
             direct.recv().await.unwrap(),
             super::super::direct_live::DirectLiveEvent::Finished { .. }

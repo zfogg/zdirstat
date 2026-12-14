@@ -19,6 +19,7 @@ fn fenced_direct_query_reads_an_immutable_ntfs_fixture() {
                 volume: [2; 16],
                 journal: 3,
                 generation: 4,
+                continuity: zdirstat::api::direct_mft::DirectContinuity::Fenced,
             })
         },
         |parent, path: &std::path::Path| {
