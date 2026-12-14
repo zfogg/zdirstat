@@ -346,7 +346,7 @@ pub(super) fn run(
         crate::scan::full_volume_record_capacity(root).ok().map(|slots| {
             let rate = super::initial_rate_for_slots(slots);
             eprintln!("zdirstat: initial walk pacing estimates {slots} MFT slots at {rate} observations/second for a 90-minute target; actual time depends on the filesystem and CPU limit");
-            Pacer::new(rate)
+            (Pacer::new(rate), initial_pacer.raise_limit(rate))
         })
     } else {
         None
@@ -356,7 +356,7 @@ pub(super) fn run(
             return std::ops::ControlFlow::Break(());
         }
         #[cfg(windows)]
-        if let Some(pacer) = &estimated_pacer {
+        if let Some((pacer, _override)) = &estimated_pacer {
             return pacer.wait(shared);
         }
         std::ops::ControlFlow::Continue(())

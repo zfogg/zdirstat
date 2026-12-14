@@ -1205,16 +1205,53 @@ struct ScanOutcome {
 /// At most one traversal for changed paths and one for periodic/initial
 /// reconciliation. Both reserve time from the same observation budget.
 struct Pacer {
-    interval: Duration,
-    next: Mutex<Instant>,
+    state: Mutex<PacerState>,
+}
+
+struct PacerState {
+    next: Instant,
+    base_rate: NonZeroU32,
+    overrides: BTreeMap<u64, NonZeroU32>,
+    #[cfg(any(windows, test))]
+    next_id: u64,
+}
+
+#[cfg(any(windows, test))]
+struct PacerOverride<'a> {
+    pacer: &'a Pacer,
+    id: u64,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for PacerOverride<'_> {
+    fn drop(&mut self) {
+        self.pacer.state.lock().unwrap().overrides.remove(&self.id);
+    }
 }
 
 impl Pacer {
     fn new(rate: NonZeroU32) -> Self {
         Self {
-            interval: Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(rate.get()))),
-            next: Mutex::new(Instant::now()),
+            state: Mutex::new(PacerState {
+                next: Instant::now(),
+                base_rate: rate,
+                overrides: BTreeMap::new(),
+                #[cfg(any(windows, test))]
+                next_id: 0,
+            }),
         }
+    }
+
+    #[cfg(any(windows, test))]
+    fn raise_limit(&self, rate: NonZeroU32) -> PacerOverride<'_> {
+        let mut state = self.state.lock().unwrap();
+        let id = state.next_id;
+        state.next_id = state
+            .next_id
+            .checked_add(1)
+            .expect("pacer override identifiers exhausted");
+        state.overrides.insert(id, rate);
+        PacerOverride { pacer: self, id }
     }
 
     fn wait(&self, shared: &Shared) -> ControlFlow<()> {
@@ -1236,9 +1273,17 @@ impl Pacer {
     }
 
     fn reserve(&self, now: Instant) -> Instant {
-        let mut next = self.next.lock().unwrap();
-        let deadline = (*next).max(now);
-        *next = deadline + self.interval;
+        let mut state = self.state.lock().unwrap();
+        let rate = state
+            .overrides
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(state.base_rate)
+            .max(state.base_rate);
+        let deadline = state.next.max(now);
+        state.next =
+            deadline + Duration::from_nanos(1_000_000_000_u64.div_ceil(u64::from(rate.get())));
         deadline
     }
 }
@@ -3082,6 +3127,22 @@ mod tests {
         let later = start + Duration::from_secs(5);
         assert_eq!(pacer.reserve(later), later);
         assert_eq!(pacer.reserve(later), later + Duration::from_millis(100));
+    }
+
+    #[test]
+    fn initial_pacer_overrides_share_and_restore_the_observation_budget() {
+        let pacer = Pacer::new(NonZeroU32::new(1000).unwrap());
+        let start = Instant::now() + Duration::from_secs(1);
+        let first = pacer.raise_limit(NonZeroU32::new(2000).unwrap());
+        assert_eq!(pacer.reserve(start), start);
+        assert_eq!(pacer.reserve(start), start + Duration::from_micros(500));
+        let second = pacer.raise_limit(NonZeroU32::new(4000).unwrap());
+        assert_eq!(pacer.reserve(start), start + Duration::from_micros(1000));
+        drop(second);
+        assert_eq!(pacer.reserve(start), start + Duration::from_micros(1250));
+        drop(first);
+        assert_eq!(pacer.reserve(start), start + Duration::from_micros(1750));
+        assert_eq!(pacer.reserve(start), start + Duration::from_micros(2750));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

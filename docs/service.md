@@ -80,8 +80,9 @@ port = 8118
 For an initial managed walk of a Windows drive root, when no observation rate
 is configured, the service attempts to estimate a 90-minute pace from that
 volume's MFT record capacity. This is an estimate: unused or extension records,
-hard links, filesystem speed, the shared observation budget, and the service
-CPU limit can change the actual duration. If the MFT cannot be read, the
+hard links, filesystem speed, competing work, and the service CPU limit can
+change the actual duration. During the initial walk, the shared observation
+budget can rise to the estimate; it returns to the normal rate afterward. If the MFT cannot be read, the
 service keeps the default rate. An
 explicit `observations_per_second` or `ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND`
 always takes precedence. Subsequent walk updates retain the ordinary rate and
