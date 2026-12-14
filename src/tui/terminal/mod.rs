@@ -105,6 +105,8 @@ struct Workspace {
     feed: Option<LiveFeed>,
     initial_preview_feed: bool,
     initial_local_directory: Option<crate::api::LocalDirectory>,
+    initial_pending_path: Option<PathBuf>,
+    initial_path_job: Option<InitialPathJob>,
     local_index: Option<crate::api::LocalIndex>,
     local_scan: Option<LocalScanFeed>,
     force_follow_root: Option<PathBuf>,
@@ -1146,6 +1148,17 @@ struct TreeSearchJob {
     request: SearchFetch,
     cancel: Arc<AtomicBool>,
     job: Job<Result<SearchResult, TreeWorkError>>,
+}
+
+struct InitialPathJob {
+    desired: PathBuf,
+    baseline: Arc<paged_live::PagedSnapshot>,
+    job: Job<Result<crate::api::LocalDirectory, InitialPathError>>,
+}
+
+enum InitialPathError {
+    Changed,
+    Other(String),
 }
 
 struct PageSeek {
@@ -2464,6 +2477,7 @@ pub fn run_indexed_with_local_files(
         canonical,
         None,
         true,
+        None,
         local_file_root,
         None,
         Vec::new(),
@@ -2501,6 +2515,7 @@ pub fn run_indexed_appearance(
         canonical,
         None,
         true,
+        None,
         local_file_root,
         None,
         Vec::new(),
@@ -2577,6 +2592,7 @@ pub fn run_indexed_appearance_with_cleanup_roots(
         canonical,
         None,
         true,
+        None,
         local_file_root,
         local_cleanup_root,
         trusted_cleanup_roots,
@@ -2616,6 +2632,7 @@ pub fn run_local_indexed_paged_appearance(
         initial.source.path.clone(),
         Some(initial),
         false,
+        None,
         local_file_root,
         local_cleanup_root,
         trusted_cleanup_roots,
@@ -2655,6 +2672,48 @@ pub fn run_indexed_paged_live_appearance(
         initial.source.path.clone(),
         Some(initial),
         true,
+        None,
+        local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_roots,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance.eligible(),
+    )
+}
+
+/// Follow a first scan and open a requested child once its identity is indexed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed launch settings and pending path"
+)]
+pub fn run_indexed_pending_path_appearance(
+    client: Client,
+    source: PathBuf,
+    desired: PathBuf,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_roots: Vec<PathBuf>,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    run_indexed_inner(
+        client,
+        source.clone(),
+        source,
+        None,
+        true,
+        Some(desired),
         local_file_root,
         local_cleanup_root,
         trusted_cleanup_roots,
@@ -2730,6 +2789,7 @@ fn run_indexed_inner(
     canonical: PathBuf,
     initial_directory: Option<crate::api::LocalDirectory>,
     request_refresh: bool,
+    initial_pending_path: Option<PathBuf>,
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
     trusted_cleanup_roots: Vec<PathBuf>,
@@ -2808,11 +2868,16 @@ fn run_indexed_inner(
                     frame_interval(fps),
                 )?
             };
+            let waiting_for_path = initial_pending_path.is_some();
             let workspace = Workspace {
                 client: Some(client),
                 initial_preview_feed: initial.is_some(),
                 feed: initial,
                 initial_local_directory: initial_directory,
+                initial_pending_path,
+                page_loading: waiting_for_path,
+                file_message: waiting_for_path
+                    .then(|| "Waiting to open the requested indexed directory...".into()),
                 paged: Some(feed),
                 local_file_root,
                 trusted_cleanup_roots,
@@ -4185,6 +4250,156 @@ fn poll_refresh_probe<R: FrameSource>(
     Ok(())
 }
 
+// Resolve a child requested before the service had its first committed page.
+// The background lookup is pinned to the displayed global revision; the page
+// installation repeats the source and directory identity checks.
+fn poll_initial_path<R: FrameSource>(
+    workspace: &mut Workspace,
+    app: &Option<MapApp<'_, R>>,
+    dirty: &mut bool,
+) -> Result<(), FrameError> {
+    let Some(desired) = workspace.initial_pending_path.clone() else {
+        return Ok(());
+    };
+    workspace.page_loading = true;
+    if let Some(pending) = &workspace.initial_path_job
+        && let Some(result) = pending.job.poll()?
+    {
+        let pending = workspace
+            .initial_path_job
+            .take()
+            .expect("polled initial path job");
+        let still_current = workspace.initial_pending_path.as_ref() == Some(&pending.desired)
+            && workspace.displayed_page.as_ref().is_some_and(|frame| {
+                frame.page.watermark == pending.baseline.page.watermark
+                    && frame.request == pending.baseline.request
+                    && frame.snapshot.root() == pending.baseline.snapshot.root()
+            })
+            && workspace.paged.as_ref().is_some_and(|feed| {
+                let latest = feed.view.borrow();
+                multi_feed_ready(
+                    feed,
+                    &latest,
+                    pending.baseline.page.watermark,
+                    &pending.baseline,
+                )
+            });
+        match result {
+            Ok(initial) if still_current => {
+                let request = crate::api::DirectoryRequest {
+                    root: initial.source.path.clone(),
+                    directory: Some(initial.directory.id),
+                    after: None,
+                    before: None,
+                    limit: 256,
+                    watermark: None,
+                };
+                if let Some(feed) = &workspace.paged {
+                    feed.navigate(request.clone());
+                }
+                workspace.initial_local_directory = Some(initial);
+                workspace.initial_pending_path = None;
+                workspace.pending_page = Some(request);
+                workspace.file_message = Some("Opening the requested indexed directory...".into());
+            }
+            Err(InitialPathError::Other(message)) if still_current => {
+                workspace.initial_pending_path = None;
+                workspace.page_loading = false;
+                workspace.file_message = Some(format!(
+                    "Cannot open requested indexed directory: {message}"
+                ));
+            }
+            _ => {
+                if let Some(feed) = &workspace.paged {
+                    feed.refresh();
+                }
+            }
+        }
+        *dirty = true;
+    }
+    if workspace.initial_pending_path.is_none() || workspace.initial_path_job.is_some() {
+        return Ok(());
+    }
+    let (Some(frame), Some(feed), Some(client), Some(_)) = (
+        workspace.displayed_page.clone(),
+        workspace.paged.as_ref(),
+        workspace.client.clone(),
+        app.as_ref(),
+    ) else {
+        return Ok(());
+    };
+    {
+        let latest = feed.view.borrow();
+        if !multi_feed_ready(feed, &latest, frame.page.watermark, &frame) {
+            return Ok(());
+        }
+    }
+    let source = frame.snapshot.root().clone();
+    let revision = frame.page.watermark;
+    let lookup = desired.clone();
+    let job = Job::start(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| InitialPathError::Other(error.to_string()))?;
+        let result = runtime.block_on(client.query(&crate::api::QueryRequest {
+            root: source.path.clone(),
+            watermark: Some(revision),
+            query: crate::api::Query::ByPath {
+                path: lookup.clone(),
+            },
+        }));
+        let response = match result {
+            Ok(response) => response,
+            Err(error)
+                if error.watermark_changed()
+                    || matches!(
+                        error,
+                        crate::api::Error::Timeout
+                            | crate::api::Error::Disconnected
+                            | crate::api::Error::Transport(_)
+                    ) =>
+            {
+                return Err(InitialPathError::Changed);
+            }
+            Err(error) => return Err(InitialPathError::Other(error.to_string())),
+        };
+        if response.watermark != revision {
+            return Err(InitialPathError::Changed);
+        }
+        let mut entries = response.entries.into_iter();
+        let directory = entries
+            .next()
+            .ok_or_else(|| {
+                InitialPathError::Other("path is not present in the completed index".into())
+            })?
+            .entry;
+        if entries.next().is_some()
+            || directory.stale
+            || directory.kind != crate::snapshot::EntryKind::Directory
+            || dunce::simplified(&directory.path) != dunce::simplified(&lookup)
+            || !directory.path.starts_with(&source.path)
+        {
+            return Err(InitialPathError::Other(
+                "path is not a verified indexed directory".into(),
+            ));
+        }
+        Ok(crate::api::LocalDirectory {
+            source,
+            directory,
+            revision,
+            require_exact_revision: true,
+        })
+    })?;
+    workspace.initial_path_job = Some(InitialPathJob {
+        desired,
+        baseline: frame,
+        job,
+    });
+    *dirty = true;
+    Ok(())
+}
+
 fn poll_page_seek<R: FrameSource>(
     workspace: &mut Workspace,
     app: &mut Option<MapApp<'_, R>>,
@@ -5442,6 +5657,13 @@ where
                 // generation has been replayed to the stream watermark.
                 next.frame = workspace.paged_view.frame.clone();
             }
+            if workspace.initial_local_directory.is_some()
+                && let (Some(request), Some(frame)) = (&workspace.pending_page, &next.frame)
+                && &frame.request != request
+            {
+                // A retained source frame is not the requested child page.
+                next.frame = None;
+            }
             if workspace.initial_preview_feed && next.frame.is_none() {
                 // The committed page is not available yet; keep the live
                 // provisional view instead of replacing its status with a page retry.
@@ -5704,6 +5926,9 @@ where
         }
         if let Some(workspace) = &mut workspace {
             poll_page_seek(workspace, &mut app, &mut live_state, &mut dirty)?;
+        }
+        if let Some(workspace) = &mut workspace {
+            poll_initial_path(workspace, &app, &mut dirty)?;
         }
         if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
             && let Some(tree) = &mut map.remote_tree

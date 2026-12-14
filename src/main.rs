@@ -1087,6 +1087,47 @@ fn dispatch(
                     appearance,
                 );
             }
+            match api_cli::unindexed_remote_source(&client, &root) {
+                Ok(Some((source, desired)))
+                    if dunce::simplified(&source) != dunce::simplified(&desired) =>
+                {
+                    return tui::run_indexed_pending_path_appearance(
+                        client,
+                        source,
+                        desired,
+                        local_files,
+                        cleanup_root,
+                        cleanup_roots,
+                        map_options,
+                        TerminalMapSource::new(output_palette),
+                        config,
+                        config_cli::scope(options),
+                        output_palette,
+                        fps,
+                        appearance,
+                    );
+                }
+                Ok(None) => {
+                    // The first scan may have committed between lookup and status.
+                    if let Ok(initial) = api_cli::resolve_remote_directory(&client, &root) {
+                        return tui::run_indexed_paged_live_appearance(
+                            client,
+                            initial,
+                            local_files,
+                            cleanup_root,
+                            cleanup_roots,
+                            map_options,
+                            TerminalMapSource::new(output_palette),
+                            config,
+                            config_cli::scope(options),
+                            output_palette,
+                            fps,
+                            appearance,
+                        );
+                    }
+                }
+                _ => {}
+            }
             tui::run_indexed_appearance_with_cleanup_roots(
                 client,
                 root,

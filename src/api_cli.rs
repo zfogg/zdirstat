@@ -823,6 +823,28 @@ pub(super) fn resolve_remote_directory(
     })
 }
 
+/// Find the configured, not-yet-indexed source containing a requested path.
+pub(super) fn unindexed_remote_source(
+    client: &Client,
+    requested: &Path,
+) -> Result<Option<(PathBuf, PathBuf)>, FrameError> {
+    let requested = std::path::absolute(crate::local_input::expand_home(requested)?)?;
+    let canonical = fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+    let status = runtime()?.block_on(client.status())?;
+    let source = status
+        .roots
+        .into_iter()
+        .filter(|entry| entry.configured != Some(false) && entry.revision == Revision(0))
+        .filter_map(|entry| {
+            let desired = [&requested, &canonical]
+                .into_iter()
+                .find(|path| dunce::simplified(path).starts_with(dunce::simplified(&entry.root)))?;
+            Some((entry.root, desired.clone()))
+        })
+        .max_by_key(|(root, _)| root.components().count());
+    Ok(source)
+}
+
 /// Scan and commit under the same writer lease used by the local service.
 pub(super) fn open_local_refreshed(
     args: &ArgMatches,
@@ -1199,6 +1221,42 @@ mod automatic_service_tests {
         io::{Read, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn unindexed_source_selects_containing_configured_root() {
+        struct Root(PathBuf);
+        impl api::Refresh for Root {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> api::RefreshReply {
+                api::RefreshReply::Busy
+            }
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        fs::create_dir_all(root.join("branch")).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let branch = root.join("branch");
+        let index = Index::open(fixture.path().join("index.sqlite")).unwrap();
+        let api = api::Api::new(index.clone(), Arc::new(Root(root.clone()))).unwrap();
+        let client = Client::in_process(api.clone());
+        assert_eq!(
+            unindexed_remote_source(&client, &branch).unwrap(),
+            Some((root.clone(), branch.clone()))
+        );
+        assert!(
+            unindexed_remote_source(&client, &fixture.path().join("elsewhere"))
+                .unwrap()
+                .is_none()
+        );
+        let update = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        let commit = index.commit(&[update]).unwrap().unwrap();
+        api.publish(&[commit]).unwrap();
+        assert!(unindexed_remote_source(&client, &branch).unwrap().is_none());
+    }
 
     #[test]
     fn service_probe_covers_descendants_but_not_siblings_or_retired_roots() {

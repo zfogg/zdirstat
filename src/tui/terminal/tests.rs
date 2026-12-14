@@ -417,6 +417,146 @@ mod paged_host_races {
     }
 
     #[tokio::test]
+    async fn first_service_scan_opens_requested_unindexed_subdirectory() {
+        first_service_scan_target(true).await;
+    }
+
+    #[tokio::test]
+    async fn first_service_scan_reports_missing_requested_subdirectory() {
+        first_service_scan_target(false).await;
+    }
+
+    async fn first_service_scan_target(exists: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("control"), b"data").unwrap();
+        if exists {
+            fs::create_dir(root.join("branch")).unwrap();
+            fs::write(root.join("branch/file"), b"data").unwrap();
+        }
+        let root = fs::canonicalize(root).unwrap();
+        let branch = root.join("branch");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let (refresh, worker) = crate::api::Foreground::new([root.clone()]);
+        let api = crate::api::Api::new(index.clone(), refresh.clone()).unwrap();
+        let listener = crate::api::ListenerConfig {
+            port: 0,
+            ..Default::default()
+        }
+        .bind(api.clone())
+        .await
+        .unwrap();
+        let address = listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let client = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let server = tokio::spawn(listener.serve(std::future::pending()));
+        let scanner = std::thread::spawn(move || worker.run(index, api));
+        let initial = LiveFeed::start_initial(
+            client.clone(),
+            root.clone(),
+            root.clone(),
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let feed = PagedFeed::start_live(
+            client.clone(),
+            DirectoryRequest {
+                root,
+                directory: None,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            None,
+            Duration::from_millis(16),
+        )
+        .unwrap();
+        let (events, input) = mpsc::channel();
+        let (observations, output) = mpsc::channel();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let expected = branch.clone();
+        let ui = std::thread::spawn(move || {
+            let workspace = Workspace {
+                client: Some(client),
+                feed: Some(initial),
+                initial_preview_feed: true,
+                initial_pending_path: Some(branch),
+                page_loading: true,
+                paged: Some(feed),
+                observer: Some(observations),
+                ..Workspace::default()
+            };
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                None,
+                Options::default(),
+                None,
+                Some((workspace, Some(TerminalMapSource::new(palette)), palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            )
+            .map_err(|error| error.to_string())
+        });
+        let observed = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut last = None;
+            let reached = loop {
+                match output.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(state)
+                        if exists
+                            && state.revision.is_some()
+                            && state.directory.as_ref() == Some(&expected)
+                            && state.browse_root.as_ref() == Some(&expected) =>
+                    {
+                        break Ok(());
+                    }
+                    Ok(state)
+                        if !exists
+                            && !state.page_loading
+                            && state.message.as_deref().is_some_and(|message| {
+                                message.contains("Cannot open requested indexed directory")
+                            }) =>
+                    {
+                        assert_ne!(state.directory.as_ref(), Some(&expected));
+                        break Ok(());
+                    }
+                    Ok(state) => last = Some(state),
+                    Err(error) => {
+                        break Err(format!(
+                            "requested subdirectory not reached: {error}; last={last:?}"
+                        ));
+                    }
+                }
+            };
+            let _ = events.send(key(KeyCode::Char('q'), KeyModifiers::NONE));
+            let result = ui.join().unwrap();
+            reached.and(result)
+        })
+        .await
+        .unwrap();
+        refresh.stop();
+        tokio::task::spawn_blocking(move || scanner.join().unwrap())
+            .await
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+        observed.unwrap();
+    }
+
+    #[tokio::test]
     async fn remote_existing_paged_view_opens_subdirectory_without_refresh() {
         use std::sync::{
             Arc,
