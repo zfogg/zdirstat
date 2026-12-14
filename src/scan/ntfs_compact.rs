@@ -376,7 +376,7 @@ impl Records {
                     return Err(io::Error::other("invalid NTFS path component"));
                 }
                 seen_names.try_reserve(1).map_err(io::Error::other)?;
-                if !seen_names.insert(name.clone()) {
+                if !seen_names.insert(units) {
                     return Err(io::Error::other("duplicate NTFS path"));
                 }
                 let path = paths[parent].path.join(name);
