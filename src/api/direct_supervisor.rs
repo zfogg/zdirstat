@@ -34,6 +34,7 @@ pub struct DirectCandidate {
     sender: Option<DirectRequestSender>,
     worker: Option<JoinHandle<io::Result<()>>>,
     failure: Option<String>,
+    continuous_hints: Option<Arc<super::direct_changes::ContinuousHints>>,
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +106,15 @@ impl DirectCandidate {
         let root = dunce::canonicalize(root)?;
         #[cfg(unix)]
         let root = std::fs::canonicalize(root)?;
+        let continuous_hints = match super::direct_changes::ContinuousHints::open(&root) {
+            Ok(watch) => Some(Arc::new(watch)),
+            Err(error) => {
+                eprintln!(
+                    "zdirstat: continuous MFT change hints unavailable: {error}; replacement scans remain full"
+                );
+                None
+            }
+        };
         let (sender, worker) = super::direct_mft::spawn_observed_scoped_mft_with_policy(
             root.clone(),
             max_directories,
@@ -113,6 +123,7 @@ impl DirectCandidate {
             startup_window,
             estimate_initial_rate,
             None,
+            continuous_hints.clone(),
         )?;
         Ok(Self {
             root,
@@ -126,6 +137,7 @@ impl DirectCandidate {
             sender: Some(sender),
             worker: Some(worker),
             failure: None,
+            continuous_hints,
         })
     }
 
@@ -278,6 +290,7 @@ impl DirectCandidate {
             latest: initial.0.clone(),
         });
         let initial = std::sync::Mutex::new(Some(initial));
+        let continuous_hints = std::sync::Mutex::new(self.continuous_hints.take());
         Ok(DirectSupervisor::start_inner(
             api,
             root,
@@ -294,7 +307,25 @@ impl DirectCandidate {
                     .lock()
                     .map_err(|_| io::Error::other("direct MFT traversal history unavailable"))?;
                 let estimate = history.estimate_next(settings.estimate_initial_rate);
-                let hints = history.latest.take_change_hints();
+                let worker_hints = history.latest.take_change_hints();
+                let mut continuous = continuous_hints
+                    .lock()
+                    .map_err(|_| io::Error::other("continuous MFT watch unavailable"))?;
+                if continuous
+                    .as_ref()
+                    .is_none_or(|watch| watch.signal().generation().is_err())
+                {
+                    *continuous = super::direct_changes::ContinuousHints::open(&worker_root)
+                        .ok()
+                        .map(Arc::new);
+                }
+                let hints = match continuous.as_ref() {
+                    Some(watch) => watch.drain().and_then(|hints| match worker_hints {
+                        Some(other) => hints.merge(other),
+                        None => Some(hints),
+                    }),
+                    None => worker_hints,
+                };
                 let worker = super::direct_mft::spawn_observed_scoped_mft_with_policy(
                     worker_root.clone(),
                     settings.max_directories,
@@ -303,6 +334,7 @@ impl DirectCandidate {
                     settings.startup_window,
                     estimate,
                     hints,
+                    continuous.clone(),
                 )?;
                 history.latest = worker.0.clone();
                 Ok(worker)
@@ -894,6 +926,7 @@ mod tests {
             sender: Some(sender.clone()),
             worker: Some(worker),
             failure: None,
+            continuous_hints: None,
         };
         assert!(candidate.verify_for_migration().await.is_err());
         sender.mark_test_observed();
@@ -1538,6 +1571,7 @@ mod tests {
                 sender: Some(sender),
                 worker: Some(worker),
                 failure: None,
+                continuous_hints: None,
             };
             let state = candidate.wait_for(Duration::from_secs(3)).await;
             assert!(
@@ -1572,6 +1606,7 @@ mod tests {
             sender: Some(sender),
             worker: Some(worker),
             failure: None,
+            continuous_hints: None,
         };
         assert_eq!(candidate.state(), DirectCandidateState::Ready);
         let (sender, worker) = candidate.take_ready().unwrap();
@@ -1602,6 +1637,10 @@ mod tests {
         })
         .unwrap();
         sender.mark_test_observed();
+        let continuous =
+            Arc::new(super::super::direct_changes::ContinuousHints::open(&root).unwrap());
+        let signal = continuous.signal();
+        let baseline = signal.generation().unwrap();
         let mut candidate = DirectCandidate {
             root: root.clone(),
             settings: Some(ObservedSettings {
@@ -1614,6 +1653,7 @@ mod tests {
             sender: Some(sender.clone()),
             worker: Some(worker),
             failure: None,
+            continuous_hints: Some(continuous),
         };
         let instance = api.attach_direct(root.clone(), sender.clone()).unwrap();
         let supervisor = candidate
@@ -1646,6 +1686,14 @@ mod tests {
             api::direct_mft::DirectContinuity::Observed
         );
         assert_eq!(sender.startup_status().phase, DirectStartupPhase::Ready);
+        std::fs::write(root.join("after-adoption"), b"change").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while signal.generation().unwrap() == baseline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         supervisor.shutdown().await;
         assert_eq!(sender.startup_status().phase, DirectStartupPhase::Stopped);
     }

@@ -3111,6 +3111,8 @@ struct DirectStartupState {
     pending_changes:
         std::sync::Mutex<Option<std::sync::Arc<super::direct_changes::PendingChanges>>>,
     priority_hints: std::sync::Mutex<Option<super::direct_changes::ChangeHints>>,
+    continuous_hints:
+        std::sync::Mutex<Option<std::sync::Arc<super::direct_changes::ContinuousHints>>>,
 }
 
 struct DirectStartupCompletion {
@@ -3468,6 +3470,11 @@ impl DirectRequestSender {
             .change_observed
             .load(std::sync::atomic::Ordering::Acquire)
             == 2
+            || self.startup.continuous_hints.lock().map_or(true, |watch| {
+                watch
+                    .as_ref()
+                    .is_some_and(|watch| watch.signal().generation().is_err())
+            })
     }
 
     pub(super) fn take_change_hints(&self) -> Option<super::direct_changes::ChangeHints> {
@@ -3711,6 +3718,7 @@ pub fn direct_request_channel(
         change_observed: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
         pending_changes: std::sync::Mutex::new(None),
         priority_hints: std::sync::Mutex::new(None),
+        continuous_hints: std::sync::Mutex::new(None),
     });
     Ok((
         DirectRequestSender {
@@ -3907,10 +3915,15 @@ pub fn spawn_observed_scoped_mft(
         startup_window,
         false,
         None,
+        None,
     )
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker policy and continuous observation are independent"
+)]
 pub(super) fn spawn_observed_scoped_mft_with_policy(
     root: PathBuf,
     max_directories: usize,
@@ -3919,6 +3932,7 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
     startup_window: std::time::Duration,
     estimate_initial_rate: bool,
     priority_hints: Option<super::direct_changes::ChangeHints>,
+    continuous_hints: Option<std::sync::Arc<super::direct_changes::ContinuousHints>>,
 ) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
     StartupRootFlow::new(
         &std::sync::atomic::AtomicBool::new(false),
@@ -3931,6 +3945,11 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
         .fill(&mut instance)
         .map_err(|_| io::Error::other("could not initialize observed MFT generation"))?;
     let (sender, requests) = direct_request_channel(16)?;
+    *sender
+        .startup
+        .continuous_hints
+        .lock()
+        .map_err(|_| io::Error::other("continuous MFT watch unavailable"))? = continuous_hints;
     *sender
         .startup
         .priority_hints
@@ -4001,6 +4020,35 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
     Ok((sender, thread))
 }
 
+fn checked_observed_checkpoint(
+    worker: &super::direct_changes::ProvisionalChangeSignal,
+    worker_baseline: u64,
+    continuous: Option<(&super::direct_changes::ProvisionalChangeSignal, u64)>,
+    changed: &std::sync::atomic::AtomicU8,
+    proof: &impl Fn() -> io::Result<Checkpoint>,
+) -> io::Result<Checkpoint> {
+    use std::sync::atomic::Ordering;
+    if let Some((continuous, baseline)) = continuous {
+        let result = continuous.check_with(baseline, || worker.check_with(worker_baseline, proof));
+        match continuous.generation() {
+            Ok(current) if current != baseline => {
+                let _ = changed.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "direct MFT scope changed",
+                ))
+            }
+            Err(error) => {
+                changed.store(2, Ordering::Release);
+                Err(error)
+            }
+            _ => result,
+        }
+    } else {
+        worker.check_with(worker_baseline, proof)
+    }
+}
+
 /// Assemble one native query session on the thread that owns its MFT readers.
 /// A fenced checkpoint must prove continuity for the same pinned volume. An
 /// observed checkpoint records only best-effort invalidation, not continuity.
@@ -4036,6 +4084,21 @@ where
         .lock()
         .map_err(|_| io::Error::other("direct MFT priority hints unavailable"))?
         .take();
+    let continuous_owner = requests
+        .startup
+        .continuous_hints
+        .lock()
+        .map_err(|_| io::Error::other("continuous MFT watch unavailable"))?
+        .clone();
+    // Include notifications seen while the volume was reopening. If that
+    // interval lost coverage, discard ordering hints and scan normally.
+    let hints = match &continuous_owner {
+        Some(watch) => watch.drain().and_then(|new| match hints {
+            Some(previous) => new.merge(previous),
+            None => Some(new),
+        }),
+        None => hints,
+    };
     let frontier = TemporaryFrontier::with_hints(hints)?;
     let pending = std::sync::Arc::new(super::direct_changes::PendingChanges::new(root));
     *requests
@@ -4044,14 +4107,39 @@ where
         .lock()
         .map_err(|_| io::Error::other("direct MFT change collection unavailable"))? =
         Some(pending.clone());
-    let _watch = super::direct_changes::ProvisionalChangeWatch::open_with_change_flag(
-        root,
-        Some(requests.startup.change_observed.clone()),
-        Some(pending),
-    )?;
-    let signal = _watch.signal();
-    let baseline = signal.generation()?;
-    let checked_checkpoint = || signal.check_with(baseline, &checkpoint);
+    // Reuse the supervisor-owned watch rather than opening a second recursive
+    // watcher. Standalone sources still own their watch for the worker lifetime.
+    let local_watch = if continuous_owner.is_none() {
+        Some(
+            super::direct_changes::ProvisionalChangeWatch::open_with_change_flag(
+                root,
+                Some(requests.startup.change_observed.clone()),
+                Some(pending),
+            )?,
+        )
+    } else {
+        None
+    };
+    let signal = match (&continuous_owner, &local_watch) {
+        (Some(watch), _) => watch.signal(),
+        (None, Some(watch)) => watch.signal(),
+        (None, None) => return Err(io::Error::other("direct MFT watcher unavailable")),
+    };
+    let baseline_for_worker = signal.generation()?;
+    let continuous = continuous_owner.as_ref().map(|watch| watch.signal());
+    // When present these are clones of the same watch; one read avoids a
+    // change slipping between two independently sampled baselines.
+    let continuous_baseline = continuous.as_ref().map(|_| baseline_for_worker);
+    let change_observed = requests.startup.change_observed.clone();
+    let checked_checkpoint = || {
+        checked_observed_checkpoint(
+            &signal,
+            baseline_for_worker,
+            continuous.as_ref().zip(continuous_baseline),
+            &change_observed,
+            &checkpoint,
+        )
+    };
     let guarded = Guarded::new(
         directory_source,
         checked_checkpoint,
@@ -5775,6 +5863,52 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn continuous_watcher_invalidates_worker_even_if_its_own_watch_misses_change() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        let continuous_root = tempfile::tempdir().unwrap();
+        let worker_root = tempfile::tempdir().unwrap();
+        let watch =
+            super::super::direct_changes::ContinuousHints::open(continuous_root.path()).unwrap();
+        let worker =
+            super::super::direct_changes::ProvisionalChangeWatch::open(worker_root.path()).unwrap();
+        let signal = watch.signal();
+        let worker_signal = worker.signal();
+        let baseline = signal.generation().unwrap();
+        let worker_baseline = worker_signal.generation().unwrap();
+        let changed = AtomicU8::new(0);
+        let checkpoint = source().checkpoint().unwrap();
+        let proof = || Ok(checkpoint.clone());
+        assert!(
+            checked_observed_checkpoint(
+                &worker_signal,
+                worker_baseline,
+                Some((&signal, baseline)),
+                &changed,
+                &proof
+            )
+            .is_ok()
+        );
+        std::fs::write(continuous_root.path().join("changed"), b"x").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while signal.generation().unwrap() == baseline {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(worker_signal.generation().unwrap(), worker_baseline);
+        assert!(
+            checked_observed_checkpoint(
+                &worker_signal,
+                worker_baseline,
+                Some((&signal, baseline)),
+                &changed,
+                &proof
+            )
+            .is_err()
+        );
+        assert_eq!(changed.load(Ordering::Acquire), 1);
     }
 
     #[test]

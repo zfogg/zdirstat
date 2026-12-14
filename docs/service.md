@@ -99,7 +99,10 @@ When bounded watcher hints are available, the replacement traversal visits
 affected directory branches first. Ambiguous, out-of-scope, or oversized
 change sets fall back to the normal traversal order. Reported change paths are
 kept in memory only; the protected temporary frontier stores directory
-priorities. Neither establishes filesystem continuity.
+priorities. For supervised direct sources, a change watcher remains active
+while replacement workers stop and start; if its notifications are lost,
+the service reopens it and uses a full traversal. These notifications do not
+establish filesystem continuity.
 
 Use absolute scan roots and grant the service identity directory listing,
 traversal, and metadata access. On Windows TOML single quotes work for roots

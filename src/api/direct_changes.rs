@@ -30,6 +30,23 @@ pub(super) struct ChangeHints {
     pub(super) directories: HashSet<PathBuf>,
 }
 
+impl ChangeHints {
+    pub(super) fn merge(mut self, other: Self) -> Option<Self> {
+        self.directories.extend(other.directories);
+        if self.directories.len() > MAX_PRIORITY_PATHS {
+            return None;
+        }
+        let mut bytes = 0usize;
+        for path in &self.directories {
+            bytes = bytes.checked_add(path.as_os_str().len().checked_mul(2)?)?;
+            if bytes > MAX_PRIORITY_BYTES {
+                return None;
+            }
+        }
+        Some(self)
+    }
+}
+
 pub(super) struct PendingChanges {
     root: PathBuf,
     state: Mutex<Option<(HashSet<PathBuf>, usize)>>,
@@ -101,6 +118,47 @@ impl PendingChanges {
             );
         }
         pending.map(|(directories, _)| ChangeHints { directories })
+    }
+
+    /// Drain one bounded batch while allowing the same watcher to collect the
+    /// next. A lost batch returns no hints; the caller must use a full scan.
+    fn drain(&self) -> Option<ChangeHints> {
+        let mut state = self.state.lock().ok()?;
+        let previous = state.replace((HashSet::new(), 0));
+        previous.map(|(directories, _)| ChangeHints { directories })
+    }
+}
+
+/// Best-effort observation that remains alive across worker replacement.
+/// It improves invalidation and ordering but does not prove journal continuity.
+pub(super) struct ContinuousHints {
+    _watch: Mutex<ProvisionalChangeWatch>,
+    signal: ProvisionalChangeSignal,
+    pending: Arc<PendingChanges>,
+}
+
+impl ContinuousHints {
+    pub(super) fn open(root: &Path) -> io::Result<Self> {
+        let pending = Arc::new(PendingChanges::new(root));
+        let watch =
+            ProvisionalChangeWatch::open_with_change_flag(root, None, Some(pending.clone()))?;
+        let signal = watch.signal();
+        Ok(Self {
+            _watch: Mutex::new(watch),
+            signal,
+            pending,
+        })
+    }
+
+    pub(super) fn signal(&self) -> ProvisionalChangeSignal {
+        self.signal.clone()
+    }
+
+    pub(super) fn drain(&self) -> Option<ChangeHints> {
+        if self.signal.generation().is_err() {
+            return None;
+        }
+        self.pending.drain()
     }
 }
 
@@ -283,6 +341,52 @@ impl ProvisionalChangeWatch {
 mod tests {
     use super::*;
     use notify::event::CreateKind;
+
+    #[test]
+    fn lost_hints_force_one_full_traversal_before_new_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let pending = PendingChanges::new(&root);
+        pending.record(&Event::new(EventKind::Any));
+        assert!(pending.drain().is_none());
+        pending
+            .record(&Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("later")));
+        assert!(
+            pending
+                .drain()
+                .unwrap()
+                .directories
+                .contains(&root.join("later"))
+        );
+    }
+
+    #[test]
+    fn continuous_watcher_retains_changes_across_batch_drains() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let continuous = ContinuousHints::open(&root).unwrap();
+        let signal = continuous.signal();
+        for name in ["before-replacement", "during-replacement"] {
+            let generation = signal.generation().unwrap();
+            std::fs::write(root.join(name), b"test").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while signal.generation().unwrap() == generation {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "watcher did not report creation"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let hints = continuous.drain().unwrap();
+            assert!(hints.directories.contains(&root.join(name)));
+        }
+        continuous
+            .signal
+            .0
+            .record(Err(notify::Error::generic("lost events")));
+        assert!(continuous.drain().is_none());
+        assert!(signal.generation().is_err());
+    }
 
     #[test]
     fn priority_hints_are_bounded_scoped_and_include_ancestors() {
