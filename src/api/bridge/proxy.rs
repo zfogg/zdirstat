@@ -487,6 +487,137 @@ pub async fn spawn_remote_direct_worker(
     Ok((sender, worker))
 }
 
+struct AttachedRemote {
+    source: String,
+    local: String,
+    worker: std::thread::JoinHandle<io::Result<()>>,
+}
+
+struct RemoteRegistrations {
+    api: crate::api::Api,
+    roots: BTreeMap<PathBuf, AttachedRemote>,
+}
+
+impl RemoteRegistrations {
+    fn remove(&mut self, root: &Path) {
+        if let Some(entry) = self.roots.remove(root) {
+            let _ = self.api.detach_direct_instance(root, &entry.local);
+            // Detaching signals shutdown. Do not block the async runtime while
+            // a worker is finishing its final cancellable bridge request.
+            drop(entry.worker);
+        }
+    }
+
+    fn clear(&mut self) {
+        let roots: Vec<_> = self.roots.keys().cloned().collect();
+        for root in roots {
+            self.remove(&root);
+        }
+    }
+}
+
+impl Drop for RemoteRegistrations {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+/// Keep the read-only server's direct registry aligned with the authenticated
+/// indexer session. A lost session removes its registrations; a transient
+/// discovery failure alone does not replace a still-live scan generation.
+pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: crate::api::Api) {
+    use crate::api::direct_mft::{DirectContinuity, DirectStartupPhase};
+    let mut registrations = RemoteRegistrations {
+        api,
+        roots: BTreeMap::new(),
+    };
+    let mut previous_session = None;
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        interval.tick().await;
+        let session = proxy
+            .session
+            .read()
+            .ok()
+            .and_then(|session| session.clone());
+        if session != previous_session {
+            registrations.clear();
+            previous_session = session.clone();
+        }
+        if session.is_none() {
+            continue;
+        }
+        let Ok(sources) = proxy.direct_roots(&database).await else {
+            continue;
+        };
+        let stale: Vec<_> = registrations
+            .roots
+            .iter()
+            .filter_map(|(root, entry)| {
+                let still_ready = sources.iter().any(|source| {
+                    source.root == *root
+                        && source.instance == entry.source
+                        && source.startup.phase == DirectStartupPhase::Ready
+                        && source.startup.continuity != DirectContinuity::Unknown
+                });
+                (!still_ready || entry.worker.is_finished()).then(|| root.clone())
+            })
+            .collect();
+        for root in stale {
+            registrations.remove(&root);
+        }
+        for source in sources {
+            if source.startup.phase != DirectStartupPhase::Ready
+                || source.startup.continuity == DirectContinuity::Unknown
+                || registrations.roots.contains_key(&source.root)
+                || registrations
+                    .api
+                    .bridge_direct_source(&source.root)
+                    .is_some()
+            {
+                continue;
+            }
+            let Ok((sender, worker)) = spawn_remote_direct_worker(
+                proxy.clone(),
+                database.clone(),
+                source.root.clone(),
+                source.instance.clone(),
+            )
+            .await
+            else {
+                continue;
+            };
+            // Discovery and claim are asynchronous; do not publish a worker
+            // whose owning primary session was replaced in the meantime.
+            if proxy.session.read().ok().and_then(|value| value.clone()) != session {
+                sender.shutdown();
+                drop(worker);
+                break;
+            }
+            match registrations
+                .api
+                .attach_direct(source.root.clone(), sender.clone())
+            {
+                Ok(local) => {
+                    registrations.roots.insert(
+                        source.root,
+                        AttachedRemote {
+                            source: source.instance,
+                            local,
+                            worker,
+                        },
+                    );
+                }
+                Err(_) => {
+                    sender.shutdown();
+                    drop(worker);
+                }
+            }
+        }
+    }
+}
+
 fn remote_direct_runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
         std::sync::OnceLock::new();
@@ -1409,6 +1540,37 @@ mod tests {
             .is_err()
         );
         sender.mark_test_observed();
+        let monitor_stream = super::super::endpoint::connect(&database).await.unwrap();
+        let (monitor_proxy, monitor_commands) = channel_discovered(Vec::new);
+        let monitor_actor = tokio::spawn(run(monitor_stream, monitor_commands, |_| {}));
+        let monitor_api = crate::api::Api::new(
+            crate::index::Index::open(&database).unwrap(),
+            monitor_proxy.clone(),
+        )
+        .unwrap();
+        let monitor = tokio::spawn(supervise_remote_direct(
+            monitor_proxy,
+            database.clone(),
+            monitor_api.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while monitor_api.bridge_direct_source(&root).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        monitor_actor.abort();
+        let _ = monitor_actor.await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while monitor_api.bridge_direct_source(&root).is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        monitor.abort();
+        let _ = monitor.await;
         let (relay, relay_worker) = spawn_remote_direct_worker(
             proxy.clone(),
             database.clone(),

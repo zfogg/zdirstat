@@ -280,7 +280,7 @@ pub(super) fn server(
     runtime()?.block_on(async {
         let bound = listener.bind(api.clone()).await?;
         let mut interrupt = interrupt_signal()?;
-        let bridge_thread = bridge.map(|(_, commands)| {
+        let bridge_thread = bridge.map(|(proxy, commands)| {
             let bridge_api = api.clone();
             let bridge_index = index.clone();
             let disconnect_api = api.clone();
@@ -291,6 +291,9 @@ pub(super) fn server(
             let thread = thread::spawn(move || {
                 let Ok(runtime) = Builder::new_current_thread().enable_all().build() else { return; };
                 runtime.block_on(async move {
+                    let direct = tokio::spawn(api::bridge::proxy::supervise_remote_direct(
+                        proxy, bridge_database.clone(), bridge_api.clone(),
+                    ));
                     tokio::select! {
                         _ = stopped => {},
                         _ = api::bridge::proxy::supervise(bridge_database, commands, move |event| {
@@ -325,6 +328,8 @@ pub(super) fn server(
                             }
                         }) => {}
                     }
+                    direct.abort();
+                    let _ = direct.await;
                 });
             });
             (stop, thread)
