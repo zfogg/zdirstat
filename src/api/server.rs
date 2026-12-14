@@ -85,6 +85,7 @@ impl WeakApi {
 struct Shared {
     index: Index,
     direct: Mutex<BTreeMap<PathBuf, DirectBackend>>,
+    direct_restarts: Mutex<BTreeMap<String, super::direct_mft::DirectRestartStatus>>,
     refresh: Arc<dyn Refresh>,
     published: watch::Sender<Revision>,
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
@@ -115,6 +116,7 @@ struct DirectBackend {
     instance: String,
     sender: super::direct_mft::DirectRequestSender,
     live: Arc<Mutex<Option<super::direct_live::DirectLiveHub>>>,
+    restarter: Option<super::direct_supervisor::DirectRestarter>,
 }
 
 fn direct_instance() -> io::Result<String> {
@@ -160,6 +162,7 @@ impl Api {
             inner: Arc::new(Shared {
                 index,
                 direct: Mutex::new(BTreeMap::new()),
+                direct_restarts: Mutex::new(BTreeMap::new()),
                 refresh,
                 published: watch::channel(watermark).0,
                 progress: watch::channel(BTreeMap::new()).0,
@@ -227,6 +230,7 @@ impl Api {
                 instance: instance.clone(),
                 sender,
                 live: Arc::new(Mutex::new(None)),
+                restarter: None,
             },
         );
         Ok(instance)
@@ -274,12 +278,14 @@ impl Api {
                     "direct MFT generation was replaced",
                 )
             })?;
+        let restarter = entry.restarter.clone();
         let old = std::mem::replace(
             entry,
             DirectBackend {
                 instance: instance.clone(),
                 sender,
                 live: Arc::new(Mutex::new(None)),
+                restarter,
             },
         );
         drop(roots);
@@ -312,6 +318,30 @@ impl Api {
         } else {
             Ok(false)
         }
+    }
+
+    pub(crate) fn bind_direct_restarter(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+        restarter: super::direct_supervisor::DirectRestarter,
+    ) -> io::Result<()> {
+        let mut roots = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        let backend = roots
+            .get_mut(root)
+            .filter(|backend| backend.instance == instance)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "direct MFT generation was replaced",
+                )
+            })?;
+        backend.restarter = Some(restarter);
+        Ok(())
     }
 
     pub(crate) fn owns_direct(
@@ -621,6 +651,8 @@ impl Api {
             .route("/v2/mft/roots", get(direct_roots))
             .route("/v2/mft/directory", post(direct_directory_page))
             .route("/v2/mft/verify", post(direct_verify))
+            .route("/v2/mft/restart", post(direct_restart))
+            .route("/v2/mft/restart/status", post(direct_restart_status))
             .route("/v2/mft/stream", get(direct_stream_upgrade))
             .route("/v1/candidate-session/start", post(candidate_session_start))
             .route("/v1/candidate-session/build", post(candidate_session_build))
@@ -1714,6 +1746,111 @@ async fn direct_roots(
             })
             .collect(),
     ))
+}
+
+async fn direct_restart(
+    State(api): State<Api>,
+    request: Result<Json<super::direct_mft::DirectVerifyRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<super::direct_mft::DirectRestartTicket>), Failure> {
+    use super::direct_mft::{DirectRestartState, DirectRestartStatus, DirectRestartTicket};
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if request.instance.len() != 32
+        || !request
+            .instance
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Failure::BadRequest);
+    }
+    let backend = api
+        .inner
+        .direct
+        .lock()
+        .map_err(|_| Failure::Internal)?
+        .get(&request.root)
+        .cloned()
+        .ok_or(Failure::MissingRoot)?;
+    if backend.instance != request.instance {
+        return Err(Failure::Changed);
+    }
+    let restarter = backend.restarter.ok_or(Failure::DirectUnavailable)?;
+    let ticket = direct_instance().map_err(|_| Failure::Internal)?;
+    let receiver = {
+        let mut tickets = api
+            .inner
+            .direct_restarts
+            .lock()
+            .map_err(|_| Failure::Internal)?;
+        if tickets.contains_key(&ticket) {
+            return Err(Failure::Internal);
+        }
+        if tickets.len() >= MAX_FORCED_REFRESHES {
+            if let Some(done) = tickets.iter().find_map(|(key, value)| {
+                (!matches!(value.state, DirectRestartState::Pending)).then(|| key.clone())
+            }) {
+                tickets.remove(&done);
+            } else {
+                return Err(Failure::ForceBusy);
+            }
+        }
+        let receiver =
+            restarter
+                .try_restart(&request.instance)
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::WouldBlock => Failure::ForceBusy,
+                    io::ErrorKind::NotFound => Failure::Changed,
+                    _ => Failure::DirectUnavailable,
+                })?;
+        tickets.insert(
+            ticket.clone(),
+            DirectRestartStatus {
+                root: request.root,
+                previous: request.instance,
+                state: DirectRestartState::Pending,
+            },
+        );
+        receiver
+    };
+    let worker = api.clone();
+    let ticket_id = ticket.clone();
+    tokio::spawn(async move {
+        let state = match receiver.await {
+            Ok(Ok(instance)) => DirectRestartState::Ready { instance },
+            Ok(Err(error)) => DirectRestartState::Failed {
+                message: error.to_string(),
+            },
+            Err(_) => DirectRestartState::Failed {
+                message: "direct MFT supervisor stopped".into(),
+            },
+        };
+        if let Ok(mut tickets) = worker.inner.direct_restarts.lock()
+            && let Some(status) = tickets.get_mut(&ticket_id)
+        {
+            status.state = state;
+        }
+    });
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(DirectRestartTicket { id: ticket }),
+    ))
+}
+
+async fn direct_restart_status(
+    State(api): State<Api>,
+    request: Result<Json<super::direct_mft::DirectRestartTicket>, JsonRejection>,
+) -> Result<Json<super::direct_mft::DirectRestartStatus>, Failure> {
+    let Json(ticket) = request.map_err(|_| Failure::BadRequest)?;
+    if ticket.id.len() != 32 || !ticket.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(Failure::BadRequest);
+    }
+    api.inner
+        .direct_restarts
+        .lock()
+        .map_err(|_| Failure::Internal)?
+        .get(&ticket.id)
+        .cloned()
+        .map(Json)
+        .ok_or(Failure::MissingForce)
 }
 
 async fn direct_verify(

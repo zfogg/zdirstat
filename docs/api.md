@@ -386,6 +386,11 @@ continuity evidence; supervision and filesystem notifications do not establish t
 An observed candidate distinguishes a still-running startup from a failed probe; only a ready
 candidate is adopted, without reopening its pinned root. Managed startup can select this source for
 roots without overlapping legacy index data and falls back to walking when the candidate fails.
+`POST /v2/mft/restart` accepts an exact root and current source instance, and returns a bounded
+ticket. `/v2/mft/restart/status` reports pending, failure, or a new verified instance. Only one
+restart per root is admitted at a time. A ready ticket means the source is ready; it does not
+mean a scan has completed or that a committed index revision exists. Tickets expire on service
+restart or bounded-history eviction.
 An already-open live direct TUI switches to the walk index if its direct candidate is withdrawn.
 It clears the provisional MFT view first and retains the requested directory scope. The walk live
 snapshot limit still applies to that handoff.

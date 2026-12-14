@@ -876,6 +876,31 @@ impl Client {
         self.post("/v1/refresh/force-status", ticket, false).await
     }
 
+    /// Request a new direct-source instance. Its ticket reports readiness of
+    /// the source, not completion of a scan or a committed index revision.
+    pub async fn restart_direct_mft(
+        &self,
+        root: &Path,
+        instance: &str,
+    ) -> Result<super::direct_mft::DirectRestartTicket, Error> {
+        self.post(
+            "/v2/mft/restart",
+            &super::direct_mft::DirectVerifyRequest {
+                root: root.into(),
+                instance: instance.into(),
+            },
+            false,
+        )
+        .await
+    }
+
+    pub async fn direct_mft_restart_status(
+        &self,
+        ticket: &super::direct_mft::DirectRestartTicket,
+    ) -> Result<super::direct_mft::DirectRestartStatus, Error> {
+        self.post("/v2/mft/restart/status", ticket, false).await
+    }
+
     /// Request a full scan after a local mutation and wait for its committed
     /// completion. On a long scan, the server keeps working after reporting
     /// `Error::ReconcileStillRunning`. A live host can keep applying revisions

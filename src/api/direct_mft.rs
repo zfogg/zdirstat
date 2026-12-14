@@ -2428,6 +2428,30 @@ pub struct DirectVerifyReply {
     pub instance: String,
 }
 
+/// A restart ticket identifies a request, not an indexed revision.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectRestartTicket {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum DirectRestartState {
+    Pending,
+    Ready { instance: String },
+    Failed { message: String },
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct DirectRestartStatus {
+    #[serde(with = "crate::api::codec::path")]
+    pub root: PathBuf,
+    pub previous: String,
+    #[serde(flatten)]
+    pub state: DirectRestartState,
+}
+
 /// A configured process-local direct-MFT query scope.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct DirectRoot {

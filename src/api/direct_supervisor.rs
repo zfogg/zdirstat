@@ -1,6 +1,15 @@
 //! Restart a direct-MFT worker without reusing its process-local identities.
-use std::{io, path::PathBuf, thread::JoinHandle, time::Duration};
-use tokio::sync::watch;
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
     Api,
@@ -246,7 +255,75 @@ pub enum DirectSupervisorStatus {
 pub struct DirectSupervisor {
     stop: watch::Sender<bool>,
     status: watch::Receiver<DirectSupervisorStatus>,
+    restarter: DirectRestarter,
     task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Bounded, single-flight restart admission for a specific source instance.
+#[derive(Clone)]
+pub struct DirectRestarter {
+    requests: mpsc::Sender<RestartRequest>,
+    pending: Arc<AtomicBool>,
+    status: watch::Receiver<DirectSupervisorStatus>,
+}
+
+struct RestartRequest {
+    expected: String,
+    reply: Option<oneshot::Sender<io::Result<String>>>,
+    pending: Arc<AtomicBool>,
+}
+
+impl RestartRequest {
+    fn finish(mut self, result: io::Result<String>) {
+        if let Some(reply) = self.reply.take() {
+            let _ = reply.send(result);
+        }
+    }
+}
+
+impl Drop for RestartRequest {
+    fn drop(&mut self) {
+        self.pending.store(false, Ordering::Release);
+    }
+}
+
+impl DirectRestarter {
+    /// Admit only one restart and fence it to the instance the caller saw.
+    pub fn try_restart(&self, expected: &str) -> io::Result<oneshot::Receiver<io::Result<String>>> {
+        if !matches!(&*self.status.borrow(), DirectSupervisorStatus::Ready { instance } if instance == expected)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "direct MFT instance is not ready",
+            ));
+        }
+        self.pending
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "direct MFT restart already pending",
+                )
+            })?;
+        let (reply, receiver) = oneshot::channel();
+        let request = RestartRequest {
+            expected: expected.to_owned(),
+            reply: Some(reply),
+            pending: self.pending.clone(),
+        };
+        self.requests
+            .try_send(request)
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "direct MFT restart queue is full",
+                ),
+                mpsc::error::TrySendError::Closed(_) => {
+                    io::Error::new(io::ErrorKind::BrokenPipe, "direct MFT supervisor stopped")
+                }
+            })?;
+        Ok(receiver)
+    }
 }
 
 impl DirectSupervisor {
@@ -263,16 +340,38 @@ impl DirectSupervisor {
     {
         let (stop, stopped) = watch::channel(false);
         let (updates, status) = watch::channel(DirectSupervisorStatus::Starting);
-        let task = tokio::spawn(run(api, root, registration, factory, stopped, updates));
+        let (requests, restarts) = mpsc::channel(1);
+        let restarter = DirectRestarter {
+            requests,
+            pending: Arc::new(AtomicBool::new(false)),
+            status: status.clone(),
+        };
+        let task = tokio::spawn(run(
+            api,
+            root,
+            registration,
+            factory,
+            SupervisorChannels {
+                stop: stopped,
+                status: updates,
+                restarts,
+                restarter: restarter.clone(),
+            },
+        ));
         Self {
             stop,
             status,
+            restarter,
             task: Some(task),
         }
     }
 
     pub fn subscribe(&self) -> watch::Receiver<DirectSupervisorStatus> {
         self.status.clone()
+    }
+
+    pub fn restarter(&self) -> DirectRestarter {
+        self.restarter.clone()
     }
 
     pub async fn shutdown(mut self) {
@@ -299,22 +398,40 @@ async fn pause(stop: &mut watch::Receiver<bool>, duration: Duration) -> bool {
     }
 }
 
+struct SupervisorChannels {
+    stop: watch::Receiver<bool>,
+    status: watch::Sender<DirectSupervisorStatus>,
+    restarts: mpsc::Receiver<RestartRequest>,
+    restarter: DirectRestarter,
+}
+
 async fn run<F>(
     api: Api,
     root: PathBuf,
     mut initial_registration: Option<String>,
     factory: F,
-    mut stop: watch::Receiver<bool>,
-    status: watch::Sender<DirectSupervisorStatus>,
+    channels: SupervisorChannels,
 ) where
     F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
 {
+    let SupervisorChannels {
+        mut stop,
+        status,
+        mut restarts,
+        restarter,
+    } = channels;
     let mut instance = initial_registration.clone();
     let mut backoff = Duration::from_millis(250);
+    let mut restarting: Option<RestartRequest> = None;
     while !*stop.borrow() {
         let (sender, worker) = match factory() {
             Ok(worker) => worker,
             Err(error) => {
+                if let Some(request) = restarting.take() {
+                    request.finish(Err(io::Error::other(format!(
+                        "could not start direct MFT replacement: {error}"
+                    ))));
+                }
                 status.send_replace(DirectSupervisorStatus::Recovering {
                     message: error.to_string(),
                 });
@@ -340,6 +457,11 @@ async fn run<F>(
             Ok(current) => current,
             Err(error) => {
                 sender.shutdown();
+                if let Some(request) = restarting.take() {
+                    request.finish(Err(io::Error::other(format!(
+                        "could not register direct MFT replacement: {error}"
+                    ))));
+                }
                 status.send_replace(DirectSupervisorStatus::Recovering {
                     message: error.to_string(),
                 });
@@ -348,8 +470,16 @@ async fn run<F>(
             }
         };
         instance = Some(current.clone());
+        if let Err(error) = api.bind_direct_restarter(&root, &current, restarter.clone()) {
+            sender.shutdown();
+            if let Some(request) = restarting.take() {
+                request.finish(Err(error));
+            }
+            break;
+        }
         status.send_replace(DirectSupervisorStatus::Starting);
         let started = tokio::time::Instant::now();
+        let mut requested_restart = false;
         loop {
             if *stop.borrow() {
                 break;
@@ -379,6 +509,9 @@ async fn run<F>(
                                 true
                             }
                         });
+                        if let Some(request) = restarting.take() {
+                            request.finish(Ok(current.clone()));
+                        }
                     }
                     Ok(Err(error)) if error.kind() == io::ErrorKind::WouldBlock => {}
                     Ok(Err(error)) => {
@@ -393,6 +526,19 @@ async fn run<F>(
                         });
                         break;
                     }
+                }
+            }
+            if let Ok(request) = restarts.try_recv() {
+                if request.expected != current {
+                    request.finish(Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "direct MFT instance changed",
+                    )));
+                } else {
+                    restarting = Some(request);
+                    requested_restart = true;
+                    status.send_replace(DirectSupervisorStatus::Starting);
+                    break;
                 }
             }
             if !pause(&mut stop, Duration::from_millis(500)).await {
@@ -412,6 +558,16 @@ async fn run<F>(
         }
         if *stop.borrow() {
             break;
+        }
+        if requested_restart {
+            // A requested generation must not wait behind failure backoff.
+            backoff = Duration::from_millis(250);
+            continue;
+        }
+        if let Some(request) = restarting.take() {
+            request.finish(Err(io::Error::other(
+                "direct MFT replacement failed before becoming ready",
+            )));
         }
         if started.elapsed() >= Duration::from_secs(10) {
             backoff = Duration::from_millis(250);
@@ -549,6 +705,190 @@ mod tests {
         client.verify_direct_mft_root(&root, &second).await.unwrap();
         supervisor.shutdown().await;
         assert!(client.direct_mft_roots().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn requested_restart_is_single_flight_and_returns_a_fresh_verified_instance() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let count = Arc::new(AtomicUsize::new(0));
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), {
+            let active = active.clone();
+            let count = count.clone();
+            move || {
+                let generation = count.fetch_add(1, Ordering::AcqRel);
+                let active = active.clone();
+                api::direct_mft::spawn_direct_worker(2, move |requests| {
+                    assert_eq!(
+                        active.fetch_add(1, Ordering::AcqRel),
+                        0,
+                        "workers overlapped"
+                    );
+                    api::direct_mft::serve_direct_requests(
+                        &mut Fake {
+                            generation,
+                            first_valid: Arc::new(AtomicBool::new(true)),
+                        },
+                        requests,
+                    );
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    Ok(())
+                })
+            }
+        });
+        let mut status = supervisor.subscribe();
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let DirectSupervisorStatus::Ready { instance } =
+                    status.borrow_and_update().clone()
+                {
+                    break instance;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let restarter = supervisor.restarter();
+        let pending = restarter.try_restart(&first).unwrap();
+        assert_eq!(
+            restarter.try_restart(&first).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let second = tokio::time::timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            restarter.try_restart(&first).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let client = api::Client::in_process(api.clone());
+        assert!(client.verify_direct_mft_root(&root, &first).await.is_err());
+        client.verify_direct_mft_root(&root, &second).await.unwrap();
+        assert_eq!(count.load(Ordering::Acquire), 2);
+        supervisor.shutdown().await;
+        assert_eq!(active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn requested_restart_reports_replacement_start_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let supervisor = DirectSupervisor::start(api, root, {
+            let attempts = attempts.clone();
+            move || {
+                if attempts.fetch_add(1, Ordering::AcqRel) > 0 {
+                    return Err(io::Error::other("injected replacement failure"));
+                }
+                api::direct_mft::spawn_direct_worker(2, |requests| {
+                    api::direct_mft::serve_direct_requests(
+                        &mut Fake {
+                            generation: 0,
+                            first_valid: Arc::new(AtomicBool::new(true)),
+                        },
+                        requests,
+                    );
+                    Ok(())
+                })
+            }
+        });
+        let mut status = supervisor.subscribe();
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let DirectSupervisorStatus::Ready { instance } =
+                    status.borrow_and_update().clone()
+                {
+                    break instance;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervisor.restarter().try_restart(&first).unwrap(),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+        assert!(result.to_string().contains("injected replacement failure"));
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn restart_api_returns_a_ticket_for_the_new_source_instance() {
+        use api::direct_mft::DirectRestartState;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), || {
+            api::direct_mft::spawn_direct_worker(2, |requests| {
+                api::direct_mft::serve_direct_requests(
+                    &mut Fake {
+                        generation: 0,
+                        first_valid: Arc::new(AtomicBool::new(true)),
+                    },
+                    requests,
+                );
+                Ok(())
+            })
+        });
+        let mut status = supervisor.subscribe();
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let DirectSupervisorStatus::Ready { instance } =
+                    status.borrow_and_update().clone()
+                {
+                    break instance;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let client = api::Client::in_process(api);
+        let ticket = client.restart_direct_mft(&root, &first).await.unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let result = client.direct_mft_restart_status(&ticket).await.unwrap();
+                assert_eq!(result.root, root);
+                assert_eq!(result.previous, first);
+                match result.state {
+                    DirectRestartState::Ready { instance } => break instance,
+                    DirectRestartState::Failed { message } => panic!("restart failed: {message}"),
+                    DirectRestartState::Pending => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(first, second);
+        assert!(client.restart_direct_mft(&root, &first).await.is_err());
+        assert!(
+            client
+                .direct_mft_restart_status(&api::direct_mft::DirectRestartTicket {
+                    id: "0".repeat(32),
+                })
+                .await
+                .is_err()
+        );
+        client.verify_direct_mft_root(&root, &second).await.unwrap();
+        assert!(index.read().unwrap().roots().unwrap().is_empty());
+        supervisor.shutdown().await;
     }
 
     #[test]
