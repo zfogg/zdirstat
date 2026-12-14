@@ -1058,6 +1058,19 @@ impl RootWatch {
 
     fn record(&self, event: Event, shared: &Shared, read: Option<&Read>) {
         let now = Instant::now();
+        #[cfg(windows)]
+        if let Some((object, links)) = ntfs_journal::object_hint(&event) {
+            if let Some(paths) =
+                read.and_then(|read| self.verified_external_aliases(&event, read, object, links))
+            {
+                for path in paths {
+                    self.enqueue(shared, path, now);
+                }
+            } else {
+                self.enqueue(shared, self.path.clone(), now);
+            }
+            return;
+        }
         if event.paths.is_empty() {
             self.enqueue(shared, self.path.clone(), now);
         }
@@ -1119,6 +1132,51 @@ impl RootWatch {
             let branch = path.parent().filter(|path| path.starts_with(&self.path));
             self.enqueue(shared, branch.unwrap_or(&self.path).to_path_buf(), now);
         }
+    }
+
+    #[cfg(windows)]
+    fn verified_external_aliases(
+        &self,
+        event: &Event,
+        read: &Read,
+        object: ObjectId,
+        links: u64,
+    ) -> Option<Vec<PathBuf>> {
+        let [root, outside] = event.paths.as_slice() else {
+            return None;
+        };
+        if root != &self.path || outside.starts_with(root) || links < 2 {
+            return None;
+        }
+        let indexed_root = read.by_path(root, root).ok()??;
+        let expected_root = indexed_root.entry.object?;
+        let (current_root, issues) = observe_file(root).ok()?;
+        if !issues.is_empty()
+            || current_root.kind != EntryKind::Directory
+            || current_root.object != Some(expected_root)
+            || expected_root.volume != object.volume
+        {
+            return None;
+        }
+        let paths = read
+            .paths_for_object(root, object, MAX_DIRTY_BRANCHES as u32)
+            .ok()?;
+        if u64::try_from(paths.len()).ok()?.checked_add(1)? != links {
+            return None;
+        }
+        let matches = |path: &Path| {
+            ntfs_journal::JournalWatch::verified_link_count(path, object.file, Some(object.volume))
+                == Some((object.volume, links))
+        };
+        if !matches(outside)
+            || paths
+                .iter()
+                .any(|path| !path.starts_with(root) || !matches(path))
+            || !matches(outside)
+        {
+            return None;
+        }
+        Some(paths)
     }
 }
 
@@ -3478,6 +3536,126 @@ mod tests {
             Some(state),
             Some(db)
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn external_hard_link_changes_target_only_verified_indexed_aliases() {
+        use std::ops::ControlFlow;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let inside = root.join("inside");
+        let outside = dunce::canonicalize(temp.path()).unwrap().join("outside");
+        std::fs::write(&outside, b"data").unwrap();
+        std::fs::hard_link(&outside, &inside).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let object = read
+            .by_path(&root, &inside)
+            .unwrap()
+            .unwrap()
+            .entry
+            .object
+            .unwrap();
+        let watch = RootWatch::new(root.clone());
+        let event = Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Any,
+        )))
+        .add_path(root.clone())
+        .add_path(outside.clone())
+        .set_info(&format!(
+            "zdirstat-usn-object-v1:{:x}:{:x}:2",
+            object.volume, object.file
+        ));
+        assert_eq!(
+            watch.verified_external_aliases(&event, &read, object, 2),
+            Some(vec![inside.clone()])
+        );
+        let handle = RefreshHandle::new(vec![root.clone()]).unwrap();
+        watch.record(event.clone(), &handle.0, Some(&read));
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            assert_eq!(state.pending, BTreeSet::from([inside.clone()]));
+            state.pending.clear();
+        }
+        std::fs::write(&outside, b"changed through outside link").unwrap();
+        let mut status = Progress {
+            root: root.clone(),
+            path: inside.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            loading: None,
+        };
+        let pacer = Pacer::new(NonZeroU32::new(100_000).unwrap());
+        let update = refresh_file_change(&read, &mut status, &pacer, &handle.0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.observed, 1);
+        index.commit(&[update]).unwrap().unwrap();
+        let updated = index
+            .read()
+            .unwrap()
+            .by_path(&root, &inside)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            updated.entry.observed_bytes.apparent,
+            crate::snapshot::Bytes::Known(28)
+        );
+        assert!(
+            watch
+                .verified_external_aliases(&event, &read, object, 3)
+                .is_none()
+        );
+        let extra = root.join("not-yet-indexed");
+        std::fs::hard_link(&outside, &extra).unwrap();
+        assert!(
+            watch
+                .verified_external_aliases(&event, &read, object, 3)
+                .is_none()
+        );
+        std::fs::remove_file(extra).unwrap();
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::write(&inside, b"replacement").unwrap();
+        assert!(
+            watch
+                .verified_external_aliases(&event, &read, object, 2)
+                .is_none()
+        );
+        watch.record(event, &handle.0, Some(&read));
+        assert_eq!(
+            handle.0.roots.lock().unwrap().get(&root).unwrap().pending,
+            BTreeSet::from([root.clone()])
+        );
+        std::fs::remove_file(&inside).unwrap();
+        std::fs::hard_link(&outside, &inside).unwrap();
+        let event = Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Any,
+        )))
+        .add_path(root.clone())
+        .add_path(outside.clone());
+        assert!(
+            watch
+                .verified_external_aliases(&event, &read, object, 2)
+                .is_some()
+        );
+        std::fs::rename(&root, temp.path().join("old-root")).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        assert!(
+            watch
+                .verified_external_aliases(&event, &read, object, 2)
+                .is_none()
+        );
     }
 
     #[test]

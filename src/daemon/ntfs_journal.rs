@@ -23,6 +23,26 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const MAX_RENAMES: usize = 4096;
 const MAX_PAGES: usize = 4;
+const OBJECT_HINT: &str = "zdirstat-usn-object-v1:";
+
+pub(super) fn object_hint(event: &Event) -> Option<(crate::snapshot::ObjectId, u64)> {
+    let value = event.info()?.strip_prefix(OBJECT_HINT)?;
+    let mut parts = value.split(':');
+    let volume = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let file = u128::from_str_radix(parts.next()?, 16).ok()?;
+    let links = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() || links < 2 {
+        return None;
+    }
+    Some((crate::snapshot::ObjectId { volume, file }, links))
+}
+
+fn external_object_event(root: &Path, outside: &Path, volume: u64, id: u128, links: u64) -> Event {
+    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+        .add_path(root.to_owned())
+        .add_path(outside.to_owned())
+        .set_info(&format!("{OBJECT_HINT}{volume:x}:{id:x}:{links}"))
+}
 
 pub(super) struct JournalWatch {
     journal: Journal,
@@ -82,7 +102,7 @@ impl Events {
         attributes: u32,
         path: Option<PathBuf>,
         excluded: &impl Fn(&Path) -> bool,
-        single_link: &impl Fn(&Path, u128) -> bool,
+        link_count: &impl Fn(&Path, u128) -> Option<(u64, u64)>,
     ) -> io::Result<Option<Event>> {
         // Keep internal database and log writes from triggering the
         // conservative outside-file reconciliation below.
@@ -92,9 +112,17 @@ impl Events {
         if self.outside_scope(root, path.as_deref(), reason, id) {
             if attributes & 0x10 == 0
                 && Self::may_probe_outside(reason)
-                && path.as_deref().is_some_and(|path| single_link(path, id))
+                && let Some(outside) = path.as_deref()
+                && let Some((volume, links)) = link_count(outside, id)
             {
-                return Ok(None);
+                if links == 1 {
+                    return Ok(None);
+                }
+                if links > 1 {
+                    return Ok(Some(external_object_event(
+                        root, outside, volume, id, links,
+                    )));
+                }
             }
             return Ok(Self::outside_file_fallback(root, attributes));
         }
@@ -258,26 +286,28 @@ impl JournalWatch {
         })
     }
 
-    fn verified_single_link(path: &Path, expected_id: u128, volume: Option<u64>) -> bool {
-        let Some(volume) = volume else { return false };
-        let Ok(file) = std::fs::OpenOptions::new()
+    pub(super) fn verified_link_count(
+        path: &Path,
+        expected_id: u128,
+        volume: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        let volume = volume?;
+        let file = std::fs::OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
-        else {
-            return false;
-        };
-        let Ok(metadata) = file.metadata() else {
-            return false;
-        };
-        metadata.is_file()
-            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            && metadata.number_of_links() == Some(1)
-            && crate::scan::file_identity(&file)
-                .ok()
-                .flatten()
-                .is_some_and(|object| object.volume == volume && object.file == expected_id)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        let object = crate::scan::file_identity(&file).ok().flatten()?;
+        if !metadata.is_file()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || object.volume != volume
+            || object.file != expected_id
+        {
+            return None;
+        }
+        Some((volume, u64::from(metadata.number_of_links()?)))
     }
 
     fn path(&self, record: &ntfs_reader::UsnRecord) -> Option<PathBuf> {
@@ -327,7 +357,7 @@ impl JournalWatch {
                     record.file_attributes,
                     path,
                     &excluded,
-                    &|path, id| Self::verified_single_link(path, id, self.root_volume),
+                    &|path, id| Self::verified_link_count(path, id, self.root_volume),
                 )? {
                     visit(event);
                 }
@@ -523,7 +553,7 @@ mod tests {
                     0,
                     Some(outside.clone()),
                     &excluded,
-                    &|_, _| false,
+                    &|_, _| None,
                 )
                 .unwrap()
                 .unwrap();
@@ -556,7 +586,7 @@ mod tests {
                     0x10,
                     Some(outside.clone()),
                     &excluded,
-                    &|_, _| false
+                    &|_, _| None
                 )
                 .unwrap()
                 .is_none()
@@ -570,7 +600,7 @@ mod tests {
                     0,
                     Some(outside.clone()),
                     &excluded,
-                    &|_, _| false
+                    &|_, _| None
                 )
                 .unwrap()
                 .is_none()
@@ -584,7 +614,7 @@ mod tests {
                     0,
                     None,
                     &excluded,
-                    &|_, _| false
+                    &|_, _| None
                 )
                 .is_err()
         );
@@ -597,7 +627,7 @@ mod tests {
                     0,
                     Some(outside.clone()),
                     &excluded,
-                    &|_, _| true
+                    &|_, _| Some((7, 1))
                 )
                 .unwrap()
                 .is_none()
@@ -609,12 +639,29 @@ mod tests {
                     Reason::HARD_LINK_CHANGE | Reason::DATA_OVERWRITE,
                     1,
                     0,
-                    Some(outside),
+                    Some(outside.clone()),
                     &excluded,
-                    &|_, _| true
+                    &|_, _| Some((7, 1))
                 )
                 .unwrap()
                 .is_some()
+        );
+        let event = events
+            .translate_scoped(
+                root,
+                Reason::DATA_OVERWRITE,
+                1,
+                0,
+                Some(outside.clone()),
+                &excluded,
+                &|_, _| Some((7, 2)),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.paths, [root.to_owned(), outside]);
+        assert_eq!(
+            object_hint(&event),
+            Some((crate::snapshot::ObjectId { volume: 7, file: 1 }, 2))
         );
     }
 
@@ -626,38 +673,44 @@ mod tests {
         let (entry, issues) = crate::scan::observe_file(&path).unwrap();
         assert!(issues.is_empty(), "{issues:?}");
         let object = entry.object.unwrap();
-        assert!(JournalWatch::verified_single_link(
-            &path,
-            object.file,
-            Some(object.volume)
-        ));
-        assert!(!JournalWatch::verified_single_link(
-            &path,
-            object.file.wrapping_add(1),
-            Some(object.volume)
-        ));
-        assert!(!JournalWatch::verified_single_link(
-            &path,
-            object.file,
+        assert_eq!(
+            JournalWatch::verified_link_count(&path, object.file, Some(object.volume)),
+            Some((object.volume, 1))
+        );
+        assert_eq!(
+            JournalWatch::verified_link_count(
+                &path,
+                object.file.wrapping_add(1),
+                Some(object.volume)
+            ),
             None
-        ));
-        assert!(!JournalWatch::verified_single_link(
-            &path,
-            object.file,
-            Some(object.volume.wrapping_add(1))
-        ));
+        );
+        assert_eq!(
+            JournalWatch::verified_link_count(&path, object.file, None),
+            None
+        );
+        assert_eq!(
+            JournalWatch::verified_link_count(
+                &path,
+                object.file,
+                Some(object.volume.wrapping_add(1))
+            ),
+            None
+        );
         std::fs::hard_link(&path, fixture.path().join("second-name")).unwrap();
-        assert!(!JournalWatch::verified_single_link(
-            &path,
-            object.file,
-            Some(object.volume)
-        ));
+        assert_eq!(
+            JournalWatch::verified_link_count(&path, object.file, Some(object.volume)),
+            Some((object.volume, 2))
+        );
         std::fs::remove_file(path).unwrap();
-        assert!(!JournalWatch::verified_single_link(
-            &fixture.path().join("file"),
-            object.file,
-            Some(object.volume)
-        ));
+        assert_eq!(
+            JournalWatch::verified_link_count(
+                &fixture.path().join("file"),
+                object.file,
+                Some(object.volume)
+            ),
+            None
+        );
     }
 
     #[test]

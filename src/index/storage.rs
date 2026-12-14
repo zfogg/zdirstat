@@ -719,6 +719,36 @@ impl Read {
             .transpose()
     }
 
+    /// Return a bounded set of indexed paths for one filesystem object.
+    /// Callers must establish coverage and the source volume before treating
+    /// an empty result as evidence that the object is outside the root.
+    #[cfg(any(windows, test))]
+    pub(crate) fn paths_for_object(
+        &self,
+        root: &Path,
+        object: ObjectId,
+        limit: u32,
+    ) -> Result<Vec<PathBuf>, Error> {
+        check_page(limit)?;
+        let root = NativePath::new(&normalized(root)?);
+        let key = bincode::serialize(&object)?;
+        PageCommitObjectAliases::builder()
+            .root(&root.0)
+            .object_key(Some(&key))
+            .after(0)
+            .limit(i64::from(limit) + 1)
+            .build()
+            .map_bounded(&self.connection, limit, |row| {
+                let id = EntryId(
+                    u64::try_from(row.id).map_err(|_| Error::Invalid("invalid alias entry ID"))?,
+                );
+                by_id(&self.connection, &root, id)?
+                    .ok_or(Error::Invalid("index alias is missing"))?
+                    .path
+                    .decode()
+            })
+    }
+
     pub fn children(&self, root: &Path, id: EntryId) -> Result<Vec<IndexedEntry>, Error> {
         children(&self.connection, &NativePath::new(&normalized(root)?), id)?
             .into_iter()
@@ -1269,6 +1299,41 @@ impl Read {
 mod tests {
     use super::*;
     use crate::file_type::SuffixRules;
+
+    #[test]
+    fn object_path_lookup_is_root_scoped_and_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let other = temp.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        let third = other.join("third");
+        std::fs::write(&first, b"fixture").unwrap();
+        std::fs::hard_link(&first, &second).unwrap();
+        std::fs::hard_link(&first, &third).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let object = read
+            .by_path(&root, &first)
+            .unwrap()
+            .unwrap()
+            .entry
+            .object
+            .unwrap();
+        let mut paths = read.paths_for_object(&root, object, 2).unwrap();
+        paths.sort();
+        assert_eq!(paths, vec![first, second]);
+        assert!(read.paths_for_object(&root, object, 1).is_err());
+        let missing = ObjectId {
+            volume: object.volume,
+            file: object.file.wrapping_add(1),
+        };
+        assert!(read.paths_for_object(&root, missing, 2).unwrap().is_empty());
+    }
 
     #[test]
     fn nested_file_type_reads_only_decode_keys_in_the_browse_subtree() {
