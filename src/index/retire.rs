@@ -83,6 +83,21 @@ fn retire_transaction(
     tx.execute("DELETE FROM entries WHERE root = ?1", [&root.0])?;
     tx.execute("DELETE FROM clocks WHERE root = ?1", [&root.0])?;
     tx.execute("DELETE FROM roots WHERE path = ?1", [&root.0])?;
+    // Walk checkpoints can outlive an interrupted scan. They must not retain
+    // per-path data when this root switches to the direct MFT backend.
+    let has_checkpoints: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='initial_scan_roots')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_checkpoints {
+        tx.execute("DELETE FROM initial_scan_seen WHERE root=?1", [&root.0])?;
+        tx.execute(
+            "DELETE FROM initial_scan_directories WHERE root=?1",
+            [&root.0],
+        )?;
+        tx.execute("DELETE FROM initial_scan_roots WHERE root=?1", [&root.0])?;
+    }
     // Preserve unrelated roots' history even when a commit mixed both roots.
     // Every rewritten revision remains in order; the new empty revision below
     // still forces existing clients to resnapshot after the transition.
@@ -195,6 +210,10 @@ mod tests {
     #[test]
     fn retirement_removes_only_selected_root_and_fences_old_journal() {
         let (_temp, index, first, second) = fixture();
+        for root in [&first, &second] {
+            let checkpoint = index.initial_scan(root, None).unwrap();
+            checkpoint.record_seen(root, &[root.join("entry")]).unwrap();
+        }
         let before = index.read().unwrap();
         let expected = before.root_revision(&first).unwrap();
         let old_watermark = before.watermark();
@@ -237,7 +256,15 @@ mod tests {
         assert!(journal[0].roots[0].entries.iter().any(|entry| matches!(entry, crate::index::EntryDelta::Upsert(entry) if entry.entry.path == second.join("keep-me"))));
         let connection = connect(&index.database, false, false).unwrap();
         let key = NativePath::new(&first).0;
-        for table in ["roots", "entries", "clocks", "subtree_scans"] {
+        for table in [
+            "roots",
+            "entries",
+            "clocks",
+            "subtree_scans",
+            "initial_scan_roots",
+            "initial_scan_directories",
+            "initial_scan_seen",
+        ] {
             let column = if table == "roots" { "path" } else { "root" };
             let count: i64 = connection
                 .query_row(
@@ -247,6 +274,20 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(count, 0, "{table}");
+        }
+        for table in [
+            "initial_scan_roots",
+            "initial_scan_directories",
+            "initial_scan_seen",
+        ] {
+            let count: i64 = connection
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE root = ?1"),
+                    [&NativePath::new(&second).0],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(count > 0, "{table}");
         }
         let commits: i64 = connection
             .query_row("SELECT count(*) FROM commits", [], |row| row.get(0))

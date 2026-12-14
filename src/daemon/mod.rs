@@ -36,6 +36,7 @@ use crate::{
     telemetry::{self, Context, KeyValue, Operation, Outcome},
 };
 
+mod initial;
 #[cfg(windows)]
 mod ntfs_journal;
 pub mod service;
@@ -67,6 +68,8 @@ pub struct Settings {
     pub ntfs_mft: bool,
     pub reconcile_interval: Duration,
     pub observations_per_second: NonZeroU32,
+    /// Resume an interrupted managed walk scan from its committed queue.
+    pub resumable_initial_walk: bool,
     /// The daemon's own state (journal, logs, and control files) should not
     /// schedule further refreshes when it is under a watched root.
     pub state_directory: Option<PathBuf>,
@@ -122,6 +125,7 @@ impl Default for Settings {
             ntfs_mft: cfg!(windows),
             reconcile_interval: Duration::from_secs(15 * 60),
             observations_per_second: NonZeroU32::new(1000).unwrap(),
+            resumable_initial_walk: false,
             state_directory: None,
             index_file: None,
         }
@@ -133,6 +137,9 @@ fn is_internal_path(
     state_directory: Option<&Path>,
     index_file: Option<&Path>,
 ) -> bool {
+    if crate::scan::internal_paths::contains(path) {
+        return true;
+    }
     if state_directory.is_some_and(|directory| path.starts_with(directory)) {
         return true;
     }
@@ -1206,6 +1213,33 @@ fn work(
     preview: impl Fn(Preview) + Sync,
     preview_enabled: bool,
 ) {
+    let checkpoint_directory = if settings.resumable_initial_walk && !settings.ntfs_mft {
+        crate::index::initial_scan::lease_directory(index.database_path())
+            .and_then(|path| {
+                if shared
+                    .roots
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .any(|root| root.starts_with(&path))
+                {
+                    return Err(Error::Invalid(
+                        "configured root is inside the checkpoint directory",
+                    ));
+                }
+                std::fs::create_dir_all(&path)?;
+                Ok(path)
+            })
+            .and_then(|path| {
+                Ok(crate::scan::internal_paths::InternalDirectory::register(
+                    &path,
+                )?)
+            })
+            .map_err(|error| eprintln!("resumable walk unavailable: {error}"))
+            .ok()
+    } else {
+        None
+    };
     let mut watches: Vec<_> = shared
         .roots
         .lock()
@@ -1215,6 +1249,7 @@ fn work(
         .map(RootWatch::new)
         .collect();
     let (sender, events) = mpsc::sync_channel(256);
+    let (initial_sender, initial_commits) = mpsc::sync_channel::<initial::CommitRequest>(2);
     let mut writer = RuntimeWriter::new(index.clone(), &publish);
     let pacer = Pacer::new(settings.observations_per_second);
     let mut watch_at = Instant::now();
@@ -1223,6 +1258,18 @@ fn work(
         let mut active: [Option<Task<'_>>; 2] = [None, None];
         let mut last_roots = [None, None];
         loop {
+            while let Ok(request) = initial_commits.try_recv() {
+                let result = index
+                    .read()
+                    .and_then(|read| read.root_revision(&request.root))
+                    .map(|revision| Update::changes(request.root, revision, request.changes))
+                    .map_err(|error| error.to_string())
+                    .and_then(|update| {
+                        submit(&mut writer, update, shared, &publish)
+                            .map_err(|error| error.to_string())
+                    });
+                let _ = request.reply.send(result);
+            }
             for slot in &mut active {
                 if slot.as_ref().is_some_and(|(_, _, task)| task.is_finished()) {
                     let (started, operation, task) = slot.take().unwrap();
@@ -1310,6 +1357,10 @@ fn work(
                 progress(started.clone());
                 let mut status = started.clone();
                 let pacer = &pacer;
+                let initial_sender = &initial_sender;
+                let resumable = checkpoint_directory.is_some()
+                    && generation.is_none()
+                    && started.path == started.root;
                 let progress = &progress;
                 let preview = &preview;
                 let operation = telemetry::operation_with_parent("daemon.refresh", &parent);
@@ -1318,16 +1369,51 @@ fn work(
                     let _active = ACTIVE.enter();
                     let _attached = context.attach();
                     let mut retries = BTreeSet::new();
-                    let update = refresh(
-                        index,
-                        pacer,
-                        shared,
-                        &mut status,
-                        &mut retries,
-                        progress,
-                        preview,
-                        (inspect_root, settings.ntfs_mft, preview_enabled, generation),
-                    );
+                    let initial_result = if resumable {
+                        inspect_root(&status.root)
+                            .map_err(Error::from)
+                            .and_then(|object| {
+                                let previous = index.read()?.by_path(&status.root, &status.root)?;
+                                if let Some(expected) =
+                                    previous.and_then(|entry| entry.entry.object)
+                                    && object
+                                        .is_none_or(|current| current.volume != expected.volume)
+                                {
+                                    return Err(io::Error::other(
+                                        "indexed volume is unavailable at its configured path",
+                                    )
+                                    .into());
+                                }
+                                let root = status.root.clone();
+                                initial::run(
+                                    (index, &root, object),
+                                    (shared, pacer, pacer, initial_sender, settings),
+                                    &mut status,
+                                    progress,
+                                )
+                            })
+                    } else {
+                        Ok(false)
+                    };
+                    let update = match initial_result {
+                        Ok(true) => index
+                            .read()
+                            .and_then(|read| read.root_revision(&status.root))
+                            .map(|revision| {
+                                Update::changes(status.root.clone(), revision, Vec::new())
+                            }),
+                        Ok(false) => refresh(
+                            index,
+                            pacer,
+                            shared,
+                            &mut status,
+                            &mut retries,
+                            progress,
+                            preview,
+                            (inspect_root, settings.ntfs_mft, preview_enabled, generation),
+                        ),
+                        Err(error) => Err(error),
+                    };
                     shared.wake();
                     ScanOutcome {
                         status,
@@ -2080,6 +2166,199 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forced_refresh_waits_for_managed_startup_and_emits_its_own_preview() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        for number in 0..15 {
+            std::fs::write(root.join(format!("{number}.txt")), b"data").unwrap();
+        }
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            index_file: Some(database),
+            observations_per_second: NonZeroU32::new(100).unwrap(),
+            ..Settings::default()
+        };
+        let (progress_tx, progress_rx) = mpsc::channel();
+        let (preview_tx, preview_rx) = mpsc::channel();
+        let runtime = Runtime::start_revisions_with_preview(
+            index,
+            settings,
+            handle.clone(),
+            |_| Ok(()),
+            move |progress| {
+                if progress.active && progress.observed > 0 {
+                    let _ = progress_tx.send(());
+                }
+            },
+            move |preview| {
+                let _ = preview_tx.send(preview);
+            },
+        )
+        .unwrap();
+        progress_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (completion, mut result) = tokio::sync::oneshot::channel();
+        let generation = handle.force_refresh(&root, completion).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match result.try_recv() {
+                Ok(result) => {
+                    assert!(result.is_ok(), "{result:?}");
+                    break;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(error) => panic!("forced refresh did not finish: {error}"),
+            }
+        }
+        let events: Vec<_> = preview_rx.try_iter().collect();
+        assert!(events.iter().any(|event| matches!(event, Preview::Snapshot { generation: actual, .. } if *actual == generation)));
+        drop(runtime);
+    }
+
+    #[test]
+    fn managed_walk_resumes_after_interruption() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        for number in 0..20 {
+            std::fs::write(root.join(format!("{number}.txt")), b"data").unwrap();
+        }
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            index_file: Some(database),
+            observations_per_second: NonZeroU32::new(20).unwrap(),
+            ..Settings::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            settings.clone(),
+            handle,
+            |_| Ok(()),
+            move |progress| {
+                if progress.active && progress.observed > 0 {
+                    let _ = sender.send(());
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        drop(runtime);
+        let checkpoint = index
+            .initial_scan(&root, inspect_root(&root).unwrap())
+            .unwrap();
+        assert!(!checkpoint.is_complete().unwrap());
+        assert!(checkpoint.has_pending().unwrap());
+        drop(checkpoint);
+
+        let handle = RefreshHandle::new(vec![root.clone()]).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let resumed = Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings {
+                observations_per_second: NonZeroU32::new(100_000).unwrap(),
+                ..settings
+            },
+            handle,
+            |_| Ok(()),
+            move |progress| {
+                if !progress.active {
+                    let _ = sender.send(progress);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        let progress = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(progress.error.is_none(), "{:?}", progress.error);
+        let read = index.read().unwrap();
+        for number in 0..20 {
+            assert!(
+                read.by_path(&root, &root.join(format!("{number}.txt")))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        drop(read);
+        drop(resumed);
+        let checkpoint = index
+            .initial_scan(&root, inspect_root(&root).unwrap())
+            .unwrap();
+        assert!(checkpoint.is_complete().unwrap());
+    }
+
+    #[test]
+    fn managed_walk_commits_incrementally_without_indexing_its_checkpoint_directory() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file.txt"), b"hello").unwrap();
+        let database = root.join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            index_file: Some(database.clone()),
+            observations_per_second: NonZeroU32::new(100_000).unwrap(),
+            ..Settings::default()
+        };
+        let (sender, receiver) = mpsc::channel();
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            settings,
+            handle,
+            |_| Ok(()),
+            move |progress| {
+                if !progress.active {
+                    let _ = sender.send(progress);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        let progress = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(progress.error.is_none(), "{:?}", progress.error);
+        let read = index.read().unwrap();
+        assert!(
+            read.by_path(&root, &root.join("file.txt"))
+                .unwrap()
+                .is_some()
+        );
+        let checkpoint = crate::index::initial_scan::lease_directory(&database).unwrap();
+        assert!(checkpoint.exists());
+        assert!(read.by_path(&root, &checkpoint).unwrap().is_none());
+        drop(read);
+        drop(runtime);
+        let scan = index
+            .initial_scan(&root, inspect_root(&root).unwrap())
+            .unwrap();
+        assert!(scan.is_complete().unwrap());
+    }
+
     #[test]
     fn pacing_stops_even_when_a_permit_is_immediately_available() {
         use super::*;

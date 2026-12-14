@@ -185,6 +185,7 @@ impl FileConfig {
             observations_per_second: rate
                 .or(self.daemon.observations_per_second)
                 .unwrap_or(defaults.observations_per_second),
+            resumable_initial_walk: true,
         })
     }
 }

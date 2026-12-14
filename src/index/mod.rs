@@ -3,6 +3,7 @@
 pub mod candidate_stage;
 #[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
 mod generated;
+pub mod initial_scan;
 mod queries;
 mod replay;
 mod retire;
@@ -530,6 +531,10 @@ impl Index {
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
+    }
+
+    pub(crate) fn database_path(&self) -> &Path {
+        &self.database
     }
 
     pub fn read(&self) -> Result<Read, Error> {
