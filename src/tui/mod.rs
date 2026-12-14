@@ -66,7 +66,7 @@ pub use state::{
 };
 pub use terminal::{
     INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, run, run_configured, run_configured_at,
-    run_existing_appearance, run_indexed, run_indexed_appearance,
+    run_direct_appearance, run_existing_appearance, run_indexed, run_indexed_appearance,
     run_indexed_appearance_with_cleanup_roots, run_indexed_appearance_with_local_cleanup,
     run_indexed_directory, run_indexed_directory_appearance, run_indexed_with_local_files,
     run_indexed_with_local_files_appearance, run_local_appearance, run_local_configured,

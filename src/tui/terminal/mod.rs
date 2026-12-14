@@ -2215,6 +2215,60 @@ pub fn run_local_scanning(
     )
 }
 
+/// Display a provisional direct-MFT directory without granting local actions.
+/// The current direct source does not yet follow live changes.
+#[expect(clippy::too_many_arguments, reason = "Direct map launch options")]
+pub fn run_direct_appearance(
+    client: Client,
+    root: PathBuf,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    let placeholder = LocalScanFeed::placeholder(&root)?;
+    with_terminal_appearance(
+        "the direct MFT map",
+        "direct_mft_map",
+        options.mouse,
+        appearance.eligible(),
+        |terminal, session| {
+            let mut app = MapApp::shared(placeholder, options, renderer);
+            app.set_vim(vim);
+            app.set_config_available(true);
+            app.input.set_workspace_available(false, false);
+            terminal.try_draw(|frame| -> io::Result<()> {
+                let area = frame.area();
+                app.draw_in(frame, area, cell_aspect(area.width, area.height))
+                    .map_err(io::Error::other)
+            })?;
+            let feed = LocalScanFeed::start_direct(client, root)?;
+            let workspace = Workspace {
+                local_scan: Some(feed),
+                file_message: Some(
+                    "Direct MFT data is provisional; live changes are not followed".into(),
+                ),
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                Some(app),
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, None, palette)),
+                vim,
+                fps.min(NonZeroU16::new(20).unwrap()),
+            )
+        },
+    )
+}
+
 /// Display only a newly admitted remote refresh before following committed data.
 #[expect(clippy::too_many_arguments, reason = "Remote map launch options")]
 pub fn run_remote_refresh(

@@ -9036,6 +9036,131 @@ fn fresh_local_scan_reaches_indexed_terminal_with_cleanup_authority() {
 }
 
 #[test]
+fn direct_partial_snapshot_and_loading_progress_reach_terminal() {
+    use crate::loading::{LoadingKind, LoadingProgress};
+    use crate::snapshot::{ByteSizes, Bytes, Coverage, EntryId, EntryKind, Snapshot};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let placeholder = LocalScanFeed::placeholder(&root).unwrap();
+    let mut parent = placeholder.root().clone();
+    parent.coverage = Coverage::Partial;
+    parent.subtree_bytes = ByteSizes {
+        apparent: Bytes::Partial(3),
+        allocated: Bytes::Partial(4),
+    };
+    parent.descendants.files = 1;
+    let child = crate::api::direct_mft::ObservedLink {
+        id: 2,
+        parent_id: 1,
+        link: crate::api::direct_mft::LinkIdentity {
+            parent: 1,
+            reference: 2,
+            name: "leaf".into(),
+        },
+        observation: crate::scan::Observation {
+            path: root.join("leaf"),
+            kind: EntryKind::File,
+            object: None,
+            links: Some(1),
+            bytes: ByteSizes {
+                apparent: Bytes::Known(3),
+                allocated: Bytes::Known(4),
+            },
+            observed_at: std::time::SystemTime::UNIX_EPOCH,
+            modified_at: None,
+            created_at: None,
+        },
+    }
+    .into_provisional_indexed()
+    .entry;
+    let snapshot = Arc::new(
+        Snapshot::new(
+            EntryId(1),
+            [parent, child],
+            placeholder.times(),
+            placeholder.attribution(),
+            Vec::new(),
+        )
+        .unwrap(),
+    );
+    let initial = LocalScanView {
+        snapshot: Some(placeholder.clone()),
+        paged_ready: None,
+        remote_revision: None,
+        authority: None,
+        progress: LoadingProgress {
+            kind: LoadingKind::RemoteMftDirectory,
+            completed: 0,
+            total: None,
+        },
+        active: true,
+        following: true,
+        problem: None,
+    };
+    let (feed, updates) = LocalScanFeed::fixture(initial.clone());
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(placeholder, options, TerminalMapSource::new(palette));
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(100, 30))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let rendered: String = terminal
+            .backend()
+            .0
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let _ = finished.send((outcome.map_err(|error| error.to_string()), rendered));
+    });
+    let mut loaded = initial;
+    loaded.snapshot = Some(snapshot);
+    loaded.progress.completed = 1;
+    updates.send_replace(loaded);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let state = output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("direct snapshot did not render");
+        if state.snapshot_children.contains("leaf") {
+            break;
+        }
+    }
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    let (outcome, rendered) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+    outcome.unwrap();
+    assert!(rendered.contains("Loading server MFT directory entries 1/?"));
+    ui.join().unwrap();
+}
+
+#[test]
 fn large_local_refresh_handoff_quarantines_preview_marks() {
     use crate::loading::{LoadingKind, LoadingProgress};
     use crate::snapshot::LocalSnapshotProvider;

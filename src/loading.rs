@@ -18,6 +18,7 @@ pub enum LoadingKind {
     LocalIndex,
     RemoteIndex,
     RemoteMftRoot,
+    RemoteMftDirectory,
 }
 impl LoadingKind {
     pub fn label(self) -> &'static str {
@@ -27,6 +28,7 @@ impl LoadingKind {
             Self::LocalIndex => "Loading index",
             Self::RemoteIndex => "Loading index from server",
             Self::RemoteMftRoot => "Checking server MFT root entries",
+            Self::RemoteMftDirectory => "Loading server MFT directory entries",
         }
     }
 }
@@ -143,6 +145,7 @@ impl LoadingSource for LoadingTracker {
                 2 => LoadingKind::LocalIndex,
                 3 => LoadingKind::RemoteIndex,
                 4 => LoadingKind::RemoteMftRoot,
+                5 => LoadingKind::RemoteMftDirectory,
                 _ => LoadingKind::Files,
             },
             completed: self.completed.load(Ordering::Relaxed),

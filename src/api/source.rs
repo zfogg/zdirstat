@@ -80,7 +80,13 @@ pub struct DirectMftPageSource {
     ancestors: Vec<crate::snapshot::Entry>,
     current: crate::snapshot::Entry,
     next_materialize: Option<tokio::time::Instant>,
-    failed: bool,
+    failed: Option<DirectSourceFailure>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DirectSourceFailure {
+    CancelledRead,
+    Invalid,
 }
 
 impl DirectMftPageSource {
@@ -161,7 +167,7 @@ impl DirectMftPageSource {
             ancestors,
             current,
             next_materialize: None,
-            failed: false,
+            failed: None,
         })
     }
 
@@ -169,11 +175,36 @@ impl DirectMftPageSource {
         self.current.id
     }
 
+    fn inherit_deadline(&self, mut next: Self) -> Self {
+        next.next_materialize = self.next_materialize;
+        next
+    }
+
+    /// Reopen the same directory after an in-flight read was cancelled.
+    pub fn restart(&self) -> Result<Self, Error> {
+        if self.failed == Some(DirectSourceFailure::Invalid) {
+            return Err(Error::Protocol(
+                "direct MFT page source must be restarted from the root".into(),
+            ));
+        }
+        Self::for_directory(
+            self.client.clone(),
+            self.scope_root.clone(),
+            self.instance.clone(),
+            self.page_limit,
+            self.ancestors.clone(),
+            self.current.clone(),
+            self.accumulated.max_entries,
+            self.accumulated.max_path_bytes,
+        )
+        .map(|next| self.inherit_deadline(next))
+    }
+
     /// Open a directory already observed in this source. Its server identity
     /// stays tied to the same instance and its ancestors remain available for
     /// map navigation; the new directory is read from its first page.
     pub fn open_child(&self, id: crate::snapshot::EntryId) -> Result<Self, Error> {
-        if self.failed {
+        if self.failed == Some(DirectSourceFailure::Invalid) {
             return Err(Error::Protocol(
                 "direct MFT page source must be restarted".into(),
             ));
@@ -208,11 +239,12 @@ impl DirectMftPageSource {
             self.accumulated.max_entries,
             self.accumulated.max_path_bytes,
         )
+        .map(|next| self.inherit_deadline(next))
     }
 
     /// Return to an ancestor by re-reading its pages under the same instance.
     pub fn open_parent(&self) -> Result<Option<Self>, Error> {
-        if self.failed {
+        if self.failed == Some(DirectSourceFailure::Invalid) {
             return Err(Error::Protocol(
                 "direct MFT page source must be restarted".into(),
             ));
@@ -231,7 +263,34 @@ impl DirectMftPageSource {
             self.accumulated.max_entries,
             self.accumulated.max_path_bytes,
         )
-        .map(Some)
+        .map(|next| Some(self.inherit_deadline(next)))
+    }
+
+    /// Select an already-observed child or an ancestor after cancelling an
+    /// in-flight page. A fresh pager revalidates the same service instance.
+    pub fn navigate_to(&self, id: crate::snapshot::EntryId) -> Result<Option<Self>, Error> {
+        if self.failed == Some(DirectSourceFailure::Invalid) {
+            return Err(Error::Protocol(
+                "direct MFT page source must be restarted".into(),
+            ));
+        }
+        if id == self.current.id {
+            return Ok(None);
+        }
+        if let Some(index) = self.ancestors.iter().position(|entry| entry.id == id) {
+            return Self::for_directory(
+                self.client.clone(),
+                self.scope_root.clone(),
+                self.instance.clone(),
+                self.page_limit,
+                self.ancestors[..index].to_vec(),
+                self.ancestors[index].clone(),
+                self.accumulated.max_entries,
+                self.accumulated.max_path_bytes,
+            )
+            .map(|next| Some(self.inherit_deadline(next)));
+        }
+        self.open_child(id).map(Some)
     }
 
     fn with_ancestors(&self, snapshot: Snapshot) -> Result<Snapshot, Error> {
@@ -274,7 +333,7 @@ impl DirectMftPageSource {
 
 impl IncrementalDirectorySource for DirectMftPageSource {
     async fn next_snapshot(&mut self) -> Result<Option<DirectSnapshotPage>, Error> {
-        if self.failed {
+        if self.failed.is_some() {
             return Err(Error::Protocol(
                 "direct MFT page source must be restarted".into(),
             ));
@@ -286,13 +345,13 @@ impl IncrementalDirectorySource for DirectMftPageSource {
         // Poison this source if the future is dropped in flight; retrying it
         // could otherwise silently skip a page.
         struct ReadGuard<'a> {
-            failed: &'a mut bool,
+            failed: &'a mut Option<DirectSourceFailure>,
             complete: bool,
         }
         impl Drop for ReadGuard<'_> {
             fn drop(&mut self) {
                 if !self.complete {
-                    *self.failed = true;
+                    *self.failed = Some(DirectSourceFailure::CancelledRead);
                 }
             }
         }
@@ -362,7 +421,7 @@ impl IncrementalDirectorySource for DirectMftPageSource {
         let (entries, has_more) = match response {
             Ok(value) => value,
             Err(error) => {
-                self.failed = true;
+                self.failed = Some(DirectSourceFailure::Invalid);
                 return Err(error);
             }
         };
@@ -376,7 +435,7 @@ impl IncrementalDirectorySource for DirectMftPageSource {
             {
                 Ok(snapshot) => Some(snapshot),
                 Err(error) => {
-                    self.failed = true;
+                    self.failed = Some(DirectSourceFailure::Invalid);
                     return Err(error);
                 }
             }
@@ -663,7 +722,10 @@ mod direct_page_tests {
             allocated: Bytes::Unknown,
         };
         source.accumulated.accept(vec![child_dir.clone()]).unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        source.next_materialize = Some(deadline);
         let mut nested = source.open_child(EntryId(2)).unwrap();
+        assert_eq!(nested.next_materialize, Some(deadline));
         let mut leaf = child(&child_dir.entry.path);
         leaf.entry.id = EntryId(3);
         leaf.entry.parent = Some(EntryId(2));
@@ -676,8 +738,18 @@ mod direct_page_tests {
         assert_eq!(snapshot.entry(EntryId(3)).unwrap().parent, Some(EntryId(2)));
         let parent = nested.open_parent().unwrap().unwrap();
         assert_eq!(parent.directory_id(), EntryId(1));
+        assert_eq!(parent.next_materialize, Some(deadline));
         assert!(parent.open_parent().unwrap().is_none());
-        nested.failed = true;
+        nested.failed = Some(DirectSourceFailure::CancelledRead);
+        assert_eq!(
+            nested
+                .navigate_to(EntryId(1))
+                .unwrap()
+                .unwrap()
+                .directory_id(),
+            EntryId(1)
+        );
+        nested.failed = Some(DirectSourceFailure::Invalid);
         assert!(nested.open_parent().is_err());
     }
 
@@ -796,7 +868,11 @@ mod direct_page_tests {
             3,
             "page reads should not wait for rendering"
         );
-        assert!(source.failed, "cancelled buffered pages must not be reused");
+        assert_eq!(
+            source.failed,
+            Some(DirectSourceFailure::CancelledRead),
+            "cancelled buffered pages must not be reused"
+        );
         assert!(api.detach_direct(&root).unwrap());
         worker.join().unwrap().unwrap();
     }
