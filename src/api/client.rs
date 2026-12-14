@@ -469,14 +469,13 @@ impl Client {
                     break;
                 };
                 for entry in page.entries {
-                    if entry.entry.path == current {
-                        if entry.entry.kind != crate::snapshot::EntryKind::Directory
-                            || found.replace(entry.entry.id).is_some()
-                        {
-                            return Err(Error::Protocol(
-                                "direct MFT path is ambiguous or not a directory".into(),
-                            ));
-                        }
+                    if entry.entry.path == current
+                        && (entry.entry.kind != crate::snapshot::EntryKind::Directory
+                            || found.replace(entry.entry.id).is_some())
+                    {
+                        return Err(Error::Protocol(
+                            "direct MFT path is ambiguous or not a directory".into(),
+                        ));
                     }
                 }
                 if pager.done {

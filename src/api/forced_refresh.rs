@@ -233,6 +233,10 @@ pub enum ForcedRefreshResult {
 }
 
 /// Provisional frames are never committed evidence or cleanup authority.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "bounded preview updates are transferred as a single value"
+)]
 pub enum ForcedRefreshUpdate {
     /// A committed stream revision was acknowledged; previews remain provisional.
     Committed {

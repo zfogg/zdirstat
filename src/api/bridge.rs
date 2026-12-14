@@ -249,6 +249,10 @@ pub enum Request {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "bounded responses avoid a separate per-page allocation"
+)]
 pub enum Response {
     /// A fresh unpredictable value on each indexer start fences old tickets.
     Hello {

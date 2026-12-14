@@ -266,19 +266,18 @@ impl LocalScanFeed {
     }
 
     pub fn browse_remote_directory(&self, directory: Option<EntryId>) {
-        if let Some(selected) = &self.remote_directory {
-            if let Ok(mut selected) = selected.lock()
-                && selected.directory != directory
+        if let Some(selected) = &self.remote_directory
+            && let Ok(mut selected) = selected.lock()
+            && selected.directory != directory
+        {
+            *selected = crate::api::PreviewBrowse {
+                directory,
+                ..Default::default()
+            };
+            if let Some(page) = &self.remote_page
+                && let Ok(mut page) = page.lock()
             {
-                *selected = crate::api::PreviewBrowse {
-                    directory,
-                    ..Default::default()
-                };
-                if let Some(page) = &self.remote_page
-                    && let Ok(mut page) = page.lock()
-                {
-                    *page = None;
-                }
+                *page = None;
             }
         }
     }

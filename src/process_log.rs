@@ -41,9 +41,8 @@ pub fn initialize(mode: Mode) {
 pub fn record(message: &str) {
     if let Some(log) = LOG.get()
         && let Ok(mut file) = log.lock()
+        && let Err(error) = writeln!(file, "{message}")
     {
-        if let Err(error) = writeln!(file, "{message}") {
-            eprintln!("zdirstat: could not write process log: {error}");
-        }
+        eprintln!("zdirstat: could not write process log: {error}");
     }
 }

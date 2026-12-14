@@ -255,22 +255,19 @@ impl PreviewRegistry {
             }
             if let Some(previous) = slot.handle.as_ref().filter(|previous| {
                 (previous.generation, previous.epoch) == (handle.generation, handle.epoch)
-            }) {
-                if previous.base != handle.base
-                    || handle.revision < previous.revision
-                    || handle.files_sized < previous.files_sized
-                    || handle.files_found < previous.files_found
-                    || (previous.discovery_complete
-                        && (!handle.discovery_complete
-                            || handle.files_found != previous.files_found))
-                    || previous.index.pinned.as_ref().map(|pinned| pinned.identity)
-                        != handle.index.pinned.as_ref().map(|pinned| pinned.identity)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "preview revision is stale",
-                    ));
-                }
+            }) && (previous.base != handle.base
+                || handle.revision < previous.revision
+                || handle.files_sized < previous.files_sized
+                || handle.files_found < previous.files_found
+                || (previous.discovery_complete
+                    && (!handle.discovery_complete || handle.files_found != previous.files_found))
+                || previous.index.pinned.as_ref().map(|pinned| pinned.identity)
+                    != handle.index.pinned.as_ref().map(|pinned| pinned.identity))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "preview revision is stale",
+                ));
             }
         } else if roots.len() >= Self::MAX_ROOTS {
             return Err(io::Error::new(

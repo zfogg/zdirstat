@@ -1512,7 +1512,8 @@ impl DirectoryFrontier for TemporaryFrontier {
 
     fn dequeue(&mut self) -> io::Result<Option<DirectoryNode>> {
         use rusqlite::OptionalExtension;
-        let row: Option<(i64, Vec<u8>, Vec<u8>, Vec<u8>)> = self.connection.query_row(
+        type FrontierRow = (i64, Vec<u8>, Vec<u8>, Vec<u8>);
+        let row: Option<FrontierRow> = self.connection.query_row(
             "SELECT sequence, reference, entry_id, path FROM directories WHERE pending=1 ORDER BY sequence LIMIT 1",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
@@ -2191,10 +2192,6 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
 
     /// Advance a traversal and update its provisional directory totals before
     /// returning any of the batch to a caller.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "source, state, limits and cancellation are independent"
-    )]
     pub fn next_batch_with_totals<S: MetadataSource<Position = P>>(
         &mut self,
         source: &S,
