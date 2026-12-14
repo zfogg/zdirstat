@@ -3271,7 +3271,7 @@ mod tests {
     #[tokio::test]
     async fn proxy_forwards_force_admission_and_completion() {
         let fake = Arc::new(Fake(Mutex::new(None)));
-        let (_preview, receiver) = tokio::sync::watch::channel(None);
+        let (_preview, receiver) = tokio::sync::watch::channel(super::super::PreviewUpdates::new());
         let (client, server) = tokio::io::duplex(1024);
         let server = tokio::spawn(serve_indexer(
             server,
@@ -3296,7 +3296,7 @@ mod tests {
     #[tokio::test]
     async fn proxy_fails_pending_refresh_when_connection_drops() {
         let fake = Arc::new(Fake(Mutex::new(None)));
-        let (_preview, receiver) = tokio::sync::watch::channel(None);
+        let (_preview, receiver) = tokio::sync::watch::channel(super::super::PreviewUpdates::new());
         let (client, server) = tokio::io::duplex(1024);
         let server = tokio::spawn(serve_indexer(server, fake, "a".repeat(32), receiver));
         let (proxy, commands) = channel(vec!["/fixture".into()]);
@@ -3322,7 +3322,7 @@ mod tests {
     #[tokio::test]
     async fn reconnect_does_not_reuse_a_refresh_generation() {
         let fake = Arc::new(Fake(Mutex::new(None)));
-        let (_preview, receiver) = tokio::sync::watch::channel(None);
+        let (_preview, receiver) = tokio::sync::watch::channel(super::super::PreviewUpdates::new());
         let (proxy, mut commands) = channel(vec!["/fixture".into()]);
         let mut generations = Vec::new();
         for instance in ["a", "b"] {

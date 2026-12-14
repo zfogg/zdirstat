@@ -426,18 +426,21 @@ pub mod unix;
 #[cfg(windows)]
 pub mod windows;
 
-/// A sequence lets a slow bridge detect coalesced preview updates and
-/// invalidate any provisional state it can no longer track reliably.
+/// The latest complete provisional state for one root.
 #[derive(Clone)]
 pub struct SequencedPreview {
     pub sequence: u64,
+    generation: u64,
+    retained_bytes: usize,
     pub preview: crate::daemon::Preview,
     registry: crate::index::preview::PreviewRegistry,
 }
 
+pub type PreviewUpdates = BTreeMap<std::path::PathBuf, std::sync::Arc<SequencedPreview>>;
+
 type PreviewState = (
     u64,
-    tokio::sync::watch::Sender<Option<SequencedPreview>>,
+    tokio::sync::watch::Sender<PreviewUpdates>,
     crate::index::preview::PreviewRegistry,
     BTreeMap<u64, (std::path::PathBuf, u64)>,
 );
@@ -446,8 +449,8 @@ type PreviewState = (
 pub struct PreviewPublisher(std::sync::Arc<std::sync::Mutex<PreviewState>>);
 
 impl PreviewPublisher {
-    pub fn channel() -> (Self, tokio::sync::watch::Receiver<Option<SequencedPreview>>) {
-        let (sender, receiver) = tokio::sync::watch::channel(None);
+    pub fn channel() -> (Self, tokio::sync::watch::Receiver<PreviewUpdates>) {
+        let (sender, receiver) = tokio::sync::watch::channel(BTreeMap::new());
         (
             Self(std::sync::Arc::new(std::sync::Mutex::new((
                 0,
@@ -460,7 +463,111 @@ impl PreviewPublisher {
     }
 
     pub fn publish(&self, preview: crate::daemon::Preview) {
+        self.publish_with_limit(preview, 63 * 1024 * 1024);
+    }
+
+    fn publish_with_limit(&self, mut preview: crate::daemon::Preview, limit: usize) {
         let mut state = self.0.lock().expect("preview publisher lock");
+        let (root, generation, base, cost) = match &preview {
+            crate::daemon::Preview::Snapshot {
+                generation,
+                base,
+                root,
+                snapshot,
+            } => {
+                let entries = snapshot.entries().fold(0usize, |bytes, entry| {
+                    bytes
+                        .saturating_add(2048)
+                        .saturating_add(entry.path.as_os_str().len().saturating_mul(4))
+                });
+                let issues = snapshot.issues().iter().fold(0usize, |bytes, issue| {
+                    bytes
+                        .saturating_add(1024)
+                        .saturating_add(issue.path.as_os_str().len().saturating_mul(4))
+                        .saturating_add(issue.message.len())
+                });
+                (
+                    root.clone(),
+                    *generation,
+                    *base,
+                    entries.saturating_add(issues),
+                )
+            }
+            crate::daemon::Preview::Paged(handle) => {
+                (handle.root.clone(), handle.generation, handle.base, 4096)
+            }
+            crate::daemon::Preview::Failed {
+                generation,
+                base,
+                root,
+                message,
+            } => (
+                root.clone(),
+                *generation,
+                *base,
+                4096usize.saturating_add(message.len()),
+            ),
+            crate::daemon::Preview::Clear { generation } => {
+                let current = state.1.borrow();
+                let Some((root, prior)) = current
+                    .iter()
+                    .find(|(_, prior)| prior.generation == *generation)
+                else {
+                    return;
+                };
+                let base = match &prior.preview {
+                    crate::daemon::Preview::Snapshot { base, .. }
+                    | crate::daemon::Preview::Failed { base, .. } => *base,
+                    crate::daemon::Preview::Paged(handle) => handle.base,
+                    _ => return,
+                };
+                (root.clone(), *generation, base, 4096)
+            }
+            crate::daemon::Preview::RemotePaged { .. } => return,
+        };
+        let (count, bytes, exists) = {
+            let current = state.1.borrow();
+            (
+                current.len(),
+                current
+                    .iter()
+                    .filter(|(path, _)| **path != root)
+                    .fold(0usize, |bytes, (_, item)| {
+                        bytes.saturating_add(item.retained_bytes)
+                    }),
+                current.contains_key(&root),
+            )
+        };
+        if !exists && count >= MAX_PENDING {
+            eprintln!("zdirstat bridge preview root limit reached");
+            return;
+        }
+        // Reserve room for failure and clear markers so overflow cannot hide
+        // the invalidation of an already-published root.
+        let cost = if !matches!(preview, crate::daemon::Preview::Clear { .. })
+            && bytes.saturating_add(cost) > limit
+        {
+            preview = crate::daemon::Preview::Failed {
+                generation,
+                base,
+                root: root.clone(),
+                message: "Live previews exceed the indexer memory limit".into(),
+            };
+            4096
+        } else {
+            cost
+        };
+        let keep_paged = matches!(preview, crate::daemon::Preview::Paged(_));
+        let obsolete: Vec<_> = state
+            .3
+            .iter()
+            .filter(|(old, (path, _))| path == &root && (!keep_paged || **old != generation))
+            .map(|(old, (path, epoch))| (*old, path.clone(), *epoch))
+            .collect();
+        for (old, path, epoch) in obsolete {
+            state.3.remove(&old);
+            let _ = state.2.close(&path, old, epoch);
+        }
         match &preview {
             crate::daemon::Preview::Paged(handle) => {
                 if let Err(error) = state.2.publish(handle.clone()) {
@@ -483,12 +590,21 @@ impl PreviewPublisher {
             crate::daemon::Preview::Snapshot { .. }
             | crate::daemon::Preview::RemotePaged { .. } => {}
         }
-        state.0 = state.0.saturating_add(1);
-        state.1.send_replace(Some(SequencedPreview {
+        let Some(next) = state.0.checked_add(1) else {
+            eprintln!("zdirstat bridge preview sequence exhausted");
+            return;
+        };
+        state.0 = next;
+        let update = std::sync::Arc::new(SequencedPreview {
             sequence: state.0,
+            generation,
+            retained_bytes: cost,
             preview,
             registry: state.2.clone(),
-        }));
+        });
+        state.1.send_modify(|current| {
+            current.insert(root, update);
+        });
     }
 }
 
@@ -872,7 +988,7 @@ pub async fn serve_indexer<S>(
     stream: S,
     control: std::sync::Arc<dyn IndexerControl>,
     instance: String,
-    previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
+    previews: tokio::sync::watch::Receiver<PreviewUpdates>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -884,7 +1000,7 @@ pub async fn serve_indexer_with_progress<S>(
     stream: S,
     control: std::sync::Arc<dyn IndexerControl>,
     instance: String,
-    previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
+    previews: tokio::sync::watch::Receiver<PreviewUpdates>,
     progress: Option<
         tokio::sync::watch::Receiver<
             std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<super::Progress>>,
@@ -909,7 +1025,7 @@ async fn serve_indexer_with_leases<S>(
     stream: S,
     control: std::sync::Arc<dyn IndexerControl>,
     instance: String,
-    mut previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
+    mut previews: tokio::sync::watch::Receiver<PreviewUpdates>,
     mut progress: Option<
         tokio::sync::watch::Receiver<
             std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<super::Progress>>,
@@ -982,8 +1098,8 @@ where
         let mut direct = FuturesUnordered::new();
         let mut restarts = FuturesUnordered::new();
         let mut direct_only = false;
-        let mut last_preview = BTreeMap::<u64, (crate::index::Revision, std::path::PathBuf)>::new();
-        let mut last_sequence = None;
+        let mut last_preview = BTreeMap::<std::path::PathBuf, (u64, crate::index::Revision)>::new();
+        let mut last_sequences = BTreeMap::<std::path::PathBuf, u64>::new();
         loop {
             tokio::select! {
                 request = requests.recv() => {
@@ -1069,7 +1185,7 @@ where
                             }
                         }
                         Request::PreviewPage { request: page_request } => {
-                            let registry = previews.borrow().as_ref().map(|update| update.registry.clone());
+                            let registry = previews.borrow().values().next().map(|update| update.registry.clone());
                             if active.len() >= MAX_PENDING
                                 || page_request.instance != instance
                                 || !control.roots().contains(&page_request.root)
@@ -1208,50 +1324,37 @@ where
                 }
                 changed = previews.changed(), if !direct_only => {
                     if changed.is_err() { return Ok(()); }
-                    let update = previews.borrow_and_update().clone();
-                    if let Some(update) = &update {
-                        if last_sequence.is_some_and(|last: u64| last.checked_add(1) != Some(update.sequence)) {
-                            for (generation, (base, root)) in std::mem::take(&mut last_preview) {
-                                let event = StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, paged: None, problem: None };
-                                send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?;
+                    let updates = previews.borrow_and_update().clone();
+                    for (root, update) in updates {
+                        if last_sequences.get(&root) == Some(&update.sequence) { continue; }
+                        last_sequences.insert(root.clone(), update.sequence);
+                        if let Some((old, base)) = last_preview.get(&root).copied()
+                            && old != update.generation
+                        {
+                            let event = StreamEvent::Preview { generation: old, instance: instance.clone(), base, root: root.clone(), snapshot: None, paged: None, problem: None };
+                            send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?;
+                            last_preview.remove(&root);
+                        }
+                        let event = match &update.preview {
+                            crate::daemon::Preview::Snapshot { generation, base, snapshot, .. } => {
+                                last_preview.insert(root.clone(), (*generation, *base));
+                                Some(StreamEvent::Preview { generation: *generation, instance: instance.clone(), base: *base, root: root.clone(), snapshot: Some(Box::new(super::SnapshotData::from_snapshot(snapshot.clone(), None, Vec::new()))), paged: None, problem: None })
                             }
-                        }
-                        last_sequence = Some(update.sequence);
+                            crate::daemon::Preview::Failed { generation, base, message, .. } => {
+                                last_preview.insert(root.clone(), (*generation, *base));
+                                Some(StreamEvent::Preview { generation: *generation, instance: instance.clone(), base: *base, root: root.clone(), snapshot: None, paged: None, problem: Some(message.clone()) })
+                            }
+                            crate::daemon::Preview::Clear { generation } => {
+                                last_preview.remove(&root).map(|(_, base)| StreamEvent::Preview { generation: *generation, instance: instance.clone(), base, root: root.clone(), snapshot: None, paged: None, problem: None })
+                            }
+                            crate::daemon::Preview::Paged(handle) => {
+                                last_preview.insert(root.clone(), (handle.generation, handle.base));
+                                Some(StreamEvent::Preview { generation: handle.generation, instance: instance.clone(), base: handle.base, root: root.clone(), snapshot: None, paged: Some(super::PreviewDescriptor { epoch: handle.epoch, revision: handle.revision, files_sized: handle.files_sized, files_found: handle.files_found, discovery_complete: handle.discovery_complete }), problem: None })
+                            }
+                            crate::daemon::Preview::RemotePaged { .. } => None,
+                        };
+                        if let Some(event) = event { send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?; }
                     }
-                    let preview = update.map(|update| update.preview);
-                    let new_generation = match &preview {
-                        Some(crate::daemon::Preview::Snapshot { generation, .. })
-                        | Some(crate::daemon::Preview::Failed { generation, .. }) => Some(*generation),
-                        Some(crate::daemon::Preview::Paged(handle)) => Some(handle.generation),
-                        _ => None,
-                    };
-                    if last_preview.len() == MAX_PENDING
-                        && new_generation.is_some_and(|generation| !last_preview.contains_key(&generation))
-                        && let Some((generation, (base, root))) = last_preview.pop_first()
-                    {
-                        let event = StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, paged: None, problem: None };
-                        send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?;
-                    }
-                    let event = match preview {
-                        Some(crate::daemon::Preview::Snapshot { generation, base, root, snapshot }) => {
-                            last_preview.insert(generation, (base, root.clone()));
-                            Some(StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: Some(Box::new(super::SnapshotData::from_snapshot(snapshot, None, Vec::new()))), paged: None, problem: None })
-                        }
-                        Some(crate::daemon::Preview::Failed { generation, base, root, message }) => {
-                            last_preview.insert(generation, (base, root.clone()));
-                            Some(StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, paged: None, problem: Some(message) })
-                        }
-                        Some(crate::daemon::Preview::Clear { generation }) => {
-                            last_preview.remove(&generation).map(|(base, root)| StreamEvent::Preview { generation, instance: instance.clone(), base, root, snapshot: None, paged: None, problem: None })
-                        }
-                        Some(crate::daemon::Preview::Paged(handle)) => {
-                            last_preview.insert(handle.generation, (handle.base, handle.root.clone()));
-                            Some(StreamEvent::Preview { generation: handle.generation, instance: instance.clone(), base: handle.base, root: handle.root.clone(), snapshot: None, paged: Some(super::PreviewDescriptor { epoch: handle.epoch, revision: handle.revision, files_sized: handle.files_sized, files_found: handle.files_found, discovery_complete: handle.discovery_complete }), problem: None })
-                        }
-                        Some(crate::daemon::Preview::RemotePaged { .. }) => None,
-                        None => None,
-                    };
-                    if let Some(event) = event { send(&mut writer, 0, Response::Event { event: Box::new(event) }).await?; }
                 }
             }
         }
@@ -2252,7 +2355,7 @@ mod tests {
     #[tokio::test]
     async fn cancelling_session_closes_the_connection() {
         let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
-        let (_previews, receiver) = tokio::sync::watch::channel(None);
+        let (_previews, receiver) = tokio::sync::watch::channel(BTreeMap::new());
         let (mut client, server) = tokio::io::duplex(256);
         let worker = tokio::spawn(serve_indexer(server, control, "a".repeat(32), receiver));
         assert!(matches!(
@@ -2276,7 +2379,7 @@ mod tests {
     #[tokio::test]
     async fn indexer_session_rejects_an_oversized_request_before_reading_its_body() {
         let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
-        let (_previews, receiver) = tokio::sync::watch::channel(None);
+        let (_previews, receiver) = tokio::sync::watch::channel(BTreeMap::new());
         let (mut client, server) = tokio::io::duplex(256);
         let worker = tokio::spawn(serve_indexer(server, control, "a".repeat(32), receiver));
         let _ = read_frame_async::<Response>(&mut client).await.unwrap();
@@ -2309,6 +2412,66 @@ mod tests {
         );
         drop(previews);
         worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_indexer_bridge_receives_each_roots_latest_preview() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (publisher, receiver) = PreviewPublisher::channel();
+        for (generation, root) in [(1, "/first"), (2, "/second")] {
+            publisher.publish(crate::daemon::Preview::Failed {
+                generation,
+                base: crate::index::Revision(4),
+                root: root.into(),
+                message: "scan failed".into(),
+            });
+        }
+        let (mut client, server) = tokio::io::duplex(65536);
+        let worker = tokio::spawn(serve_indexer(server, control, "a".repeat(32), receiver));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        let mut generations = std::collections::BTreeSet::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while generations.len() < 2 {
+                if let Response::Event { event } = read_frame_async::<Response>(&mut client)
+                    .await
+                    .unwrap()
+                    .message
+                    && let StreamEvent::Preview {
+                        generation,
+                        problem: Some(_),
+                        ..
+                    } = *event
+                {
+                    generations.insert(generation);
+                }
+            }
+        })
+        .await
+        .expect("bridge omitted an active root");
+        assert_eq!(generations, std::collections::BTreeSet::from([1, 2]));
+        worker.abort();
+    }
+
+    #[test]
+    fn bridge_preview_limit_reports_failure_and_still_allows_clear() {
+        let (publisher, receiver) = PreviewPublisher::channel();
+        let root = std::path::PathBuf::from("/fixture");
+        publisher.publish_with_limit(
+            crate::daemon::Preview::Failed {
+                generation: 7,
+                base: crate::index::Revision(0),
+                root: root.clone(),
+                message: "original".into(),
+            },
+            0,
+        );
+        assert!(matches!(&receiver.borrow().get(&root).unwrap().preview,
+            crate::daemon::Preview::Failed { message, .. } if message.contains("memory limit")));
+        publisher.publish_with_limit(crate::daemon::Preview::Clear { generation: 7 }, 0);
+        assert!(matches!(
+            &receiver.borrow().get(&root).unwrap().preview,
+            crate::daemon::Preview::Clear { generation: 7 }
+        ));
     }
 
     #[tokio::test]
@@ -2503,6 +2666,35 @@ mod tests {
             root: "/second".into(),
             message: "second".into(),
         });
+        let reset = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert!(
+            matches!(reset.message, Response::Event { event } if matches!(*event, StreamEvent::Preview { generation: 1, snapshot: None, problem: None, .. }))
+        );
+        let next = read_frame_async::<Response>(&mut client).await.unwrap();
+        assert!(
+            matches!(next.message, Response::Event { event } if matches!(*event, StreamEvent::Preview { generation: 2, problem: Some(_), .. }))
+        );
+        drop(previews);
+        worker.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn coalesced_replacement_clears_previous_generation_on_same_root() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (previews, receiver) = PreviewPublisher::channel();
+        let (mut client, server) = tokio::io::duplex(4096);
+        let worker = tokio::spawn(serve_indexer(server, control, "d".repeat(32), receiver));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        let failed = |generation| crate::daemon::Preview::Failed {
+            generation,
+            base: crate::index::Revision(generation),
+            root: "/root".into(),
+            message: "failed".into(),
+        };
+        previews.publish(failed(1));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        previews.publish(crate::daemon::Preview::Clear { generation: 1 });
+        previews.publish(failed(2));
         let reset = read_frame_async::<Response>(&mut client).await.unwrap();
         assert!(
             matches!(reset.message, Response::Event { event } if matches!(*event, StreamEvent::Preview { generation: 1, snapshot: None, problem: None, .. }))

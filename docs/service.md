@@ -119,8 +119,11 @@ The separate `zdirstat index` process and a read-only `zdirstat server` can use
 the same `--index-file PATH`. The server discovers the indexer's verified direct
 sources through an authenticated local bridge. The bridge transfers bounded
 pages and fresh scan batches; a lost connection invalidates its active source,
-and a new connection starts a new generation before streaming again. Direct
-results remain provisional, including after reconnect: notifications alone do
+and a new connection starts a new generation before streaming again. Walk
+previews retain the latest state independently for up to 64 roots; if
+their estimated retained size exceeds the bridge's 63 MiB budget, the affected
+preview reports a memory-limit error while indexing continues.
+Direct results remain provisional, including after reconnect: notifications alone do
 not prove that every filesystem change was observed. A matching Windows USN
 journal position by itself also cannot prove an unchanged live snapshot,
 because repeated writes through an open handle may be coalesced. If the root

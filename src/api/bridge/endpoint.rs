@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::{io, path::Path, sync::Arc};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::{IndexerControl, RootRequest, SequencedPreview, serve_indexer_with_leases};
+use super::{IndexerControl, PreviewUpdates, RootRequest, serve_indexer_with_leases};
 use crate::api::WriterLease;
 
 pub trait LocalStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -56,7 +56,7 @@ pub fn listen(
     database: &Path,
     lease: Arc<WriterLease>,
     control: Arc<dyn IndexerControl>,
-    previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
+    previews: tokio::sync::watch::Receiver<PreviewUpdates>,
 ) -> io::Result<Listener> {
     listen_with_progress(database, lease, control, previews, None)
 }
@@ -65,7 +65,7 @@ pub fn listen_with_progress(
     database: &Path,
     lease: Arc<WriterLease>,
     control: Arc<dyn IndexerControl>,
-    previews: tokio::sync::watch::Receiver<Option<SequencedPreview>>,
+    previews: tokio::sync::watch::Receiver<PreviewUpdates>,
     progress: Option<
         tokio::sync::watch::Receiver<
             std::collections::BTreeMap<std::path::PathBuf, std::sync::Arc<crate::api::Progress>>,
@@ -181,7 +181,7 @@ mod tests {
         let (lease, database) =
             WriterLease::acquire_for_index(temp.path(), &temp.path().join("index.sqlite")).unwrap();
         let lease = Arc::new(lease);
-        let (_previews, receiver) = tokio::sync::watch::channel(None);
+        let (_previews, receiver) = tokio::sync::watch::channel(PreviewUpdates::new());
         let _listener = listen(&database, lease.clone(), Arc::new(Fake), receiver.clone()).unwrap();
         assert!(listen(&database, lease, Arc::new(Fake), receiver).is_err());
         let mut client = connect(&database).await.unwrap();
