@@ -190,6 +190,10 @@ impl Client {
         self.post("/v1/query", query, false).await
     }
 
+    pub async fn root_query(&self, query: &super::RootQueryRequest) -> Result<QueryResult, Error> {
+        self.post("/v1/root-query", query, false).await
+    }
+
     pub async fn index_report(
         &self,
         request: &super::IndexReportRequest,

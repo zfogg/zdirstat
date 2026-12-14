@@ -769,15 +769,18 @@ pub(super) fn resolve_remote_directory(
                 continue;
             }
             for path in [&requested, &canonical] {
-                let query = |path: &Path| api::QueryRequest {
+                if !dunce::simplified(path).starts_with(dunce::simplified(&root.root)) {
+                    continue;
+                }
+                let query = |path: &Path| api::RootQueryRequest {
                     root: root.root.clone(),
-                    watermark: Some(status.watermark),
+                    revision: root.revision,
                     query: api::Query::ByPath {
                         path: path.to_owned(),
                     },
                 };
-                let response = client.query(&query(path)).await?;
-                if response.watermark != status.watermark || response.entries.len() > 1 {
+                let response = client.root_query(&query(path)).await?;
+                if response.watermark < status.watermark || response.entries.len() > 1 {
                     return Err("indexed directory lookup returned an inconsistent result".into());
                 }
                 if let Some(directory) = response.entries.into_iter().next() {
@@ -791,10 +794,11 @@ pub(super) fn resolve_remote_directory(
                     {
                         return Err("indexed directory lookup returned a different path".into());
                     }
-                    let source = client.query(&query(&root.root)).await?;
-                    if source.watermark != status.watermark || source.entries.len() != 1 {
+                    let source = client.root_query(&query(&root.root)).await?;
+                    if source.watermark < response.watermark || source.entries.len() != 1 {
                         return Err("indexed source root is missing or changed".into());
                     }
+                    let revision = source.watermark;
                     let source = source.entries.into_iter().next().expect("one source").entry;
                     if source.path != root.root || source.parent.is_some() {
                         return Err("indexed source root is inconsistent".into());
@@ -802,7 +806,7 @@ pub(super) fn resolve_remote_directory(
                     return Ok(api::LocalDirectory {
                         source,
                         directory: directory.entry,
-                        revision: status.watermark,
+                        revision,
                         require_exact_revision: false,
                     });
                 }

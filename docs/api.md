@@ -92,6 +92,14 @@ counts are unsigned 64-bit JSON integers.
 | `POST /v1/reconcile`       | Reconcile a configured root after a mutation. The request includes the native `root` and an optional native `path` strictly below it. A path request re-observes that name or a containing branch, including deletion and atomic replacement. Omitting the path requests a full root scan. Returns `complete` after the commit and publication, `busy` if admission was unavailable, or `still_running` when the 20-second wait expires. An out-of-scope root returns 403. |
 | `GET /v1/stream?after=N`   | WebSocket upgrade and global journal subscription after revision N.                                                                                                                                                                                                                                                                                                                                                                                                        |
 
+For a single root, `POST /v1/root-query` accepts `root`, its committed `revision` from
+`/v1/status`, and the same `query` as `/v1/query`. Each page checks that root revision in the
+same database read and returns the global watermark observed by that read. Commits to other roots
+may advance that watermark; a change to the requested root returns HTTP 409. This fence does not
+provide a common snapshot across different roots. `POST /v1/index-report` accepts the same `root`
+and root `revision` and returns scan times, issues, and the observed global watermark under the
+same root-revision check.
+
 The `query.op` value is `entry` with `id`, `by_path` with `path`, `ancestry` with `id`,
 or `page` with `after`, `limit`, and `filter`. Ancestry starts with the hit and walks toward
 the root. Pages range from 1 to 512 entries in ascending ID order. The filter is

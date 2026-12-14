@@ -22,11 +22,11 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 const BATCH: usize = 256;
 
 /// Copy a single pinned source into temporary staging in bounded pages.
-/// A changed watermark aborts the operation instead of mixing revisions.
+/// A changed root revision aborts the operation instead of mixing revisions.
 pub(super) async fn load(
     client: &crate::api::Client,
     root: &Path,
-    revision: crate::index::Revision,
+    fence: (crate::index::Revision, crate::index::Revision),
     source: AgeSource,
     times: SnapshotTimes,
     fresh_scope: Option<&Path>,
@@ -37,11 +37,12 @@ pub(super) async fn load(
     let mut cursor = None;
     let mut root_id = None;
     let mut files = 0_u64;
+    let (revision, mut watermark) = fence;
     loop {
         let page = client
-            .query(&crate::api::QueryRequest {
+            .root_query(&crate::api::RootQueryRequest {
                 root: root.to_owned(),
-                watermark: Some(revision),
+                revision,
                 query: crate::api::Query::Page {
                     after: cursor,
                     limit: BATCH as u32,
@@ -49,13 +50,14 @@ pub(super) async fn load(
                 },
             })
             .await?;
-        if page.watermark != revision || page.entries.len() > BATCH {
+        if page.watermark < watermark || page.entries.len() > BATCH {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "indexed map page changed or exceeded its limit",
             )
             .into());
         }
+        watermark = page.watermark;
         let mut last = cursor;
         let mut entries = Vec::with_capacity(page.entries.len());
         for indexed in page.entries {
@@ -151,16 +153,19 @@ pub async fn indexed_layout(
             continue;
         }
         for path in [requested, canonical] {
+            if crate::query::scope_in_root(path, &root.root).is_none() {
+                continue;
+            }
             let response = client
-                .query(&crate::api::QueryRequest {
+                .root_query(&crate::api::RootQueryRequest {
                     root: root.root.clone(),
-                    watermark: Some(revision),
+                    revision: root.revision,
                     query: crate::api::Query::ByPath {
                         path: path.to_owned(),
                     },
                 })
                 .await?;
-            if response.watermark != revision || response.entries.len() > 1 {
+            if response.watermark < revision || response.entries.len() > 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "indexed map lookup is inconsistent",
@@ -175,7 +180,12 @@ pub async fn indexed_layout(
                     )
                     .into());
                 }
-                selected = Some((root.root.clone(), entry.entry));
+                selected = Some((
+                    root.root.clone(),
+                    root.revision,
+                    response.watermark,
+                    entry.entry,
+                ));
                 break;
             }
             if path == canonical {
@@ -186,16 +196,16 @@ pub async fn indexed_layout(
             break;
         }
     }
-    let (root, selected) = selected.ok_or_else(|| {
+    let (root, root_revision, lookup_watermark, selected) = selected.ok_or_else(|| {
         io::Error::new(io::ErrorKind::NotFound, "indexed map path is unavailable")
     })?;
     let report = client
         .index_report(&crate::api::IndexReportRequest {
             root: root.clone(),
-            watermark: revision,
+            revision: root_revision,
         })
         .await?;
-    if report.watermark != revision {
+    if report.watermark < lookup_watermark {
         return Err(io::Error::other("index changed while reading its report").into());
     }
     let issues = report
@@ -206,7 +216,7 @@ pub async fn indexed_layout(
     let (stage, _) = load(
         client,
         &root,
-        revision,
+        (root_revision, report.watermark),
         map.age_source(),
         report.times,
         require_fresh.then_some(selected.path.as_path()),
@@ -644,7 +654,7 @@ mod tests {
         let report = client
             .index_report(&crate::api::IndexReportRequest {
                 root: root.clone(),
-                watermark: revision,
+                revision,
             })
             .await
             .unwrap();
@@ -653,7 +663,7 @@ mod tests {
         let (stage, root_id) = load(
             &client,
             &root,
-            revision,
+            (revision, report.watermark),
             AgeSource::Modification,
             report.times,
             None,
@@ -771,6 +781,97 @@ mod tests {
             )
             .await
             .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn paged_layout_survives_other_root_commit_and_rejects_own_root_change() {
+        struct NoRefresh;
+        impl crate::api::Refresh for NoRefresh {
+            fn roots(&self) -> Vec<std::path::PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> crate::api::RefreshReply {
+                crate::api::RefreshReply::Busy
+            }
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("tree");
+        let other = fixture.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        for number in 0..260 {
+            std::fs::write(root.join(format!("file-{number:03}")), b"x").unwrap();
+        }
+        std::fs::write(other.join("file"), b"other").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let other = dunce::canonicalize(other).unwrap();
+        let index = crate::index::Index::open(fixture.path().join("index.sqlite")).unwrap();
+        let scan = |path: &Path| {
+            index
+                .scan(path, |_| std::ops::ControlFlow::Continue(()))
+                .unwrap()
+        };
+        let initial = index.commit(&[scan(&root)]).unwrap().unwrap();
+        let api = crate::api::Api::new(index.clone(), std::sync::Arc::new(NoRefresh)).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let bounds = super::super::LayoutRect {
+            left: 0.0,
+            top: 0.0,
+            right: 20.0,
+            bottom: 10.0,
+        };
+        let map = Treemap::with_minimum_footprint(4, 3);
+        let mut committed_other = false;
+        let layout = indexed_layout(
+            &client,
+            &root,
+            &root,
+            map,
+            bounds,
+            ByteMetric::Apparent,
+            false,
+            Some(initial.revision),
+            |_| {
+                if !committed_other {
+                    let commit = index.commit(&[scan(&other)]).unwrap().unwrap();
+                    api.publish(&[commit]).unwrap();
+                    committed_other = true;
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(committed_other);
+        assert_eq!(layout.snapshot.root().descendants.files, 260);
+        let mut changed_root = false;
+        let error = indexed_layout(
+            &client,
+            &root,
+            &root,
+            map,
+            bounds,
+            ByteMetric::Apparent,
+            false,
+            None,
+            |_| {
+                if !changed_root {
+                    std::fs::write(root.join("file-000"), b"changed").unwrap();
+                    let commit = index.commit(&[scan(&root)]).unwrap().unwrap();
+                    api.publish(&[commit]).unwrap();
+                    changed_root = true;
+                }
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(changed_root);
+        assert!(
+            error
+                .downcast_ref::<crate::api::Error>()
+                .is_some_and(|error| error.watermark_changed()),
+            "{error}"
         );
     }
 

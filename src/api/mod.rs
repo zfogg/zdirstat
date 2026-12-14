@@ -273,6 +273,15 @@ pub struct QueryRequest {
     pub query: Query,
 }
 
+/// Query one committed root revision while unrelated roots continue changing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootQueryRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub revision: Revision,
+    pub query: Query,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Query {
@@ -315,12 +324,12 @@ pub struct QueryResult {
     pub next: Option<EntryId>,
 }
 
-/// Scan diagnostics and times at one committed watermark, without entries.
+/// Read scan diagnostics pinned to a root revision, without loading entries.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndexReportRequest {
     #[serde(with = "codec::path")]
     pub root: PathBuf,
-    pub watermark: Revision,
+    pub revision: Revision,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
