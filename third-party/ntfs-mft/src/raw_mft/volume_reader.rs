@@ -493,6 +493,80 @@ mod tests {
         });
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE pointing to a disposable NTFS image"]
+    fn windows_image_parallel_mft_matches_serial() {
+        use crate::{
+            MftByteReader, MftMetadata, MftStream, MftStreamOptions, RawMftEntry,
+            volume::VolumeSource,
+        };
+        use std::os::windows::{fs::OpenOptionsExt, io::IntoRawHandle};
+        let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(0x40000000)
+            .open(&image)
+            .unwrap();
+        let volume = Volume::mock(
+            HANDLE(file.into_raw_handle()),
+            VolumeSource::MountPoint(image.into()),
+        );
+        let mft = volume.raw_mft().unwrap();
+        fn read(
+            stream: &mut MftStream<MftByteReader>,
+            number: u64,
+        ) -> Option<(RawMftEntry, MftMetadata)> {
+            match stream.read_record(number) {
+                Ok(record) => Some((record.entry, record.metadata)),
+                Err(error) if error.is_io_error() => panic!("{error}"),
+                Err(_) => None,
+            }
+        }
+        let options = MftStreamOptions::new(mft.file_record_size()).unwrap();
+        let reader = mft
+            .byte_reader_with_buffer_size(buffer_bytes(4 * 1024 * 1024))
+            .unwrap();
+        let mut stream = MftStream::from_reader(reader, options).unwrap();
+        let count = stream.record_count();
+        let started = std::time::Instant::now();
+        let serial: Vec<_> = (0..count).map(|number| read(&mut stream, number)).collect();
+        let serial_time = started.elapsed();
+        let source = volume.pinned_source().unwrap();
+        let chunk = count.div_ceil(8);
+        let started = std::time::Instant::now();
+        let parallel: Vec<_> = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for worker in 0..8 {
+                let source = source.clone();
+                workers.push(scope.spawn(move || {
+                    let volume = source.open().unwrap();
+                    let mft = volume.raw_mft().unwrap();
+                    let reader = mft
+                        .byte_reader_with_buffer_size(buffer_bytes(4 * 1024 * 1024))
+                        .unwrap();
+                    let options = MftStreamOptions::new(mft.file_record_size()).unwrap();
+                    let mut stream = MftStream::from_reader(reader, options).unwrap();
+                    let start = worker * chunk;
+                    (start..(start + chunk).min(count))
+                        .map(|number| read(&mut stream, number))
+                        .collect::<Vec<_>>()
+                }));
+            }
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect()
+        });
+        let parallel_time = started.elapsed();
+        assert!(!serial.is_empty());
+        assert_eq!(serial, parallel);
+        eprintln!(
+            "{} MFT slots: serial {serial_time:?}, eight workers {parallel_time:?}",
+            serial.len()
+        );
+    }
+
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn positional_readers_keep_independent_cursors_and_own_their_files() {
