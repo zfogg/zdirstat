@@ -1102,6 +1102,9 @@ impl Pacer {
     }
 
     fn wait(&self, shared: &Shared) -> ControlFlow<()> {
+        if shared.stopping() {
+            return ControlFlow::Break(());
+        }
         let deadline = self.reserve(Instant::now());
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
             if shared.stopping() {
@@ -1109,7 +1112,11 @@ impl Pacer {
             }
             thread::park_timeout(remaining.min(IDLE_WAIT));
         }
-        ControlFlow::Continue(())
+        if shared.stopping() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
     }
 
     fn reserve(&self, now: Instant) -> Instant {
@@ -2073,6 +2080,15 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pacing_stops_even_when_a_permit_is_immediately_available() {
+        use super::*;
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        handle.0.stop.store(true, Ordering::Release);
+        let pacer = Pacer::new(NonZeroU32::new(10).unwrap());
+        assert!(pacer.wait(&handle.0).is_break());
+    }
+
     #[test]
     fn pacing_starts_immediately_without_accumulating_idle_credit() {
         use super::*;
