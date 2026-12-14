@@ -53,7 +53,7 @@ impl IssueExamples {
 
     fn failure(&self) -> io::Error {
         let mut message =
-            "some initial scan directories remain unreadable; they will be retried".to_owned();
+            "some initial scan directories remain incomplete; they will be retried".to_owned();
         if !self.0.is_empty() {
             message.push_str(". Examples: ");
             message.push_str(&self.0.join("; "));
@@ -691,6 +691,13 @@ mod tests {
         assert!(message.contains("\\n"));
         assert!(!message.contains('\n'));
         assert!(message.len() < 1024);
+
+        let mut changed = IssueExamples::default();
+        changed.add(Path::new("busy"), "changed during scan");
+        let message = changed.failure().to_string();
+        assert!(message.contains("remain incomplete"));
+        assert!(message.contains("changed during scan"));
+        assert!(!message.contains("unreadable"));
     }
 
     #[test]
@@ -894,7 +901,9 @@ mod tests {
             .expect("first failed scan")
             .expect("scan should report the failure");
         assert!(
-            first_error.contains("blocked") && first_error.contains("PermissionDenied"),
+            first_error.contains("remain incomplete")
+                && first_error.contains("blocked")
+                && first_error.contains("PermissionDenied"),
             "{first_error}"
         );
         let first = index.read().unwrap().watermark();
