@@ -284,7 +284,7 @@ pub(super) fn server(
             let bridge_api = api.clone();
             let bridge_index = index.clone();
             let disconnect_api = api.clone();
-            let active = Arc::new(std::sync::Mutex::new(None));
+            let active = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
             let disconnect_active = active.clone();
             let progress_roots = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
             let disconnect_progress_roots = progress_roots.clone();
@@ -309,20 +309,20 @@ pub(super) fn server(
                                     let current = bridge_index.read().map(|read| read.watermark());
                                     if current.ok() != Some(base) { return; }
                                     if let Some(paged) = paged {
-                                        *active.lock().expect("preview lock") = Some(generation);
+                                        active.lock().expect("preview lock").insert(root.clone(), generation);
                                         bridge_api.preview(Preview::RemotePaged { generation, base, root, paged });
                                     } else if let Some(snapshot) = snapshot {
                                         let Ok(snapshot) = snapshot.into_snapshot() else { return; };
                                         if snapshot.root().path != root { return; }
-                                        *active.lock().expect("preview lock") = Some(generation);
+                                        active.lock().expect("preview lock").insert(root.clone(), generation);
                                         bridge_api.preview(Preview::Snapshot { generation, base, root, snapshot });
                                     } else if let Some(message) = problem {
-                                        *active.lock().expect("preview lock") = Some(generation);
+                                        active.lock().expect("preview lock").insert(root.clone(), generation);
                                         bridge_api.preview(Preview::Failed { generation, base, root, message });
                                     } else {
                                         bridge_api.preview(Preview::Clear { generation });
                                         let mut current = active.lock().expect("preview lock");
-                                        if *current == Some(generation) { *current = None; }
+                                        if current.get(&root) == Some(&generation) { current.remove(&root); }
                                     }
                                 }
                                 _ => {}
@@ -330,7 +330,7 @@ pub(super) fn server(
                         }, move || {
                             let roots: Vec<_> = std::mem::take(&mut *disconnect_progress_roots.lock().expect("bridge progress lock")).into_iter().collect();
                             disconnect_api.clear_bridged_progress(&roots);
-                            if let Some(generation) = disconnect_active.lock().expect("preview lock").take() {
+                            for (_, generation) in std::mem::take(&mut *disconnect_active.lock().expect("preview lock")) {
                                 disconnect_api.preview(zdirstat::daemon::Preview::Clear { generation });
                             }
                         }) => {}

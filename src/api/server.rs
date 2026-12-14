@@ -54,6 +54,8 @@ const PAGED_ACK_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_UNACKED: usize = 8;
 const MAX_CLIENTS: usize = 32;
 const MAX_FORCED_REFRESHES: usize = 128;
+const MAX_PREVIEW_ROOTS: usize = 256;
+const MAX_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 const UNACKED_BYTES_THRESHOLD: usize = 512 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(15);
 pub(super) const MAX_STREAM_MESSAGE: usize = 16 * 1024 * 1024;
@@ -89,7 +91,7 @@ struct Shared {
     refresh: Arc<dyn Refresh>,
     published: watch::Sender<Revision>,
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
-    preview: watch::Sender<Option<Arc<PreviewFrame>>>,
+    preview: watch::Sender<BTreeMap<PathBuf, Arc<PreviewFrame>>>,
     preview_pages: crate::index::preview::PreviewRegistry,
     forced: Mutex<BTreeMap<u64, ForceRefreshStatus>>,
     force_instance: String,
@@ -251,7 +253,7 @@ impl Api {
                 refresh,
                 published: watch::channel(watermark).0,
                 progress: watch::channel(BTreeMap::new()).0,
-                preview: watch::channel(None).0,
+                preview: watch::channel(BTreeMap::new()).0,
                 preview_pages: crate::index::preview::PreviewRegistry::default(),
                 forced: Mutex::new(BTreeMap::new()),
                 force_instance: hex::encode(force_instance),
@@ -681,7 +683,7 @@ impl Api {
         });
         if let Some(root) = finished_root {
             self.inner.preview.send_if_modified(|current| {
-                let Some(frame) = current.as_ref().filter(|frame| frame.root == root) else {
+                let Some(frame) = current.get(&root) else {
                     return false;
                 };
                 let (generation, base) = (frame.generation, frame.base);
@@ -698,14 +700,17 @@ impl Api {
                     problem: None,
                 })
                 .expect("preview reset encodes");
-                *current = Some(Arc::new(PreviewFrame {
-                    generation,
-                    base,
-                    root,
-                    json,
-                    failed: false,
-                    epoch: None,
-                }));
+                current.insert(
+                    root.clone(),
+                    Arc::new(PreviewFrame {
+                        generation,
+                        base,
+                        root,
+                        json,
+                        failed: false,
+                        epoch: None,
+                    }),
+                );
                 true
             });
         }
@@ -864,6 +869,42 @@ impl Api {
         self.inner.progress.subscribe()
     }
 
+    fn publish_preview_frame(&self, mut frame: PreviewFrame) {
+        self.inner.preview.send_if_modified(|current| {
+            if !current.contains_key(&frame.root) && current.len() >= MAX_PREVIEW_ROOTS {
+                eprintln!("zdirstat preview root limit reached");
+                return false;
+            }
+            let bytes = current
+                .iter()
+                .filter(|(root, _)| **root != frame.root)
+                .fold(0usize, |sum, (_, old)| sum.saturating_add(old.json.len()));
+            // Keep room for bounded error and clear frames when large active
+            // previews consume the payload budget.
+            if bytes.saturating_add(frame.json.len()) > MAX_PREVIEW_BYTES - MAX_STREAM_MESSAGE {
+                if let Some(epoch) = frame.epoch.take() {
+                    let _ = self
+                        .inner
+                        .preview_pages
+                        .close(&frame.root, frame.generation, epoch);
+                }
+                frame.failed = true;
+                frame.json = serde_json::to_string(&StreamEvent::Preview {
+                    generation: frame.generation,
+                    instance: self.inner.force_instance.clone(),
+                    base: frame.base,
+                    root: frame.root.clone(),
+                    snapshot: None,
+                    paged: None,
+                    problem: Some("Live previews exceed the service memory limit".into()),
+                })
+                .expect("preview error encodes");
+            }
+            current.insert(frame.root.clone(), Arc::new(frame));
+            true
+        });
+    }
+
     /// Publish a bounded ephemeral frame without advancing the committed watermark.
     pub fn preview(&self, preview: crate::daemon::Preview) {
         use crate::daemon::Preview;
@@ -897,14 +938,14 @@ impl Api {
                     problem: None,
                 })
                 .expect("paged preview encodes");
-                self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                self.publish_preview_frame(PreviewFrame {
                     generation,
                     base,
                     root,
                     json,
                     failed: false,
                     epoch: Some(epoch),
-                })));
+                });
             }
             Preview::RemotePaged {
                 generation,
@@ -923,14 +964,14 @@ impl Api {
                     problem: None,
                 })
                 .expect("remote paged preview encodes");
-                self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                self.publish_preview_frame(PreviewFrame {
                     generation,
                     base,
                     root,
                     json,
                     failed: false,
                     epoch: Some(epoch),
-                })));
+                });
             }
             Preview::Snapshot {
                 generation,
@@ -955,14 +996,14 @@ impl Api {
                 match serde_json::to_writer(&mut frame, &event) {
                     Ok(()) => {
                         let json = String::from_utf8(frame.0).expect("JSON is UTF-8");
-                        self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                        self.publish_preview_frame(PreviewFrame {
                             generation,
                             base,
                             root,
                             json,
                             failed: false,
                             epoch: None,
-                        })));
+                        });
                     }
                     Err(error) => {
                         eprintln!(
@@ -979,13 +1020,13 @@ impl Api {
             }
             Preview::Clear { generation } => {
                 self.inner.preview.send_if_modified(|current| {
-                    let Some(frame) = current
-                        .as_ref()
-                        .filter(|frame| frame.generation == generation && !frame.failed)
+                    let Some((root, frame)) = current
+                        .iter()
+                        .find(|(_, frame)| frame.generation == generation && !frame.failed)
                     else {
                         return false;
                     };
-                    let root = frame.root.clone();
+                    let root = root.clone();
                     let base = frame.base;
                     if let Some(epoch) = frame.epoch {
                         let _ = self.inner.preview_pages.close(&root, generation, epoch);
@@ -1000,14 +1041,17 @@ impl Api {
                         problem: None,
                     })
                     .expect("preview reset encodes");
-                    *current = Some(Arc::new(PreviewFrame {
-                        generation,
-                        base,
-                        root,
-                        json,
-                        failed: false,
-                        epoch: None,
-                    }));
+                    current.insert(
+                        root.clone(),
+                        Arc::new(PreviewFrame {
+                            generation,
+                            base,
+                            root,
+                            json,
+                            failed: false,
+                            epoch: None,
+                        }),
+                    );
                     true
                 });
             }
@@ -1017,9 +1061,8 @@ impl Api {
                 root,
                 message,
             } => {
-                if let Some(frame) = self.inner.preview.borrow().as_ref()
+                if let Some(frame) = self.inner.preview.borrow().get(&root)
                     && frame.generation == generation
-                    && frame.root == root
                     && let Some(epoch) = frame.epoch
                 {
                     let _ = self.inner.preview_pages.close(&root, generation, epoch);
@@ -1034,14 +1077,14 @@ impl Api {
                     problem: Some(message),
                 })
                 .expect("preview error encodes");
-                self.inner.preview.send_replace(Some(Arc::new(PreviewFrame {
+                self.publish_preview_frame(PreviewFrame {
                     generation,
                     base,
                     root,
                     json,
                     failed: true,
                     epoch: None,
-                })));
+                });
             }
         }
     }
@@ -3705,6 +3748,7 @@ async fn stream(
     let mut pending_progress = true;
     let mut next_preview = Instant::now();
     let mut pending_preview = true;
+    let mut delivered_previews = BTreeMap::<PathBuf, Arc<PreviewFrame>>::new();
     let mut ping = Instant::now() + HEARTBEAT;
     let mut awaiting_pong = false;
     let mut unacked = VecDeque::<(Revision, usize, Instant, bool, Option<u64>)>::new();
@@ -3766,10 +3810,13 @@ async fn stream(
                 next_progress = Instant::now() + MIN_BATCH_INTERVAL;
             }
             _ = sleep_until(next_preview), if pending_preview && wants_preview => {
-                let frame = preview.borrow_and_update().clone();
-                if let Some(frame) = frame {
-                    send(&mut socket, Message::Text(frame.json.clone().into())).await?;
+                let frames = preview.borrow_and_update().clone();
+                for (root, frame) in &frames {
+                    if delivered_previews.get(root).is_none_or(|old| !Arc::ptr_eq(old, frame)) {
+                        send(&mut socket, Message::Text(frame.json.clone().into())).await?;
+                    }
                 }
+                delivered_previews = frames;
                 pending_preview = false;
                 next_preview = Instant::now() + Duration::from_millis(500);
             }
@@ -5437,7 +5484,7 @@ mod tests {
             snapshot,
         });
         api.preview(crate::daemon::Preview::Clear { generation: 1 });
-        let frame = api.inner.preview.borrow().clone().unwrap();
+        let frame = api.inner.preview.borrow().get(&root).cloned().unwrap();
         assert!(matches!(
             serde_json::from_str::<StreamEvent>(&frame.json).unwrap(),
             StreamEvent::Preview {
@@ -5447,7 +5494,7 @@ mod tests {
             }
         ));
         api.preview(crate::daemon::Preview::Clear { generation: 2 });
-        let frame = api.inner.preview.borrow().clone().unwrap();
+        let frame = api.inner.preview.borrow().get(&root).cloned().unwrap();
         assert!(matches!(
             serde_json::from_str::<StreamEvent>(&frame.json).unwrap(),
             StreamEvent::Preview {
@@ -5458,6 +5505,61 @@ mod tests {
         ));
         assert_eq!(index.read().unwrap().watermark(), Revision(0));
         assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn clearing_one_root_survives_another_roots_preview() {
+        use crate::snapshot::LocalSnapshotProvider;
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let first_snapshot = crate::scan::NativeSnapshotProvider.open(&first).unwrap();
+        let second_snapshot = crate::scan::NativeSnapshotProvider.open(&second).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let mut stream = client.subscribe_preview(Revision(0)).await.unwrap();
+        for (root, generation, snapshot) in
+            [(&first, 1, first_snapshot), (&second, 2, second_snapshot)]
+        {
+            api.preview(crate::daemon::Preview::Snapshot {
+                generation,
+                base: Revision(0),
+                root: root.clone(),
+                snapshot,
+            });
+            timeout(Duration::from_secs(3), async {
+                loop {
+                    if matches!(stream.recv().await.unwrap(), StreamEvent::Preview { generation: observed, snapshot: Some(_), .. } if observed == generation) { break; }
+                }
+            }).await.unwrap();
+        }
+        let mut late = client.subscribe_preview(Revision(0)).await.unwrap();
+        let mut generations = BTreeSet::new();
+        timeout(Duration::from_secs(3), async {
+            while generations.len() < 2 {
+                if let StreamEvent::Preview {
+                    generation,
+                    snapshot: Some(_),
+                    ..
+                } = late.recv().await.unwrap()
+                {
+                    generations.insert(generation);
+                }
+            }
+        })
+        .await
+        .expect("late client did not receive both active roots");
+        assert_eq!(generations, BTreeSet::from([1, 2]));
+        api.preview(crate::daemon::Preview::Clear { generation: 1 });
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(stream.recv().await.unwrap(), StreamEvent::Preview { generation: 1, root, snapshot: None, paged: None, problem: None, .. } if root == first) { break; }
+            }
+        }).await.expect("the first root's preview was not cleared");
+        api.stop();
     }
 
     struct HeldReconciliation {
