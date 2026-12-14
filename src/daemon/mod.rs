@@ -3624,6 +3624,29 @@ mod tests {
                 .verified_external_aliases(&event, &read, object, 3)
                 .is_none()
         );
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        let current = index.read().unwrap();
+        let event_three = Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Any,
+        )))
+        .add_path(root.clone())
+        .add_path(outside.clone())
+        .set_info(&format!(
+            "zdirstat-usn-object-v1:{:x}:{:x}:3",
+            object.volume, object.file
+        ));
+        watch.record(event_three, &handle.0, Some(&current));
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            assert_eq!(
+                state.pending,
+                BTreeSet::from([inside.clone(), extra.clone()])
+            );
+            state.pending.clear();
+        }
+        drop(current);
         std::fs::remove_file(extra).unwrap();
         std::fs::remove_file(&inside).unwrap();
         std::fs::write(&inside, b"replacement").unwrap();
