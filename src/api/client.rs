@@ -1362,6 +1362,15 @@ impl Client {
         self.subscribe_mode(after, false, true).await
     }
 
+    /// Preview consumers without a committed replica can acknowledge large
+    /// revisions without materializing their contents.
+    pub(crate) async fn subscribe_preview_semantic(
+        &self,
+        after: Revision,
+    ) -> Result<Subscription, Error> {
+        self.subscribe_mode(after, true, true).await
+    }
+
     /// Subscribe with oversized commits announced for bounded semantic replay.
     /// Use `recv_deferred` and acknowledge only after applying each revision.
     pub async fn subscribe_semantic(&self, after: Revision) -> Result<Subscription, Error> {

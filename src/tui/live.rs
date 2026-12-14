@@ -251,10 +251,15 @@ async fn follow(
         }
 
         let operation = telemetry::operation("tui.live.subscribe");
-        let subscribed = client
-            .subscribe_preview(replica.revision)
-            .with_context(operation.context().clone())
-            .await;
+        let subscribed = async {
+            if initial_only {
+                client.subscribe_preview_semantic(replica.revision).await
+            } else {
+                client.subscribe_preview(replica.revision).await
+            }
+        }
+        .with_context(operation.context().clone())
+        .await;
         operation.finish_result(&subscribed);
         let mut stream = match subscribed {
             Ok(stream) => stream,
@@ -289,74 +294,76 @@ async fn follow(
         tokio::pin!(refresh);
         let mut admitted = initial_only || !request_refresh;
         loop {
-            let event = stream.recv();
-            tokio::pin!(event);
-            let event = loop {
-                tokio::select! {
-                    _ = time::sleep_until(next_page), if pending_page.is_some() && paged_tasks.is_empty() => {
-                        let (request, base) = pending_page.take().expect("pending page");
-                        let client = client.clone();
-                        paged_tasks.spawn(async move {
-                            let result = time::timeout(Duration::from_secs(5), client.preview_directory(&request))
-                                .await.unwrap_or(Err(Error::Timeout));
-                            (request, base, result)
-                        });
-                        next_page = time::Instant::now() + interval;
-                    }
-                    result = paged_tasks.join_next(), if !paged_tasks.is_empty() => {
-                        if let Some(Ok((request, base, Ok(page)))) = result
-                            && latest_page == Some((request.generation, base, request.epoch))
-                            && replica.revision == base && !replica.dirty
-                            && preview_batch.accepts(request.generation)
-                            && crate::api::bridge::proxy::valid_preview_page(&request, &page)
-                            && let Ok(snapshot) = super::local_scan::provisional_page_snapshot(page)
-                            && snapshot.root().path == root
-                        {
-                            state.preview = Some((request.generation, Arc::new(snapshot)));
-                            state.refresh_problem = None;
+            let event = {
+                let event = stream.recv();
+                tokio::pin!(event);
+                loop {
+                    tokio::select! {
+                        _ = time::sleep_until(next_page), if pending_page.is_some() && paged_tasks.is_empty() => {
+                            let (request, base) = pending_page.take().expect("pending page");
+                            let client = client.clone();
+                            paged_tasks.spawn(async move {
+                                let result = time::timeout(Duration::from_secs(5), client.preview_directory(&request))
+                                    .await.unwrap_or(Err(Error::Timeout));
+                                (request, base, result)
+                            });
+                            next_page = time::Instant::now() + interval;
+                        }
+                        result = paged_tasks.join_next(), if !paged_tasks.is_empty() => {
+                            if let Some(Ok((request, base, Ok(page)))) = result
+                                && latest_page == Some((request.generation, base, request.epoch))
+                                && replica.revision == base && !replica.dirty
+                                && preview_batch.accepts(request.generation)
+                                && crate::api::bridge::proxy::valid_preview_page(&request, &page)
+                                && let Ok(snapshot) = super::local_scan::provisional_page_snapshot(page)
+                                && snapshot.root().path == root
+                            {
+                                state.preview = Some((request.generation, Arc::new(snapshot)));
+                                state.refresh_problem = None;
+                                replica.publish(&mut state, &updates);
+                                observe_view(&state, &replica, &mut first_snapshot);
+                            }
+                        }
+                        reply = &mut refresh, if !admitted => {
+                            admitted = true;
+                            match reply {
+                                Ok(()) => {}
+                                Err(Error::Response { message, .. }) => state.refresh_problem = Some(message),
+                                Err(error) => {
+                                    disconnected(&mut state, &updates, &mut disconnected_at, Recovery::RefreshFailure, error.to_string());
+                                    needs_snapshot = false;
+                                    time::sleep(RETRY).await;
+                                    continue 'connect;
+                                }
+                            }
+                            state.catching_up = replica.dirty || replica.revision.0 < replay_to.0;
+                            replica.publish(&mut state, &updates);
+                        }
+                        _ = time::sleep_until(next_materialize), if replica.dirty => {
+                            let started = time::Instant::now();
+                            let result = replica.materialize();
+                            metrics::materialized(started.elapsed(), result.is_ok());
+                            if let Err(error) = result {
+                                disconnected(&mut state, &updates, &mut disconnected_at, Recovery::MaterializeFailure, error.to_string());
+                                needs_snapshot = true;
+                                continue 'connect;
+                            }
+                            if replica.snapshot.is_some() {
+                                metrics::snapshot(replica.entries.len(), "stream");
+                            }
+                            next_materialize = time::Instant::now() + interval;
+                            state.catching_up = !admitted || replica.revision.0 < replay_to.0;
                             replica.publish(&mut state, &updates);
                             observe_view(&state, &replica, &mut first_snapshot);
                         }
-                    }
-                    reply = &mut refresh, if !admitted => {
-                        admitted = true;
-                        match reply {
-                            Ok(()) => {}
-                            Err(Error::Response { message, .. }) => state.refresh_problem = Some(message),
-                            Err(error) => {
-                                disconnected(&mut state, &updates, &mut disconnected_at, Recovery::RefreshFailure, error.to_string());
-                                needs_snapshot = false;
-                                time::sleep(RETRY).await;
-                                continue 'connect;
-                            }
+                        _ = time::sleep_until(preview_batch.next), if preview_batch.pending.is_some() => {
+                            let pending = preview_batch.take_ready(time::Instant::now(), interval).expect("ready preview");
+                            replica.preview(&mut state, &root, &root, pending.generation, pending.base, Some(pending.data));
+                            replica.publish(&mut state, &updates);
+                            observe_view(&state, &replica, &mut first_snapshot);
                         }
-                        state.catching_up = replica.dirty || replica.revision.0 < replay_to.0;
-                        replica.publish(&mut state, &updates);
+                        result = &mut event => break result,
                     }
-                    _ = time::sleep_until(next_materialize), if replica.dirty => {
-                        let started = time::Instant::now();
-                        let result = replica.materialize();
-                        metrics::materialized(started.elapsed(), result.is_ok());
-                        if let Err(error) = result {
-                            disconnected(&mut state, &updates, &mut disconnected_at, Recovery::MaterializeFailure, error.to_string());
-                            needs_snapshot = true;
-                            continue 'connect;
-                        }
-                        if replica.snapshot.is_some() {
-                            metrics::snapshot(replica.entries.len(), "stream");
-                        }
-                        next_materialize = time::Instant::now() + interval;
-                        state.catching_up = !admitted || replica.revision.0 < replay_to.0;
-                        replica.publish(&mut state, &updates);
-                        observe_view(&state, &replica, &mut first_snapshot);
-                    }
-                    _ = time::sleep_until(preview_batch.next), if preview_batch.pending.is_some() => {
-                        let pending = preview_batch.take_ready(time::Instant::now(), interval).expect("ready preview");
-                        replica.preview(&mut state, &root, &root, pending.generation, pending.base, Some(pending.data));
-                        replica.publish(&mut state, &updates);
-                        observe_view(&state, &replica, &mut first_snapshot);
-                    }
-                    result = &mut event => break result,
                 }
             };
             match event {
@@ -536,6 +543,30 @@ async fn follow(
                         needs_snapshot = true;
                         break;
                     }
+                }
+                Ok(StreamEvent::CommitPaged { revision }) if initial_only => {
+                    if stream.acknowledge(revision).await.is_err() {
+                        disconnected(
+                            &mut state,
+                            &updates,
+                            &mut disconnected_at,
+                            Recovery::StreamClosed,
+                            "Could not acknowledge scan progress".into(),
+                        );
+                        needs_snapshot = true;
+                        break;
+                    }
+                    pending_page = None;
+                    latest_page = None;
+                    paged_tasks.abort_all();
+                    replica.revision = revision;
+                    preview_batch = PreviewBatch::new(time::Instant::now());
+                    state.snapshot = None;
+                    state.preview = None;
+                    state.revision = None;
+                    state.catching_up = replica.revision.0 < replay_to.0;
+                    updates.send_replace(state.clone());
+                    continue;
                 }
                 Ok(StreamEvent::CommitPaged { .. } | StreamEvent::Resnapshot { .. })
                 | Err(Error::UnexpectedRevision { .. }) => {

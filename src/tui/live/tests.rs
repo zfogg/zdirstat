@@ -23,6 +23,77 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(12);
 
+#[tokio::test]
+async fn initial_feed_acknowledges_paged_commit_and_accepts_next_preview() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let snapshot = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+    let preview = serde_json::to_string(&StreamEvent::Preview {
+        generation: 1,
+        instance: "test".into(),
+        base: Revision(1),
+        root: root.clone(),
+        snapshot: Some(Box::new(SnapshotData::from_snapshot(
+            snapshot,
+            None,
+            Vec::new(),
+        ))),
+        paged: None,
+        problem: None,
+    })
+    .unwrap();
+    let (acknowledged, mut ack) = mpsc::unbounded_channel();
+    let routes = Router::new()
+        .route("/v1/snapshot", post(|| async { Json(SnapshotResponse { watermark: Revision(0), snapshot: None }) }))
+        .route("/v1/stream", get(move |Query(params): Query<BTreeMap<String, String>>, ws: WebSocketUpgrade| async move {
+            assert_eq!(params.get("semantic").map(String::as_str), Some("true"));
+            assert_eq!(params.get("preview").map(String::as_str), Some("true"));
+            ws.on_upgrade(move |mut socket| async move {
+                for event in [StreamEvent::Ready { watermark: Revision(0) }, StreamEvent::CommitPaged { revision: Revision(1) }] {
+                    socket.send(Message::Text(serde_json::to_string(&event).unwrap().into())).await.unwrap();
+                }
+                let Some(Ok(Message::Text(message))) = socket.recv().await else { panic!("missing paged commit acknowledgement") };
+                acknowledged.send(message.to_string()).unwrap();
+                socket.send(Message::Text(preview.into())).await.unwrap();
+                std::future::pending::<()>().await;
+            })
+        }));
+    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, routes).await.unwrap() });
+    let mut feed = LiveFeed::start_initial(
+        Client::new(&endpoint, None, None).unwrap(),
+        root.clone(),
+        root.clone(),
+        Duration::from_millis(50),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(
+            &time::timeout(WAIT, ack.recv()).await.unwrap().unwrap()
+        )
+        .unwrap()["ack"],
+        1
+    );
+    let view = until(&mut feed, |view| {
+        view.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot
+                .entries()
+                .any(|entry| entry.path == root.join("file"))
+        })
+    })
+    .await;
+    assert!(view.revision.is_none());
+    drop(feed);
+    server.abort();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_initial_walk_reaches_live_feed_before_file_commit() {
     use crate::daemon::{Preview, RefreshHandle, Runtime, Settings};
