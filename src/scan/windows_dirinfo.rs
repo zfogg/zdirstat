@@ -36,6 +36,9 @@ const DIRECTORY: u32 = 0x10;
 const REPARSE: u32 = 0x400;
 const SPARSE_OR_COMPRESSED: u32 = 0x200 | 0x800;
 const SYMLINK_TAG: u32 = 0xa000_000c;
+// Each worker reuses this buffer across directories; large listings are read
+// in multiple calls rather than retaining several MiB per worker.
+const DIRECTORY_BUFFER_BYTES: usize = 64 * 1024;
 
 pub(super) struct DirectoryReader {
     file: fs::File,
@@ -103,8 +106,9 @@ impl DirectoryReader {
         Ok(Self {
             file,
             volume: expected.volume,
-            buffer: buffer
-                .unwrap_or_else(|| vec![0; 4 * 1024 * 1024 / size_of::<u64>()].into_boxed_slice()),
+            buffer: buffer.unwrap_or_else(|| {
+                vec![0; DIRECTORY_BUFFER_BYTES / size_of::<u64>()].into_boxed_slice()
+            }),
             offset: None,
             batch_observed_at: SystemTime::now(),
             finished: false,
@@ -245,6 +249,27 @@ impl DirectoryReader {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn small_buffer_reads_all_directory_batches() {
+        let root = tempfile::tempdir().unwrap();
+        for index in 0..40 {
+            fs::write(root.path().join(format!("file-{index:03}")), b"x").unwrap();
+        }
+        let parent = native::observe(root.path()).unwrap().0;
+        let buffer = vec![0; 512 / size_of::<u64>()].into_boxed_slice();
+        let mut reader =
+            DirectoryReader::open_reusing(root.path(), parent.object.unwrap(), Some(buffer))
+                .unwrap();
+        let mut paths = std::collections::BTreeSet::new();
+        while let Some(result) = reader.next(root.path()) {
+            assert!(paths.insert(result.unwrap().path));
+        }
+        assert_eq!(paths.len(), 40);
+        for index in 0..40 {
+            assert!(paths.contains(&root.path().join(format!("file-{index:03}"))));
+        }
+    }
 
     #[test]
     fn verify_path_rejects_replaced_directory_and_file() {
