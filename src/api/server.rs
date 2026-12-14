@@ -3345,7 +3345,7 @@ mod tests {
     async fn direct_directory_requires_the_current_instance_and_configured_root() {
         use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::ops::ControlFlow;
-        struct Fake(PathBuf, Arc<std::sync::atomic::AtomicBool>);
+        struct Fake(PathBuf, Arc<std::sync::atomic::AtomicBool>, bool);
         impl DirectQuery for Fake {
             fn verify(&self) -> io::Result<()> {
                 if self.1.load(std::sync::atomic::Ordering::Acquire) {
@@ -3400,7 +3400,35 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
-                Ok(None)
+                if self.2 {
+                    return Ok(None);
+                }
+                self.2 = true;
+                Ok(Some(vec![
+                    direct_mft::ObservedLink {
+                        id: 2,
+                        parent_id: 1,
+                        link: direct_mft::LinkIdentity {
+                            parent: 1,
+                            reference: 2,
+                            name: "child".into(),
+                        },
+                        observation: crate::scan::Observation {
+                            path: self.0.join("child"),
+                            kind: crate::snapshot::EntryKind::Directory,
+                            object: None,
+                            links: None,
+                            bytes: crate::snapshot::ByteSizes {
+                                apparent: crate::snapshot::Bytes::Unknown,
+                                allocated: crate::snapshot::Bytes::Unknown,
+                            },
+                            observed_at: std::time::SystemTime::UNIX_EPOCH,
+                            modified_at: None,
+                            created_at: None,
+                        },
+                    }
+                    .into_provisional_indexed(),
+                ]))
             }
             fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
                 Err(io::Error::from(io::ErrorKind::NotFound))
@@ -3417,7 +3445,10 @@ mod tests {
         let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let worker_valid = valid.clone();
         let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(&mut Fake(worker_root, worker_valid), requests);
+            direct_mft::serve_direct_requests(
+                &mut Fake(worker_root, worker_valid, false),
+                requests,
+            );
             Ok(())
         })
         .unwrap();
@@ -3574,6 +3605,17 @@ mod tests {
         assert_eq!(ready["type"], "ready");
         assert_eq!(ready["instance"], instance);
         assert_eq!(ready["resnapshot"], true);
+        let batch = timeout(Duration::from_secs(3), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap();
+        let batch: serde_json::Value = serde_json::from_str(&batch).unwrap();
+        assert_eq!(batch["event"]["type"], "batch");
+        assert_eq!(batch["event"]["sequence"], 1);
+        assert_eq!(batch["event"]["entries"].as_array().unwrap().len(), 1);
         let finished = timeout(Duration::from_secs(3), socket.next())
             .await
             .unwrap()
@@ -3583,6 +3625,11 @@ mod tests {
             .unwrap();
         let finished: serde_json::Value = serde_json::from_str(&finished).unwrap();
         assert_eq!(finished["event"]["type"], "finished");
+        let mut direct = client.subscribe_direct_mft(&root, &instance).await.unwrap();
+        assert!(matches!(
+            direct.recv().await.unwrap(),
+            super::super::direct_live::DirectLiveEvent::Finished { .. }
+        ));
         stop.send(()).unwrap();
         server.await.unwrap().unwrap();
         api.stop();

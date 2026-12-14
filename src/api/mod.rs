@@ -41,7 +41,9 @@ pub use candidate_sessions::{
     CandidateRankToken, CandidateRules, CandidateSearchRequest, CandidateSearchStart,
     CandidateSearchToken, CandidateSession, CandidateSessionRef, CandidateSessionStart,
 };
-pub use client::{Client, DirectDirectoryHandle, DirectDirectoryPager, Error, Subscription};
+pub use client::{
+    Client, DirectDirectoryHandle, DirectDirectoryPager, DirectSubscription, Error, Subscription,
+};
 pub(crate) use forced_refresh::stream_forced_refresh_browsing;
 pub use forced_refresh::{
     ForcedRefreshResult, ForcedRefreshUpdate, PreviewBrowse, stream_forced_refresh,

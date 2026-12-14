@@ -69,6 +69,8 @@ pub enum Error {
     DirectStarting { entries_inspected: u64 },
     #[error("direct MFT root is unavailable")]
     DirectUnavailable,
+    #[error("direct MFT stream requires a fresh snapshot")]
+    DirectResnapshot,
     #[error("post-mutation reconciliation: {0}")]
     Reconcile(String),
     #[error("post-mutation reconciliation is still running")]
@@ -992,6 +994,77 @@ impl Client {
         self.subscribe_mode(after, true, false).await
     }
 
+    /// Subscribe before fetching direct-MFT pages; buffer events while the
+    /// initial snapshot loads and discard it on any stream error or gap.
+    pub async fn subscribe_direct_mft(
+        &self,
+        root: &Path,
+        instance: &str,
+    ) -> Result<DirectSubscription, Error> {
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || instance.len() != 32
+            || !instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(protocol("invalid direct MFT stream scope"));
+        }
+        timeout(CONNECT_TIMEOUT, async {
+            let scheme = if self.tls.is_some() { "wss" } else { "ws" };
+            let mut request = format!("{scheme}://{}/v2/mft/stream", self.authority)
+                .into_client_request()
+                .map_err(protocol)?;
+            request
+                .headers_mut()
+                .insert(PATH_FORMAT_HEADER, HeaderValue::from_static(FORMAT));
+            if let Some(token) = &self.token {
+                request
+                    .headers_mut()
+                    .insert(header::AUTHORIZATION, token.clone());
+            }
+            let config = WebSocketConfig::default()
+                .max_message_size(Some(MAX_STREAM_MESSAGE))
+                .max_frame_size(Some(MAX_STREAM_MESSAGE))
+                .max_write_buffer_size(256 * 1024);
+            let (mut stream, _) =
+                client_async_with_config(request, self.connect().await?, Some(config))
+                    .await
+                    .map_err(websocket_error)?;
+            let open = super::direct_mft::DirectVerifyRequest {
+                root: root.to_owned(),
+                instance: instance.to_owned(),
+            };
+            stream
+                .send(Message::Text(
+                    serde_json::to_string(&open).map_err(protocol)?.into(),
+                ))
+                .await
+                .map_err(websocket_error)?;
+            let ready = stream.next().await.transpose().map_err(websocket_error)?;
+            let Some(Message::Text(ready)) = ready else {
+                return Err(Error::DirectResnapshot);
+            };
+            let ready: DirectReady = serde_json::from_str(&ready).map_err(protocol)?;
+            if ready.kind != "ready"
+                || ready.instance != instance
+                || !ready.resnapshot
+                || !ready.provisional
+            {
+                return Err(Error::DirectResnapshot);
+            }
+            Ok(DirectSubscription {
+                stream,
+                root: root.to_owned(),
+                instance: instance.to_owned(),
+                sequence: None,
+                finished: false,
+            })
+        })
+        .await
+        .unwrap_or(Err(Error::Timeout))
+    }
+
     async fn subscribe_mode(
         &self,
         after: Revision,
@@ -1246,6 +1319,136 @@ fn websocket_error(error: tokio_tungstenite::tungstenite::Error) -> Error {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectReady {
+    #[serde(rename = "type")]
+    kind: String,
+    instance: String,
+    resnapshot: bool,
+    provisional: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectFrame {
+    instance: String,
+    event: super::direct_live::DirectLiveEvent,
+}
+
+pub struct DirectSubscription {
+    stream: WebSocketStream<Socket>,
+    root: std::path::PathBuf,
+    instance: String,
+    sequence: Option<u64>,
+    finished: bool,
+}
+
+impl DirectSubscription {
+    /// A returned batch is provisional. Any error requires discarding the
+    /// view and reopening both the stream and directory snapshot.
+    pub async fn recv(&mut self) -> Result<super::direct_live::DirectLiveEvent, Error> {
+        if self.finished {
+            return Err(Error::DirectResnapshot);
+        }
+        let result = timeout(STREAM_TIMEOUT, self.receive())
+            .await
+            .unwrap_or(Err(Error::Timeout));
+        if result.is_err()
+            || matches!(
+                result,
+                Ok(super::direct_live::DirectLiveEvent::Finished { .. })
+            )
+        {
+            self.finished = true;
+        }
+        result
+    }
+
+    async fn receive(&mut self) -> Result<super::direct_live::DirectLiveEvent, Error> {
+        loop {
+            match self
+                .stream
+                .next()
+                .await
+                .transpose()
+                .map_err(websocket_error)?
+            {
+                Some(Message::Text(text)) => {
+                    let value: serde_json::Value = serde_json::from_str(&text).map_err(protocol)?;
+                    if value.get("type").and_then(|kind| kind.as_str()) == Some("resnapshot") {
+                        return Err(Error::DirectResnapshot);
+                    }
+                    let frame: DirectFrame = serde_json::from_value(value).map_err(protocol)?;
+                    if frame.instance != self.instance {
+                        return Err(Error::DirectResnapshot);
+                    }
+                    validate_direct_live_event(&self.root, &mut self.sequence, &frame.event)?;
+                    return Ok(frame.event);
+                }
+                Some(Message::Ping(_)) => self.stream.flush().await.map_err(websocket_error)?,
+                Some(Message::Pong(_)) => {}
+                _ => return Err(Error::DirectResnapshot),
+            }
+        }
+    }
+}
+
+fn validate_direct_live_event(
+    root: &Path,
+    last: &mut Option<u64>,
+    event: &super::direct_live::DirectLiveEvent,
+) -> Result<(), Error> {
+    use super::direct_live::DirectLiveEvent;
+    use crate::snapshot::{Bytes, Coverage};
+    match event {
+        DirectLiveEvent::Invalidated { .. } => Err(Error::DirectResnapshot),
+        DirectLiveEvent::Finished { sequence } => {
+            if last.is_some_and(|last| last != *sequence) {
+                return Err(Error::DirectResnapshot);
+            }
+            Ok(())
+        }
+        DirectLiveEvent::Batch { sequence, entries } => {
+            if *sequence == 0
+                || entries.is_empty()
+                || entries.len() > 512
+                || last.is_some_and(|last| last.checked_add(1) != Some(*sequence))
+            {
+                return Err(Error::DirectResnapshot);
+            }
+            let mut ids = std::collections::HashSet::with_capacity(entries.len());
+            let mut paths = std::collections::HashSet::with_capacity(entries.len());
+            for indexed in entries {
+                let entry = &indexed.entry;
+                if entry.id.0 == 0
+                    || entry
+                        .parent
+                        .is_none_or(|parent| parent.0 == 0 || parent == entry.id)
+                    || !entry.path.is_absolute()
+                    || !entry.path.starts_with(root)
+                    || entry.path == root
+                    || entry
+                        .path
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir))
+                    || entry.stale
+                    || entry.coverage == Coverage::Complete
+                    || indexed.direct_coverage == Coverage::Complete
+                    || matches!(entry.subtree_bytes.apparent, Bytes::Known(_))
+                    || matches!(entry.subtree_bytes.allocated, Bytes::Known(_))
+                    || !ids.insert(entry.id)
+                    || !paths.insert(&entry.path)
+                {
+                    return Err(Error::DirectResnapshot);
+                }
+            }
+            *last = Some(*sequence);
+            Ok(())
+        }
+    }
+}
+
 pub struct Subscription {
     stream: WebSocketStream<Socket>,
     received: Revision,
@@ -1418,5 +1621,66 @@ mod direct_page_validation_tests {
         bad.entry.subtree_bytes.apparent = Bytes::Known(3);
         assert!(validate_direct_entries(&root, EntryId(1), &[bad]).is_err());
         assert!(validate_direct_entries(&root, EntryId(1), &[valid.clone(), valid]).is_err());
+    }
+
+    #[test]
+    fn direct_live_rejects_gaps_invalidations_and_out_of_scope_entries() {
+        use super::super::direct_live::DirectLiveEvent;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let entry = fixture(&root);
+        let mut sequence = None;
+        assert!(
+            validate_direct_live_event(
+                &root,
+                &mut sequence,
+                &DirectLiveEvent::Batch {
+                    sequence: 12,
+                    entries: vec![entry.clone()],
+                }
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_direct_live_event(
+                &root,
+                &mut sequence,
+                &DirectLiveEvent::Batch {
+                    sequence: 14,
+                    entries: vec![entry.clone()],
+                }
+            ),
+            Err(Error::DirectResnapshot)
+        ));
+        assert!(matches!(
+            validate_direct_live_event(
+                &root,
+                &mut sequence,
+                &DirectLiveEvent::Finished { sequence: 13 }
+            ),
+            Err(Error::DirectResnapshot)
+        ));
+        assert!(matches!(
+            validate_direct_live_event(
+                &root,
+                &mut sequence,
+                &DirectLiveEvent::Invalidated { sequence: 12 }
+            ),
+            Err(Error::DirectResnapshot)
+        ));
+        let mut bad = entry;
+        bad.entry.path = root.join("..").join("outside");
+        assert!(matches!(
+            validate_direct_live_event(
+                &root,
+                &mut sequence,
+                &DirectLiveEvent::Batch {
+                    sequence: 13,
+                    entries: vec![bad],
+                }
+            ),
+            Err(Error::DirectResnapshot)
+        ));
+        assert_eq!(sequence, Some(12));
     }
 }

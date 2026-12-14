@@ -367,5 +367,7 @@ sequence may be greater than one for a late subscriber. A sequence gap, `resnaps
 `invalidated` event, unexpected disconnect, or instance change requires discarding the provisional
 view and starting again. `finished` marks the end of this scan, not a durable revision or proof that
 future filesystem changes will be observed. The server bounds each batch and disconnects lagging
-clients rather than silently dropping observations. This experimental endpoint is not yet wired to
-the production service or the CLI/TUI.
+clients rather than silently dropping observations. `Client::subscribe_direct_mft` validates the
+instance, batch sequence, scope and provisional coverage; callers must still buffer and reconcile
+the initial snapshot. This experimental endpoint is not yet wired to the production service or
+the CLI/TUI.
