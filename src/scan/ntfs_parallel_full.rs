@@ -141,6 +141,10 @@ mod tests {
             stream.read_record(0).unwrap().entry.file_reference,
             expected.file_reference
         );
+        let buffer = std::num::NonZeroUsize::new(16 * 1024).unwrap();
+        let reader = raw.volume_byte_reader(buffer).unwrap();
+        let index = super::super::ntfs_index::DirectoryIndex::new(reader).unwrap();
+        assert_eq!(index.volume_serial(), serial);
     }
 }
 

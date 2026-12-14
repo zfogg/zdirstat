@@ -182,9 +182,10 @@ where
 {
     let volume = open_verified()?;
     let mft = volume.raw_mft().map_err(io::Error::other)?;
+    const BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16 * 1024).unwrap();
     let mut index = DirectoryIndex::new(super::ntfs_bulk::BufferedSeeker::new(
         16 * 1024,
-        super::ntfs_volume::open(&volume)?,
+        mft.volume_byte_reader(BUFFER).map_err(io::Error::other)?,
     ))?;
     #[cfg(windows)]
     index.verify_volume_serial(volume_id)?;
