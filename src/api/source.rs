@@ -175,6 +175,12 @@ impl DirectMftPageSource {
         self.current.id
     }
 
+    pub async fn verify(&self) -> Result<(), Error> {
+        self.client
+            .verify_direct_mft_root(&self.scope_root, &self.instance)
+            .await
+    }
+
     fn inherit_deadline(&self, mut next: Self) -> Self {
         next.next_materialize = self.next_materialize;
         next

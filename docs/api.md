@@ -350,3 +350,10 @@ partial results as complete. Expired sessions and superseded tokens have distinc
 invalid inputs return 400. Sessions expire after 30 minutes idle, are capped at 64 simultaneous reports,
 and are removed with `/v1/candidate-session/close` or server shutdown. Page requests rescan the staged
 report in bounded steps, so latency grows with report size even though memory does not.
+
+The experimental direct-MFT API advertises configured scopes at `GET /v2/mft/roots`. Its directory
+pages are provisional and carry a process-scoped instance identifier. `POST /v2/mft/verify` accepts
+the root and instance and checks the worker's established root identity and continuity checkpoint;
+a changed checkpoint or replaced instance is rejected. A provider that cannot establish continuity
+must fail verification. Polling detects a change only after the next successful check and does not
+itself provide a live change stream. The production service does not yet register this backend.

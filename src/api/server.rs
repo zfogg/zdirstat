@@ -535,6 +535,7 @@ impl Api {
             .route("/v1/directory", post(directory_page))
             .route("/v2/mft/roots", get(direct_roots))
             .route("/v2/mft/directory", post(direct_directory_page))
+            .route("/v2/mft/verify", post(direct_verify))
             .route("/v1/candidate-session/start", post(candidate_session_start))
             .route("/v1/candidate-session/build", post(candidate_session_build))
             .route(
@@ -1627,6 +1628,57 @@ async fn direct_roots(
             })
             .collect(),
     ))
+}
+
+async fn direct_verify(
+    State(api): State<Api>,
+    request: Result<Json<super::direct_mft::DirectVerifyRequest>, JsonRejection>,
+) -> Result<Json<super::direct_mft::DirectVerifyReply>, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    if request.instance.len() != 32
+        || !request
+            .instance
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(Failure::BadRequest);
+    }
+    let backend = api
+        .inner
+        .direct
+        .lock()
+        .map_err(|_| Failure::Internal)?
+        .get(&request.root)
+        .cloned()
+        .ok_or(Failure::MissingRoot)?;
+    if request.instance != backend.instance {
+        return Err(Failure::Changed);
+    }
+    backend
+        .sender
+        .verify()
+        .await
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidInput => Failure::BadRequest,
+            io::ErrorKind::InvalidData => Failure::Changed,
+            io::ErrorKind::NotFound => Failure::MissingDirectory,
+            io::ErrorKind::PermissionDenied => Failure::RefreshScope,
+            io::ErrorKind::WouldBlock => Failure::DirectBusy,
+            _ => Failure::DirectUnavailable,
+        })?;
+    let current = api
+        .inner
+        .direct
+        .lock()
+        .map_err(|_| Failure::Internal)?
+        .get(&request.root)
+        .is_some_and(|current| current.instance == backend.instance);
+    if !current {
+        return Err(Failure::Changed);
+    }
+    Ok(Json(super::direct_mft::DirectVerifyReply {
+        instance: backend.instance,
+    }))
 }
 
 async fn direct_directory_page(
@@ -3158,8 +3210,18 @@ mod tests {
     async fn direct_directory_requires_the_current_instance_and_configured_root() {
         use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::ops::ControlFlow;
-        struct Fake(PathBuf);
+        struct Fake(PathBuf, Arc<std::sync::atomic::AtomicBool>);
         impl DirectQuery for Fake {
+            fn verify(&self) -> io::Result<()> {
+                if self.1.load(std::sync::atomic::Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "checkpoint changed",
+                    ))
+                }
+            }
             fn page(
                 &mut self,
                 id: u64,
@@ -3217,8 +3279,10 @@ mod tests {
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
         let worker_root = root.clone();
+        let valid = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let worker_valid = valid.clone();
         let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(&mut Fake(worker_root), requests);
+            direct_mft::serve_direct_requests(&mut Fake(worker_root, worker_valid), requests);
             Ok(())
         })
         .unwrap();
@@ -3243,6 +3307,22 @@ mod tests {
         assert_eq!(roots[0].root, root);
         assert_eq!(roots[0].instance, instance);
         assert!(roots[0].provisional);
+        client
+            .verify_direct_mft_root(&root, &instance)
+            .await
+            .unwrap();
+        assert!(
+            client
+                .verify_direct_mft_root(&root, &"a".repeat(32))
+                .await
+                .is_err()
+        );
+        valid.store(false, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            client.verify_direct_mft_root(&root, &instance).await,
+            Err(crate::api::Error::Response { status: 409, .. })
+        ));
+        valid.store(true, std::sync::atomic::Ordering::Release);
         let response = client
             .direct_mft_directory(&request(None, None))
             .await

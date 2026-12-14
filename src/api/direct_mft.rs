@@ -2395,6 +2395,20 @@ pub struct DirectDirectoryReply {
     pub page: QueryPage,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectVerifyRequest {
+    #[serde(with = "crate::api::codec::path")]
+    pub root: PathBuf,
+    pub instance: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectVerifyReply {
+    pub instance: String,
+}
+
 /// A configured process-local direct-MFT query scope.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct DirectRoot {
@@ -2464,6 +2478,14 @@ impl Drop for DirectStartupCompletion {
 /// need not be shared across async request handlers. Implementations must keep
 /// returned pages bounded and invalidate them on generation changes.
 pub trait DirectQuery {
+    /// Check that the established scope and continuity evidence still hold.
+    /// Unimplemented backends fail closed rather than claiming freshness.
+    fn verify(&self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "direct MFT verification unavailable",
+        ))
+    }
     fn page(
         &mut self,
         directory_id: u64,
@@ -2619,6 +2641,14 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
 }
 
 impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q> {
+    fn verify(&self) -> io::Result<()> {
+        self.traversal
+            .lookup_directory(&self.source, 1)?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "direct MFT root unavailable")
+            })?;
+        Ok(())
+    }
     fn page(
         &mut self,
         directory_id: u64,
@@ -2654,6 +2684,9 @@ impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q>
 
 /// Bounded requests sent to a worker that owns its raw MFT readers.
 pub enum DirectRequest {
+    Verify {
+        reply: DirectReplySender<()>,
+    },
     Page {
         directory_id: u64,
         continuation: Option<String>,
@@ -2731,6 +2764,7 @@ impl DirectRequestSender {
             ));
         }
         let valid = match &request {
+            DirectRequest::Verify { .. } => true,
             DirectRequest::Page {
                 directory_id,
                 continuation,
@@ -2814,6 +2848,12 @@ impl DirectRequestSender {
             cancelled: cancellation.0.clone(),
             reply,
         })?;
+        wait_direct_reply(receiver).await
+    }
+
+    pub async fn verify(&self) -> io::Result<()> {
+        let (reply, receiver) = direct_reply_channel();
+        self.try_send(DirectRequest::Verify { reply })?;
         wait_direct_reply(receiver).await
     }
 
@@ -3167,6 +3207,11 @@ pub fn serve_direct_requests(query: &mut dyn DirectQuery, requests: DirectReques
             break;
         }
         match request {
+            DirectRequest::Verify { reply } => {
+                if !reply.is_closed() {
+                    let _ = reply.send(query.verify());
+                }
+            }
             DirectRequest::Page {
                 directory_id,
                 continuation,
@@ -4727,6 +4772,7 @@ mod tests {
             4,
         )
         .unwrap();
+        assert!(DirectQuery::verify(&session).is_ok());
         let first = session
             .page(1, None, 3, 1, || ControlFlow::Continue(()))
             .unwrap();
@@ -4775,6 +4821,7 @@ mod tests {
             1
         );
         session.source.source.generation.set(2);
+        assert!(DirectQuery::verify(&session).is_err());
         assert!(session.take_directory_updates(1).is_err());
         assert!(
             session

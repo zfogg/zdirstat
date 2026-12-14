@@ -329,6 +329,7 @@ impl LocalScanFeed {
                     });
                     let desired = || requested.lock().map(|value| value.directory.unwrap_or(base)).map_err(|_| "direct MFT navigation state is unavailable".to_owned());
                     let mut finished = false;
+                    let mut next_verify = tokio::time::Instant::now() + Duration::from_millis(500);
                     loop {
                         if cancelled.load(Ordering::Acquire) { return Ok(()); }
                         let target = desired()?;
@@ -338,7 +339,26 @@ impl LocalScanFeed {
                             updates.send_modify(|state| { state.active = true; state.problem = None; });
                         }
                         if finished {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            if tokio::time::Instant::now() < next_verify {
+                                tokio::time::sleep(Duration::from_millis(50)).await;
+                                continue;
+                            }
+                            let current = source.directory_id();
+                            let verification = tokio::time::timeout(Duration::from_secs(5), source.verify());
+                            tokio::pin!(verification);
+                            loop {
+                                tokio::select! {
+                                    result = &mut verification => {
+                                        result.map_err(|_| "direct MFT verification timed out".to_owned())?.map_err(|error| error.to_string())?;
+                                        next_verify = tokio::time::Instant::now() + Duration::from_millis(500);
+                                        break;
+                                    }
+                                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                                        if cancelled.load(Ordering::Acquire) { return Ok(()); }
+                                        if desired()? != current { break; }
+                                    }
+                                }
+                            }
                             continue;
                         }
                         enum Step { Page(Result<Option<crate::api::source::DirectSnapshotPage>, crate::api::Error>), Navigate, Stop }
@@ -384,7 +404,7 @@ impl LocalScanFeed {
                 })
             })();
             if let Err(error) = result && !cancelled.load(Ordering::Acquire) {
-                updates.send_modify(|state| { state.snapshot = Some(placeholder); state.active = false; state.following = false; state.problem = Some(error); });
+                updates.send_modify(|state| { state.snapshot = Some(placeholder); state.active = false; state.following = true; state.problem = Some(error); });
             }
         })?;
         Ok(Self {
@@ -1159,8 +1179,19 @@ mod tests {
             block: Arc<AtomicBool>,
             entered: Arc<AtomicBool>,
             root_calls: Arc<AtomicUsize>,
+            valid: Arc<AtomicBool>,
         }
         impl DirectQuery for Fake {
+            fn verify(&self) -> io::Result<()> {
+                if self.valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "checkpoint changed",
+                    ))
+                }
+            }
             fn page(
                 &mut self,
                 id: u64,
@@ -1234,10 +1265,12 @@ mod tests {
         let block = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(AtomicBool::new(false));
         let root_calls = Arc::new(AtomicUsize::new(0));
+        let valid = Arc::new(AtomicBool::new(true));
         let worker_root = root.clone();
         let worker_block = block.clone();
         let worker_entered = entered.clone();
         let worker_calls = root_calls.clone();
+        let worker_valid = valid.clone();
         let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
             api::direct_mft::serve_direct_requests(
                 &mut Fake {
@@ -1245,6 +1278,7 @@ mod tests {
                     block: worker_block,
                     entered: worker_entered,
                     root_calls: worker_calls,
+                    valid: worker_valid,
                 },
                 requests,
             );
@@ -1315,6 +1349,24 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert!(feed.view.borrow().problem.is_none());
+        valid.store(false, Ordering::Release);
+        loop {
+            let state = feed.view.borrow().clone();
+            if state.problem.is_some() {
+                assert!(!state.active && state.following);
+                assert_eq!(
+                    state.snapshot.unwrap().entries().len(),
+                    1,
+                    "stale direct entries must be cleared"
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "direct checkpoint invalidation was not observed"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         drop(feed);
         assert!(api.detach_direct(&root).unwrap());
         worker.join().unwrap().unwrap();

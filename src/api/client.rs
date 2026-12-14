@@ -582,6 +582,32 @@ impl Client {
         self.post("/v2/mft/directory", request, false).await
     }
 
+    /// Revalidate the direct root's established instance and checkpoint.
+    pub async fn verify_direct_mft_root(&self, root: &Path, instance: &str) -> Result<(), Error> {
+        if !root.is_absolute()
+            || instance.len() != 32
+            || !instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(Error::Protocol(
+                "invalid direct MFT verification request".into(),
+            ));
+        }
+        let reply: super::direct_mft::DirectVerifyReply = self
+            .post(
+                "/v2/mft/verify",
+                &super::direct_mft::DirectVerifyRequest {
+                    root: root.to_owned(),
+                    instance: instance.to_owned(),
+                },
+                false,
+            )
+            .await?;
+        if reply.instance != instance {
+            return Err(Error::Protocol("direct MFT instance changed".into()));
+        }
+        Ok(())
+    }
+
     pub async fn commit_chunk(
         &self,
         request: super::CommitChunkRequest,
@@ -1118,7 +1144,9 @@ impl Client {
                 let status = response.status();
                 let response_limit = match path {
                     "/v1/semantic-replay" | "/v2/semantic-replay" => MAX_SEMANTIC_RESPONSE,
-                    "/v2/mft/roots" | "/v2/mft/directory" => MAX_DIRECT_MFT_RESPONSE,
+                    "/v2/mft/roots" | "/v2/mft/directory" | "/v2/mft/verify" => {
+                        MAX_DIRECT_MFT_RESPONSE
+                    }
                     _ => MAX_RESPONSE,
                 };
                 let bytes = Limited::new(response.into_body(), response_limit)
