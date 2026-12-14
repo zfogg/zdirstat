@@ -2654,6 +2654,88 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
         Ok(directory)
     }
 
+    /// Resolve watcher paths to verified directory candidates in this generation.
+    /// The result is a scheduling hint, not proof that other paths are unchanged.
+    /// Missing parents and ambiguous paths require a full traversal.
+    pub fn changed_directories<S: FencedMft<Position = P>>(
+        &self,
+        source: &S,
+        root: &Path,
+        changed: &[PathBuf],
+    ) -> io::Result<Vec<DirectoryNode>> {
+        use std::collections::BTreeMap;
+
+        if changed.len() > 8192
+            || !root.is_absolute()
+            || changed
+                .iter()
+                .try_fold(0usize, |total, path| {
+                    total.checked_add(path.as_os_str().len().checked_mul(2)?)
+                })
+                .is_none_or(|bytes| bytes > 4 * 1024 * 1024)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT change batch",
+            ));
+        }
+        let root = dunce::simplified(root);
+        let verified_root = self.lookup_directory(source, 1)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT traversal root is unavailable",
+            )
+        })?;
+        if dunce::simplified(&verified_root.path) != root {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MFT change root mismatch",
+            ));
+        }
+        let mut directories = BTreeMap::new();
+        for path in changed {
+            let path = dunce::simplified(path);
+            if !path.is_absolute()
+                || !path.starts_with(root)
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "MFT change is outside the traversal root",
+                ));
+            }
+            let parent = if path == root {
+                root
+            } else {
+                path.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "MFT change has no parent")
+                })?
+            };
+            let parent = self.lookup_directory_path(source, parent)?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "MFT changed parent was not discovered",
+                )
+            })?;
+            directories.insert(parent.path.clone(), parent);
+            // If the event identifies a known directory, inspect it too. A
+            // missing path may be a deleted file or directory: its parent is
+            // still necessary, but its absence proves nothing about contents.
+            if let Some(directory) = self.lookup_directory_path(source, path)? {
+                directories.insert(directory.path.clone(), directory);
+            }
+        }
+        if source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT changed during change-path resolution",
+            ));
+        }
+        Ok(directories.into_values().collect())
+    }
+
     /// Re-read an entry by its process-local ID. Evicted identities and stale
     /// traversal generations fail closed rather than resolving another link.
     pub fn lookup_entry<S: MetadataSource<Position = P>>(
@@ -5895,6 +5977,74 @@ mod tests {
         assert!(
             traversal
                 .lookup_directory_path(&source, &root.join("missing"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn changed_directories_require_known_authorized_parents_and_current_generation() {
+        let source = source();
+        let root = std::env::temp_dir().join("zdirstat-changed-paths");
+        let mut traversal = Traversal::<Cursor, _>::new(
+            source.checkpoint().unwrap(),
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+        )
+        .unwrap();
+        let child = root.join("child");
+        traversal
+            .frontier
+            .enqueue(DirectoryNode {
+                reference: 2_u64 << 48,
+                id: 2,
+                path: child.clone(),
+            })
+            .unwrap();
+        let result = traversal
+            .changed_directories(
+                &source,
+                &root,
+                &[
+                    child.join("new-file"),
+                    child.clone(),
+                    child.join("removed-file"),
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            result.iter().map(|node| &node.path).collect::<Vec<_>>(),
+            vec![&root, &child]
+        );
+        assert!(
+            traversal
+                .changed_directories(&source, &root, &[root.join("unknown").join("file")])
+                .is_err()
+        );
+        assert!(
+            traversal
+                .changed_directories(&source, &root, &vec![child.clone(); 8193])
+                .is_err()
+        );
+        assert!(
+            traversal
+                .changed_directories(&source, &root, &[root.join("..").join("outside")])
+                .is_err()
+        );
+        source.allowed.set(false);
+        assert!(
+            traversal
+                .changed_directories(&source, &root, std::slice::from_ref(&child))
+                .is_err()
+        );
+        source.allowed.set(true);
+        source.generation.set(source.generation.get() + 1);
+        assert!(
+            traversal
+                .changed_directories(&source, &root, &[child])
                 .is_err()
         );
     }
