@@ -600,7 +600,7 @@ impl PreviewIndex {
             return Ok(None);
         }
         let owner: Arc<dyn Send + Sync> = self.owner();
-        let index = Index::open_existing_pinned_with_owner(&self.database(), Some(owner))
+        let index = Index::open_existing_pinned_with_owner(self.database(), Some(owner))
             .map_err(io::Error::other)?;
         Ok(Some(PublishedPreview {
             generation,

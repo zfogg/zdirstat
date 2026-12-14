@@ -22,10 +22,10 @@ impl PrivateTempDir {
         {
             let parent = windows::PrivateParent::new()?;
             let directory = builder.tempdir_in(parent.path())?;
-            return Ok(Self {
+            Ok(Self {
                 directory,
                 _parent: parent,
-            });
+            })
         }
         #[cfg(not(windows))]
         Ok(Self {

@@ -70,14 +70,13 @@ pub(super) async fn load(
                 .into());
             }
             last = Some(entry.id);
-            if entry.parent.is_none() {
-                if entry.path != root || root_id.replace(entry.id).is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "indexed map has an inconsistent root",
-                    )
-                    .into());
-                }
+            if entry.parent.is_none() && (entry.path != root || root_id.replace(entry.id).is_some())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "indexed map has an inconsistent root",
+                )
+                .into());
             }
             if fresh_scope.is_some_and(|scope| entry.stale && entry.path.starts_with(scope)) {
                 return Err(io::Error::other(
@@ -129,6 +128,10 @@ pub struct IndexedLayout {
 
 /// Build an output layout from one pinned index revision without loading the
 /// complete index into a Snapshot. The caller supplies output geometry.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pinned source, output geometry, and progress are distinct inputs"
+)]
 pub async fn indexed_layout(
     client: &crate::api::Client,
     requested: &Path,

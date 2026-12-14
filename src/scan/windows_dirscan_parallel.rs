@@ -16,6 +16,10 @@ struct DirectoryResult {
     failure: Option<io::Error>,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The bounded worker queue avoids one allocation per directory"
+)]
 enum Message {
     Progress,
     Finished(DirectoryResult),
