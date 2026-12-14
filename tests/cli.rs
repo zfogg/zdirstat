@@ -113,6 +113,8 @@ fn help_lists_positional_commands_and_flags() {
         "--no-mouse",
         "--scan-method",
         "--vim-bindings[=<true|false>]",
+        "capped at 20",
+        "[default: 20]",
     ] {
         assert!(help.contains(expected), "{help}");
     }

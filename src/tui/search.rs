@@ -61,7 +61,7 @@ pub fn run_search(
         palette,
         vim,
         None,
-        NonZeroU16::new(60).unwrap(),
+        NonZeroU16::new(20).unwrap(),
     )
 }
 

@@ -99,7 +99,7 @@ fn command() -> Command {
                 .value_name("FPS")
                 .value_parser(clap_builder::value_parser!(std::num::NonZeroU16))
                 .requires("tui")
-                .help("Maximum TUI frames per second [default: 60]"),
+                .help("Maximum TUI frames per second (capped at 20) [default: 20]"),
             Arg::new("refresh-index")
                 .long("refresh-index")
                 .action(ArgAction::SetTrue)
@@ -770,7 +770,7 @@ fn dispatch(
     let fps = options
         .get_one::<std::num::NonZeroU16>("fps")
         .copied()
-        .unwrap_or(std::num::NonZeroU16::new(60).unwrap());
+        .unwrap_or(std::num::NonZeroU16::new(20).unwrap());
     if let Some(roots) = options.get_many::<PathBuf>("root") {
         let result = (|| {
             let config = config_cli::startup(options)?;

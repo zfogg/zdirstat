@@ -61,7 +61,7 @@ use crate::{
     telemetry::{self, KeyValue},
 };
 
-const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(60).unwrap();
+const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(20).unwrap();
 const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 
 #[cfg(test)]
