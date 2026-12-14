@@ -42,6 +42,7 @@ pub(super) struct DirectoryReader {
     volume: u64,
     buffer: Box<[u64]>,
     offset: Option<usize>,
+    batch_observed_at: SystemTime,
     finished: bool,
 }
 
@@ -105,6 +106,7 @@ impl DirectoryReader {
             buffer: buffer
                 .unwrap_or_else(|| vec![0; 4 * 1024 * 1024 / size_of::<u64>()].into_boxed_slice()),
             offset: None,
+            batch_observed_at: SystemTime::now(),
             finished: false,
         })
     }
@@ -136,6 +138,8 @@ impl DirectoryReader {
                     return (error.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32))
                         .then_some(Err(error));
                 }
+                // The returned entries were observed together by this call.
+                self.batch_observed_at = SystemTime::now();
                 self.offset = Some(0);
             }
             let offset = self.offset.unwrap();
@@ -229,7 +233,7 @@ impl DirectoryReader {
                         u64::try_from(allocation).map_or(Bytes::Unknown, Bytes::Known)
                     },
                 },
-                observed_at: SystemTime::now(),
+                observed_at: self.batch_observed_at,
                 modified_at: timestamp(offset_of!(FILE_ID_EXTD_DIR_INFO, LastWriteTime)),
                 created_at: timestamp(offset_of!(FILE_ID_EXTD_DIR_INFO, CreationTime)),
             }));
@@ -269,12 +273,17 @@ mod tests {
         let parent = native::observe(root.path()).unwrap().0;
         let mut reader = DirectoryReader::open(root.path(), parent.object.unwrap()).unwrap();
         let mut results = BTreeMap::new();
+        let before = SystemTime::now();
         while let Some(result) = reader.next(root.path()) {
             let observation = result.unwrap();
             results.insert(observation.path.clone(), observation);
         }
+        let after = SystemTime::now();
         assert_eq!(results.len(), 4);
+        let observed_at = results.values().next().unwrap().observed_at;
+        assert!(observed_at >= before && observed_at <= after);
         for (path, actual) in &results {
+            assert_eq!(actual.observed_at, observed_at);
             let (expected, issues) = native::observe(path).unwrap();
             assert!(issues.is_empty(), "{issues:?}");
             assert_eq!(actual.kind, expected.kind);
