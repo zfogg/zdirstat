@@ -62,6 +62,17 @@ impl IndexerControl for IndexerBridgeControl {
         self.api.bridge_direct_feed(root, instance)
     }
 
+    fn reserve_direct_restart(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+    ) -> std::io::Result<Option<api::BridgeDirectReservation>> {
+        if !self.roots.iter().any(|configured| configured == root) {
+            return Ok(None);
+        }
+        self.api.reserve_bridge_direct(root, instance).map(Some)
+    }
+
     fn restart_direct(
         &self,
         root: &std::path::Path,

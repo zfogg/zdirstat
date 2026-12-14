@@ -42,6 +42,14 @@ pub trait IndexerControl: Send + Sync + 'static {
     fn shared_direct_feed(&self) -> bool {
         false
     }
+    /// Reserve the replacement while a bridge restart is in flight.
+    fn reserve_direct_restart(
+        &self,
+        _root: &std::path::Path,
+        _instance: &str,
+    ) -> io::Result<Option<super::BridgeDirectReservation>> {
+        Ok(None)
+    }
     fn restart_direct(
         &self,
         _root: &std::path::Path,
@@ -1031,12 +1039,15 @@ where
                                 && control.roots().contains(&root.root)
                                 && control.direct_source(&root.root).is_some_and(|source| source.instance == source_instance)
                                 && leases.may_restart(&root.root, &source_instance, lease.as_ref());
-                            let restart = if allowed { control.restart_direct(&root.root, &source_instance) }
+                            let reservation = if allowed && control.shared_direct_feed() {
+                                control.reserve_direct_restart(&root.root, &source_instance).and_then(|reservation| reservation.ok_or_else(|| io::Error::other("direct restart reservation unavailable"))).map(Some)
+                            } else if allowed { Ok(None) }
                                 else { Err(io::Error::new(io::ErrorKind::PermissionDenied, "direct restart unavailable")) };
+                            let restart = reservation.and_then(|reservation| control.restart_direct(&root.root, &source_instance).map(|receiver| (receiver, reservation)));
                             match restart {
-                                Ok(receiver) => {
+                                Ok((receiver, reservation)) => {
                                     active.insert(request.id);
-                                    restarts.push(async move { (request.id, root.root, source_instance, receiver.await) });
+                                    restarts.push(async move { (request.id, root.root, source_instance, receiver.await, reservation) });
                                 }
                                 Err(_) => send(&mut writer, request.id, Response::DirectRestart { instance: None, error: Some("direct restart unavailable".into()) }).await?,
                             }
@@ -1146,14 +1157,19 @@ where
                         send(&mut writer, id, Response::Direct { result: None, error: Some("direct reply exceeds the bridge size limit".into()) }).await?;
                     } else { send(&mut writer, id, reply).await?; }
                 }
-                Some((id, root, previous, result)) = restarts.next(), if !restarts.is_empty() => {
+                Some((id, root, previous, result, mut reservation)) = restarts.next(), if !restarts.is_empty() => {
                     active.remove(&id);
-                    let replacement = result.ok().and_then(Result::ok).filter(|replacement| {
+                    let mut replacement = result.ok().and_then(Result::ok).filter(|replacement| {
                         replacement != &previous && replacement.len() == 32
                             && replacement.bytes().all(|byte| byte.is_ascii_hexdigit())
                             && control.roots().contains(&root)
                             && control.direct_source(&root).is_some_and(|source| source.instance == *replacement)
                     });
+                    if let (Some(instance), Some(reservation)) = (replacement.as_ref(), reservation.as_mut())
+                        && reservation.mark_ready(instance).is_err()
+                    {
+                        replacement = None;
+                    }
                     let error = replacement.is_none().then(|| "direct restart failed or source changed".into());
                     send(&mut writer, id, Response::DirectRestart { instance: replacement, error }).await?;
                 }
@@ -1245,6 +1261,125 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bridge_restart_disconnect_releases_unready_reservation() {
+        use std::sync::{Arc, Mutex};
+        struct Control {
+            root: std::path::PathBuf,
+            api: super::super::Api,
+            pending: Mutex<Option<tokio::sync::oneshot::Sender<io::Result<String>>>>,
+        }
+        impl IndexerControl for Control {
+            fn roots(&self) -> Vec<std::path::PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn refresh(&self, _: &std::path::Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn force(
+                &self,
+                _: &std::path::Path,
+                _: super::super::ReconcileCompletion,
+            ) -> Option<u64> {
+                None
+            }
+            fn direct_source(&self, root: &std::path::Path) -> Option<DirectSource> {
+                self.api.bridge_direct_source(root)
+            }
+            fn shared_direct_feed(&self) -> bool {
+                true
+            }
+            fn reserve_direct_restart(
+                &self,
+                root: &std::path::Path,
+                instance: &str,
+            ) -> io::Result<Option<super::super::BridgeDirectReservation>> {
+                self.api.reserve_bridge_direct(root, instance).map(Some)
+            }
+            fn restart_direct(
+                &self,
+                _: &std::path::Path,
+                _: &str,
+            ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<String>>> {
+                let (send, receive) = tokio::sync::oneshot::channel();
+                *self.pending.lock().unwrap() = Some(send);
+                Ok(receive)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let index = crate::index::Index::open(root.join("index.sqlite")).unwrap();
+        struct NoRoots;
+        impl super::super::Refresh for NoRoots {
+            fn roots(&self) -> Vec<std::path::PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &std::path::Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+        }
+        let api = super::super::Api::new(index, Arc::new(NoRoots)).unwrap();
+        let (sender, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        sender.mark_test_observed();
+        let instance = api.attach_direct(root.clone(), sender).unwrap();
+        let control = Arc::new(Control {
+            root: root.clone(),
+            api: api.clone(),
+            pending: Mutex::new(None),
+        });
+        let (_publisher, previews) = PreviewPublisher::channel();
+        let (mut client, server) = tokio::io::duplex(65536);
+        let task = tokio::spawn(serve_indexer(
+            server,
+            control.clone(),
+            "a".repeat(32),
+            previews,
+        ));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        write_frame_async(
+            &mut client,
+            1,
+            Request::ClaimScan {
+                root: RootRequest { root: root.clone() },
+                instance: instance.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let Response::ScanClaim {
+            token: Some(token),
+            error: None,
+        } = read_frame_async::<Response>(&mut client)
+            .await
+            .unwrap()
+            .message
+        else {
+            panic!("claim failed")
+        };
+        write_frame_async(
+            &mut client,
+            2,
+            Request::RestartDirect {
+                root: RootRequest { root: root.clone() },
+                instance: instance.clone(),
+                lease: Some(token),
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while control.pending.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(api.reserve_bridge_direct(&root, &instance).is_err());
+        drop(client);
+        let _ = task.await.unwrap();
+        assert!(api.reserve_bridge_direct(&root, &instance).is_ok());
+    }
 
     #[tokio::test]
     async fn shared_feed_scan_uses_lease_across_request_connections() {
