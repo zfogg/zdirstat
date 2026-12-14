@@ -689,6 +689,95 @@ mod suppression_tests {
     }
 }
 
+#[cfg(all(test, windows))]
+mod windows_image_tests {
+    use super::*;
+    use std::{collections::HashSet, num::NonZeroUsize, ops::ControlFlow};
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with a sample directory"]
+    fn scoped_windows_image_matches_single_worker() {
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = Volume::from_fixture_image(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let volume_id = mft.volume_serial();
+        let source = volume.pinned_source().unwrap();
+        let mut index = DirectoryIndex::new(
+            mft.volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let volume_root = index.root_reference().unwrap();
+        let mut root_reference = None;
+        index
+            .visit_children(
+                volume_root,
+                || false,
+                |child| {
+                    if child.directory && child.name == "sample".encode_utf16().collect::<Vec<_>>()
+                    {
+                        root_reference = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let root_reference = root_reference.expect("sample fixture directory");
+        let root = PathBuf::from(r"C:\zdirstat-image-fixture");
+        let scan = |workers| {
+            let index = DirectoryIndex::new(
+                mft.volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+            let mut found = Vec::new();
+            let mut parents = HashSet::from([root.clone()]);
+            let started = std::time::Instant::now();
+            run_scoped_batched(
+                index,
+                &root,
+                root_reference,
+                &volume,
+                volume_id,
+                workers,
+                &|| source.open().map_err(io::Error::other),
+                |event| {
+                    match event {
+                        Event::Processed(ScanOutput::Observation(entry)) => {
+                            assert!(parents.contains(entry.path.parent().unwrap()));
+                            if entry.kind == crate::snapshot::EntryKind::Directory {
+                                parents.insert(entry.path.clone());
+                            }
+                            found.push((entry.path, entry.kind, entry.object, entry.bytes));
+                        }
+                        Event::Processed(ScanOutput::Vanished(path, error)) => {
+                            panic!("{path:?}: {error}")
+                        }
+                        _ => {}
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+            let elapsed = started.elapsed();
+            found.sort_by(|a, b| a.0.cmp(&b.0));
+            (found, elapsed)
+        };
+        let (single, single_time) = scan(1);
+        let (parallel, parallel_time) = scan(8);
+        assert!(!single.is_empty());
+        if let Some(expected) = std::env::var_os("ZDIRSTAT_NTFS_EXPECTED_ENTRIES") {
+            let expected: usize = expected.to_string_lossy().parse().unwrap();
+            assert_eq!(single.len(), expected);
+        }
+        assert_eq!(single, parallel);
+        eprintln!(
+            "{} scoped entries: one worker {single_time:?}, eight workers {parallel_time:?}",
+            single.len()
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;

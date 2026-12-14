@@ -39,6 +39,9 @@ readme = "README.md"
 repository = "https://github.com/wangfu91/ntfs-mft"
 description = "Read-only raw NTFS Master File Table parsing and serial/parallel scanning on Windows, Linux, and macOS."
 
+[features]
+fixture-image = []
+
 [package.metadata.docs.rs]
 targets = [
   "aarch64-apple-darwin",
