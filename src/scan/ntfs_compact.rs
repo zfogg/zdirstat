@@ -342,8 +342,9 @@ impl Records {
         }];
         let mut pending = VecDeque::from([0usize]);
         let mut directories = HashSet::from([root]);
+        let mut seen_names = HashSet::new();
         while let Some(parent) = pending.pop_front() {
-            let mut seen_names = HashSet::new();
+            seen_names.clear();
             let reference = self.bases[paths[parent].record_index].reference;
             let first = self
                 .names
@@ -718,6 +719,56 @@ mod tests {
         assert_eq!(observed.bytes.allocated, Bytes::Known(32));
         assert_eq!(observed.links, Some(2));
         assert!(std::mem::size_of::<Base>() <= 48);
+    }
+
+    #[test]
+    fn compact_paths_allow_same_name_in_different_directories() {
+        let root = (3u64 << 48) | 5;
+        let first = (7u64 << 48) | 24;
+        let second = (8u64 << 48) | 25;
+        let file = (9u64 << 48) | 26;
+        let mut names = Names::default();
+        names
+            .push(root, first, &[b'a' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(root, second, &[b'b' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(first, file, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(second, file, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names.finish();
+        let mut positions = vec![usize::MAX; 27];
+        positions[5] = 0;
+        positions[24] = 1;
+        positions[25] = 2;
+        positions[26] = 3;
+        let records = Records {
+            bases: vec![
+                base(root, DIRECTORY | KIND_DIRECTORY),
+                base(first, DIRECTORY | KIND_DIRECTORY),
+                base(second, DIRECTORY | KIND_DIRECTORY),
+                base(file, 0),
+            ],
+            positions,
+            names,
+            unaccounted: 0,
+            unknown_bitmap: 0,
+        };
+        let paths = records.paths_under(root, Path::new("root")).unwrap();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.path == Path::new("root").join("a").join("x"))
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.path == Path::new("root").join("b").join("x"))
+        );
     }
 
     #[test]
