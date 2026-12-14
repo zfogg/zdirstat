@@ -134,6 +134,73 @@ fn provisional_snapshot_changes_the_rendered_map() {
 }
 
 #[tokio::test]
+async fn initial_preview_startup_uses_status_without_fetching_snapshot() {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    let status_root = root.clone();
+    let revision = Arc::new(AtomicU64::new(1));
+    let status_revision = revision.clone();
+    let snapshots = Arc::new(AtomicUsize::new(0));
+    let snapshot_calls = snapshots.clone();
+    let routes = Router::new()
+        .route(
+            "/v1/status",
+            get(move || {
+                let root = status_root.clone();
+                let revision = status_revision.load(Ordering::SeqCst);
+                async move {
+                    Json(crate::api::Status {
+                        pid: 1,
+                        watermark: Revision(1),
+                        progress: Vec::new(),
+                        roots: vec![crate::api::RootStatus {
+                            root,
+                            configured: Some(true),
+                            revision: Revision(revision),
+                            reference_at: None,
+                        }],
+                    })
+                }
+            }),
+        )
+        .route(
+            "/v1/snapshot",
+            post(move || {
+                snapshot_calls.fetch_add(1, Ordering::SeqCst);
+                async {
+                    Json(SnapshotResponse {
+                        watermark: Revision(1),
+                        snapshot: None,
+                    })
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let client = Client::new(&endpoint, None, None).unwrap();
+    let mut requested = root.clone();
+    assert!(
+        initial_snapshot_response(&client, &mut requested, &root)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    revision.store(0, Ordering::SeqCst);
+    let pending = initial_snapshot_response(&client, &mut requested, &root)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.watermark, Revision(1));
+    assert!(pending.snapshot.is_none());
+    assert_eq!(snapshots.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
 async fn initial_feed_tracks_and_retires_paged_scan_preview() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("source");

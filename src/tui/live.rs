@@ -132,9 +132,24 @@ async fn follow(
     'connect: loop {
         if needs_snapshot {
             let operation = telemetry::operation("tui.live.snapshot");
-            let response = fetch_snapshot(&client, &mut root, &canonical)
-                .with_context(operation.context().clone())
-                .await;
+            let response = if initial_only {
+                match initial_snapshot_response(&client, &mut root, &canonical)
+                    .with_context(operation.context().clone())
+                    .await
+                {
+                    Ok(None) => {
+                        operation.finish(Outcome::Success);
+                        // The paged feed owns an already committed root.
+                        return std::future::pending().await;
+                    }
+                    Ok(Some(response)) => Ok(response),
+                    Err(error) => Err(error),
+                }
+            } else {
+                fetch_snapshot(&client, &mut root, &canonical)
+                    .with_context(operation.context().clone())
+                    .await
+            };
             if matches!(&response, Err(Error::Response { code, .. }) if code == "index_limit") {
                 operation.finish_result(&response);
                 if initial_only {
@@ -468,6 +483,40 @@ async fn follow(
         }
         time::sleep(RETRY).await;
     }
+}
+
+// An initial preview only needs the committed watermark, not the committed
+// tree. In particular, avoid materializing a large already-indexed root merely
+// to discover that the independent paged feed can display it.
+async fn initial_snapshot_response(
+    client: &Client,
+    root: &mut PathBuf,
+    canonical: &Path,
+) -> Result<Option<SnapshotResponse>, Error> {
+    if let Ok(status) = client.status().await {
+        let exact = status
+            .roots
+            .iter()
+            .find(|entry| entry.root == *root)
+            .or_else(|| status.roots.iter().find(|entry| entry.root == canonical))
+            .or_else(|| {
+                status.roots.iter().find(|entry| {
+                    dunce::simplified(&entry.root) == dunce::simplified(root)
+                        || dunce::simplified(&entry.root) == dunce::simplified(canonical)
+                })
+            });
+        if let Some(entry) = exact {
+            root.clone_from(&entry.root);
+            if entry.revision != Revision(0) {
+                return Ok(None);
+            }
+            return Ok(Some(SnapshotResponse {
+                watermark: status.watermark,
+                snapshot: None,
+            }));
+        }
+    }
+    fetch_snapshot(client, root, canonical).await.map(Some)
 }
 
 async fn fetch_snapshot(
