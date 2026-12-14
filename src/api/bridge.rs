@@ -374,6 +374,10 @@ pub enum Request {
         root: RootRequest,
         instance: String,
     },
+    RecoverScan {
+        root: RootRequest,
+        instance: String,
+    },
     RestartDirect {
         root: RootRequest,
         instance: String,
@@ -733,6 +737,16 @@ where
                             { leases.claim(owner, &root.root, &source_instance) }
                             else { Err(io::Error::new(io::ErrorKind::NotFound, "direct source unavailable")) };
                             let (token, error) = match claim { Ok(token) => (Some(token), None), Err(error) => (None, Some(error.to_string())) };
+                            send(&mut writer, request.id, Response::ScanClaim { token, error }).await?;
+                        }
+                        Request::RecoverScan { root, instance: source_instance } => {
+                            let allowed = control.roots().contains(&root.root)
+                                && control.direct_source(&root.root).is_some_and(|source| source.instance == source_instance
+                                    && source.sender.startup_status().phase == super::direct_mft::DirectStartupPhase::Ready
+                                    && source.sender.startup_status().continuity != super::direct_mft::DirectContinuity::Unknown);
+                            let recovery = if allowed { leases.recover(owner, &root.root, &source_instance) }
+                                else { Err(io::Error::new(io::ErrorKind::NotFound, "direct source unavailable")) };
+                            let (token, error) = match recovery { Ok(token) => (Some(token), None), Err(error) => (None, Some(error.to_string())) };
                             send(&mut writer, request.id, Response::ScanClaim { token, error }).await?;
                         }
                         Request::RestartDirect { root, instance: source_instance, lease } => {

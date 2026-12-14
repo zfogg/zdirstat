@@ -29,6 +29,7 @@ struct Lease {
     token: ScanToken,
     owner: Option<u64>,
     consumed: bool,
+    recovery_only: bool,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -101,6 +102,7 @@ impl ScanLeases {
                 token: token.clone(),
                 owner: Some(owner),
                 consumed: false,
+                recovery_only: false,
                 cancelled: Arc::new(AtomicBool::new(false)),
             },
         );
@@ -108,6 +110,34 @@ impl ScanLeases {
             previous.cancelled.store(true, Ordering::Release);
         }
         Ok(token)
+    }
+
+    /// Take over an abandoned consumed generation only to replace it. Its
+    /// partial cursor must never be exposed to the new owner.
+    pub fn recover(&self, owner: u64, root: &Path, instance: &str) -> io::Result<ScanToken> {
+        if owner == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut roots = self
+            .roots
+            .lock()
+            .map_err(|_| io::Error::other("direct scan lease lock unavailable"))?;
+        let lease = roots
+            .get_mut(root)
+            .filter(|lease| lease.instance == instance && lease.owner.is_none() && lease.consumed)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::WouldBlock, "direct scan cannot be recovered")
+            })?;
+        let mut bytes = [0u8; 16];
+        super::super::listener::tls_provider()
+            .secure_random
+            .fill(&mut bytes)
+            .map_err(|_| io::Error::other("cannot generate direct scan lease"))?;
+        lease.token = ScanToken(hex::encode(bytes));
+        lease.owner = Some(owner);
+        lease.recovery_only = true;
+        lease.cancelled = Arc::new(AtomicBool::new(false));
+        Ok(lease.token.clone())
     }
 
     pub fn admit(
@@ -121,7 +151,11 @@ impl ScanLeases {
             return None;
         };
         let lease = roots.get_mut(root)?;
-        if lease.instance != instance || lease.owner.is_none() || lease.token.0 != token.0 {
+        if lease.instance != instance
+            || lease.owner.is_none()
+            || lease.recovery_only
+            || lease.token.0 != token.0
+        {
             return None;
         }
         if consume {
@@ -145,6 +179,8 @@ impl ScanLeases {
                 // claim this generation while its replacement is starting.
                 if allowed {
                     lease.consumed = true;
+                    lease.recovery_only = true;
+                    lease.cancelled.store(true, Ordering::Release);
                 }
                 allowed
             }
@@ -180,19 +216,25 @@ mod tests {
         let instance = "a".repeat(32);
         let token = leases.claim(first, &root, &instance).unwrap();
         assert!(leases.claim(first, &root, &instance).is_err());
+        assert!(leases.recover(second, &root, &instance).is_err());
         assert!(!leases.may_restart(&root, &instance, None));
         assert!(leases.claim(second, &root, &instance).is_err());
         assert!(leases.admit(&root, &instance, &token, false).is_some());
         leases.release_owner(first);
         assert!(leases.admit(&root, &instance, &token, false).is_none());
         let token = leases.claim(second, &root, &instance).unwrap();
-        assert!(leases.may_restart(&root, &instance, Some(&token)));
         let cancelled = leases.admit(&root, &instance, &token, true).unwrap();
+        assert!(leases.may_restart(&root, &instance, Some(&token)));
         assert!(leases.claim(second, &root, &instance).is_err());
         leases.release_owner(second);
         assert!(cancelled.load(Ordering::Acquire));
         assert!(!leases.may_restart(&root, &instance, None));
         assert!(leases.claim(first, &root, &instance).is_err());
+        let recovery = leases.recover(first, &root, &instance).unwrap();
+        assert!(leases.admit(&root, &instance, &recovery, false).is_none());
+        assert!(leases.recover(second, &root, &instance).is_err());
+        assert!(leases.may_restart(&root, &instance, Some(&recovery)));
+        leases.release_owner(first);
         let next = "b".repeat(32);
         let replacement = leases.claim(first, &root, &next).unwrap();
         assert!(leases.admit(&root, &instance, &token, true).is_none());

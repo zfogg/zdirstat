@@ -35,6 +35,7 @@ enum Command {
     ClaimScan {
         root: PathBuf,
         instance: String,
+        recovery: bool,
         reply: tokio::sync::oneshot::Sender<io::Result<super::ScanToken>>,
     },
 }
@@ -172,6 +173,15 @@ impl Proxy {
     }
 
     async fn claim_scan(&self, root: &Path, instance: &str) -> io::Result<super::ScanToken> {
+        self.claim_scan_inner(root, instance, false).await
+    }
+
+    async fn claim_scan_inner(
+        &self,
+        root: &Path,
+        instance: &str,
+        recovery: bool,
+    ) -> io::Result<super::ScanToken> {
         if !(self.roots)().iter().any(|configured| configured == root) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -191,6 +201,7 @@ impl Proxy {
             .try_send(Command::ClaimScan {
                 root: root.to_owned(),
                 instance: instance.to_owned(),
+                recovery,
                 reply,
             })
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "bridge command queue full"))?;
@@ -747,6 +758,7 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
         roots: BTreeMap::new(),
     };
     let mut previous_session = None;
+    let mut recoveries = BTreeMap::<PathBuf, (String, super::ScanToken)>::new();
     let (restart_sender, mut restarts) = async_mpsc::channel::<RemoteRestartRequest>(32);
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -766,6 +778,7 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
             .and_then(|session| session.clone());
         if session != previous_session {
             registrations.clear();
+            recoveries.clear();
             previous_session = session.clone();
         }
         if session.is_none() {
@@ -774,6 +787,11 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
         let Ok(sources) = proxy.direct_roots(&database).await else {
             continue;
         };
+        recoveries.retain(|root, (instance, _)| {
+            sources
+                .iter()
+                .any(|source| source.root == *root && source.instance == *instance)
+        });
         let stale: Vec<_> = registrations
             .roots
             .iter()
@@ -801,15 +819,44 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
             {
                 continue;
             }
-            let Ok((sender, worker, lease)) = spawn_remote_with_lease(
+            let worker = spawn_remote_with_lease(
                 proxy.clone(),
                 database.clone(),
                 source.root.clone(),
                 source.instance.clone(),
             )
-            .await
-            else {
-                continue;
+            .await;
+            let (sender, worker, lease) = match worker {
+                Ok(worker) => worker,
+                Err(_) => {
+                    let recovery = match recoveries.get(&source.root) {
+                        Some((instance, token)) if instance == &source.instance => {
+                            Some(token.clone())
+                        }
+                        _ => match proxy
+                            .claim_scan_inner(&source.root, &source.instance, true)
+                            .await
+                        {
+                            Ok(token) => {
+                                recoveries.insert(
+                                    source.root.clone(),
+                                    (source.instance.clone(), token.clone()),
+                                );
+                                Some(token)
+                            }
+                            Err(_) => None,
+                        },
+                    };
+                    if let Some(token) = recovery
+                        && proxy
+                            .restart_direct(&database, &source.root, &source.instance, &token)
+                            .await
+                            .is_ok()
+                    {
+                        recoveries.remove(&source.root);
+                    }
+                    continue;
+                }
             };
             // Discovery and claim are asynchronous; do not publish a worker
             // whose owning primary session was replaced in the meantime.
@@ -1334,7 +1381,7 @@ where
                             Request::PreviewPage { request }
                         }
                         Command::Refresh { root, reply } => { pending.insert(id, Pending::Refresh(reply)); Request::Refresh { root: RootRequest { root } } }
-                        Command::ClaimScan { root, instance, reply } => { pending.insert(id, Pending::ClaimScan(reply)); Request::ClaimScan { root: RootRequest { root }, instance } }
+                        Command::ClaimScan { root, instance, recovery, reply } => { pending.insert(id, Pending::ClaimScan(reply)); if recovery { Request::RecoverScan { root: RootRequest { root }, instance } } else { Request::ClaimScan { root: RootRequest { root }, instance } } }
                         Command::Force { root, reply, completion } => {
                             fence.begin(id)?;
                             pending.insert(id, Pending::Force { reply: Some(reply), completion });
@@ -1652,7 +1699,11 @@ mod tests {
                 if root != self.root || source.instance != expected {
                     return Err(io::ErrorKind::NotFound.into());
                 }
-                source.instance = "c".repeat(32);
+                source.instance = if expected == "b".repeat(32) {
+                    "c".repeat(32)
+                } else {
+                    "d".repeat(32)
+                };
                 let (reply, received) = tokio::sync::oneshot::channel();
                 reply.send(Ok(source.instance.clone())).unwrap();
                 Ok(received)
@@ -1962,6 +2013,41 @@ mod tests {
                 .await
                 .is_err()
         );
+        let recovery_stream = super::super::endpoint::connect(&database).await.unwrap();
+        let (recovery_proxy, recovery_commands) = channel_discovered(Vec::new);
+        let recovery_actor = tokio::spawn(run(recovery_stream, recovery_commands, |_| {}));
+        let recovery_api = crate::api::Api::new(
+            crate::index::Index::open(&database).unwrap(),
+            recovery_proxy.clone(),
+        )
+        .unwrap();
+        let recovery_monitor = tokio::spawn(supervise_remote_direct(
+            recovery_proxy.clone(),
+            database.clone(),
+            recovery_api.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let sources = recovery_proxy
+                    .direct_roots(&database)
+                    .await
+                    .unwrap_or_default();
+                if sources
+                    .iter()
+                    .any(|source| source.instance == "d".repeat(32))
+                    && recovery_api.bridge_direct_source(&root).is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        recovery_monitor.abort();
+        let _ = recovery_monitor.await;
+        recovery_actor.abort();
+        let _ = recovery_actor.await;
         sender.shutdown();
         worker.join().unwrap().unwrap();
     }
