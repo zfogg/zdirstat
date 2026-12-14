@@ -1040,6 +1040,12 @@ mod tests {
         let alias = child.join("..");
         assert!(super::direct_candidate(&root, &[], &[root.clone(), alias]).is_none());
         assert!(super::direct_candidate(&root, &[], &[root.clone(), root.clone()]).is_none());
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("root-link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            assert!(super::direct_candidate(&root, &[], &[root.clone(), link]).is_none());
+        }
         assert!(
             super::direct_candidate(&sibling, &[], &[sibling.clone(), root.join("missing")])
                 .is_none()
