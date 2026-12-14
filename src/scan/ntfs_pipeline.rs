@@ -741,7 +741,8 @@ mod tests {
                 DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
             let mut found = Vec::new();
             let start = std::time::Instant::now();
-            run_scoped_batched(
+            let discovery = std::cell::Cell::new(std::time::Duration::ZERO);
+            run_scoped_batched_with(
                 index,
                 root.path(),
                 reference,
@@ -755,17 +756,23 @@ mod tests {
                     }
                     ControlFlow::Continue(())
                 },
+                || {
+                    discovery.set(start.elapsed());
+                    Ok(())
+                },
             )
             .unwrap();
             let elapsed = start.elapsed();
             found.sort_by(|a, b| a.0.cmp(&b.0));
-            (found, elapsed)
+            (found, elapsed, discovery.get())
         };
-        let (single, single_time) = scan(1);
-        let (parallel, parallel_time) = scan(8);
+        let (single, single_time, single_discovery) = scan(1);
+        let (parallel, parallel_time, parallel_discovery) = scan(8);
         assert_eq!(single.len(), 8192);
         assert_eq!(single, parallel);
-        eprintln!("8192 image files: one worker {single_time:?}, eight workers {parallel_time:?}");
+        eprintln!(
+            "8192 image files: one worker {single_time:?} (discovery {single_discovery:?}), eight workers {parallel_time:?} (discovery {parallel_discovery:?})"
+        );
     }
 
     #[test]
@@ -794,7 +801,8 @@ mod tests {
                 DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
             let mut found = Vec::new();
             let start = std::time::Instant::now();
-            run_scoped_batched(
+            let discovery = std::cell::Cell::new(std::time::Duration::ZERO);
+            run_scoped_batched_with(
                 index,
                 &root,
                 reference,
@@ -808,14 +816,18 @@ mod tests {
                     }
                     ControlFlow::Continue(())
                 },
+                || {
+                    discovery.set(start.elapsed());
+                    Ok(())
+                },
             )
             .unwrap();
             let elapsed = start.elapsed();
             found.sort_by(|a, b| a.0.cmp(&b.0));
-            (found, elapsed)
+            (found, elapsed, discovery.get())
         };
-        let (single, single_time) = scan(1);
-        let (parallel, parallel_time) = scan(8);
+        let (single, single_time, single_discovery) = scan(1);
+        let (parallel, parallel_time, parallel_discovery) = scan(8);
         assert!(single.len() >= 100_000);
         assert_eq!(single, parallel);
         let bulk_start = std::time::Instant::now();
@@ -832,7 +844,7 @@ mod tests {
         bulk.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(single, bulk);
         eprintln!(
-            "{} image entries: one worker {single_time:?}, eight workers {parallel_time:?}, bulk {bulk_time:?}",
+            "{} image entries: one worker {single_time:?} (discovery {single_discovery:?}), eight workers {parallel_time:?} (discovery {parallel_discovery:?}), bulk {bulk_time:?}",
             single.len()
         );
     }
