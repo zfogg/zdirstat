@@ -2614,11 +2614,37 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                         return Err(error);
                     }
                 }
+                // Applying a large batch to the aggregate can take long enough
+                // for the watched source to change after next_batch's last
+                // check. Never publish those observations under the old fence.
+                let checkpoint = source.checkpoint();
+                if !matches!(&checkpoint, Ok(current) if *current == self.checkpoint) {
+                    let _ = totals.store.batch("ROLLBACK");
+                    totals.failed = true;
+                    self.failed = true;
+                    return Err(checkpoint.err().unwrap_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "MFT changed while applying aggregate batch",
+                        )
+                    }));
+                }
                 if let Err(error) = totals.store.batch("COMMIT") {
                     let _ = totals.store.batch("ROLLBACK");
                     totals.failed = true;
                     self.failed = true;
                     return Err(error);
+                }
+                let checkpoint = source.checkpoint();
+                if !matches!(&checkpoint, Ok(current) if *current == self.checkpoint) {
+                    totals.failed = true;
+                    self.failed = true;
+                    return Err(checkpoint.err().unwrap_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "MFT changed while applying aggregate batch",
+                        )
+                    }));
                 }
                 Ok(Some(batch))
             }
@@ -5476,6 +5502,74 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn traversal_rejects_change_during_aggregate_write() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        for change_at in [4, 5] {
+            let reference = 1_u64 << 48;
+            let root = std::env::temp_dir().join("zdirstat-direct-root");
+            let checkpoint = source().checkpoint().unwrap();
+            let after_read = Cell::new(None::<usize>);
+            let guarded = Guarded::new(
+                source(),
+                || {
+                    let mut current = checkpoint.clone();
+                    if let Some(count) = after_read.get() {
+                        let count = count + 1;
+                        after_read.set(Some(count));
+                        if count >= change_at {
+                            current.generation += 1;
+                        }
+                    }
+                    Ok(current)
+                },
+                |_, _: &Path| Ok(()),
+            );
+            let source = WithMetadata::new(
+                guarded,
+                |parent: &Path, link: &LinkIdentity| {
+                    after_read.set(Some(0));
+                    Ok(crate::scan::Observation {
+                        path: parent.join(&link.name),
+                        kind: EntryKind::File,
+                        object: None,
+                        links: Some(1),
+                        bytes: ByteSizes {
+                            apparent: Bytes::Known(1),
+                            allocated: Bytes::Unknown,
+                        },
+                        observed_at: std::time::SystemTime::UNIX_EPOCH,
+                        modified_at: None,
+                        created_at: None,
+                    })
+                },
+                |_, _: &Path| Ok(()),
+            );
+            let mut ids = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
+            let mut totals = ProvisionalTotals::temporary(checkpoint.clone()).unwrap();
+            let mut traversal = Traversal::new(
+                checkpoint.clone(),
+                DirectoryNode {
+                    reference,
+                    id: 1,
+                    path: root,
+                },
+                MemoryFrontier::new(4).unwrap(),
+            )
+            .unwrap();
+            let error = traversal
+                .next_batch_with_totals(&source, &mut ids, &mut totals, 3, 1, || {
+                    ControlFlow::Continue(())
+                })
+                .err()
+                .expect("aggregate write must reject the changed source");
+            assert!(error.to_string().contains("applying aggregate batch"));
+            assert!(totals.failed);
+            assert!(traversal.failed);
+            assert!(totals.get(&source, 1).is_err());
+        }
     }
 
     #[test]
