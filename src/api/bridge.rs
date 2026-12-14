@@ -38,6 +38,10 @@ pub trait IndexerControl: Send + Sync + 'static {
     ) -> io::Result<Option<DirectFeed>> {
         Ok(None)
     }
+    /// Whether scan requests must subscribe to an indexer-owned publisher.
+    fn shared_direct_feed(&self) -> bool {
+        false
+    }
     fn restart_direct(
         &self,
         _root: &std::path::Path,
@@ -190,7 +194,6 @@ impl DirectFeed {
 
 /// Split a publisher batch into bounded bridge replies without allowing a
 /// second consumer to advance the underlying MFT cursor.
-#[allow(dead_code, reason = "bridge adapter is wired in a follow-up")]
 struct SharedDirectCursor {
     feed: DirectFeed,
     entries: std::collections::VecDeque<crate::index::IndexedEntry>,
@@ -198,7 +201,6 @@ struct SharedDirectCursor {
     finished: bool,
 }
 
-#[allow(dead_code, reason = "bridge adapter is wired in a follow-up")]
 impl SharedDirectCursor {
     fn new(feed: DirectFeed) -> Self {
         Self {
@@ -809,6 +811,35 @@ async fn execute_direct(
     Ok(result)
 }
 
+async fn execute_shared_direct(
+    sender: super::direct_mft::DirectRequestSender,
+    operation: DirectOperation,
+    feed: std::sync::Arc<tokio::sync::Mutex<SharedDirectCursor>>,
+) -> io::Result<DirectResult> {
+    sender.verify().await?;
+    let result = {
+        let mut feed = feed.lock().await;
+        match operation {
+            DirectOperation::Scan { max_work, limit } if (1..=65_536).contains(&max_work) => {
+                DirectResult::Scan {
+                    entries: feed.scan(limit).await?,
+                }
+            }
+            DirectOperation::Updates { limit } => DirectResult::Updates {
+                directories: feed.updates(limit)?,
+            },
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid shared direct operation",
+                ));
+            }
+        }
+    };
+    sender.verify().await?;
+    Ok(result)
+}
+
 async fn read_limited_async<T: DeserializeOwned>(
     reader: &mut (impl AsyncRead + Unpin),
     max_bytes: usize,
@@ -1075,12 +1106,26 @@ where
                                 send(&mut writer, request.id, Response::Direct { result: None, error: Some("direct source unavailable".into()) }).await?;
                                 continue;
                             }
+                            let feed = if needs_lease && control.shared_direct_feed() {
+                                match leases.feed(&root.root, &source_instance, lease.as_ref().expect("checked lease"), || control.direct_feed(&root.root, &source_instance)) {
+                                    Ok(feed) => Some(feed),
+                                    Err(_) => {
+                                        send(&mut writer, request.id, Response::Direct { result: None, error: Some("direct feed unavailable".into()) }).await?;
+                                        continue;
+                                    }
+                                }
+                            } else { None };
                             active.insert(request.id);
                             let source = source.expect("checked above");
                             direct.push(async move {
                                 let result = if let Some(cancelled) = &cancellation {
                                     tokio::select! {
-                                        result = execute_direct(source.sender, operation) => result,
+                                        result = async {
+                                            match feed {
+                                                Some(feed) => execute_shared_direct(source.sender, operation, feed).await,
+                                                None => execute_direct(source.sender, operation).await,
+                                            }
+                                        } => result,
                                         _ = async { while !cancelled.load(std::sync::atomic::Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(25)).await; } } => Err(io::Error::from(io::ErrorKind::Interrupted)),
                                     }
                                 } else { execute_direct(source.sender, operation).await };
@@ -1200,6 +1245,218 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shared_feed_scan_uses_lease_across_request_connections() {
+        use crate::api::{
+            direct_live::DirectLiveEvent,
+            direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage},
+        };
+        use std::{
+            ops::ControlFlow,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+        };
+        struct Source(Arc<AtomicUsize>);
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                unreachable!()
+            }
+        }
+        struct Control {
+            root: std::path::PathBuf,
+            source: DirectSource,
+            events: tokio::sync::broadcast::Sender<Arc<DirectLiveEvent>>,
+            terminal: tokio::sync::watch::Sender<Option<Arc<DirectLiveEvent>>>,
+        }
+        impl IndexerControl for Control {
+            fn roots(&self) -> Vec<std::path::PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn refresh(&self, _: &std::path::Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn force(
+                &self,
+                _: &std::path::Path,
+                _: super::super::ReconcileCompletion,
+            ) -> Option<u64> {
+                None
+            }
+            fn direct_source(&self, root: &std::path::Path) -> Option<DirectSource> {
+                (root == self.root).then(|| self.source.clone())
+            }
+            fn shared_direct_feed(&self) -> bool {
+                true
+            }
+            fn direct_feed(
+                &self,
+                root: &std::path::Path,
+                instance: &str,
+            ) -> io::Result<Option<DirectFeed>> {
+                Ok((root == self.root && instance == self.source.instance)
+                    .then(|| DirectFeed::new(self.events.subscribe(), self.terminal.subscribe())))
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let scans = Arc::new(AtomicUsize::new(0));
+        let source_scans = scans.clone();
+        let (sender, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(&mut Source(source_scans), requests);
+            Ok(())
+        })
+        .unwrap();
+        sender.mark_test_observed();
+        let (events, _) = tokio::sync::broadcast::channel(8);
+        let (terminal, _) = tokio::sync::watch::channel(None);
+        let control = Arc::new(Control {
+            root: root.clone(),
+            source: DirectSource {
+                instance: "b".repeat(32),
+                sender: sender.clone(),
+            },
+            events,
+            terminal,
+        });
+        let leases = Arc::new(scan_lease::ScanLeases::default());
+        let (_publisher, previews) = PreviewPublisher::channel();
+        let (mut owner_client, owner_server) = tokio::io::duplex(65536);
+        let owner = tokio::spawn(serve_indexer_with_leases(
+            owner_server,
+            control.clone(),
+            "a".repeat(32),
+            previews.clone(),
+            None,
+            leases.clone(),
+        ));
+        let _ = read_frame_async::<Response>(&mut owner_client)
+            .await
+            .unwrap();
+        write_frame_async(
+            &mut owner_client,
+            1,
+            Request::ClaimScan {
+                root: RootRequest { root: root.clone() },
+                instance: "b".repeat(32),
+            },
+        )
+        .await
+        .unwrap();
+        let Response::ScanClaim {
+            token: Some(token),
+            error: None,
+        } = read_frame_async::<Response>(&mut owner_client)
+            .await
+            .unwrap()
+            .message
+        else {
+            panic!("claim failed")
+        };
+        let (mut request_client, request_server) = tokio::io::duplex(65536);
+        let request = tokio::spawn(serve_indexer_with_leases(
+            request_server,
+            control.clone(),
+            "a".repeat(32),
+            previews,
+            None,
+            leases,
+        ));
+        let _ = read_frame_async::<Response>(&mut request_client)
+            .await
+            .unwrap();
+        write_frame_async(
+            &mut request_client,
+            2,
+            Request::Direct {
+                root: RootRequest { root: root.clone() },
+                instance: "b".repeat(32),
+                operation: DirectOperation::Scan {
+                    max_work: 1,
+                    limit: 2,
+                },
+                lease: Some(token.clone()),
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while control.events.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let directory = DirectoryProgress {
+            id: crate::snapshot::EntryId(1),
+            descendants: crate::snapshot::Counts {
+                files: 0,
+                directories: 0,
+            },
+            subtree_bytes: crate::snapshot::ByteSizes {
+                apparent: crate::snapshot::Bytes::Unknown,
+                allocated: crate::snapshot::Bytes::Unknown,
+            },
+        };
+        control
+            .events
+            .send(Arc::new(DirectLiveEvent::Batch {
+                sequence: 1,
+                entries: Vec::new(),
+                directories: vec![directory],
+            }))
+            .unwrap();
+        assert!(
+            matches!(read_frame_async::<Response>(&mut request_client).await.unwrap().message, Response::Direct { result: Some(DirectResult::Scan { entries: Some(entries) }), error: None } if entries.is_empty())
+        );
+        write_frame_async(
+            &mut request_client,
+            3,
+            Request::Direct {
+                root: RootRequest { root: root.clone() },
+                instance: "b".repeat(32),
+                operation: DirectOperation::Updates { limit: 2 },
+                lease: Some(token),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(read_frame_async::<Response>(&mut request_client).await.unwrap().message, Response::Direct { result: Some(DirectResult::Updates { directories }), error: None } if directories.len() == 1)
+        );
+        assert_eq!(scans.load(Ordering::Acquire), 0);
+        owner.abort();
+        request.abort();
+        sender.shutdown();
+        worker.join().unwrap().unwrap();
+    }
 
     #[tokio::test]
     async fn direct_requests_are_bounded_and_fenced_to_the_source() {

@@ -31,6 +31,7 @@ struct Lease {
     consumed: bool,
     recovery_only: bool,
     cancelled: Arc<AtomicBool>,
+    feed: Option<Arc<tokio::sync::Mutex<super::SharedDirectCursor>>>,
 }
 
 #[derive(Default)]
@@ -104,6 +105,7 @@ impl ScanLeases {
                 consumed: false,
                 recovery_only: false,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                feed: None,
             },
         );
         if let Some(previous) = previous {
@@ -164,6 +166,46 @@ impl ScanLeases {
         Some(lease.cancelled.clone())
     }
 
+    /// A lease shares one bounded subscriber across its authenticated request
+    /// connections. It is created only when the first scan is requested.
+    pub fn feed(
+        &self,
+        root: &Path,
+        instance: &str,
+        token: &ScanToken,
+        create: impl FnOnce() -> io::Result<Option<super::DirectFeed>>,
+    ) -> io::Result<Arc<tokio::sync::Mutex<super::SharedDirectCursor>>> {
+        let mut roots = self
+            .roots
+            .lock()
+            .map_err(|_| io::Error::other("direct scan lease lock unavailable"))?;
+        let lease = roots
+            .get_mut(root)
+            .filter(|lease| {
+                lease.instance == instance
+                    && lease.owner.is_some()
+                    && !lease.recovery_only
+                    && lease.token.0 == token.0
+            })
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "direct scan lease is stale",
+                )
+            })?;
+        if let Some(feed) = &lease.feed {
+            return Ok(feed.clone());
+        }
+        let feed = create()?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "direct traversal is not ready")
+        })?;
+        let feed = Arc::new(tokio::sync::Mutex::new(super::SharedDirectCursor::new(
+            feed,
+        )));
+        lease.feed = Some(feed.clone());
+        Ok(feed)
+    }
+
     /// Only the current scan owner can authorize replacing its generation.
     pub fn may_restart(&self, root: &Path, instance: &str, token: Option<&ScanToken>) -> bool {
         let Ok(mut roots) = self.roots.lock() else {
@@ -180,6 +222,7 @@ impl ScanLeases {
                 if allowed {
                     lease.consumed = true;
                     lease.recovery_only = true;
+                    lease.feed = None;
                     lease.cancelled.store(true, Ordering::Release);
                 }
                 allowed
@@ -193,6 +236,7 @@ impl ScanLeases {
                 if lease.owner == Some(owner) {
                     lease.cancelled.store(true, Ordering::Release);
                     lease.owner = None;
+                    lease.feed = None;
                     lease.consumed
                 } else {
                     true
