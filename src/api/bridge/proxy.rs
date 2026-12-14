@@ -36,6 +36,7 @@ enum Command {
         root: PathBuf,
         instance: String,
         recovery: bool,
+        session: (String, u64),
         reply: tokio::sync::oneshot::Sender<io::Result<super::ScanToken>>,
     },
 }
@@ -117,6 +118,18 @@ impl Proxy {
                 "direct bridge instance changed",
             ));
         }
+        if self
+            .session
+            .read()
+            .map_err(|_| io::Error::other("bridge session lock unavailable"))?
+            .as_ref()
+            != Some(&session)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "direct restart owner disconnected",
+            ));
+        }
         write_frame_async(
             &mut stream,
             1,
@@ -180,15 +193,21 @@ impl Proxy {
         Ok(replacement)
     }
 
-    async fn claim_scan(&self, root: &Path, instance: &str) -> io::Result<super::ScanToken> {
-        self.claim_scan_inner(root, instance, false).await
-    }
-
     async fn claim_scan_inner(
         &self,
         root: &Path,
         instance: &str,
         recovery: bool,
+    ) -> io::Result<super::ScanToken> {
+        self.claim_scan_for(root, instance, recovery, None).await
+    }
+
+    async fn claim_scan_for(
+        &self,
+        root: &Path,
+        instance: &str,
+        recovery: bool,
+        owner: Option<&(String, u64)>,
     ) -> io::Result<super::ScanToken> {
         if !(self.roots)().iter().any(|configured| configured == root) {
             return Err(io::Error::new(
@@ -204,12 +223,19 @@ impl Proxy {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "indexer bridge disconnected")
             })?;
+        if owner.is_some_and(|owner| owner != &session) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "direct scan owner changed",
+            ));
+        }
         let (reply, received) = tokio::sync::oneshot::channel();
         self.commands
             .try_send(Command::ClaimScan {
                 root: root.to_owned(),
                 instance: instance.to_owned(),
                 recovery,
+                session: session.clone(),
                 reply,
             })
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "bridge command queue full"))?;
@@ -572,7 +598,8 @@ pub async fn spawn_remote_direct_worker(
     root: PathBuf,
     instance: String,
 ) -> io::Result<crate::api::direct_supervisor::DirectWorker> {
-    let (sender, worker, _) = spawn_remote_with_lease(proxy, database, root, instance).await?;
+    let (sender, worker, _) =
+        spawn_remote_with_lease(proxy, database, root, instance, None).await?;
     Ok((sender, worker))
 }
 
@@ -581,6 +608,7 @@ async fn spawn_remote_with_lease(
     database: PathBuf,
     root: PathBuf,
     instance: String,
+    owner: Option<(String, u64)>,
 ) -> io::Result<(
     crate::api::direct_mft::DirectRequestSender,
     std::thread::JoinHandle<io::Result<()>>,
@@ -611,7 +639,9 @@ async fn spawn_remote_with_lease(
             ));
         }
     }
-    let lease = proxy.claim_scan(&root, &instance).await?;
+    let lease = proxy
+        .claim_scan_for(&root, &instance, false, owner.as_ref())
+        .await?;
     let worker_lease = lease.clone();
     let runtime = remote_direct_runtime()?;
     let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(8, move |requests| {
@@ -715,12 +745,13 @@ async fn prepare_remote_restart(
     root: PathBuf,
     remote: String,
     lease: super::ScanToken,
+    owner: (String, u64),
 ) -> io::Result<PreparedRemote> {
     let source = proxy
         .restart_direct(&database, &root, &remote, &lease)
         .await?;
     let (sender, worker, lease) =
-        spawn_remote_with_lease(proxy, database, root, source.clone()).await?;
+        spawn_remote_with_lease(proxy, database, root, source.clone(), Some(owner)).await?;
     Ok(PreparedRemote {
         source,
         sender,
@@ -765,8 +796,13 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
                 }
                 let proxy = proxy.clone();
                 let database = database.clone();
+                let Some(owner) = proxy.session.read().ok().and_then(|session| session.clone()) else {
+                    restarting.remove(&request.root);
+                    let _ = request.reply.send(Err(io::Error::new(io::ErrorKind::NotConnected, "indexer bridge disconnected")));
+                    continue;
+                };
                 pending.push(async move {
-                    let result = prepare_remote_restart(proxy, database, request.root.clone(), source, lease).await;
+                    let result = prepare_remote_restart(proxy, database, request.root.clone(), source, lease, owner).await;
                     (request, result)
                 });
                 continue;
@@ -810,6 +846,13 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
             .ok()
             .and_then(|session| session.clone());
         if session != previous_session {
+            for (_, cancelled) in recovering.values() {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+            }
+            pending.clear();
+            restarting.clear();
+            recovery_tasks.clear();
+            recovering.clear();
             registrations.clear();
             recoveries.clear();
             previous_session = session.clone();
@@ -869,6 +912,7 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
                 database.clone(),
                 source.root.clone(),
                 source.instance.clone(),
+                session.clone(),
             )
             .await;
             let (sender, worker, lease) = match worker {
@@ -1441,7 +1485,14 @@ where
                             Request::PreviewPage { request }
                         }
                         Command::Refresh { root, reply } => { pending.insert(id, Pending::Refresh(reply)); Request::Refresh { root: RootRequest { root } } }
-                        Command::ClaimScan { root, instance, recovery, reply } => { pending.insert(id, Pending::ClaimScan(reply)); if recovery { Request::RecoverScan { root: RootRequest { root }, instance } } else { Request::ClaimScan { root: RootRequest { root }, instance } } }
+                        Command::ClaimScan { root, instance: source, recovery, session, reply } => {
+                            if session != (instance.clone(), connection) || reply.is_closed() {
+                                let _ = reply.send(Err(io::Error::new(io::ErrorKind::BrokenPipe, "direct scan owner changed")));
+                                continue;
+                            }
+                            pending.insert(id, Pending::ClaimScan(reply));
+                            if recovery { Request::RecoverScan { root: RootRequest { root }, instance: source } } else { Request::ClaimScan { root: RootRequest { root }, instance: source } }
+                        }
                         Command::Force { root, reply, completion } => {
                             fence.begin(id)?;
                             pending.insert(id, Pending::Force { reply: Some(reply), completion });
@@ -2087,6 +2138,20 @@ mod tests {
         assert_eq!(advertised.len(), 1);
         assert_eq!(advertised[0].root, root);
         assert_eq!(advertised[0].instance, "b".repeat(32));
+        let mut stale_session = proxy.session.read().unwrap().clone().unwrap();
+        stale_session.1 += 1;
+        let (reply, received) = tokio::sync::oneshot::channel();
+        proxy
+            .commands
+            .try_send(Command::ClaimScan {
+                root: root.clone(),
+                instance: "b".repeat(32),
+                recovery: false,
+                session: stale_session,
+                reply,
+            })
+            .unwrap_or_else(|_| panic!("claim queue unavailable"));
+        assert!(received.await.unwrap().is_err());
         assert!(matches!(
             proxy
                 .direct(&database, &root, &"b".repeat(32), DirectOperation::Verify)
