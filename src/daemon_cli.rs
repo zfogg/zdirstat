@@ -405,6 +405,29 @@ pub(super) fn legacy_direct_candidate(root: &Path, indexed: &[PathBuf]) -> Optio
     Some(exact)
 }
 
+/// Direct sources must also be disjoint from every configured root, including
+/// roots that do not yet have a committed database entry. Resolve aliases
+/// before comparing, and fall back to walk if an overlap cannot be ruled out.
+pub(super) fn direct_candidate(
+    root: &Path,
+    indexed: &[PathBuf],
+    configured: &[PathBuf],
+) -> Option<Option<PathBuf>> {
+    let resolved_root = dunce::canonicalize(root).ok()?;
+    let mut skipped_self = false;
+    for other in configured {
+        if other == root && !skipped_self {
+            skipped_self = true;
+            continue;
+        }
+        let resolved = dunce::canonicalize(other).ok()?;
+        if resolved_root.starts_with(&resolved) || resolved.starts_with(&resolved_root) {
+            return None;
+        }
+    }
+    legacy_direct_candidate(root, indexed)
+}
+
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 struct DirectStartupRegistration {
     api: Api,
@@ -724,7 +747,7 @@ async fn serve(
     let mut walk_roots = Vec::new();
     for root in &configured {
         match classify
-            .then(|| legacy_direct_candidate(root, &indexed_roots))
+            .then(|| direct_candidate(root, &indexed_roots, &configured))
             .flatten()
         {
             Some(legacy) => {
@@ -995,6 +1018,31 @@ mod tests {
                 &[indexed[0].clone(), indexed[0].clone()]
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn configured_overlaps_block_direct_even_before_any_root_is_indexed() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let child = root.join("child");
+        let sibling = temp.path().join("sibling");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(&sibling).unwrap();
+        let configured = vec![root.clone(), child.clone(), sibling.clone()];
+        assert!(super::direct_candidate(&root, &[], &configured).is_none());
+        assert!(super::direct_candidate(&child, &[], &configured).is_none());
+        assert_eq!(
+            super::direct_candidate(&sibling, &[], &configured),
+            Some(None)
+        );
+
+        let alias = child.join("..");
+        assert!(super::direct_candidate(&root, &[], &[root.clone(), alias]).is_none());
+        assert!(super::direct_candidate(&root, &[], &[root.clone(), root.clone()]).is_none());
+        assert!(
+            super::direct_candidate(&sibling, &[], &[sibling.clone(), root.join("missing")])
+                .is_none()
         );
     }
 

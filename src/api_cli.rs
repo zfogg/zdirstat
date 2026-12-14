@@ -239,7 +239,7 @@ pub(super) fn server(
         let read = index.read()?;
         let indexed = read.roots()?;
         for root in &configured {
-            match crate::daemon_cli::legacy_direct_candidate(root, &indexed) {
+            match crate::daemon_cli::direct_candidate(root, &indexed, &configured) {
                 Some(legacy) => {
                     let legacy = legacy
                         .map(|path| read.root_revision(&path).map(|revision| (path, revision)))

@@ -215,7 +215,9 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let indexed_roots = read.roots()?;
     for configured_root in &configured {
         match classify
-            .then(|| crate::daemon_cli::legacy_direct_candidate(configured_root, &indexed_roots))
+            .then(|| {
+                crate::daemon_cli::direct_candidate(configured_root, &indexed_roots, &configured)
+            })
             .flatten()
         {
             Some(legacy) => {
