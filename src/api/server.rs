@@ -117,6 +117,15 @@ struct DirectBackend {
     live: Arc<Mutex<Option<super::direct_live::DirectLiveHub>>>,
 }
 
+fn direct_instance() -> io::Result<String> {
+    let mut instance = [0u8; 16];
+    super::listener::tls_provider()
+        .secure_random
+        .fill(&mut instance)
+        .map_err(|_| io::Error::other("could not initialize direct MFT instance"))?;
+    Ok(hex::encode(instance))
+}
+
 struct PreviewFrame {
     generation: u64,
     base: Revision,
@@ -197,12 +206,7 @@ impl Api {
                 "direct MFT root must be absolute and within the size limit",
             ));
         }
-        let mut instance = [0u8; 16];
-        super::listener::tls_provider()
-            .secure_random
-            .fill(&mut instance)
-            .map_err(|_| io::Error::other("could not initialize direct MFT instance"))?;
-        let instance = hex::encode(instance);
+        let instance = direct_instance()?;
         let mut roots = self
             .inner
             .direct
@@ -236,6 +240,72 @@ impl Api {
             .lock()
             .map_err(|_| io::Error::other("direct MFT registry unavailable"))?
             .remove(root);
+        if let Some(backend) = removed {
+            backend.sender.shutdown();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Replace only the generation owned by the caller. A concurrent owner
+    /// cannot be removed or overwritten by an obsolete supervisor.
+    pub(crate) fn replace_direct(
+        &self,
+        root: &std::path::Path,
+        expected: &str,
+        sender: super::direct_mft::DirectRequestSender,
+    ) -> io::Result<String> {
+        let instance = direct_instance()?;
+        if instance == expected {
+            return Err(io::Error::other("direct MFT instance collision"));
+        }
+        let mut roots = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        let entry = roots
+            .get_mut(root)
+            .filter(|entry| entry.instance == expected)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "direct MFT generation was replaced",
+                )
+            })?;
+        let old = std::mem::replace(
+            entry,
+            DirectBackend {
+                instance: instance.clone(),
+                sender,
+                live: Arc::new(Mutex::new(None)),
+            },
+        );
+        drop(roots);
+        old.sender.shutdown();
+        Ok(instance)
+    }
+
+    pub(crate) fn detach_direct_instance(
+        &self,
+        root: &std::path::Path,
+        expected: &str,
+    ) -> io::Result<bool> {
+        let mut roots = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        let removed = if roots
+            .get(root)
+            .is_some_and(|entry| entry.instance == expected)
+        {
+            roots.remove(root)
+        } else {
+            None
+        };
+        drop(roots);
         if let Some(backend) = removed {
             backend.sender.shutdown();
             Ok(true)

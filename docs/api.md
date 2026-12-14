@@ -375,3 +375,6 @@ matching direct scope; it clears its provisional view if the stream fails. Expli
 and forced-refresh modes retain their own routing. The production service does not yet register a
 direct backend. The live-server text CLI reads a bounded provisional tree through directory pages
 while checking the stream; its current limits are one million entries and 256 MiB of native paths.
+The direct worker supervisor can restart a failed source with a fresh instance while retaining an
+unavailable advertisement during recovery. It requires a source factory with independent
+continuity evidence; supervision and filesystem notifications do not establish that evidence.
