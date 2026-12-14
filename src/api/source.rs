@@ -67,15 +67,15 @@ pub trait IncrementalDirectorySource {
     ) -> impl Future<Output = Result<Option<DirectSnapshotPage>, Error>> + '_;
 }
 
-/// Reads pages of one verified direct-MFT directory, throttling materialization
-/// to two pages per second. Each snapshot represents only its page, never a
-/// complete directory or a consistent live-volume snapshot.
+/// Reads pages of one verified direct-MFT directory, retaining bounded prior
+/// pages and throttling materialization to two snapshots per second. Even the
+/// final view remains partial until live-volume continuity is established.
 pub struct DirectMftPageSource {
     client: Client,
     pager: super::DirectDirectoryPager,
-    directory: PathBuf,
-    directory_id: crate::snapshot::EntryId,
+    accumulated: DirectPageAccumulator,
     next_materialize: Option<tokio::time::Instant>,
+    failed: bool,
 }
 
 impl DirectMftPageSource {
@@ -83,6 +83,18 @@ impl DirectMftPageSource {
         client: Client,
         handle: super::DirectDirectoryHandle,
         limit: u32,
+    ) -> Result<Self, Error> {
+        Self::new_bounded(client, handle, limit, 250_000, 64 * 1024 * 1024)
+    }
+
+    /// Bound both retained entries and their native path storage. Reaching a
+    /// limit is an explicit error; the source must then be restarted.
+    pub fn new_bounded(
+        client: Client,
+        handle: super::DirectDirectoryHandle,
+        limit: u32,
+        max_entries: usize,
+        max_path_bytes: usize,
     ) -> Result<Self, Error> {
         if !handle.path.is_absolute()
             || !handle.path.starts_with(&handle.root)
@@ -93,6 +105,8 @@ impl DirectMftPageSource {
         {
             return Err(Error::Protocol("invalid direct MFT directory scope".into()));
         }
+        let accumulated =
+            DirectPageAccumulator::new(handle.path, handle.id, max_entries, max_path_bytes)?;
         let pager = super::DirectDirectoryPager::new(
             handle.root,
             Some(handle.id),
@@ -102,36 +116,159 @@ impl DirectMftPageSource {
         Ok(Self {
             client,
             pager,
-            directory: handle.path,
-            directory_id: handle.id,
+            accumulated,
             next_materialize: None,
+            failed: false,
         })
     }
 }
 
 impl IncrementalDirectorySource for DirectMftPageSource {
     async fn next_snapshot(&mut self) -> Result<Option<DirectSnapshotPage>, Error> {
+        if self.failed {
+            return Err(Error::Protocol(
+                "direct MFT page source must be restarted".into(),
+            ));
+        }
         if self.pager.is_finished() {
             return Ok(None);
         }
         if let Some(deadline) = self.next_materialize {
             tokio::time::sleep_until(deadline).await;
         }
-        let Some(page) = self.pager.next_page(&self.client).await? else {
-            return Ok(None);
+        // A cancelled request may have consumed a single-use server cursor.
+        // Poison this source if the future is dropped in flight; retrying it
+        // could otherwise silently skip a page.
+        struct ReadGuard<'a> {
+            failed: &'a mut bool,
+            complete: bool,
+        }
+        impl Drop for ReadGuard<'_> {
+            fn drop(&mut self) {
+                if !self.complete {
+                    *self.failed = true;
+                }
+            }
+        }
+        let response = {
+            let mut guard = ReadGuard {
+                failed: &mut self.failed,
+                complete: false,
+            };
+            let result = self.pager.next_page(&self.client).await;
+            guard.complete = true;
+            result
+        };
+        let page = match response {
+            Ok(Some(page)) => page,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                self.failed = true;
+                return Err(error);
+            }
         };
         let has_more = page.next.is_some();
         let snapshot = if page.entries.is_empty() && has_more {
             None
         } else {
-            Some(direct_page_snapshot(
-                &self.directory,
-                self.directory_id,
-                page.entries,
-            )?)
+            match self.accumulated.accept(page.entries) {
+                Ok(snapshot) => Some(snapshot),
+                Err(error) => {
+                    self.failed = true;
+                    return Err(error);
+                }
+            }
         };
         self.next_materialize = Some(tokio::time::Instant::now() + Duration::from_millis(500));
         Ok(Some(DirectSnapshotPage { snapshot, has_more }))
+    }
+}
+
+struct DirectPageAccumulator {
+    directory: PathBuf,
+    directory_id: crate::snapshot::EntryId,
+    entries: std::collections::BTreeMap<crate::snapshot::EntryId, crate::index::IndexedEntry>,
+    paths: std::collections::HashSet<PathBuf>,
+    path_bytes: usize,
+    max_entries: usize,
+    max_path_bytes: usize,
+}
+
+impl DirectPageAccumulator {
+    fn new(
+        directory: PathBuf,
+        directory_id: crate::snapshot::EntryId,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> Result<Self, Error> {
+        if directory_id.0 == 0
+            || !(1..=1_000_000).contains(&max_entries)
+            || !(1..=256 * 1024 * 1024).contains(&max_path_bytes)
+        {
+            return Err(Error::Protocol("invalid direct MFT view limits".into()));
+        }
+        Ok(Self {
+            directory,
+            directory_id,
+            entries: Default::default(),
+            paths: Default::default(),
+            path_bytes: 0,
+            max_entries,
+            max_path_bytes,
+        })
+    }
+
+    fn accept(&mut self, incoming: Vec<crate::index::IndexedEntry>) -> Result<Snapshot, Error> {
+        let count = self
+            .entries
+            .len()
+            .checked_add(incoming.len())
+            .ok_or_else(|| Error::Protocol("direct MFT view entry limit exceeded".into()))?;
+        if count > self.max_entries {
+            return Err(Error::Protocol(
+                "direct MFT view entry limit exceeded".into(),
+            ));
+        }
+        let mut ids = std::collections::HashSet::with_capacity(incoming.len());
+        let mut paths = std::collections::HashSet::with_capacity(incoming.len());
+        let mut path_bytes = self.path_bytes;
+        for child in &incoming {
+            let entry = &child.entry;
+            if self.entries.contains_key(&entry.id)
+                || self.paths.contains(&entry.path)
+                || !ids.insert(entry.id)
+                || !paths.insert(&entry.path)
+            {
+                return Err(Error::Protocol("duplicate direct MFT page entry".into()));
+            }
+            // Paths are retained in both the entry and lookup set; four bytes
+            // per native unit is conservative on the supported platforms.
+            path_bytes = path_bytes
+                .checked_add(entry.path.as_os_str().len().saturating_mul(8))
+                .ok_or_else(|| Error::Protocol("direct MFT view path limit exceeded".into()))?;
+            if path_bytes > self.max_path_bytes {
+                return Err(Error::Protocol(
+                    "direct MFT view path limit exceeded".into(),
+                ));
+            }
+        }
+        // Validate and materialize before changing retained state, so an error
+        // cannot expose a partially applied page.
+        let snapshot = direct_page_snapshot(
+            &self.directory,
+            self.directory_id,
+            self.entries
+                .values()
+                .cloned()
+                .chain(incoming.iter().cloned())
+                .collect(),
+        )?;
+        for child in incoming {
+            self.paths.insert(child.entry.path.clone());
+            self.entries.insert(child.entry.id, child);
+        }
+        self.path_bytes = path_bytes;
+        Ok(snapshot)
     }
 }
 
@@ -277,5 +414,30 @@ mod direct_page_tests {
         let mut item = child(directory.path());
         item.entry.subtree_bytes.apparent = Bytes::Known(3);
         assert!(direct_page_snapshot(directory.path(), EntryId(1), vec![item]).is_err());
+    }
+
+    #[test]
+    fn accumulation_grows_and_rejects_pages_atomically_at_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut accumulator =
+            DirectPageAccumulator::new(directory.path().to_owned(), EntryId(1), 2, 1_000_000)
+                .unwrap();
+        let first = child(directory.path());
+        let snapshot = accumulator.accept(vec![first.clone()]).unwrap();
+        assert_eq!(snapshot.root().descendants.files, 1);
+        assert!(accumulator.accept(vec![first]).is_err());
+        assert_eq!(accumulator.entries.len(), 1);
+        let mut second = child(directory.path());
+        second.entry.id = EntryId(3);
+        second.entry.path = directory.path().join("two");
+        let snapshot = accumulator.accept(vec![second]).unwrap();
+        assert_eq!(snapshot.root().descendants.files, 2);
+        assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(6));
+        assert_eq!(snapshot.root().coverage, Coverage::Partial);
+        let mut third = child(directory.path());
+        third.entry.id = EntryId(4);
+        third.entry.path = directory.path().join("three");
+        assert!(accumulator.accept(vec![third]).is_err());
+        assert_eq!(accumulator.entries.len(), 2);
     }
 }

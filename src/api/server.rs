@@ -2971,12 +2971,11 @@ mod tests {
             previous_page = Some(now);
             if let Some(snapshot) = page.snapshot {
                 assert_eq!(snapshot.root().coverage, crate::snapshot::Coverage::Partial);
-                names.extend(
-                    snapshot
-                        .entries()
-                        .filter(|entry| entry.parent.is_some())
-                        .filter_map(|entry| entry.path.file_name().map(|name| name.to_owned())),
-                );
+                names = snapshot
+                    .entries()
+                    .filter(|entry| entry.parent.is_some())
+                    .filter_map(|entry| entry.path.file_name().map(|name| name.to_owned()))
+                    .collect();
             }
             if !page.has_more {
                 break;
@@ -2985,6 +2984,70 @@ mod tests {
         assert!(names.iter().any(|name| name == "hello.txt"));
         assert!(names.iter().any(|name| name == "sub"));
         assert!(pages.next_snapshot().await.unwrap().is_none());
+        assert!(api.detach_direct(&root).unwrap());
+        worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_direct_page_source_requires_a_restart() {
+        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::source::{DirectMftPageSource, IncrementalDirectorySource};
+        use std::ops::ControlFlow;
+        struct Blocking;
+        impl DirectQuery for Blocking {
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                while cancelled().is_continue() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(io::Error::from(io::ErrorKind::Interrupted))
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
+            direct_mft::serve_direct_requests(&mut Blocking, requests);
+            Ok(())
+        })
+        .unwrap();
+        api.attach_direct(root.clone(), sender).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let handle = client
+            .resolve_direct_mft_directory(&root, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut source = DirectMftPageSource::new(client, handle, 1).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), source.next_snapshot())
+                .await
+                .is_err()
+        );
+        assert!(
+            matches!(source.next_snapshot().await, Err(crate::api::Error::Protocol(message)) if message.contains("restarted"))
+        );
         assert!(api.detach_direct(&root).unwrap());
         worker.join().unwrap().unwrap();
     }
