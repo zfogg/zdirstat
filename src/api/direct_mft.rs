@@ -2802,6 +2802,109 @@ where
     Ok((sender, thread))
 }
 
+/// A cancellable entry-rate limit for opening a pinned scope before a client
+/// can request pages. Device-open and native metadata syscalls are not charged.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct StartupRootFlow<'a> {
+    stopped: &'a std::sync::atomic::AtomicBool,
+    per_window: usize,
+    window: std::time::Duration,
+    state: std::cell::Cell<(std::time::Instant, usize)>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<'a> StartupRootFlow<'a> {
+    fn new(
+        stopped: &'a std::sync::atomic::AtomicBool,
+        per_window: usize,
+        window: std::time::Duration,
+    ) -> io::Result<Self> {
+        if per_window == 0 || window.is_zero() || window > std::time::Duration::from_secs(60) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid startup work limit",
+            ));
+        }
+        Ok(Self {
+            stopped,
+            per_window,
+            window,
+            state: std::cell::Cell::new((std::time::Instant::now(), 0)),
+        })
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl crate::scan::RootVerificationFlow for StartupRootFlow<'_> {
+    fn cancelled(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn credit(&self) -> io::Result<()> {
+        loop {
+            if self.cancelled() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let now = std::time::Instant::now();
+            let (mut start, mut used) = self.state.get();
+            if now.saturating_duration_since(start) >= self.window {
+                start = now;
+                used = 0;
+            }
+            if used < self.per_window {
+                self.state.set((start, used + 1));
+                return Ok(());
+            }
+            let remaining = self
+                .window
+                .saturating_sub(now.saturating_duration_since(start));
+            std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
+        }
+    }
+
+    fn inspected(&self, _child: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Start a pinned scope on its owning thread, using the caller's entry-rate
+/// limit while opening it. A caller must still provide a real continuity proof.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn spawn_pinned_scoped_mft<C>(
+    root: PathBuf,
+    checkpoint: C,
+    max_directories: usize,
+    stream_capacity: usize,
+    startup_entries_per_window: usize,
+    startup_window: std::time::Duration,
+) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)>
+where
+    C: Fn() -> io::Result<Checkpoint> + Send + 'static,
+{
+    // Validate before creating a worker; its stopped flag is supplied below.
+    StartupRootFlow::new(
+        &std::sync::atomic::AtomicBool::new(false),
+        startup_entries_per_window,
+        startup_window,
+    )?;
+    spawn_direct_worker(16, move |requests| {
+        let stopped = requests.stopped.clone();
+        let flow = StartupRootFlow::new(&stopped, startup_entries_per_window, startup_window)?;
+        let source = std::sync::Arc::new(crate::scan::PinnedScopedIndex::open_with_flow(
+            &root, &flow,
+        )?);
+        serve_pinned_scoped_mft(
+            source,
+            checkpoint,
+            &flow,
+            max_directories,
+            stream_capacity,
+            requests,
+        )
+    })
+}
+
 /// Assemble one native query session on the thread that owns its MFT readers.
 /// The supplied checkpoint must prove continuity for the same pinned volume;
 /// this function does not infer continuity from a journal head or a scan.
@@ -3236,6 +3339,27 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
+    fn startup_flow_limits_entries_and_honors_shutdown() {
+        use crate::scan::RootVerificationFlow;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let stopped = AtomicBool::new(false);
+        assert!(StartupRootFlow::new(&stopped, 0, std::time::Duration::from_millis(1)).is_err());
+        assert!(StartupRootFlow::new(&stopped, 1, std::time::Duration::ZERO).is_err());
+        let window = std::time::Duration::from_millis(20);
+        let start = std::time::Instant::now();
+        let flow = StartupRootFlow::new(&stopped, 1, window).unwrap();
+        flow.credit().unwrap();
+        flow.credit().unwrap();
+        assert!(start.elapsed() >= window);
+        stopped.store(true, Ordering::Release);
+        assert_eq!(
+            flow.credit().unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
     fn credited_native_stream_matches_ntfs_image_links() {
         use crate::scan::ntfs_index::{DirectoryIndex, Namespace};
@@ -3424,13 +3548,32 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn pinned_service_shutdown_interrupts_throttled_startup() {
+        let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let (sender, thread) = spawn_pinned_scoped_mft(
+            mount.join("sample"),
+            || Err(io::Error::other("checkpoint must not be needed")),
+            128,
+            1,
+            1,
+            std::time::Duration::from_secs(60),
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        sender.shutdown();
+        let error = thread.join().unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
     async fn pinned_service_queries_fixture_metadata_with_test_checkpoint() {
         let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
-        let source = std::sync::Arc::new(
-            crate::scan::PinnedScopedIndex::open(&mount.join("sample")).unwrap(),
-        );
         // This synthetic checkpoint is for the disposable fixture only; it is
         // not evidence of continuity on a live NTFS volume.
         let checkpoint = Checkpoint {
@@ -3439,9 +3582,14 @@ mod tests {
             journal: 1,
             generation: 1,
         };
-        let (sender, thread) = spawn_direct_worker(4, move |requests| {
-            serve_pinned_scoped_mft(source, || Ok(checkpoint.clone()), &(), 128, 1, requests)
-        })
+        let (sender, thread) = spawn_pinned_scoped_mft(
+            mount.join("sample"),
+            move || Ok(checkpoint.clone()),
+            128,
+            1,
+            1024,
+            std::time::Duration::from_millis(1),
+        )
         .unwrap();
         let mut cursor = None;
         let mut entries = Vec::new();
