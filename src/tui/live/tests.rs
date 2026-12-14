@@ -79,6 +79,92 @@ async fn paged_feed_requests_first_scan_when_no_index_exists() {
 }
 
 #[tokio::test]
+async fn live_paged_feed_refreshes_an_existing_root() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountingRefresh {
+        root: PathBuf,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountingRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            RefreshReply::Fresh
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    index.commit_revision(&[update]).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        index,
+        Arc::new(CountingRefresh {
+            root: root.clone(),
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
+    let listener = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let endpoint = format!("http://{}", listener.addresses()[0]);
+    let server = tokio::spawn(listener.serve(std::future::pending()));
+    let mut feed = crate::tui::paged_live::PagedFeed::start_live(
+        Client::new(&endpoint, None, None).unwrap(),
+        crate::api::DirectoryRequest {
+            root,
+            directory: None,
+            after: None,
+            before: None,
+            limit: 256,
+            watermark: None,
+        },
+        None,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    let frame = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(frame) = feed.view.borrow_and_update().frame.clone() {
+                break frame;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("live feed should display the indexed root");
+    assert!(feed.update_interest(
+        frame.snapshot.root().path.clone(),
+        frame.page.watermark,
+        frame.request.clone(),
+        Vec::new(),
+        0,
+        true
+    ));
+    tokio::time::timeout(WAIT, async {
+        while calls.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("live feed should request refresh after the displayed interest is published");
+    drop(feed);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn read_only_paged_feed_never_admits_a_missing_root_scan() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct CountingRefresh {

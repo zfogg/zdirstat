@@ -421,13 +421,17 @@ pub(super) fn service_is_live(config: &Config, args: &ArgMatches, requested: &Pa
     };
     runtime.block_on(async {
         match tokio::time::timeout(Duration::from_millis(750), client.status()).await {
-            Ok(Ok(status)) => status.roots.iter().any(|entry| {
-                entry.configured != Some(false)
-                    && (dunce::simplified(&entry.root) == dunce::simplified(&root)
-                        || dunce::simplified(&entry.root) == dunce::simplified(&canonical))
-            }),
+            Ok(Ok(status)) => service_covers_path(&status, &root, &canonical),
             _ => false,
         }
+    })
+}
+
+fn service_covers_path(status: &api::Status, requested: &Path, canonical: &Path) -> bool {
+    status.roots.iter().any(|entry| {
+        entry.configured != Some(false)
+            && (dunce::simplified(requested).starts_with(dunce::simplified(&entry.root))
+                || dunce::simplified(canonical).starts_with(dunce::simplified(&entry.root)))
     })
 }
 
@@ -1195,6 +1199,29 @@ mod automatic_service_tests {
         io::{Read, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn service_probe_covers_descendants_but_not_siblings_or_retired_roots() {
+        let base = std::env::temp_dir().join("zdirstat-service-scope");
+        let root = base.join("root");
+        let child = root.join("child");
+        let sibling = base.join("root-other");
+        let mut status = api::Status {
+            pid: 1,
+            watermark: Revision(1),
+            progress: Vec::new(),
+            roots: vec![api::RootStatus {
+                root,
+                revision: Revision(1),
+                configured: Some(true),
+                reference_at: None,
+            }],
+        };
+        assert!(service_covers_path(&status, &child, &child));
+        assert!(!service_covers_path(&status, &sibling, &sibling));
+        status.roots[0].configured = Some(false);
+        assert!(!service_covers_path(&status, &child, &child));
+    }
 
     #[test]
     fn remote_existing_directory_resolves_without_refreshing() {

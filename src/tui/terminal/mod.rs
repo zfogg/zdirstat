@@ -2463,6 +2463,7 @@ pub fn run_indexed_with_local_files(
         root,
         canonical,
         None,
+        true,
         local_file_root,
         None,
         Vec::new(),
@@ -2499,6 +2500,7 @@ pub fn run_indexed_appearance(
         root,
         canonical,
         None,
+        true,
         local_file_root,
         None,
         Vec::new(),
@@ -2574,6 +2576,7 @@ pub fn run_indexed_appearance_with_cleanup_roots(
         root,
         canonical,
         None,
+        true,
         local_file_root,
         local_cleanup_root,
         trusted_cleanup_roots,
@@ -2612,6 +2615,46 @@ pub fn run_local_indexed_paged_appearance(
         initial.source.path.clone(),
         initial.source.path.clone(),
         Some(initial),
+        false,
+        local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_roots,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance.eligible(),
+    )
+}
+
+/// Launch a live indexed view at a verified directory within its source root.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Indexed launch settings and initial directory"
+)]
+pub fn run_indexed_paged_live_appearance(
+    client: Client,
+    initial: crate::api::LocalDirectory,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_roots: Vec<PathBuf>,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    run_indexed_inner(
+        client,
+        initial.source.path.clone(),
+        initial.source.path.clone(),
+        Some(initial),
+        true,
         local_file_root,
         local_cleanup_root,
         trusted_cleanup_roots,
@@ -2686,6 +2729,7 @@ fn run_indexed_inner(
     root: PathBuf,
     canonical: PathBuf,
     initial_directory: Option<crate::api::LocalDirectory>,
+    request_refresh: bool,
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
     trusted_cleanup_roots: Vec<PathBuf>,
@@ -2749,7 +2793,7 @@ fn run_indexed_inner(
                 limit: 256,
                 watermark: None,
             };
-            let feed = if initial_directory.is_some() {
+            let feed = if !request_refresh {
                 PagedFeed::start_read_only(
                     client.clone(),
                     request,

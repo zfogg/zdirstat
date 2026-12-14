@@ -1071,6 +1071,22 @@ fn dispatch(
                 .flatten()
                 .map(|path| std::path::absolute(local_input::expand_home(path)?))
                 .collect::<std::io::Result<Vec<_>>>()?;
+            if let Ok(initial) = api_cli::resolve_remote_directory(&client, &root) {
+                return tui::run_indexed_paged_live_appearance(
+                    client,
+                    initial,
+                    local_files,
+                    cleanup_root,
+                    cleanup_roots,
+                    map_options,
+                    TerminalMapSource::new(output_palette),
+                    config,
+                    config_cli::scope(options),
+                    output_palette,
+                    fps,
+                    appearance,
+                );
+            }
             tui::run_indexed_appearance_with_cleanup_roots(
                 client,
                 root,
