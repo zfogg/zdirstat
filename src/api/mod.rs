@@ -57,7 +57,7 @@ pub use forced_refresh::{
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
 pub use local_index::{LocalDirectory, LocalIndex};
-pub use server::{Api, PublishError};
+pub use server::{Api, BridgeDirectReservation, PublishError};
 
 use std::{
     path::{Path, PathBuf},

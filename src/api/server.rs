@@ -122,9 +122,73 @@ struct DirectBackend {
 
 struct DirectStreamReservation {
     ticket: String,
+    bridge: bool,
     /// None while the replacement is starting.
     instance: Option<String>,
     expires: Option<Instant>,
+}
+
+/// An indexer-side reservation held while a bridge restart is in flight.
+/// Dropping it before readiness releases only this request's reservation.
+#[doc(hidden)]
+pub struct BridgeDirectReservation {
+    api: WeakApi,
+    root: PathBuf,
+    token: String,
+    reservation: Arc<Mutex<Option<DirectStreamReservation>>>,
+    ready: bool,
+}
+
+impl BridgeDirectReservation {
+    pub fn mark_ready(&mut self, instance: &str) -> io::Result<()> {
+        let api = self.api.upgrade().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "direct MFT service stopped")
+        })?;
+        let roots = api
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        let backend = roots
+            .get(&self.root)
+            .filter(|backend| {
+                backend.instance == instance && Arc::ptr_eq(&backend.reservation, &self.reservation)
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "direct MFT replacement changed")
+            })?;
+        let mut reservation = backend
+            .reservation
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT reservation unavailable"))?;
+        let pending = reservation
+            .as_mut()
+            .filter(|pending| {
+                pending.bridge && pending.ticket == self.token && pending.instance.is_none()
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "direct MFT reservation changed")
+            })?;
+        pending.instance = Some(instance.to_owned());
+        pending.expires = Some(Instant::now() + DIRECT_RESERVATION_TIME);
+        self.ready = true;
+        Ok(())
+    }
+}
+
+impl Drop for BridgeDirectReservation {
+    fn drop(&mut self) {
+        if self.ready {
+            return;
+        }
+        if let Ok(mut reservation) = self.reservation.lock()
+            && reservation.as_ref().is_some_and(|pending| {
+                pending.bridge && pending.ticket == self.token && pending.instance.is_none()
+            })
+        {
+            *reservation = None;
+        }
+    }
 }
 
 const DIRECT_RESERVATION_TIME: Duration = Duration::from_secs(30);
@@ -316,6 +380,53 @@ impl Api {
         };
         let (events, terminal) = hub.subscribe();
         Ok(Some(super::bridge::DirectFeed::new(events, terminal)))
+    }
+
+    /// Reserve a replacement generation before admitting a bridge restart.
+    #[doc(hidden)]
+    pub fn reserve_bridge_direct(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+    ) -> io::Result<BridgeDirectReservation> {
+        let token = direct_instance()?;
+        let roots = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        let backend = roots
+            .get(root)
+            .filter(|backend| backend.instance == instance)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "direct MFT generation changed")
+            })?;
+        let reservation = backend.reservation.clone();
+        {
+            let mut pending = reservation
+                .lock()
+                .map_err(|_| io::Error::other("direct MFT reservation unavailable"))?;
+            expire_direct_reservation(&mut pending, Instant::now());
+            if pending.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "direct MFT reservation is busy",
+                ));
+            }
+            *pending = Some(DirectStreamReservation {
+                ticket: token.clone(),
+                bridge: true,
+                instance: None,
+                expires: None,
+            });
+        }
+        Ok(BridgeDirectReservation {
+            api: self.downgrade(),
+            root: root.to_owned(),
+            token,
+            reservation,
+            ready: false,
+        })
     }
 
     /// Admit a restart only for the currently registered source generation.
@@ -2076,6 +2187,7 @@ async fn direct_restart(
         }
         *pending = Some(DirectStreamReservation {
             ticket: ticket.clone(),
+            bridge: false,
             instance: None,
             expires: None,
         });
@@ -3701,6 +3813,7 @@ mod tests {
         let now = Instant::now();
         let mut pending = Some(DirectStreamReservation {
             ticket: "ticket".into(),
+            bridge: false,
             instance: None,
             expires: None,
         });
@@ -3716,6 +3829,33 @@ mod tests {
         assert!(pending.is_some());
         expire_direct_reservation(&mut pending, now + DIRECT_RESERVATION_TIME);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn bridge_restart_reservation_is_cancelled_or_fenced_to_replacement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let (first, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let first_id = api.attach_direct(root.clone(), first).unwrap();
+        let pending = api.reserve_bridge_direct(&root, &first_id).unwrap();
+        assert!(api.reserve_bridge_direct(&root, &first_id).is_err());
+        drop(pending);
+        let mut pending = api.reserve_bridge_direct(&root, &first_id).unwrap();
+        let (second, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let second_id = api.replace_direct(&root, &first_id, second).unwrap();
+        assert!(pending.mark_ready(&first_id).is_err());
+        pending.mark_ready(&second_id).unwrap();
+        drop(pending);
+        let roots = api.inner.direct.lock().unwrap();
+        let reservation = roots.get(&root).unwrap().reservation.lock().unwrap();
+        assert!(reservation.as_ref().is_some_and(|pending| pending.bridge
+            && pending.instance.as_deref() == Some(second_id.as_str())
+            && pending.expires.is_some()));
     }
 
     pub(super) struct SearchProbe {
@@ -4356,6 +4496,7 @@ mod tests {
             .clone();
         *reservation.lock().unwrap() = Some(DirectStreamReservation {
             ticket: "test".into(),
+            bridge: false,
             instance: None,
             expires: None,
         });
