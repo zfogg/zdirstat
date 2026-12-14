@@ -3162,7 +3162,7 @@ mod tests {
 
     #[test]
     fn native_child_stream_reports_opener_failure_after_credit() {
-        let factory = NativeChildStreamFactory::new(|_| {
+        let factory = NativeChildStreamFactory::new(|_: &ChildStreamWorker| {
             crate::scan::ntfs_index::DirectoryIndex::new(io::Cursor::new(vec![0; 4096]))
         });
         let mut stream = factory.open(1).unwrap();
@@ -3296,8 +3296,9 @@ mod tests {
             .unwrap();
         expected.sort();
         expected.dedup();
-        let factory =
-            NativeChildStreamFactory::new(move |_| DirectoryIndex::new(File::open(&image)?));
+        let factory = NativeChildStreamFactory::new(move |_: &ChildStreamWorker| {
+            DirectoryIndex::new(File::open(&image)?)
+        });
         let source = StreamDirectorySource::new(factory, 1).unwrap();
         let mut position = None;
         let mut actual = Vec::new();
