@@ -3273,6 +3273,36 @@ struct DirectStartupState {
     priority_hints: std::sync::Mutex<Option<super::direct_changes::ChangeHints>>,
     continuous_hints:
         std::sync::Mutex<Option<std::sync::Arc<super::direct_changes::ContinuousHints>>>,
+    retired_directories: std::sync::Mutex<Option<RetiredDirectories>>,
+}
+
+/// Temporary directory identities only. Entry IDs belong to the retired
+/// generation and must never be published by a replacement worker.
+pub(super) struct RetiredDirectories {
+    checkpoint: Checkpoint,
+    frontier: TemporaryFrontier,
+}
+
+fn revalidate_retired_directories<S: FencedMft>(
+    retired: RetiredDirectories,
+    source: &S,
+    root: &Path,
+    changed_paths: Option<&[PathBuf]>,
+) -> io::Result<Vec<DirectoryNode>> {
+    let checkpoint = source.checkpoint()?;
+    if checkpoint.volume != retired.checkpoint.volume
+        || checkpoint.journal != retired.checkpoint.journal
+    {
+        return Err(io::Error::other("MFT volume or journal changed"));
+    }
+    let paths = changed_paths.ok_or_else(|| io::Error::other("MFT change hints are incomplete"))?;
+    let previous = Traversal::<S::Position, _> {
+        checkpoint,
+        frontier: retired.frontier,
+        current: None,
+        failed: false,
+    };
+    previous.changed_directories(source, root, paths)
 }
 
 struct DirectStartupCompletion {
@@ -3659,6 +3689,10 @@ impl DirectRequestSender {
         self.startup.pending_changes.lock().ok()?.take()?.take()
     }
 
+    pub(super) fn take_retired_directories(&self) -> Option<RetiredDirectories> {
+        self.startup.retired_directories.lock().ok()?.take()
+    }
+
     pub(super) fn mark_waiting_for_changes(&self) {
         self.startup
             .phase
@@ -3897,6 +3931,7 @@ pub fn direct_request_channel(
         pending_changes: std::sync::Mutex::new(None),
         priority_hints: std::sync::Mutex::new(None),
         continuous_hints: std::sync::Mutex::new(None),
+        retired_directories: std::sync::Mutex::new(None),
     });
     Ok((
         DirectRequestSender {
@@ -4094,6 +4129,7 @@ pub fn spawn_observed_scoped_mft(
         false,
         None,
         None,
+        None,
     )
 }
 
@@ -4111,6 +4147,7 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
     estimate_initial_rate: bool,
     priority_hints: Option<super::direct_changes::ChangeHints>,
     continuous_hints: Option<std::sync::Arc<super::direct_changes::ContinuousHints>>,
+    retired_directories: Option<RetiredDirectories>,
 ) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
     StartupRootFlow::new(
         &std::sync::atomic::AtomicBool::new(false),
@@ -4133,6 +4170,12 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
         .priority_hints
         .lock()
         .map_err(|_| io::Error::other("direct MFT priority hints unavailable"))? = priority_hints;
+    *sender
+        .startup
+        .retired_directories
+        .lock()
+        .map_err(|_| io::Error::other("retired MFT directories unavailable"))? =
+        retired_directories;
     let per_second = (startup_entries_per_window as u128)
         .saturating_mul(1_000_000_000)
         .div_ceil(startup_window.as_nanos())
@@ -4288,7 +4331,10 @@ where
         Some(watch) => super::direct_changes::merge_complete_batches(hints, watch.drain()),
         None => hints,
     };
-    let frontier = TemporaryFrontier::with_hints(hints)?;
+    let changed_paths = hints
+        .as_ref()
+        .map(|hints| hints.paths.iter().cloned().collect::<Vec<_>>());
+    let mut frontier = TemporaryFrontier::with_hints(hints)?;
     let pending = std::sync::Arc::new(super::direct_changes::PendingChanges::new(root));
     *requests
         .startup
@@ -4339,6 +4385,32 @@ where
         |parent: &Path, link: &LinkIdentity| metadata.read(parent, link),
         |reference, path: &Path| scope.authorize(reference, path),
     );
+    let retired = requests
+        .startup
+        .retired_directories
+        .lock()
+        .map_err(|_| io::Error::other("retired MFT directories unavailable"))?
+        .take();
+    if let Some(retired) = retired {
+        // The old IDs are private lookup keys only. Reauthorize all selected
+        // paths and full references using the replacement source and generation.
+        let verified =
+            revalidate_retired_directories(retired, &source, &root_path, changed_paths.as_deref());
+        frontier.priorities.clear();
+        if let Ok(directories) = verified {
+            for directory in directories {
+                for path in directory
+                    .path
+                    .ancestors()
+                    .take_while(|path| path.starts_with(&root_path))
+                {
+                    frontier
+                        .priorities
+                        .insert(dunce::simplified(path).to_owned());
+                }
+            }
+        }
+    }
     let mut query = QuerySession::new(
         source,
         DirectoryNode {
@@ -4365,7 +4437,25 @@ where
         ));
     }
     requests.mark_ready();
+    let startup = requests.startup.clone();
     serve_direct_requests(&mut query, requests);
+    if startup
+        .traversal_finished
+        .load(std::sync::atomic::Ordering::Acquire)
+        && query.traversal.checkpoint.continuity == DirectContinuity::Observed
+    {
+        let Traversal {
+            checkpoint,
+            frontier,
+            ..
+        } = query.traversal;
+        if let Ok(mut retired) = startup.retired_directories.lock() {
+            *retired = Some(RetiredDirectories {
+                checkpoint,
+                frontier,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -6042,6 +6132,55 @@ mod tests {
         assert!(
             traversal
                 .changed_directories(&source, &root, &[child])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn retired_frontier_rechecks_identity_on_replacement_generation() {
+        let source = source();
+        let root = std::env::temp_dir().join("zdirstat-retired-frontier");
+        let child = root.join("child");
+        let make_retired = |volume: [u8; 16]| {
+            let mut checkpoint = source.checkpoint().unwrap();
+            checkpoint.instance = [9; 16];
+            checkpoint.volume = volume;
+            let mut frontier = TemporaryFrontier::new().unwrap();
+            frontier
+                .enqueue(DirectoryNode {
+                    reference: 1_u64 << 48,
+                    id: 1,
+                    path: root.clone(),
+                })
+                .unwrap();
+            frontier
+                .enqueue(DirectoryNode {
+                    reference: 2_u64 << 48,
+                    id: 2,
+                    path: child.clone(),
+                })
+                .unwrap();
+            RetiredDirectories {
+                checkpoint,
+                frontier,
+            }
+        };
+        let paths = [child.join("changed")];
+        let candidates =
+            revalidate_retired_directories(make_retired([2; 16]), &source, &root, Some(&paths))
+                .unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].path, child);
+        assert!(
+            revalidate_retired_directories(make_retired([3; 16]), &source, &root, Some(&paths))
+                .is_err()
+        );
+        assert!(
+            revalidate_retired_directories(make_retired([2; 16]), &source, &root, None).is_err()
+        );
+        source.allowed.set(false);
+        assert!(
+            revalidate_retired_directories(make_retired([2; 16]), &source, &root, Some(&paths))
                 .is_err()
         );
     }

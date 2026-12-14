@@ -114,6 +114,7 @@ impl DirectCandidate {
             estimate_initial_rate,
             None,
             None,
+            None,
         )?;
         Ok(Self {
             root,
@@ -315,6 +316,7 @@ impl DirectCandidate {
                     estimate,
                     hints,
                     continuous,
+                    history.latest.take_retired_directories(),
                 )?;
                 history.latest = worker.0.clone();
                 Ok(worker)

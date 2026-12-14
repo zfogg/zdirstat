@@ -99,7 +99,10 @@ When bounded watcher hints are available, the replacement traversal visits
 affected directory branches first. Ambiguous, out-of-scope, or oversized
 change sets fall back to the normal traversal order. Reported change paths are
 kept in memory only; the protected temporary frontier stores directory
-priorities. For supervised direct sources, a change watcher remains active
+priorities. After a completed traversal, a replacement can reuse that temporary
+directory-only frontier to revalidate changed parent identities on its newly
+opened source before prioritizing them. Old entry IDs are never published by the
+replacement; failed identity checks discard the priorities. For supervised direct sources, a change watcher remains active
 while replacement workers stop and start; if its notifications are lost,
 the service reopens it and uses a full traversal. These notifications do not
 establish filesystem continuity.
