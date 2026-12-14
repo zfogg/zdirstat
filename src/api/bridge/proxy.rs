@@ -702,58 +702,31 @@ impl Drop for RemoteRegistrations {
     }
 }
 
-async fn restart_remote(
-    registrations: &mut RemoteRegistrations,
-    proxy: &Arc<Proxy>,
-    database: &Path,
-    root: &Path,
-    expected: &str,
-) -> io::Result<String> {
-    let (remote, lease) = registrations
-        .roots
-        .get(root)
-        .filter(|entry| entry.local == expected)
-        .map(|entry| (entry.source.clone(), entry.lease.clone()))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "direct source changed"))?;
-    let result = async {
-        let replacement = proxy
-            .restart_direct(database, root, &remote, &lease)
-            .await?;
-        let (sender, worker, lease) = spawn_remote_with_lease(
-            proxy.clone(),
-            database.to_owned(),
-            root.to_owned(),
-            replacement.clone(),
-        )
+struct PreparedRemote {
+    source: String,
+    sender: crate::api::direct_mft::DirectRequestSender,
+    worker: std::thread::JoinHandle<io::Result<()>>,
+    lease: super::ScanToken,
+}
+
+async fn prepare_remote_restart(
+    proxy: Arc<Proxy>,
+    database: PathBuf,
+    root: PathBuf,
+    remote: String,
+    lease: super::ScanToken,
+) -> io::Result<PreparedRemote> {
+    let source = proxy
+        .restart_direct(&database, &root, &remote, &lease)
         .await?;
-        let local = match registrations
-            .api
-            .replace_direct(root, expected, sender.clone())
-        {
-            Ok(local) => local,
-            Err(error) => {
-                sender.shutdown();
-                drop(worker);
-                return Err(error);
-            }
-        };
-        let previous = registrations.roots.insert(
-            root.to_owned(),
-            AttachedRemote {
-                source: replacement,
-                local: local.clone(),
-                lease,
-                worker,
-            },
-        );
-        drop(previous);
-        Ok(local)
-    }
-    .await;
-    if result.is_err() {
-        registrations.remove(root);
-    }
-    result
+    let (sender, worker, lease) =
+        spawn_remote_with_lease(proxy, database, root, source.clone()).await?;
+    Ok(PreparedRemote {
+        source,
+        sender,
+        worker,
+        lease,
+    })
 }
 
 /// Keep the read-only server's direct registry aligned with the authenticated
@@ -761,6 +734,7 @@ async fn restart_remote(
 /// discovery failure alone does not replace a still-live scan generation.
 pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: crate::api::Api) {
     use crate::api::direct_mft::{DirectContinuity, DirectStartupPhase};
+    use futures_util::{StreamExt, stream::FuturesUnordered};
     let mut registrations = RemoteRegistrations {
         api,
         roots: BTreeMap::new(),
@@ -768,13 +742,51 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
     let mut previous_session = None;
     let mut recoveries = BTreeMap::<PathBuf, (String, super::ScanToken)>::new();
     let (restart_sender, mut restarts) = async_mpsc::channel::<RemoteRestartRequest>(32);
+    let mut pending = FuturesUnordered::new();
+    let mut restarting = std::collections::BTreeSet::new();
     let mut interval = tokio::time::interval(Duration::from_secs(1));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             _ = interval.tick() => {}
             Some(request) = restarts.recv() => {
-                let result = restart_remote(&mut registrations, &proxy, &database, &request.root, &request.expected).await;
+                let source = registrations.roots.get(&request.root)
+                    .filter(|entry| entry.local == request.expected)
+                    .map(|entry| (entry.source.clone(), entry.lease.clone()));
+                let Some((source, lease)) = source else {
+                    let _ = request.reply.send(Err(io::Error::new(io::ErrorKind::NotFound, "direct source changed")));
+                    continue;
+                };
+                if restarting.len() >= 32 || !restarting.insert(request.root.clone()) {
+                    let _ = request.reply.send(Err(io::Error::new(io::ErrorKind::WouldBlock, "direct restart already pending")));
+                    continue;
+                }
+                let proxy = proxy.clone();
+                let database = database.clone();
+                pending.push(async move {
+                    let result = prepare_remote_restart(proxy, database, request.root.clone(), source, lease).await;
+                    (request, result)
+                });
+                continue;
+            }
+            Some((request, result)) = pending.next(), if !pending.is_empty() => {
+                restarting.remove(&request.root);
+                let still_owned = registrations.roots.get(&request.root).is_some_and(|entry| entry.local == request.expected);
+                let result = match result {
+                    Ok(prepared) if still_owned => match registrations.api.replace_direct(&request.root, &request.expected, prepared.sender.clone()) {
+                        Ok(local) => {
+                            let old = registrations.roots.insert(request.root.clone(), AttachedRemote {
+                                source: prepared.source, local: local.clone(), lease: prepared.lease, worker: prepared.worker,
+                            });
+                            drop(old);
+                            Ok(local)
+                        }
+                        Err(error) => { prepared.sender.shutdown(); drop(prepared.worker); Err(error) }
+                    },
+                    Ok(prepared) => { prepared.sender.shutdown(); drop(prepared.worker); Err(io::Error::new(io::ErrorKind::NotFound, "direct source changed")) }
+                    Err(error) => Err(error),
+                };
+                if result.is_err() && still_owned { registrations.remove(&request.root); }
                 let _ = request.reply.send(result);
                 continue;
             }
@@ -804,6 +816,9 @@ pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: 
             .roots
             .iter()
             .filter_map(|(root, entry)| {
+                if restarting.contains(root) {
+                    return None;
+                }
                 let still_ready = sources.iter().any(|source| {
                     source.root == *root
                         && source.instance == entry.source
@@ -1560,6 +1575,188 @@ mod tests {
     use super::*;
     use crate::api::bridge::{IndexerControl, serve_indexer};
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn slow_remote_restart_does_not_block_other_roots() {
+        use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
+        use std::{
+            ops::ControlFlow,
+            sync::atomic::{AtomicBool, Ordering},
+        };
+        struct Source;
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                Ok(QueryPage {
+                    entries: Vec::new(),
+                    next: None,
+                })
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                Err(io::ErrorKind::NotFound.into())
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        struct Control {
+            sources: Mutex<BTreeMap<PathBuf, super::super::DirectSource>>,
+            slow: PathBuf,
+            entered: Arc<AtomicBool>,
+            pending: Mutex<Option<tokio::sync::oneshot::Sender<io::Result<String>>>>,
+        }
+        impl IndexerControl for Control {
+            fn roots(&self) -> Vec<PathBuf> {
+                self.sources.lock().unwrap().keys().cloned().collect()
+            }
+            fn refresh(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn force(&self, _: &Path, _: ReconcileCompletion) -> Option<u64> {
+                None
+            }
+            fn direct_source(&self, root: &Path) -> Option<super::super::DirectSource> {
+                self.sources.lock().unwrap().get(root).cloned()
+            }
+            fn direct_roots(&self) -> Vec<super::super::DirectAnnouncement> {
+                self.sources
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(root, source)| super::super::DirectAnnouncement {
+                        root: root.clone(),
+                        instance: source.instance.clone(),
+                        startup: source.sender.startup_status(),
+                    })
+                    .collect()
+            }
+            fn restart_direct(
+                &self,
+                root: &Path,
+                expected: &str,
+            ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<String>>> {
+                let mut sources = self.sources.lock().unwrap();
+                let source = sources
+                    .get_mut(root)
+                    .filter(|source| source.instance == expected)
+                    .ok_or(io::ErrorKind::NotFound)?;
+                let (send, receive) = tokio::sync::oneshot::channel();
+                if root == self.slow {
+                    *self.pending.lock().unwrap() = Some(send);
+                    self.entered.store(true, Ordering::Release);
+                } else {
+                    source.instance = "c".repeat(32);
+                    send.send(Ok(source.instance.clone())).unwrap();
+                }
+                Ok(receive)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let slow = temp.path().join("slow");
+        let fast = temp.path().join("fast");
+        std::fs::create_dir(&slow).unwrap();
+        std::fs::create_dir(&fast).unwrap();
+        let slow = dunce::canonicalize(slow).unwrap();
+        let fast = dunce::canonicalize(fast).unwrap();
+        let (lease, database) = crate::api::WriterLease::acquire_for_index(
+            temp.path(),
+            &temp.path().join("index.sqlite"),
+        )
+        .unwrap();
+        let mut workers = Vec::new();
+        let mut sources = BTreeMap::new();
+        for root in [&slow, &fast] {
+            let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, |requests| {
+                crate::api::direct_mft::serve_direct_requests(&mut Source, requests);
+                Ok(())
+            })
+            .unwrap();
+            sender.mark_test_observed();
+            sources.insert(
+                root.clone(),
+                super::super::DirectSource {
+                    instance: "b".repeat(32),
+                    sender: sender.clone(),
+                },
+            );
+            workers.push((sender, worker));
+        }
+        let entered = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(Control {
+            sources: Mutex::new(sources),
+            slow: slow.clone(),
+            entered: entered.clone(),
+            pending: Mutex::new(None),
+        });
+        let (_publisher, previews) = super::super::PreviewPublisher::channel();
+        let _listener =
+            super::super::endpoint::listen(&database, Arc::new(lease), control, previews).unwrap();
+        let stream = super::super::endpoint::connect(&database).await.unwrap();
+        let (proxy, commands) = channel_discovered(Vec::new);
+        let actor = tokio::spawn(run(stream, commands, |_| {}));
+        let api =
+            crate::api::Api::new(crate::index::Index::open(&database).unwrap(), proxy.clone())
+                .unwrap();
+        let monitor = tokio::spawn(supervise_remote_direct(proxy, database, api.clone()));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while api.bridge_direct_source(&slow).is_none()
+                || api.bridge_direct_source(&fast).is_none()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let slow_id = api.bridge_direct_source(&slow).unwrap().instance;
+        let fast_id = api.bridge_direct_source(&fast).unwrap().instance;
+        let slow_result = api.bridge_restart_direct(&slow, &slow_id).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let fast_result = api.bridge_restart_direct(&fast, &fast_id).unwrap();
+        let replacement = tokio::time::timeout(Duration::from_secs(3), fast_result)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_ne!(replacement, fast_id);
+        actor.abort();
+        let _ = actor.await;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), slow_result)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        monitor.abort();
+        let _ = monitor.await;
+        for (sender, worker) in workers {
+            sender.shutdown();
+            worker.join().unwrap().unwrap();
+        }
+    }
 
     #[test]
     fn direct_proxy_rejects_bad_limits_and_escaped_results() {
