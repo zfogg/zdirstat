@@ -77,8 +77,9 @@ Foreground commands do not use this cap.
 also be overridden with `zdirstat daemon --scan-method walk|mft`,
 `zdirstat server --index --scan-method walk|mft`, or
 `zdirstat index --scan-method walk|mft`. The foreground indexer starts
-watching its roots and performs its first scan when a client requests one.
-On restart it reconciles any previously indexed roots to catch offline changes.
+watching and scanning its roots immediately. Initial walk scans commit bounded
+batches and resume an interrupted traversal; on restart they reconcile previously
+indexed roots to catch offline changes.
 
 For a managed daemon, foreground `server --index`, or separate `index` process,
 an MFT request probes each root separately. A supported,
