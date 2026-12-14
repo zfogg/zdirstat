@@ -3027,7 +3027,9 @@ fn direct_live_observer(
     use super::direct_live::DirectLiveEvent;
     use std::sync::atomic::AtomicU64;
     let observed = AtomicU64::new(0);
+    let api = api.downgrade();
     Arc::new(move |event| {
+        let Some(api) = api.upgrade() else { return };
         let Ok(roots) = api.inner.direct.lock() else {
             return;
         };
@@ -4188,6 +4190,25 @@ mod tests {
         assert!(pager.next_page(&client).await.unwrap().is_none());
         assert!(api.detach_direct(&root).unwrap());
         worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_direct_hub_does_not_keep_api_alive() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let (sender, requests) = super::super::direct_mft::direct_request_channel(2).unwrap();
+        let instance = api.attach_direct(root.clone(), sender.clone()).unwrap();
+        api.start_background_direct(&root, &instance).unwrap();
+        let weak = api.downgrade();
+        drop(api);
+        assert!(weak.upgrade().is_none());
+        sender.shutdown();
+        drop(requests);
     }
 
     #[tokio::test]

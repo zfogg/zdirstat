@@ -42,6 +42,7 @@ pub struct DirectLiveHub {
     events: broadcast::Sender<Arc<DirectLiveEvent>>,
     terminal: watch::Receiver<Option<Arc<DirectLiveEvent>>>,
     identity: Arc<()>,
+    background: Option<tokio::task::JoinHandle<()>>,
 }
 
 type Observer = Arc<dyn Fn(&DirectLiveEvent) + Send + Sync>;
@@ -81,7 +82,7 @@ impl DirectLiveHub {
     ) {
         // Keep the traversal alive without retaining its last eight batches
         // for the lifetime of a service that has no connected clients.
-        tokio::spawn(async move {
+        self.background = Some(tokio::spawn(async move {
             loop {
                 match receiver.recv().await {
                     Ok(event) if matches!(event.as_ref(), DirectLiveEvent::Invalidated { .. }) => {
@@ -91,7 +92,7 @@ impl DirectLiveHub {
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-        });
+        }));
     }
 
     pub(crate) fn start_paused_observed(
@@ -121,6 +122,7 @@ impl DirectLiveHub {
                 events,
                 terminal,
                 identity,
+                background: None,
             },
             first,
             start,
@@ -134,6 +136,14 @@ impl DirectLiveHub {
         watch::Receiver<Option<Arc<DirectLiveEvent>>>,
     ) {
         (self.events.subscribe(), self.terminal.clone())
+    }
+}
+
+impl Drop for DirectLiveHub {
+    fn drop(&mut self) {
+        if let Some(background) = self.background.take() {
+            background.abort();
+        }
     }
 }
 
