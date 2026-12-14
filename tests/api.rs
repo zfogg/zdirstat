@@ -670,6 +670,21 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
             .arg(&database),
     );
     let client = Client::new(&endpoint, None, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let status = client.status().await.unwrap();
+            if status.progress.iter().any(|progress| {
+                progress.root == stored_root
+                    && progress.phase == zdirstat::api::RefreshPhase::Complete
+                    && progress.observed > 0
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("server did not receive the standalone indexer's progress snapshot");
     let initial = client.snapshot(&root).await.unwrap();
     assert!(initial.snapshot.is_some());
     let page = client
