@@ -257,6 +257,38 @@ impl Api {
         Ok(instance)
     }
 
+    /// Snapshot the source registry for an authenticated local indexer bridge.
+    #[doc(hidden)]
+    pub fn bridge_direct_roots(&self) -> io::Result<Vec<super::bridge::DirectAnnouncement>> {
+        let roots = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        Ok(roots
+            .iter()
+            .map(|(root, backend)| super::bridge::DirectAnnouncement {
+                root: root.clone(),
+                instance: backend.instance.clone(),
+                startup: backend.sender.startup_status(),
+            })
+            .collect())
+    }
+
+    /// Borrow the current source without transferring its worker ownership.
+    #[doc(hidden)]
+    pub fn bridge_direct_source(
+        &self,
+        root: &std::path::Path,
+    ) -> Option<super::bridge::DirectSource> {
+        let roots = self.inner.direct.lock().ok()?;
+        let backend = roots.get(root)?;
+        Some(super::bridge::DirectSource {
+            instance: backend.instance.clone(),
+            sender: backend.sender.clone(),
+        })
+    }
+
     /// Stop a failed or obsolete worker before registering a fresh generation.
     pub fn detach_direct(&self, root: &std::path::Path) -> io::Result<bool> {
         let removed = self
@@ -3393,6 +3425,24 @@ mod tests {
         fn request(&self, _: &Path) -> RefreshReply {
             unreachable!("no configured roots")
         }
+    }
+
+    #[test]
+    fn bridge_direct_registry_tracks_the_registered_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let (sender, _requests) = super::super::direct_mft::direct_request_channel(2).unwrap();
+        let instance = api.attach_direct(root.clone(), sender).unwrap();
+        let advertised = api.bridge_direct_roots().unwrap();
+        assert_eq!(advertised.len(), 1);
+        assert_eq!(advertised[0].root, root);
+        assert_eq!(advertised[0].instance, instance);
+        assert_eq!(api.bridge_direct_source(&root).unwrap().instance, instance);
+        assert!(api.detach_direct_instance(&root, &instance).unwrap());
+        assert!(api.bridge_direct_roots().unwrap().is_empty());
+        assert!(api.bridge_direct_source(&root).is_none());
     }
 
     #[tokio::test]

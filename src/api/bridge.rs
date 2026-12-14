@@ -24,12 +24,24 @@ pub trait IndexerControl: Send + Sync + 'static {
     fn direct_source(&self, _root: &std::path::Path) -> Option<DirectSource> {
         None
     }
+    fn direct_roots(&self) -> Vec<DirectAnnouncement> {
+        Vec::new()
+    }
 }
 
 #[derive(Clone)]
 pub struct DirectSource {
     pub instance: String,
     pub sender: super::direct_mft::DirectRequestSender,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectAnnouncement {
+    #[serde(with = "crate::api::codec::path")]
+    pub root: std::path::PathBuf,
+    pub instance: String,
+    pub startup: super::direct_mft::DirectStartupStatus,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -345,6 +357,7 @@ pub struct Envelope<T> {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
     Roots,
+    DirectRoots,
     Refresh {
         root: RootRequest,
     },
@@ -376,6 +389,9 @@ pub enum Response {
     },
     Roots {
         roots: Vec<RootRequest>,
+    },
+    DirectRoots {
+        roots: Vec<DirectAnnouncement>,
     },
     Refresh {
         reply: RefreshReply,
@@ -626,6 +642,19 @@ where
                         Request::Roots => {
                             let roots = control.roots().into_iter().map(|root| RootRequest { root }).collect();
                             send(&mut writer, request.id, Response::Roots { roots }).await?;
+                        }
+                        Request::DirectRoots => {
+                            direct_only = true;
+                            let configured = control.roots();
+                            let roots = control.direct_roots();
+                            if roots.len() > super::direct_mft::MAX_DIRECT_ROOTS
+                                || roots.iter().any(|root| !configured.contains(&root.root)
+                                    || root.instance.len() != 32
+                                    || !root.instance.bytes().all(|byte| byte.is_ascii_hexdigit()))
+                            {
+                                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid direct source advertisement"));
+                            }
+                            send(&mut writer, request.id, Response::DirectRoots { roots }).await?;
                         }
                         Request::Refresh { root } => {
                             send(&mut writer, request.id, Response::Refresh { reply: control.refresh(&root.root) }).await?;

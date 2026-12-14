@@ -2808,6 +2808,13 @@ impl DirectRequests {
 }
 
 impl DirectRequestSender {
+    /// A verified bridge source is provisional even if its remote endpoint
+    /// advertises stronger continuity; transport alone does not prove it.
+    pub(super) fn mark_proxy_observed(&self) {
+        self.startup
+            .continuity
+            .store(CONTINUITY_OBSERVED, std::sync::atomic::Ordering::Release);
+    }
     pub(super) fn same_worker(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.stopped, &other.stopped)
     }

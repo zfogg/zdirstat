@@ -56,6 +56,91 @@ pub struct Proxy {
 }
 
 impl Proxy {
+    /// Discover the indexer's current direct-source generations. The result
+    /// is invalid as soon as the primary bridge connection changes.
+    pub async fn direct_roots(
+        &self,
+        database: &Path,
+    ) -> io::Result<Vec<super::DirectAnnouncement>> {
+        let session = self
+            .session
+            .read()
+            .map_err(|_| io::Error::other("bridge session lock unavailable"))?
+            .clone()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "indexer bridge disconnected")
+            })?;
+        let _slot = self
+            .direct_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "direct bridge is busy"))?;
+        let operation = async {
+            let mut stream = super::endpoint::connect(database).await?;
+            let hello = read_frame_async::<Response>(&mut stream).await?;
+            let Response::Hello { instance, .. } = hello.message else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid direct bridge handshake",
+                ));
+            };
+            if hello.id != 0 || instance != session.0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "direct bridge instance changed",
+                ));
+            }
+            write_frame_async(&mut stream, 1, Request::DirectRoots).await?;
+            let mut events = 0usize;
+            let roots = loop {
+                let reply = read_frame_async::<Response>(&mut stream).await?;
+                match reply.message {
+                    Response::Event { .. } if reply.id == 0 && events < 64 => events += 1,
+                    Response::DirectRoots { roots } if reply.id == 1 => break roots,
+                    _ => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid direct root response",
+                        ));
+                    }
+                }
+            };
+            let configured = (self.roots)();
+            let mut seen = std::collections::BTreeSet::new();
+            if roots.len() > crate::api::direct_mft::MAX_DIRECT_ROOTS
+                || roots.iter().any(|root| {
+                    !configured.contains(&root.root)
+                        || !seen.insert(&root.root)
+                        || root.instance.len() != 32
+                        || !root.instance.bytes().all(|byte| byte.is_ascii_hexdigit())
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid direct root advertisement",
+                ));
+            }
+            if self
+                .session
+                .read()
+                .map_err(|_| io::Error::other("bridge session lock unavailable"))?
+                .as_ref()
+                != Some(&session)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "indexer bridge connection changed",
+                ));
+            }
+            Ok(roots)
+        };
+        tokio::time::timeout(Duration::from_secs(5), operation)
+            .await
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "direct root discovery timed out")
+            })?
+    }
+
     /// Issue one direct-source operation over its own authenticated local
     /// connection. Dropping the future closes that connection and cancels
     /// the indexer's in-flight request without disrupting other clients.
@@ -187,6 +272,168 @@ enum DirectExpectation {
         limit: usize,
     },
     Lookup,
+}
+
+struct RemoteDirectQuery {
+    proxy: Arc<Proxy>,
+    database: PathBuf,
+    root: PathBuf,
+    instance: String,
+    runtime: &'static tokio::runtime::Runtime,
+}
+
+impl RemoteDirectQuery {
+    fn call(
+        &self,
+        operation: DirectOperation,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> io::Result<DirectResult> {
+        self.runtime.block_on(async {
+            tokio::select! {
+                result = self.proxy.direct(&self.database, &self.root, &self.instance, operation) => result,
+                _ = async { while !cancelled() { tokio::time::sleep(Duration::from_millis(25)).await; } } =>
+                    Err(io::Error::from(io::ErrorKind::Interrupted)),
+            }
+        })
+    }
+}
+
+impl crate::api::direct_mft::DirectQuery for RemoteDirectQuery {
+    fn verify(&self) -> io::Result<()> {
+        match self.call(DirectOperation::Verify, || false)? {
+            DirectResult::Verified => Ok(()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected direct bridge verification",
+            )),
+        }
+    }
+    fn page(
+        &mut self,
+        directory: u64,
+        cursor: Option<&str>,
+        max_work: usize,
+        limit: usize,
+        cancelled: &mut dyn FnMut() -> std::ops::ControlFlow<()>,
+    ) -> io::Result<crate::api::direct_mft::QueryPage> {
+        match self.call(
+            DirectOperation::Page {
+                directory,
+                cursor: cursor.map(str::to_owned),
+                max_work,
+                limit,
+            },
+            || cancelled().is_break(),
+        )? {
+            DirectResult::Page { page } => Ok(page),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected direct bridge page",
+            )),
+        }
+    }
+    fn scan_next(
+        &mut self,
+        max_work: usize,
+        limit: usize,
+        cancelled: &mut dyn FnMut() -> std::ops::ControlFlow<()>,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        match self.call(DirectOperation::Scan { max_work, limit }, || {
+            cancelled().is_break()
+        })? {
+            DirectResult::Scan { entries } => Ok(entries),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected direct bridge scan",
+            )),
+        }
+    }
+    fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
+        match self.call(DirectOperation::Lookup { id }, || false)? {
+            DirectResult::Lookup { observation } => Ok(observation.into()),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected direct bridge lookup",
+            )),
+        }
+    }
+    fn take_directory_updates(
+        &mut self,
+        limit: usize,
+    ) -> io::Result<Vec<crate::api::direct_mft::DirectoryProgress>> {
+        match self.call(DirectOperation::Updates { limit }, || false)? {
+            DirectResult::Updates { directories } => Ok(directories),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected direct bridge updates",
+            )),
+        }
+    }
+}
+
+/// Create a local worker adapter for a verified remote direct source. All
+/// operations remain tied to the current primary bridge connection.
+pub async fn spawn_remote_direct_worker(
+    proxy: Arc<Proxy>,
+    database: PathBuf,
+    root: PathBuf,
+    instance: String,
+) -> io::Result<crate::api::direct_supervisor::DirectWorker> {
+    use crate::api::direct_mft::{DirectContinuity, DirectStartupPhase};
+    let roots = proxy.direct_roots(&database).await?;
+    if !roots.iter().any(|source| {
+        source.root == root
+            && source.instance == instance
+            && source.startup.phase == DirectStartupPhase::Ready
+            && source.startup.continuity != DirectContinuity::Unknown
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "direct bridge source is not ready with continuity evidence",
+        ));
+    }
+    match proxy
+        .direct(&database, &root, &instance, DirectOperation::Verify)
+        .await?
+    {
+        DirectResult::Verified => {}
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected direct bridge verification",
+            ));
+        }
+    }
+    let runtime = remote_direct_runtime()?;
+    let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(8, move |requests| {
+        let mut source = RemoteDirectQuery {
+            proxy,
+            database,
+            root,
+            instance,
+            runtime,
+        };
+        crate::api::direct_mft::serve_direct_requests(&mut source, requests);
+        Ok(())
+    })?;
+    sender.mark_proxy_observed();
+    Ok((sender, worker))
+}
+
+fn remote_direct_runtime() -> io::Result<&'static tokio::runtime::Runtime> {
+    static RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+        std::sync::OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("zdirstat-bridge-io")
+                .enable_all()
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| io::Error::other(error.clone()))
 }
 
 impl DirectExpectation {
@@ -923,6 +1170,13 @@ mod tests {
             fn direct_source(&self, root: &Path) -> Option<super::super::DirectSource> {
                 (root == self.root).then(|| self.source.clone())
             }
+            fn direct_roots(&self) -> Vec<super::super::DirectAnnouncement> {
+                vec![super::super::DirectAnnouncement {
+                    root: self.root.clone(),
+                    instance: self.source.instance.clone(),
+                    startup: self.source.sender.startup_status(),
+                }]
+            }
         }
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
@@ -975,6 +1229,10 @@ mod tests {
         })
         .await
         .unwrap();
+        let advertised = proxy.direct_roots(&database).await.unwrap();
+        assert_eq!(advertised.len(), 1);
+        assert_eq!(advertised[0].root, root);
+        assert_eq!(advertised[0].instance, "b".repeat(32));
         assert!(matches!(
             proxy
                 .direct(&database, &root, &"b".repeat(32), DirectOperation::Verify)
@@ -1042,6 +1300,55 @@ mod tests {
                 .unwrap(),
             DirectResult::Verified
         ));
+        assert!(
+            spawn_remote_direct_worker(
+                proxy.clone(),
+                database.clone(),
+                root.clone(),
+                "b".repeat(32)
+            )
+            .await
+            .is_err()
+        );
+        sender.mark_test_observed();
+        let (relay, relay_worker) = spawn_remote_direct_worker(
+            proxy.clone(),
+            database.clone(),
+            root.clone(),
+            "b".repeat(32),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            relay.startup_status().continuity,
+            crate::api::direct_mft::DirectContinuity::Observed
+        );
+        relay.verify().await.unwrap();
+        assert!(relay.scan_next(1, 1).await.unwrap().is_none());
+        entered.store(false, Ordering::Release);
+        cancelled.store(false, Ordering::Release);
+        let relay_task = tokio::spawn({
+            let relay = relay.clone();
+            async move { relay.page(1, None, 1, 1).await }
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !entered.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        relay_task.abort();
+        let _ = relay_task.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !cancelled.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        relay.shutdown();
+        relay_worker.join().unwrap().unwrap();
         entered.store(false, Ordering::Release);
         let pending = tokio::spawn({
             let proxy = proxy.clone();
