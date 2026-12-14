@@ -1531,6 +1531,13 @@ fn work(
                 let resumable = checkpoint_directory.is_some()
                     && generation.is_none()
                     && started.path == started.root;
+                let defer_unindexed_branch = started.path != started.root
+                    && shared
+                        .roots
+                        .lock()
+                        .unwrap()
+                        .get(&started.root)
+                        .is_some_and(|state| state.managed_initial_pending);
                 let progress = &progress;
                 let preview = &preview;
                 let operation = telemetry::operation_with_parent("daemon.refresh", &parent);
@@ -1581,6 +1588,7 @@ fn work(
                             &mut retries,
                             progress,
                             preview,
+                            defer_unindexed_branch,
                             (
                                 inspect_root,
                                 settings.ntfs_mft,
@@ -1768,6 +1776,9 @@ fn finish_scan(
             && status.path == status.root
             && status.error.is_some();
         let retry_delay = if initial_failure {
+            if state.managed_change_gate.is_none() {
+                state.managed_change_gate = Some(now);
+            }
             state.initial_retry_delay(base_retry)
         } else {
             if !state.managed_initial_pending {
@@ -1778,9 +1789,25 @@ fn finish_scan(
         if status.path == status.root && state.queued_reconcile.is_none() {
             state.reconcile_at = now + settings.reconcile_interval.max(retry_delay);
         }
+        if state.managed_initial_pending
+            && state.initial_retry_attempts > 0
+            && status.path != status.root
+            && state.managed_batch.is_empty()
+        {
+            state.managed_change_gate = Some(now + Duration::from_secs(600));
+        }
         let retry_at = now + retry_delay;
         for path in retries {
-            state.retry(&status.root, path, retry_at);
+            if state.managed_initial_pending
+                && path != status.root
+                && state.retries.contains_key(&status.root)
+            {
+                // A pending root retry covers this path, but retain the event so
+                // it can be retried as a branch after its batching gate opens.
+                state.enqueue(&status.root, path, now);
+            } else {
+                state.retry(&status.root, path, retry_at);
+            }
         }
         state.active_reconcile.take()
     };
@@ -1844,10 +1871,20 @@ fn take_job(
                 ScanClass::Changed => {
                     state.queued_reconcile.is_none()
                         && if state.managed_initial_pending {
-                            state
+                            let root_retry_due = state
                                 .retries
                                 .get(root)
-                                .is_some_and(|deadline| *deadline <= now)
+                                .is_some_and(|deadline| *deadline <= now);
+                            let branch_ready = state.initial_retry_attempts > 0
+                                && (!state.managed_batch.is_empty()
+                                    || (state.managed_change_gate.is_none_or(|gate| gate <= now)
+                                        && ((!state.pending.is_empty()
+                                            && !state.pending.contains(root)
+                                            && state.ready_at <= now)
+                                            || state.retries.iter().any(|(path, deadline)| {
+                                                path != root && *deadline <= now
+                                            }))));
+                            root_retry_due || branch_ready
                         } else {
                             !state.managed_batch.is_empty()
                                 || (state.managed_change_gate.is_none_or(|gate| gate <= now)
@@ -1901,19 +1938,30 @@ fn take_job(
                 .retain(|pending| !pending.starts_with(&path));
             (path, ready_at, kind)
         }
-        ScanClass::Changed if state.managed_initial_pending => {
+        ScanClass::Changed
+            if state.managed_initial_pending
+                && state
+                    .retries
+                    .get(&root)
+                    .is_some_and(|deadline| *deadline <= now) =>
+        {
             let ready_at = *state.retries.get(&root)?;
             (root.clone(), ready_at, "retry")
         }
         ScanClass::Changed if state.managed_change_gate.is_some() => {
             if state.managed_batch.is_empty() {
-                if state.ready_at <= now {
+                if state.ready_at <= now
+                    && (!state.managed_initial_pending || !state.pending.contains(&root))
+                {
                     state.managed_batch.append(&mut state.pending);
                 }
                 let due: Vec<_> = state
                     .retries
                     .iter()
-                    .filter_map(|(path, deadline)| (*deadline <= now).then_some(path.clone()))
+                    .filter_map(|(path, deadline)| {
+                        (*deadline <= now && (!state.managed_initial_pending || path != &root))
+                            .then_some(path.clone())
+                    })
                     .collect();
                 for path in due {
                     state.retries.remove(&path);
@@ -1978,6 +2026,7 @@ fn refresh(
     retries: &mut BTreeSet<PathBuf>,
     report: &impl Fn(Progress),
     preview: &impl Fn(Preview),
+    defer_unindexed_branch: bool,
     options: (
         impl Fn(&Path) -> io::Result<Option<ObjectId>>,
         bool,
@@ -2039,6 +2088,13 @@ fn refresh(
             scanned_path = path.to_path_buf();
             break;
         }
+    }
+    if defer_unindexed_branch && status.path != status.root && subtree.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "changed path is not yet under an indexed directory; waiting for the initial scan",
+        )
+        .into());
     }
     let base = read.watermark();
     let preview_previous = if preview_enabled
@@ -2407,6 +2463,261 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn live_change_is_indexed_while_another_initial_branch_is_unreadable() {
+        use super::*;
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid reads the process identity.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let blocked = root.join("blocked");
+        let healthy = root.join("healthy");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::create_dir_all(&healthy).unwrap();
+        std::fs::write(blocked.join("retained"), b"blocked").unwrap();
+        std::fs::write(healthy.join("file"), b"old").unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let blocked = root.join("blocked");
+        let file = root.join("healthy").join("file");
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = Restore(blocked.clone());
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0)).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                ntfs_mft: false,
+                resumable_initial_walk: true,
+                reconcile_interval: Duration::from_secs(10),
+                observations_per_second: NonZeroU32::new(100_000).unwrap(),
+                index_file: Some(database),
+                ..Settings::default()
+            },
+            handle.clone(),
+            |_| Ok(()),
+            move |status| {
+                if !status.active {
+                    let _ = sender.send(status);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        let failure = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("initial scan did not finish");
+        assert!(failure.error.is_some());
+        std::fs::write(&file, b"updated data").unwrap();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            assert!(state.managed_initial_pending);
+            state.pending.clear();
+            state.enqueue(&root, file.clone(), Instant::now());
+            state.ready_at = Instant::now();
+        }
+        handle.0.wake();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let entry = index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .unwrap();
+            if entry.entry.observed_bytes.apparent == crate::snapshot::Bytes::Known(12)
+                && !entry.entry.stale
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "changed file was not indexed while the initial scan was incomplete"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            handle
+                .0
+                .roots
+                .lock()
+                .unwrap()
+                .get(&root)
+                .unwrap()
+                .managed_initial_pending
+        );
+        drop(runtime);
+    }
+
+    #[test]
+    fn ambiguous_root_change_waits_for_initial_retry() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
+        let root = handle.roots()[0].clone();
+        let now = Instant::now();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.managed_initial_pending = true;
+            state.initial_retry_attempts = 1;
+            state.managed_change_gate = Some(now);
+            state.retry(&root, root.clone(), now + Duration::from_secs(30));
+            state.enqueue(&root, root.clone(), now);
+            state.ready_at = now;
+        }
+        assert!(take_job(&handle.0, None, now, ScanClass::Changed, None).is_none());
+        assert_eq!(
+            take_job(
+                &handle.0,
+                None,
+                now + Duration::from_secs(30),
+                ScanClass::Changed,
+                None
+            )
+            .unwrap()
+            .0
+            .path,
+            root
+        );
+    }
+
+    #[test]
+    fn failed_initial_scan_allows_batched_changes_without_losing_root_retry() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let publication = Publication::Revisions(Box::new(|_| Ok(())));
+        let mut writer = RuntimeWriter::new(index, &publication);
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            reconcile_interval: Duration::from_secs(300),
+            ..Settings::default()
+        };
+        let now = Instant::now();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.managed_initial_pending = true;
+            state.initial_retry_attempts = 1;
+            state.managed_change_gate = Some(now);
+            state.retry(&root, root.clone(), now + Duration::from_secs(300));
+            state.enqueue(&root, root.join("a"), now);
+            state.enqueue(&root, root.join("b"), now);
+            state.ready_at = now;
+            state.reconcile_at = now + Duration::from_secs(300);
+        }
+        for name in ["a", "b"] {
+            let (status, _, _) = take_job(&handle.0, None, now, ScanClass::Changed, None).unwrap();
+            assert_eq!(status.path, root.join(name));
+            finish_scan(
+                ScanOutcome {
+                    status,
+                    retries: BTreeSet::new(),
+                    update: Err(Error::Invalid("branch fixture")),
+                },
+                &settings,
+                &handle.0,
+                &mut writer,
+                &publication,
+                &|_| {},
+            );
+        }
+        let gate = {
+            let states = handle.0.roots.lock().unwrap();
+            let state = states.get(&root).unwrap();
+            assert!(state.managed_initial_pending);
+            assert!(state.retries.contains_key(&root));
+            assert!(state.pending.contains(&root.join("a")));
+            assert!(state.pending.contains(&root.join("b")));
+            state.managed_change_gate.unwrap()
+        };
+        assert!(gate >= now + Duration::from_secs(600));
+        assert!(
+            take_job(
+                &handle.0,
+                None,
+                now + Duration::from_secs(1),
+                ScanClass::Changed,
+                None
+            )
+            .is_none()
+        );
+        let (retry, _, _) = take_job(
+            &handle.0,
+            None,
+            now + Duration::from_secs(300),
+            ScanClass::Changed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(retry.path, root);
+    }
+
+    #[test]
+    fn unindexed_initial_branch_does_not_escalate_to_a_root_scan() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let before = index.read().unwrap().watermark();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.join("new").join("file"),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            loading: None,
+        };
+        let error = refresh(
+            &index,
+            &Pacer::new(NonZeroU32::new(100_000).unwrap()),
+            &handle.0,
+            &mut status,
+            &mut BTreeSet::new(),
+            &|_| {},
+            &|_| {},
+            true,
+            (inspect_root, false, false, None, PREVIEW_ENTRY_LIMIT),
+        )
+        .expect_err("unindexed branch must wait");
+        assert!(
+            error
+                .to_string()
+                .contains("not yet under an indexed directory")
+        );
+        assert_eq!(index.read().unwrap().watermark(), before);
+        assert_ne!(status.path, root);
+    }
+
     #[test]
     fn initial_failures_back_off_and_success_resets_retry_delay() {
         use super::*;
@@ -3527,6 +3838,7 @@ mod tests {
             &mut retries,
             &|_| {},
             &preview,
+            false,
             (inspect_root, true, true, Some(43), PREVIEW_ENTRY_LIMIT),
         );
         assert!(result.is_err());
@@ -3605,6 +3917,7 @@ mod tests {
             &mut BTreeSet::new(),
             &|_| {},
             &preview,
+            false,
             (inspect_root, false, true, Some(42), 3),
         )
         .unwrap();
@@ -3670,6 +3983,7 @@ mod tests {
             &mut retries,
             &|_| {},
             &preview,
+            false,
             (inspect_root, false, true, Some(42), PREVIEW_ENTRY_LIMIT),
         );
         assert!(result.is_err());
@@ -4183,6 +4497,7 @@ mod tests {
             &mut retries,
             &|_| {},
             &|_| {},
+            false,
             (
                 |_| {
                     Ok(Some(ObjectId {
@@ -4222,6 +4537,7 @@ mod tests {
             &mut BTreeSet::new(),
             &|_| {},
             &|_| {},
+            false,
             (inspect_root, false, false, None, PREVIEW_ENTRY_LIMIT),
         )
         .unwrap();
@@ -4251,6 +4567,7 @@ mod tests {
             &mut BTreeSet::new(),
             &|_| {},
             &|_| {},
+            false,
             (inspect_root, false, false, None, PREVIEW_ENTRY_LIMIT),
         )
         .unwrap();
