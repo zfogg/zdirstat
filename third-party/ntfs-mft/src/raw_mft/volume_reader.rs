@@ -412,7 +412,27 @@ mod tests {
             first.read_exact(&mut bytes).unwrap();
             assert_eq!(&bytes, &expected[offset as usize..offset as usize + 1024]);
         }
-        drop((first, second, file, duplicate));
+        drop((first, second));
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for (worker, handle) in [&file, &duplicate].into_iter().enumerate() {
+                let expected = &expected;
+                let barrier = &barrier;
+                let make_reader = &make_reader;
+                scope.spawn(move || {
+                    let mut reader = make_reader(handle.as_raw_handle());
+                    let mut bytes = [0; 1024];
+                    barrier.wait();
+                    for iteration in 0..100 {
+                        let offset = ((iteration * 997 + worker * 4093) % 14336) as u64;
+                        reader.seek(SeekFrom::Start(offset)).unwrap();
+                        reader.read_exact(&mut bytes).unwrap();
+                        assert_eq!(&bytes, &expected[offset as usize..offset as usize + 1024]);
+                    }
+                });
+            }
+        });
+        drop((file, duplicate));
         std::fs::remove_file(path).unwrap();
     }
 
