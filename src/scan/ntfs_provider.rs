@@ -170,6 +170,15 @@ pub(super) fn observation(
     evidence: &ntfs::MftEvidence,
     volume: u64,
 ) -> Observation {
+    observation_owned(path.to_owned(), entry, evidence, volume)
+}
+
+pub(super) fn observation_owned(
+    path: PathBuf,
+    entry: &RawMftEntry,
+    evidence: &ntfs::MftEvidence,
+    volume: u64,
+) -> Observation {
     let (kind, bytes, timestamps_complete) = record_measurements(entry, evidence);
     let timestamp = |value: ntfs_mft::Filetime| {
         (timestamps_complete && !value.is_zero())
@@ -177,7 +186,7 @@ pub(super) fn observation(
             .flatten()
     };
     Observation {
-        path: path.to_owned(),
+        path,
         kind,
         object: Some(object_id(entry, volume)),
         links: Some(entry.hard_link_count.into()),

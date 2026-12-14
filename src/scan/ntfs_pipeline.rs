@@ -142,7 +142,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     before_records: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     drop(index);
-    let jobs = super::ntfs_parallel_discovery::discover(
+    let mut jobs = super::ntfs_parallel_discovery::discover(
         root,
         root_reference,
         volume_id,
@@ -157,10 +157,10 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     ordered
         .try_reserve_exact(jobs.len())
         .map_err(io::Error::other)?;
-    for (position, job) in jobs.iter().enumerate() {
+    for (position, job) in jobs.iter_mut().enumerate() {
         if job.vanished {
             observations[position] = Some(ScanOutput::Vanished(
-                job.path.clone(),
+                std::mem::take(&mut job.path),
                 io::Error::new(
                     io::ErrorKind::NotFound,
                     "NTFS directory vanished during discovery",
@@ -197,9 +197,9 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                 Ok(record) => record,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     for &(_, position) in group {
-                        let job = &jobs[position];
+                        let job = &mut jobs[position];
                         observations[position] = Some(ScanOutput::Vanished(
-                            job.path.clone(),
+                            std::mem::take(&mut job.path),
                             io::Error::new(error.kind(), error.to_string()),
                         ));
                     }
@@ -214,7 +214,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                 physical_allocation: None,
             };
             for &(_, position) in group {
-                let job = &jobs[position];
+                let job = &mut jobs[position];
                 let matched = entry.links.iter().any(|link| {
                     link.namespace != FileNameNamespace::Dos
                         && link.parent_reference.get() == job.parent_reference
@@ -242,12 +242,17 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                 };
                 if entry.is_directory != job.child.directory || !extended_match {
                     let error = io::Error::other("NTFS index and MFT names changed or disagree");
-                    observations[position] = Some(ScanOutput::Vanished(job.path.clone(), error));
+                    observations[position] =
+                        Some(ScanOutput::Vanished(std::mem::take(&mut job.path), error));
                     continue;
                 }
-                observations[position] = Some(ScanOutput::Observation(ntfs_provider::observation(
-                    &job.path, entry, &evidence, volume_id,
-                )));
+                observations[position] =
+                    Some(ScanOutput::Observation(ntfs_provider::observation_owned(
+                        std::mem::take(&mut job.path),
+                        entry,
+                        &evidence,
+                        volume_id,
+                    )));
             }
             Ok(())
         },
@@ -294,8 +299,15 @@ fn suppress_changed_subtrees(
         if observation.is_none() {
             return Err(io::Error::other("missing NTFS observation"));
         }
-        let parent_suppressed = job
-            .path
+        let path = match observation.as_ref().unwrap() {
+            ScanOutput::Observation(entry) => &entry.path,
+            ScanOutput::Vanished(path, _) => path,
+            #[cfg(any(windows, all(test, target_os = "linux")))]
+            ScanOutput::Progress => {
+                return Err(io::Error::other("unexpected NTFS progress observation"));
+            }
+        };
+        let parent_suppressed = path
             .parent()
             .is_some_and(|path| suppressed_directories.contains(path));
         if parent_suppressed {
@@ -303,14 +315,14 @@ fn suppress_changed_subtrees(
                 suppressed_directories
                     .try_reserve(1)
                     .map_err(io::Error::other)?;
-                suppressed_directories.insert(job.path.clone());
+                suppressed_directories.insert(path.clone());
             }
             *observation = None;
         } else if job.child.directory && matches!(observation, Some(ScanOutput::Vanished(..))) {
             suppressed_directories
                 .try_reserve(1)
                 .map_err(io::Error::other)?;
-            suppressed_directories.insert(job.path.clone());
+            suppressed_directories.insert(path.clone());
         }
     }
     Ok(())
@@ -642,7 +654,7 @@ mod suppression_tests {
 
     #[test]
     fn vanished_parent_suppresses_its_descendants_but_not_siblings() {
-        let jobs = [
+        let mut jobs = [
             job("root/gone", true),
             job("root/gone/sub", true),
             job("root/gone/sub/file", false),
@@ -657,6 +669,10 @@ mod suppression_tests {
             observed("root/gone/sub/file"),
             observed("root/keep"),
         ];
+        // Production transfers paths out of the jobs before suppression.
+        for job in &mut jobs {
+            job.path.clear();
+        }
         suppress_changed_subtrees(&jobs, &mut output).unwrap();
         assert!(matches!(output[0].as_ref(), Some(ScanOutput::Vanished(..))));
         assert!(output[1].is_none());
