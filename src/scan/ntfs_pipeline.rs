@@ -733,7 +733,8 @@ mod windows_image_tests {
             let mut found = Vec::new();
             let mut parents = HashSet::from([root.clone()]);
             let started = std::time::Instant::now();
-            run_scoped_batched(
+            let discovery = std::cell::Cell::new(std::time::Duration::ZERO);
+            run_scoped_batched_with(
                 index,
                 &root,
                 root_reference,
@@ -757,14 +758,18 @@ mod windows_image_tests {
                     }
                     ControlFlow::Continue(())
                 },
+                || {
+                    discovery.set(started.elapsed());
+                    Ok(())
+                },
             )
             .unwrap();
             let elapsed = started.elapsed();
             found.sort_by(|a, b| a.0.cmp(&b.0));
-            (found, elapsed)
+            (found, elapsed, discovery.get())
         };
-        let (single, single_time) = scan(1);
-        let (parallel, parallel_time) = scan(8);
+        let (single, single_time, single_discovery) = scan(1);
+        let (parallel, parallel_time, parallel_discovery) = scan(8);
         assert!(!single.is_empty());
         if let Some(expected) = std::env::var_os("ZDIRSTAT_NTFS_EXPECTED_ENTRIES") {
             let expected: usize = expected.to_string_lossy().parse().unwrap();
@@ -804,7 +809,7 @@ mod windows_image_tests {
         bulk.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(single, bulk);
         eprintln!(
-            "{} scoped entries: one worker {single_time:?}, eight workers {parallel_time:?}, eight-worker bulk {bulk_time:?}",
+            "{} scoped entries: one worker {single_time:?} (discovery {single_discovery:?}), eight workers {parallel_time:?} (discovery {parallel_discovery:?}), eight-worker bulk {bulk_time:?}",
             single.len()
         );
     }
