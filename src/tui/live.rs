@@ -568,6 +568,44 @@ async fn follow(
                     updates.send_replace(state.clone());
                     continue;
                 }
+                Ok(StreamEvent::Resnapshot { watermark, .. }) if initial_only => {
+                    // This feed owns no committed replica. It can safely
+                    // resume at the server's new watermark and wait for a
+                    // fresh provisional frame while the paged view loads.
+                    replica.revision = watermark;
+                    state.snapshot = None;
+                    state.preview = None;
+                    state.revision = None;
+                    disconnected(
+                        &mut state,
+                        &updates,
+                        &mut disconnected_at,
+                        Recovery::StreamGap,
+                        "Scan preview reconnecting…".into(),
+                    );
+                    needs_snapshot = false;
+                    break;
+                }
+                Err(Error::UnexpectedRevision { .. }) if initial_only => {
+                    // If status is temporarily unavailable, reconnect from
+                    // the last accepted watermark and let the server issue a
+                    // resnapshot if replay is no longer possible.
+                    if let Ok(status) = client.status().await {
+                        replica.revision = status.watermark;
+                    }
+                    state.snapshot = None;
+                    state.preview = None;
+                    state.revision = None;
+                    disconnected(
+                        &mut state,
+                        &updates,
+                        &mut disconnected_at,
+                        Recovery::StreamGap,
+                        "Scan preview reconnecting…".into(),
+                    );
+                    needs_snapshot = false;
+                    break;
+                }
                 Ok(StreamEvent::CommitPaged { .. } | StreamEvent::Resnapshot { .. })
                 | Err(Error::UnexpectedRevision { .. }) => {
                     if initial_only {
