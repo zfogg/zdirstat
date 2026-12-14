@@ -208,6 +208,8 @@ impl PinnedScopedIndex {
 
     /// Every independently opened worker verifies the complete root reference
     /// and resolves the native path against its pinned directory index again.
+    /// This verification currently traverses ancestor directories without a
+    /// work budget or cancellation; do not expose it as a bounded live query.
     pub(crate) fn open_index(
         &self,
     ) -> io::Result<
