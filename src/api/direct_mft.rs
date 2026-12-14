@@ -1806,11 +1806,165 @@ impl DirectFileTotals {
     }
 }
 
+/// One resumable re-enumeration of a known directory. The temporary name set
+/// catches duplicate links across pages without retaining file metadata. A
+/// result is usable only after the caller has independently established that
+/// this checkpoint covers all changes since the previous traversal.
+#[allow(dead_code)]
+struct DirectFileRefresh<P> {
+    checkpoint: Checkpoint,
+    directory: DirectoryNode,
+    cursor: Option<DirectoryCursor<P>>,
+    names: rusqlite::Connection,
+    _directory: crate::index::preview::PreviewDirectory,
+    entries_since_space_check: usize,
+    files: DirectFileTotals,
+    directories: u64,
+    expected_directories: u64,
+    finished: bool,
+    failed: bool,
+}
+
+#[allow(dead_code)]
+impl<P: Clone + Eq> DirectFileRefresh<P> {
+    fn new(
+        checkpoint: Checkpoint,
+        directory: DirectoryNode,
+        expected_directories: u64,
+    ) -> io::Result<Self> {
+        let temp = crate::index::preview::PreviewDirectory::create(None)?;
+        require_temporary_space(temp.path())?;
+        let names = rusqlite::Connection::open(temp.path().join("refresh.sqlite"))
+            .map_err(temporary_sqlite_error)?;
+        names.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-512; CREATE TABLE names (name BLOB PRIMARY KEY) WITHOUT ROWID;")
+            .map_err(temporary_sqlite_error)?;
+        Ok(Self {
+            checkpoint,
+            directory,
+            cursor: None,
+            names,
+            _directory: temp,
+            entries_since_space_check: 0,
+            files: DirectFileTotals::default(),
+            directories: 0,
+            expected_directories,
+            finished: false,
+            failed: false,
+        })
+    }
+
+    /// Consume one bounded page. New, missing, moved, or replaced child
+    /// directories require a full traversal instead of a file-only update.
+    fn step<S: MetadataSource<Position = P>, Q: DirectoryFrontier>(
+        &mut self,
+        source: &S,
+        frontier: &Q,
+        max_work: usize,
+        max_children: usize,
+        mut cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<DirectFileTotals>> {
+        if self.finished || self.failed {
+            return Err(io::Error::other(
+                "MFT directory refresh is no longer active",
+            ));
+        }
+        let result = (|| {
+            if source.checkpoint()? != self.checkpoint {
+                return Err(io::Error::other("MFT directory refresh checkpoint changed"));
+            }
+            let page = children(
+                source,
+                self.directory.reference,
+                &self.directory.path,
+                self.cursor.as_ref(),
+                max_work,
+                max_children,
+                &mut cancelled,
+            )?;
+            if page.checkpoint != self.checkpoint {
+                return Err(io::Error::other("MFT directory refresh checkpoint changed"));
+            }
+            self.names
+                .execute_batch("BEGIN")
+                .map_err(temporary_sqlite_error)?;
+            for child in page.children {
+                if cancelled().is_break() {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                if internal_child(&self.directory.path, &child.name) {
+                    continue;
+                }
+                if self.entries_since_space_check >= 256 {
+                    require_temporary_space(self._directory.path())?;
+                    self.entries_since_space_check = 0;
+                }
+                let path = self.directory.path.join(&child.name);
+                let key = serde_json::to_vec(&crate::api::RootRequest { root: path.clone() })
+                    .map_err(io::Error::other)?;
+                let inserted = self
+                    .names
+                    .execute("INSERT OR IGNORE INTO names(name) VALUES(?1)", [key])
+                    .map_err(temporary_sqlite_error)?;
+                if inserted != 1 {
+                    return Err(io::Error::other(
+                        "duplicate MFT directory entry across pages",
+                    ));
+                }
+                self.entries_since_space_check += 1;
+                let link = LinkIdentity {
+                    parent: self.directory.reference,
+                    reference: child.reference,
+                    name: child.name,
+                };
+                let item = observation(source, &self.checkpoint, &self.directory.path, &link)?;
+                if (item.kind == crate::snapshot::EntryKind::Directory) != child.directory {
+                    return Err(io::Error::other("MFT directory entry type changed"));
+                }
+                if child.directory {
+                    let existing = frontier
+                        .lookup_reference(child.reference)?
+                        .ok_or_else(|| io::Error::other("MFT directory topology changed"))?;
+                    if existing.path != path {
+                        return Err(io::Error::other("MFT directory topology changed"));
+                    }
+                    self.directories = self
+                        .directories
+                        .checked_add(1)
+                        .ok_or_else(|| io::Error::other("MFT direct directory count overflow"))?;
+                } else if item.kind == crate::snapshot::EntryKind::File {
+                    self.files.observe(&item)?;
+                }
+            }
+            self.names
+                .execute_batch("COMMIT")
+                .map_err(temporary_sqlite_error)?;
+            if source.checkpoint()? != self.checkpoint {
+                return Err(io::Error::other("MFT directory refresh checkpoint changed"));
+            }
+            self.cursor = page.next;
+            if self.cursor.is_some() {
+                return Ok(None);
+            }
+            if self.directories != self.expected_directories {
+                return Err(io::Error::other("MFT directory topology changed"));
+            }
+            self.finished = true;
+            Ok(Some(self.files))
+        })();
+        if result.is_err() {
+            let _ = self.names.execute_batch("ROLLBACK");
+            self.failed = true;
+        }
+        result
+    }
+}
+
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct ProvisionalDirectory {
     parent: Option<u64>,
     files: u64,
     directories: u64,
+    direct_directories: u64,
     apparent: Option<u64>,
     allocated: Option<u64>,
     apparent_known: u64,
@@ -1824,6 +1978,7 @@ impl ProvisionalDirectory {
             parent,
             files: 0,
             directories: 0,
+            direct_directories: 0,
             apparent: None,
             allocated: None,
             apparent_known: 0,
@@ -2051,7 +2206,11 @@ impl ProvisionalTotals {
                 if source.checkpoint()? != self.checkpoint {
                     return Err(io::Error::other("MFT aggregate checkpoint changed"));
                 }
-                self.store.batch("COMMIT")
+                self.store.batch("COMMIT")?;
+                if source.checkpoint()? != self.checkpoint {
+                    return Err(io::Error::other("MFT aggregate checkpoint changed"));
+                }
+                Ok(())
             })();
             if write.is_err() {
                 let _ = self.store.batch("ROLLBACK");
@@ -2160,13 +2319,14 @@ impl ProvisionalTotals {
             (is_file && item.observation.links == Some(1)).then_some(item.observation.bytes);
         let apparent = sizes.and_then(|s| contribution(s.apparent));
         let allocated = sizes.and_then(|s| contribution(s.allocated));
-        let mut direct = self
-            .store
-            .get(item.parent_id)?
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "MFT aggregate parent missing")
-            })?
-            .direct_files;
+        let direct_parent = self.store.get(item.parent_id)?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "MFT aggregate parent missing")
+        })?;
+        let mut direct = direct_parent.direct_files;
+        let direct_directories = direct_parent
+            .direct_directories
+            .checked_add(u64::from(is_directory))
+            .ok_or_else(|| io::Error::other("MFT direct directory count overflow"))?;
         if is_file {
             direct.observe(&item.observation)?;
         }
@@ -2228,6 +2388,9 @@ impl ProvisionalTotals {
             }
             if id == item.parent_id && is_file {
                 directory.direct_files = direct;
+            }
+            if id == item.parent_id && is_directory {
+                directory.direct_directories = direct_directories;
             }
             self.store.put(id, directory)?;
         }
@@ -5885,6 +6048,168 @@ mod tests {
     }
 
     #[test]
+    fn direct_file_refresh_rejects_cross_page_duplicates() {
+        struct DuplicateSource;
+        impl DirectorySource for DuplicateSource {
+            type Position = u8;
+            fn page(
+                &self,
+                _: u64,
+                position: Option<&u8>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<SourcePage<u8>> {
+                Ok(SourcePage {
+                    children: vec![Child {
+                        reference: 42,
+                        directory: false,
+                        name: "same".into(),
+                    }],
+                    next: position.is_none().then_some(1),
+                })
+            }
+        }
+        let checkpoint = source().checkpoint().unwrap();
+        let guarded = Guarded::new(
+            DuplicateSource,
+            || Ok(checkpoint.clone()),
+            |_, _: &Path| Ok(()),
+        );
+        let source = WithMetadata::new(
+            guarded,
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: crate::snapshot::EntryKind::File,
+                    object: None,
+                    links: Some(1),
+                    bytes: crate::snapshot::ByteSizes {
+                        apparent: crate::snapshot::Bytes::Known(1),
+                        allocated: crate::snapshot::Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let node = DirectoryNode {
+            reference: 1,
+            id: 1,
+            path: std::env::temp_dir().join("duplicate-refresh"),
+        };
+        let mut refresh = DirectFileRefresh::new(checkpoint.clone(), node, 0).unwrap();
+        let frontier = MemoryFrontier::new(1).unwrap();
+        assert!(
+            refresh
+                .step(&source, &frontier, 1, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_none()
+        );
+        let error = refresh
+            .step(&source, &frontier, 1, 1, || ControlFlow::Continue(()))
+            .err()
+            .expect("duplicate must fail");
+        assert!(error.to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn direct_file_refresh_pages_and_rejects_topology_or_checkpoint_changes() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        let root = std::env::temp_dir().join("zdirstat-direct-refresh");
+        let source = WithMetadata::new(
+            source(),
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: None,
+                    links: Some(1),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(7),
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let checkpoint = source.checkpoint().unwrap();
+        let node = DirectoryNode {
+            reference: 1_u64 << 48,
+            id: 1,
+            path: root,
+        };
+        let frontier = MemoryFrontier::new(4).unwrap();
+        let mut refresh = DirectFileRefresh::new(checkpoint.clone(), node.clone(), 0).unwrap();
+        assert!(
+            refresh
+                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_none()
+        );
+        let result = loop {
+            if let Some(result) = refresh
+                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .unwrap()
+            {
+                break result;
+            }
+        };
+        assert_eq!(
+            (result.files, result.apparent, result.apparent_known),
+            (2, 14, 2)
+        );
+        assert_eq!(result.allocated_known, 0);
+        let mut totals = ProvisionalTotals::temporary(checkpoint.clone()).unwrap();
+        totals.replace_direct_files(&source, 1, result).unwrap();
+        let (counts, bytes) = totals.get(&source, 1).unwrap().unwrap();
+        assert_eq!(counts.files, 2);
+        assert_eq!(bytes.apparent, Bytes::Partial(14));
+        assert!(
+            refresh
+                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .is_err()
+        );
+
+        let mut topology = DirectFileRefresh::new(checkpoint.clone(), node.clone(), 1).unwrap();
+        assert!(
+            topology
+                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_none()
+        );
+        loop {
+            match topology.step(&source, &frontier, 3, 1, || ControlFlow::Continue(())) {
+                Ok(None) => continue,
+                Err(_) => break,
+                Ok(Some(_)) => panic!("changed topology must be rejected"),
+            }
+        }
+        let mut stale = DirectFileRefresh::new(checkpoint, node, 0).unwrap();
+        assert!(
+            stale
+                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_none()
+        );
+        source
+            .source
+            .generation
+            .set(source.source.generation.get() + 1);
+        assert!(
+            stale
+                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .is_err()
+        );
+        assert!(stale.failed);
+    }
+
+    #[test]
     fn provisional_totals_propagate_nested_single_link_bytes() {
         use crate::snapshot::{ByteSizes, Bytes, EntryKind};
         let source = source();
@@ -5922,6 +6247,8 @@ mod tests {
             .unwrap();
         let (root_counts, root_bytes) = totals.get(&source, 1).unwrap().unwrap();
         assert_eq!((root_counts.files, root_counts.directories), (2, 1));
+        assert_eq!(totals.store.get(1).unwrap().unwrap().direct_directories, 1);
+        assert_eq!(totals.store.get(2).unwrap().unwrap().direct_directories, 0);
         assert_eq!(root_bytes.apparent, Bytes::Partial(7));
         let (child_counts, child_bytes) = totals.get(&source, 2).unwrap().unwrap();
         assert_eq!((child_counts.files, child_counts.directories), (2, 0));
