@@ -770,6 +770,20 @@ mod windows_image_tests {
             let expected: usize = expected.to_string_lossy().parse().unwrap();
             assert_eq!(single.len(), expected);
         }
+        if std::env::var_os("ZDIRSTAT_NTFS_CHECK_SAMPLE_HARDLINK").is_some() {
+            let first = single
+                .iter()
+                .find(|entry| entry.0 == root.join("hello.txt"))
+                .unwrap();
+            let alias = single
+                .iter()
+                .find(|entry| entry.0 == root.join("sub/hardlink.txt"))
+                .unwrap();
+            assert!(first.2.is_some());
+            assert_eq!(first.2, alias.2);
+            assert_eq!(first.3.apparent, crate::snapshot::Bytes::Known(5));
+            assert_eq!(alias.3.apparent, crate::snapshot::Bytes::Known(5));
+        }
         assert_eq!(single, parallel);
         eprintln!(
             "{} scoped entries: one worker {single_time:?}, eight workers {parallel_time:?}",
