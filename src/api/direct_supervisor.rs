@@ -1181,23 +1181,32 @@ mod tests {
             100,
             Duration::from_millis(10),
         ), Err(error) if error.kind() == io::ErrorKind::NotFound));
-        let (sender, worker) =
-            api::direct_mft::spawn_direct_worker(1, |_| Err(io::Error::other("unsupported")))
-                .unwrap();
-        while !worker.is_finished() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+        for kind in [io::ErrorKind::Other, io::ErrorKind::StorageFull] {
+            let (sender, worker) = api::direct_mft::spawn_direct_worker(1, move |_| {
+                Err(io::Error::new(kind, "injected startup failure"))
+            })
+            .unwrap();
+            while !worker.is_finished() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            let mut candidate = DirectCandidate {
+                root: temp.path().to_owned(),
+                settings: None,
+                sender: Some(sender),
+                worker: Some(worker),
+                failure: None,
+            };
+            let state = candidate.wait_for(Duration::from_secs(3)).await;
+            assert!(
+                matches!(state, DirectCandidateState::Failed { message } if message.contains("injected startup failure"))
+            );
+            assert!(candidate.worker.is_none());
+            assert!(candidate.take_ready().is_none());
+            assert!(matches!(
+                candidate.state(),
+                DirectCandidateState::Failed { .. }
+            ));
         }
-        let mut candidate = DirectCandidate {
-            root: temp.path().to_owned(),
-            settings: None,
-            sender: Some(sender),
-            worker: Some(worker),
-            failure: None,
-        };
-        let state = candidate.wait_for(Duration::from_secs(3)).await;
-        assert!(matches!(state, DirectCandidateState::Failed { .. }));
-        assert!(candidate.worker.is_none());
-        assert!(candidate.take_ready().is_none());
     }
 
     #[test]
