@@ -135,17 +135,21 @@ impl MftInspector {
             .resolve_extensions(true);
         // Scoped record lookups seek between unrelated MFT records. A large
         // sequential buffer amplifies each random read across the volume.
-        const RANDOM_READ_BUFFER: usize = 16 * 1024;
+        const RANDOM_READ_BUFFER: std::num::NonZeroUsize =
+            std::num::NonZeroUsize::new(16 * 1024).unwrap();
         let reader = super::ntfs_bulk::BufferedSeeker::new(
-            RANDOM_READ_BUFFER,
-            mft.byte_reader().map_err(io::Error::other)?,
+            RANDOM_READ_BUFFER.get(),
+            mft.byte_reader_with_buffer_size(RANDOM_READ_BUFFER)
+                .map_err(io::Error::other)?,
         );
         Ok(Self {
             stream: ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?,
             raw_reader: mft
-                .byte_reader()
+                .byte_reader_with_buffer_size(RANDOM_READ_BUFFER)
                 .ok()
-                .map(|reader| super::ntfs_bulk::BufferedSeeker::new(RANDOM_READ_BUFFER, reader)),
+                .map(|reader| {
+                    super::ntfs_bulk::BufferedSeeker::new(RANDOM_READ_BUFFER.get(), reader)
+                }),
             raw_record: vec![0; mft.file_record_size()],
             cluster_size: mft.cluster_size(),
         })
@@ -160,12 +164,16 @@ impl MftInspector {
         if mft.volume_serial() != serial {
             return Err(io::Error::other("NTFS discovery volume changed"));
         }
-        let source = mft.byte_reader().map_err(io::Error::other)?;
+        const RANDOM_READ_BUFFER: std::num::NonZeroUsize =
+            std::num::NonZeroUsize::new(16 * 1024).unwrap();
+        let source = mft
+            .byte_reader_with_buffer_size(RANDOM_READ_BUFFER)
+            .map_err(io::Error::other)?;
         let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size())
             .map_err(io::Error::other)?
             .resolve_extensions(true);
         let stream = ntfs_mft::MftStream::from_reader(
-            super::ntfs_bulk::BufferedSeeker::new(16 * 1024, source),
+            super::ntfs_bulk::BufferedSeeker::new(RANDOM_READ_BUFFER.get(), source),
             options,
         )
         .map_err(io::Error::other)?;
