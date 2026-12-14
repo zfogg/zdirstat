@@ -4,6 +4,7 @@ pub mod bridge;
 mod candidate_sessions;
 mod client;
 pub(crate) mod codec;
+pub mod direct_changes;
 pub mod direct_live;
 pub mod direct_mft;
 pub mod direct_snapshot;

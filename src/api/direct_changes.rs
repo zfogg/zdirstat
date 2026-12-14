@@ -1,0 +1,181 @@
+//! Best-effort invalidation for provisional direct filesystem views.
+//!
+//! This watcher does not establish journal continuity or an atomic snapshot:
+//! OS notifications can be delayed or coalesced. It is useful only to revoke
+//! provisional views sooner when a change is observed. Consumers must also
+//! validate the pinned volume, scope, and whatever stronger continuity proof
+//! their API requires. A watcher error or overflow permanently fails the signal.
+
+use notify::{
+    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+    event::{AccessKind, AccessMode, MetadataKind, ModifyKind},
+};
+use std::{
+    io,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+#[derive(Default)]
+struct State {
+    generation: AtomicU64,
+    failed: AtomicBool,
+}
+
+impl State {
+    fn record(&self, event: notify::Result<Event>) {
+        let event = match event {
+            Ok(event) if !event.need_rescan() => event,
+            _ => {
+                self.failed.store(true, Ordering::Release);
+                return;
+            }
+        };
+        // Reading the source itself should not continuously invalidate it.
+        // Unknown access and close-after-write events remain invalidating.
+        if matches!(
+            event.kind,
+            EventKind::Access(
+                AccessKind::Read | AccessKind::Open(_) | AccessKind::Close(AccessMode::Read)
+            ) | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
+        ) {
+            return;
+        }
+        if self
+            .generation
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |generation| {
+                generation.checked_add(1)
+            })
+            .is_err()
+        {
+            self.failed.store(true, Ordering::Release);
+        }
+    }
+    fn generation(&self) -> io::Result<u64> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(io::Error::other(
+                "direct MFT change watcher lost continuity",
+            ));
+        }
+        Ok(self.generation.load(Ordering::Acquire))
+    }
+}
+
+/// A bounded, monotonic indication that a watched scope was observed to
+/// change. A returned generation is not evidence that no change occurred.
+pub struct ProvisionalChangeWatch {
+    state: Arc<State>,
+    _watcher: RecommendedWatcher,
+}
+
+/// A cloneable signal for a source worker. Dropping the watch invalidates all
+/// signals, so a worker cannot silently continue after notifications stop.
+#[derive(Clone)]
+pub struct ProvisionalChangeSignal(Arc<State>);
+
+impl ProvisionalChangeSignal {
+    pub fn generation(&self) -> io::Result<u64> {
+        self.0.generation()
+    }
+
+    pub fn ensure_unchanged(&self, baseline: u64) -> io::Result<()> {
+        if self.generation()? != baseline {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "direct MFT scope changed",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ProvisionalChangeWatch {
+    fn drop(&mut self) {
+        self.state.failed.store(true, Ordering::Release);
+    }
+}
+
+impl ProvisionalChangeWatch {
+    pub fn open(root: &Path) -> io::Result<Self> {
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "change watch root must be absolute",
+            ));
+        }
+        let state = Arc::new(State::default());
+        let callback = state.clone();
+        let mut watcher = notify::recommended_watcher(move |event| callback.record(event))
+            .map_err(io::Error::other)?;
+        watcher
+            .watch(root, RecursiveMode::Recursive)
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            state,
+            _watcher: watcher,
+        })
+    }
+
+    pub fn generation(&self) -> io::Result<u64> {
+        self.state.generation()
+    }
+
+    pub fn signal(&self) -> ProvisionalChangeSignal {
+        ProvisionalChangeSignal(self.state.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify::event::CreateKind;
+
+    #[test]
+    fn errors_and_overflow_fail_closed_but_read_access_does_not_invalidate() {
+        let state = State::default();
+        state.record(Ok(Event::new(EventKind::Access(AccessKind::Read))));
+        assert_eq!(state.generation().unwrap(), 0);
+        state.record(Ok(Event::new(EventKind::Create(CreateKind::File))));
+        assert_eq!(state.generation().unwrap(), 1);
+        state.record(Err(notify::Error::generic("lost events")));
+        assert!(state.generation().is_err());
+        let overflow = State {
+            generation: AtomicU64::new(u64::MAX),
+            failed: AtomicBool::new(false),
+        };
+        overflow.record(Ok(Event::new(EventKind::Create(CreateKind::File))));
+        assert!(overflow.generation().is_err());
+        let rescan = State::default();
+        rescan.record(Ok(
+            Event::new(EventKind::Any).set_flag(notify::event::Flag::Rescan)
+        ));
+        assert!(rescan.generation().is_err());
+    }
+
+    #[test]
+    fn real_watcher_observes_a_disposable_file_creation() {
+        let temp = tempfile::tempdir().unwrap();
+        let watch = ProvisionalChangeWatch::open(temp.path()).unwrap();
+        let signal = watch.signal();
+        let before = signal.generation().unwrap();
+        std::fs::write(temp.path().join("created"), b"test").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while watch.generation().unwrap() == before {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not report creation"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(signal.ensure_unchanged(before).is_err());
+        drop(watch);
+        assert!(signal.generation().is_err());
+    }
+}
