@@ -34,6 +34,43 @@ fn help_and_invalid_scope_return_the_expected_status() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("Invalid service scope"));
 }
 
+#[cfg(unix)]
+#[test]
+fn mac_user_install_checks_graphical_domain_before_copying() {
+    use std::os::unix::fs::PermissionsExt;
+    // The user-scope manager intentionally rejects root before domain checks.
+    // SAFETY: geteuid only reads the process identity.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let fixture = tempfile::tempdir().unwrap();
+    for (name, body) in [
+        ("uname", "#!/bin/sh\nprintf 'Darwin\\n'\n"),
+        ("launchctl", "#!/bin/sh\nexit 1\n"),
+    ] {
+        let executable = fixture.path().join(name);
+        fs::write(&executable, body).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut paths = vec![fixture.path().to_owned()];
+    paths.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let output = script()
+        .args([
+            "--install=user",
+            "--binary=/no-such-zdirstat-binary",
+            "--name=zdirstat-headless-test",
+        ])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("accessible graphical login"), "{error}");
+    assert!(!error.contains("Executable unavailable"), "{error}");
+}
+
 #[cfg(windows)]
 #[test]
 fn windows_compatibility_entry_point_forwards_arguments_and_exit_status() {

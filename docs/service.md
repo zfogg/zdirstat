@@ -171,7 +171,10 @@ and any console or askpass prompt to your explicitly invoked sudo.
 ## macOS launchd
 
 User installs use a LaunchAgent in the user's `gui/<uid>` domain.
-Install and start from that user's signed-in session. System scope uses a
+Install and start from that user's signed-in graphical session. A headless SSH
+session may have a background user domain without an accessible GUI domain;
+the installer reports that condition before copying files. Use system scope for
+an unattended headless service. System scope uses a
 LaunchDaemon in the system domain, installed with explicit sudo. The `service`
 command runs system scope as root; the lower-level script also accepts
 `--run-as=USER`. The program, config and instance state

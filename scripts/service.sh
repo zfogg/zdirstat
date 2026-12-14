@@ -134,6 +134,18 @@ if [ "$action" = install ] || [ "$action" = status ]; then
         "$backend" "$scope" "$name" "$definition" "$config" "$data" "$logs"
 fi
 
+# LaunchAgents need the intended user's GUI domain. Check before copying an
+# executable or writing configuration, so a headless SSH install does not
+# leave a half-installed service behind. Staged definitions remain inspectable.
+if [ "$backend" = launchctl ] && [ "$scope" = user ] && [ -z "$stage" ]; then
+    case "$action" in
+        install|start|restart)
+            launchctl print "$domain" >/dev/null 2>&1 ||
+                die "The macOS user service needs an accessible graphical login for $identity. Sign in to the Mac desktop and rerun this command in that session. For a headless machine, use a system service with sudo."
+            ;;
+    esac
+fi
+
 systemctl_for_scope() {
     if [ "$scope" = user ]; then
         systemctl --user "$@"
