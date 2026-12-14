@@ -477,6 +477,7 @@ async fn monitor_managed_direct(
     use api::direct_supervisor::DirectSupervisorStatus;
     let mut status = supervisor.subscribe();
     let mut recovery = DirectRecovery::default();
+    let mut deferred_background = None;
     loop {
         if *stop.borrow() {
             supervisor.shutdown().await;
@@ -484,16 +485,28 @@ async fn monitor_managed_direct(
         }
         let current = status.borrow_and_update().clone();
         match current {
-            DirectSupervisorStatus::Starting => {}
+            DirectSupervisorStatus::Starting => {
+                deferred_background = None;
+            }
             DirectSupervisorStatus::Ready { instance } => {
                 recovery.ready();
                 api.direct_ready_progress(root, &instance);
-                if background && let Err(error) = api.start_background_direct(root, &instance) {
-                    supervisor.shutdown().await;
-                    return Some(format!("could not start direct MFT traversal: {error}"));
+                if background {
+                    match api.start_background_direct(root, &instance) {
+                        Ok(true) => deferred_background = None,
+                        Ok(false) => deferred_background = Some(instance),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            deferred_background = None
+                        }
+                        Err(error) => {
+                            supervisor.shutdown().await;
+                            return Some(format!("could not start direct MFT traversal: {error}"));
+                        }
+                    }
                 }
             }
             DirectSupervisorStatus::Recovering { message } => {
+                deferred_background = None;
                 if recovery.failed(Instant::now(), limit) {
                     supervisor.shutdown().await;
                     return Some(format!("direct MFT recovery did not succeed: {message}"));
@@ -521,6 +534,19 @@ async fn monitor_managed_direct(
                 if changed.is_err() {
                     supervisor.shutdown().await;
                     return Some("direct MFT supervisor stopped".into());
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(500)), if deferred_background.is_some() => {
+                if let Some(instance) = deferred_background.take() {
+                    match api.start_background_direct(root, &instance) {
+                        Ok(true) => {},
+                        Ok(false) => deferred_background = Some(instance),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+                        Err(error) => {
+                            supervisor.shutdown().await;
+                            return Some(format!("could not start direct MFT traversal: {error}"));
+                        }
+                    }
                 }
             }
         }

@@ -576,7 +576,7 @@ impl Api {
         &self,
         root: &std::path::Path,
         instance: &str,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         let roots = self
             .inner
             .direct
@@ -586,12 +586,20 @@ impl Api {
             .get(root)
             .filter(|backend| backend.instance == instance)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "direct MFT source changed"))?;
+        let mut reservation = backend
+            .reservation
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT reservation unavailable"))?;
+        expire_direct_reservation(&mut reservation, Instant::now());
+        if reservation.is_some() {
+            return Ok(false);
+        }
         let mut live = backend
             .live
             .lock()
             .map_err(|_| io::Error::other("direct MFT live state unavailable"))?;
         if live.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         let identity = Arc::new(());
         let observer = direct_live_observer(
@@ -609,7 +617,8 @@ impl Api {
         *live = Some(hub);
         start
             .send(())
-            .map_err(|_| io::Error::other("direct MFT traversal did not start"))
+            .map_err(|_| io::Error::other("direct MFT traversal did not start"))?;
+        Ok(true)
     }
 
     /// A remote indexer may resend an older per-root status when another root
@@ -4300,8 +4309,30 @@ mod tests {
         })
         .unwrap();
         let instance = api.attach_direct(root.clone(), sender).unwrap();
-        api.start_background_direct(&root, &instance).unwrap();
-        api.start_background_direct(&root, &instance).unwrap();
+        let reservation = api
+            .inner
+            .direct
+            .lock()
+            .unwrap()
+            .get(&root)
+            .unwrap()
+            .reservation
+            .clone();
+        *reservation.lock().unwrap() = Some(DirectStreamReservation {
+            ticket: "test".into(),
+            instance: None,
+            expires: None,
+        });
+        assert!(!api.start_background_direct(&root, &instance).unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        {
+            let mut pending = reservation.lock().unwrap();
+            let pending = pending.as_mut().unwrap();
+            pending.instance = Some(instance.clone());
+            pending.expires = Some(Instant::now() - Duration::from_secs(1));
+        }
+        assert!(api.start_background_direct(&root, &instance).unwrap());
+        assert!(api.start_background_direct(&root, &instance).unwrap());
         let client = crate::api::Client::in_process(api.clone());
         timeout(Duration::from_secs(3), async {
             loop {
