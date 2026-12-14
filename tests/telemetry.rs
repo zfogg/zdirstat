@@ -366,6 +366,60 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
 }
 
 #[test]
+fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
+    const PRIVATE: &str = "ntfs-private-filename-telemetry-73";
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(PRIVATE), b"data").unwrap();
+    let collector = Collector::start();
+    let mut command = cli(root.path());
+    command
+        .args(["--indexed=false", "--scan-method", "mft"])
+        .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url);
+    let output = run(&mut command);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = collector.finish();
+    for body in requests.values().flatten() {
+        assert!(
+            !body
+                .windows(PRIVATE.len())
+                .any(|bytes| bytes == PRIVATE.as_bytes())
+        );
+    }
+    let mut attempts = false;
+    let mut duration = false;
+    for body in &requests["/v1/metrics"] {
+        for metric in ExportMetricsServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_metrics
+            .into_iter()
+            .flat_map(|batch| batch.scope_metrics)
+            .flat_map(|scope| scope.metrics)
+        {
+            if metric.name == "zdirstat.scan.ntfs.attempts" {
+                let Some(metric::Data::Sum(sum)) = metric.data else {
+                    panic!("attempts must be a counter")
+                };
+                assert!(sum.data_points.iter().any(|point| {
+                    matches!(
+                        attribute(&point.attributes, "scan.provider"),
+                        Some("ntfs-mft" | "windows-directory" | "walk")
+                    ) && attribute(&point.attributes, "scan.outcome") == Some("success")
+                }));
+                attempts = true;
+            } else if metric.name == "zdirstat.scan.ntfs.duration" {
+                assert_eq!(metric.unit, "s");
+                duration = true;
+            }
+        }
+    }
+    assert!(attempts && duration);
+}
+
+#[test]
 fn tree_exports_bounded_actions_viewport_search_and_marks() {
     const WORKER: &str = "ZDIRSTAT_TEST_TREE_TELEMETRY";
     const PRIVATE: &str = "local-tree-path-and-query-must-stay-private-41";

@@ -74,6 +74,9 @@ static BYTES: Size = Size::new("zdirstat.scan.bytes", "By");
 static ISSUES: Count = Count::new("zdirstat.scan.issues", "{issue}");
 static PARTIAL: Count = Count::new("zdirstat.scan.partial", "{scan}");
 static THROUGHPUT: Distribution = Distribution::new("zdirstat.scan.throughput", "{entry}/s");
+static NTFS_ATTEMPTS: Count = Count::new("zdirstat.scan.ntfs.attempts", "{scan}");
+static NTFS_FALLBACKS: Count = Count::new("zdirstat.scan.ntfs.fallbacks", "{scan}");
+static NTFS_DURATION: Distribution = Distribution::seconds("zdirstat.scan.ntfs.duration");
 
 fn record_scan_metrics(
     operation: &telemetry::Operation,
@@ -417,6 +420,64 @@ impl NativeSnapshotProvider {
     /// Prefer raw NTFS records and fall back to ordinary traversal when the
     /// selected volume cannot be opened or decoded safely.
     pub fn scan_with_ntfs(
+        &self,
+        root: &Path,
+        previous: Option<&Snapshot>,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<Snapshot> {
+        if !telemetry::enabled() {
+            return self.scan_with_ntfs_impl(root, previous, on_event);
+        }
+        let operation = telemetry::operation("scan.ntfs");
+        let attached = operation.attach();
+        let started = Instant::now();
+        let mut provider = "unknown";
+        let mut fallback = false;
+        let mut cancelled = false;
+        let result = self.scan_with_ntfs_impl(root, previous, |event| {
+            match event {
+                ScanEvent::Provider("ntfs-mft") => provider = "ntfs-mft",
+                ScanEvent::Provider("windows-directory") => provider = "windows-directory",
+                ScanEvent::Fallback => fallback = true,
+                _ => {}
+            }
+            let flow = on_event(event);
+            cancelled |= flow.is_break();
+            flow
+        });
+        if provider == "unknown" && fallback && result.is_ok() {
+            provider = "walk";
+        }
+        let outcome = if cancelled
+            || result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        {
+            "cancelled"
+        } else if result.is_ok() {
+            "success"
+        } else {
+            "error"
+        };
+        let attributes = [
+            KeyValue::new("scan.provider", provider),
+            KeyValue::new("scan.outcome", outcome),
+        ];
+        NTFS_ATTEMPTS.add(1, &attributes);
+        NTFS_DURATION.record(started.elapsed().as_secs_f64(), &attributes);
+        if fallback {
+            NTFS_FALLBACKS.add(1, &attributes);
+        }
+        drop(attached);
+        operation.finish(match outcome {
+            "cancelled" => Outcome::Cancelled,
+            "success" => Outcome::Success,
+            _ => Outcome::Error,
+        });
+        result
+    }
+
+    fn scan_with_ntfs_impl(
         &self,
         root: &Path,
         previous: Option<&Snapshot>,
