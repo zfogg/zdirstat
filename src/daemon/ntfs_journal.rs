@@ -411,6 +411,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn outside_hard_link_event_schedules_the_verified_indexed_alias() {
+        use std::ops::ControlFlow;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let outside = dunce::canonicalize(temp.path()).unwrap().join("outside");
+        let inside = root.join("inside");
+        std::fs::write(&outside, b"data").unwrap();
+        std::fs::hard_link(&outside, &inside).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let object = read
+            .by_path(&root, &inside)
+            .unwrap()
+            .unwrap()
+            .entry
+            .object
+            .unwrap();
+        let event = Events::default()
+            .translate_scoped(
+                &root,
+                Reason::DATA_OVERWRITE,
+                object.file,
+                0,
+                Some(outside),
+                &|_| false,
+                &|path, id| JournalWatch::verified_link_count(path, id, Some(object.volume)),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(object_hint(&event), Some((object, 2)));
+        let watch = super::super::RootWatch::new(root.clone());
+        let handle = super::super::RefreshHandle::new(vec![root.clone()]).unwrap();
+        watch.record(event, &handle.0, Some(&read));
+        let states = handle.0.roots.lock().unwrap();
+        assert_eq!(
+            states[&root].pending,
+            std::collections::BTreeSet::from([inside])
+        );
+    }
+
+    #[test]
     fn maps_guid_paths_into_mounted_folders() {
         let device = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}");
         let path = Path::new(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\dir\file");
