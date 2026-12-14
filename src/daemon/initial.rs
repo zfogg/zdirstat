@@ -17,6 +17,50 @@ use std::{
 
 const BATCH: usize = 64;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_ISSUE_EXAMPLES: usize = 3;
+const MAX_ISSUE_PATH_CHARS: usize = 192;
+
+#[derive(Default)]
+struct IssueExamples(Vec<String>);
+
+impl IssueExamples {
+    fn add(&mut self, path: &Path, reason: impl std::fmt::Display) {
+        if self.0.len() >= MAX_ISSUE_EXAMPLES {
+            return;
+        }
+        // Debug formatting escapes control characters in native path names.
+        let path = format!("{path:?}");
+        let shortened = if path.chars().count() > MAX_ISSUE_PATH_CHARS {
+            let half = MAX_ISSUE_PATH_CHARS / 2;
+            let head: String = path.chars().take(half).collect();
+            let tail: String = path
+                .chars()
+                .rev()
+                .take(half)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("{head}…{tail}")
+        } else {
+            path
+        };
+        let example = format!("{shortened}: {reason}");
+        if !self.0.contains(&example) {
+            self.0.push(example);
+        }
+    }
+
+    fn failure(&self) -> io::Error {
+        let mut message =
+            "some initial scan directories remain unreadable; they will be retried".to_owned();
+        if !self.0.is_empty() {
+            message.push_str(". Examples: ");
+            message.push_str(&self.0.join("; "));
+        }
+        io::Error::other(message)
+    }
+}
 
 // Keep an unchanged stale directory stale until enumeration succeeds; a
 // failed retry should not publish a spurious fresh-then-stale transition.
@@ -293,6 +337,7 @@ pub(super) fn run(
     });
     let mut completed_changes = Vec::new();
     let mut completed_paths: Vec<PathBuf> = Vec::new();
+    let mut examples = IssueExamples::default();
     loop {
         if !completed_changes.is_empty() && last_flush.elapsed() >= FLUSH_INTERVAL {
             commit(sender, root, &mut completed_changes, shared)?;
@@ -308,10 +353,7 @@ pub(super) fn run(
                 continue;
             }
             if checkpoint.has_pending()? {
-                return Err(io::Error::other(
-                    "some initial scan directories remain unreadable; they will be retried",
-                )
-                .into());
+                return Err(examples.failure().into());
             }
             if checkpoint.begin_catch_up()? {
                 continue;
@@ -337,6 +379,7 @@ pub(super) fn run(
             }
             Err(error) => {
                 status.issues += 1;
+                examples.add(&directory, format_args!("{:?}", error.kind()));
                 eprintln!("initial scan cannot inspect {directory:?}: {error}");
                 live.accept(ScanEvent::DirectoryFinished {
                     path: &directory,
@@ -349,6 +392,11 @@ pub(super) fn run(
         };
         if observation.kind != EntryKind::Directory || !errors.is_empty() {
             status.issues += 1;
+            if let Some(issue) = errors.first() {
+                examples.add(&directory, format_args!("{:?}", issue.kind()));
+            } else {
+                examples.add(&directory, "not a directory");
+            }
             live.accept(ScanEvent::DirectoryFinished {
                 path: &directory,
                 coverage: Coverage::Unobserved,
@@ -389,6 +437,7 @@ pub(super) fn run(
             Ok(entries) => entries,
             Err(error) => {
                 status.issues += 1;
+                examples.add(&directory, format_args!("{:?}", error.kind()));
                 eprintln!("initial scan cannot read {directory:?}: {error}");
                 live.accept(ScanEvent::DirectoryFinished {
                     path: &directory,
@@ -411,9 +460,10 @@ pub(super) fn run(
             }
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(_) => {
+                Err(error) => {
                     failed = true;
                     status.issues += 1;
+                    examples.add(&directory, format_args!("{:?}", error.kind()));
                     continue;
                 }
             };
@@ -427,9 +477,10 @@ pub(super) fn run(
             }
             let (child, issues) = match observe_file(&path) {
                 Ok(child) => child,
-                Err(_) => {
+                Err(error) => {
                     failed = true;
                     status.issues += 1;
+                    examples.add(&path, format_args!("{:?}", error.kind()));
                     continue;
                 }
             };
@@ -449,6 +500,7 @@ pub(super) fn run(
             if !issues.is_empty() {
                 failed = true;
                 status.issues += issues.len() as u64;
+                examples.add(&path, format_args!("{:?}", issues[0].kind()));
             }
             if issues.is_empty() {
                 live.accept(ScanEvent::Observed(&child));
@@ -562,6 +614,7 @@ pub(super) fn run(
                 coverage: Coverage::Unobserved,
             });
             status.issues += 1;
+            examples.add(&directory, "changed during scan");
             mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
             continue;
@@ -622,6 +675,23 @@ mod tests {
     use super::*;
     use crate::index::Update;
     use std::ops::ControlFlow;
+
+    #[test]
+    fn issue_examples_are_bounded_deduplicated_and_escape_controls() {
+        let mut examples = IssueExamples::default();
+        let hostile = PathBuf::from(format!("directory\n{}", "x".repeat(300)));
+        examples.add(&hostile, "PermissionDenied");
+        examples.add(&hostile, "PermissionDenied");
+        for number in 0..10 {
+            examples.add(&PathBuf::from(format!("other-{number}")), "NotFound");
+        }
+        assert_eq!(examples.0.len(), MAX_ISSUE_EXAMPLES);
+        let message = examples.failure().to_string();
+        assert!(message.contains("PermissionDenied"));
+        assert!(message.contains("\\n"));
+        assert!(!message.contains('\n'));
+        assert!(message.len() < 1024);
+    }
 
     #[test]
     fn preview_storage_failure_is_reported_without_stopping_index() {
@@ -813,16 +883,19 @@ mod tests {
             |_| Ok(()),
             move |status| {
                 if !status.active {
-                    let _ = sender.send(status.error.is_some());
+                    let _ = sender.send(status.error);
                 }
             },
             |_| {},
         )
         .unwrap();
+        let first_error = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("first failed scan")
+            .expect("scan should report the failure");
         assert!(
-            receiver
-                .recv_timeout(Duration::from_secs(10))
-                .expect("first failed scan")
+            first_error.contains("blocked") && first_error.contains("PermissionDenied"),
+            "{first_error}"
         );
         let first = index.read().unwrap().watermark();
         assert!(
@@ -839,6 +912,7 @@ mod tests {
             receiver
                 .recv_timeout(Duration::from_secs(10))
                 .expect("failed scan retry")
+                .is_some()
         );
         assert_eq!(index.read().unwrap().watermark(), first);
         assert!(
@@ -856,6 +930,7 @@ mod tests {
         while receiver
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("recovered scan")
+            .is_some()
         {}
         let read = index.read().unwrap();
         assert!(!read.by_path(&root, &blocked).unwrap().unwrap().entry.stale);
