@@ -623,6 +623,7 @@ pub trait ChildStreamFactory {
     fn open(&self, parent: u64) -> io::Result<Self::Stream>;
 }
 
+#[allow(dead_code, reason = "used by the not-yet-wired native stream factory")]
 fn special_index_name(name: &[u16]) -> bool {
     name == [u16::from(b'.')] || name == [u16::from(b'.'), u16::from(b'.')]
 }
