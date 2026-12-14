@@ -22,6 +22,32 @@ fn service_help_lists_lifecycle_and_install_defaults() {
         text.contains("--root") && text.contains("--start") && text.contains("default: true"),
         "{text}"
     );
+    #[cfg(windows)]
+    assert!(text.contains("--system-install-dir"), "{text}");
+}
+
+#[cfg(windows)]
+#[test]
+fn user_install_rejects_system_install_directory_before_writing() {
+    let temporary = tempfile::tempdir().unwrap();
+    let destination = temporary.path().join("not-created");
+    let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .args([
+            "service",
+            "install",
+            "--user",
+            "--start=false",
+            "--system-install-dir",
+        ])
+        .arg(&destination)
+        .env("TEMP", temporary.path())
+        .env("TMP", temporary.path())
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("applies only to system scope"));
+    assert!(!destination.exists());
 }
 
 #[test]
