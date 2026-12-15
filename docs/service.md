@@ -3,7 +3,7 @@
 The managed service watches configured directories and keeps a last-known map in
 SQLite. Normal scans use a live configured service when it covers the requested root, and otherwise scan in process. Use `--server HOST` to select a service explicitly. Adding `--indexed` uses its existing committed snapshot without requesting a refresh. `--indexed` without `--server` reads a local index, optionally selected with `--index-file`. During the first scan there may
 be no committed snapshot yet. Status reports progress and the last committed
-revision while a scan runs. Initial-scan status includes the issue count and
+revision while a scan runs. Initial and reconciliation scan status includes the issue count and
 up to three affected paths and error kinds as they are encountered; if the scan
 cannot finish, its final status reports the examples and retry state.
 After an interrupted initial walk resumes, it performs a catch-up pass over

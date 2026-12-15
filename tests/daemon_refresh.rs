@@ -157,12 +157,78 @@ fn initial_scan_reports_issue_examples_while_still_active() {
     failed.error = Some("scan stopped".into());
     let failed: zdirstat::api::Progress = failed.into();
     assert_eq!(failed.phase, zdirstat::api::RefreshPhase::Failed);
-    assert_eq!(failed.message.as_deref(), Some("scan stopped"));
+    let failed_message = failed.message.unwrap();
+    assert!(failed_message.contains("scan stopped"), "{failed_message}");
+    assert!(
+        failed_message.contains("PermissionDenied"),
+        "{failed_message}"
+    );
     let api_progress: zdirstat::api::Progress = progress.into();
     assert_eq!(api_progress.phase, zdirstat::api::RefreshPhase::Scanning);
     let examples = api_progress.message.unwrap();
     assert!(examples.contains("blocked"), "{examples}");
     assert!(examples.contains("PermissionDenied"), "{examples}");
+    drop(runtime);
+}
+
+#[cfg(unix)]
+#[test]
+fn reconciliation_reports_issue_examples_through_runtime() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let blocked = root.join("blocked");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join("retained"), b"data").unwrap();
+    let handle = RefreshHandle::new(vec![root]).unwrap();
+    let root = handle.roots().remove(0);
+    let blocked = root.join("blocked");
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit_revision(&[update]).unwrap();
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _restore = Restore(blocked.clone());
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let settings = Settings {
+        roots: vec![root],
+        ntfs_mft: false,
+        resumable_initial_walk: false,
+        observations_per_second: NonZeroU32::new(100_000).unwrap(),
+        ..Settings::default()
+    };
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index,
+        settings,
+        handle,
+        |_| Ok(()),
+        move |status| {
+            let _ = send.send(status);
+        },
+    )
+    .unwrap();
+    let progress = until(&receive, |status| {
+        status.active && status.issue_examples.is_some()
+    });
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(progress.issues > 0);
+    let api: zdirstat::api::Progress = progress.into();
+    let message = api.message.unwrap();
+    assert!(
+        message.contains("blocked") && message.contains("PermissionDenied"),
+        "{message}"
+    );
     drop(runtime);
 }
 

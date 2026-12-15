@@ -2478,6 +2478,7 @@ fn refresh(
     status.path = scanned_path;
     let mut last_report = Instant::now();
     let mut scan_counts = crate::loading::ScanCounts::default();
+    let mut issue_examples = initial::IssueExamples::default();
     let root = status.root.clone();
     let mut changed = false;
     let generation =
@@ -2549,6 +2550,12 @@ fn refresh(
         }
         if let ScanEvent::Issue(issue) = &event {
             status.issues += 1;
+            issue_examples.observe(
+                &issue.path,
+                format_args!("{:?}", issue.kind),
+                status,
+                report,
+            );
             if retryable_scan_issue(issue) && !retries.contains(&root) {
                 if retries.len() >= MAX_DIRTY_BRANCHES {
                     retries.clear();
@@ -2888,6 +2895,89 @@ mod tests {
         .await
         .expect("change after watcher setup must be indexed");
         drop(runtime);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reconciliation_reports_unreadable_paths_in_status() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid reads the process identity.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        let blocked = root.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::write(blocked.join("retained"), b"data").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let blocked = root.join("blocked");
+        let index = Index::open(fixture.path().join("index.sqlite")).unwrap();
+        let initial = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[initial]).unwrap();
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = Restore(blocked.clone());
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            catch_up: false,
+            loading: None,
+        };
+        let reports = Mutex::new(Vec::new());
+        let update = refresh(
+            &index,
+            &Pacer::new(NonZeroU32::new(100_000).unwrap()),
+            &handle.0,
+            &mut status,
+            &mut BTreeSet::new(),
+            &|progress| reports.lock().unwrap().push(progress),
+            &|_| {},
+            false,
+            (inspect_root, false, false, None, PREVIEW_ENTRY_LIMIT),
+        )
+        .unwrap();
+        assert!(status.issues > 0);
+        let message = crate::api::Progress::from(status.clone()).message.unwrap();
+        assert!(
+            message.contains("blocked") && message.contains("PermissionDenied"),
+            "{message}"
+        );
+        assert!(
+            reports
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|progress| progress.issue_examples.is_some())
+        );
+        index.commit_revision(&[update]).unwrap();
+        let entry = index
+            .read()
+            .unwrap()
+            .by_path(&root, &blocked)
+            .unwrap()
+            .unwrap();
+        assert_ne!(entry.entry.coverage, crate::snapshot::Coverage::Complete);
+        let retained = index
+            .read()
+            .unwrap()
+            .by_path(&root, &blocked.join("retained"))
+            .unwrap()
+            .unwrap();
+        assert!(retained.entry.stale);
     }
 
     #[cfg(unix)]

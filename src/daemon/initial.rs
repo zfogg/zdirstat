@@ -23,7 +23,7 @@ const MAX_ISSUE_PATH_CHARS: usize = 192;
 const MAX_CHANGED_DIRECTORY_RETRIES: usize = 64;
 
 #[derive(Default)]
-struct IssueExamples(Vec<String>);
+pub(super) struct IssueExamples(Vec<String>);
 
 impl IssueExamples {
     fn add(&mut self, path: &Path, reason: impl std::fmt::Display) {
@@ -67,7 +67,7 @@ impl IssueExamples {
         (!self.0.is_empty()).then(|| format!("Scan issues: {}", self.0.join("; ")))
     }
 
-    fn observe(
+    pub(super) fn observe(
         &mut self,
         path: &Path,
         reason: impl std::fmt::Display,
