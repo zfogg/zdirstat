@@ -12,6 +12,7 @@ use crate::{
     },
 };
 use std::{
+    collections::VecDeque,
     io,
     ops::ControlFlow,
     path::PathBuf,
@@ -27,6 +28,71 @@ use tokio::sync::watch;
 #[cfg(test)]
 const PREVIEW_LIMIT: usize = 100_000;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Retain ordered follow batches until the next preview publication. A slow
+/// consumer must restart instead of dropping updates or growing without bound.
+#[derive(Default)]
+struct PendingDirectFollow {
+    batches: VecDeque<(
+        Vec<crate::index::IndexedEntry>,
+        Vec<crate::api::direct_mft::DirectoryProgress>,
+    )>,
+    entries: usize,
+    directories: usize,
+    bytes: usize,
+}
+
+impl PendingDirectFollow {
+    fn push(
+        &mut self,
+        entries: Vec<crate::index::IndexedEntry>,
+        directories: Vec<crate::api::direct_mft::DirectoryProgress>,
+    ) -> Result<(), crate::api::Error> {
+        use crate::api::direct_live::{
+            MAX_BATCH_BYTES, MAX_BATCH_ITEMS, MAX_DIRECTORY_UPDATES, encoded_entry_bytes,
+        };
+        let size =
+            encoded_entry_bytes(&entries).map_err(|_| crate::api::Error::DirectResnapshot)?;
+        let count = self
+            .entries
+            .checked_add(entries.len())
+            .ok_or(crate::api::Error::DirectResnapshot)?;
+        let directory_count = self
+            .directories
+            .checked_add(directories.len())
+            .ok_or(crate::api::Error::DirectResnapshot)?;
+        let bytes = self
+            .bytes
+            .checked_add(size)
+            .ok_or(crate::api::Error::DirectResnapshot)?;
+        if count > MAX_BATCH_ITEMS
+            || directory_count > MAX_DIRECTORY_UPDATES
+            || bytes > MAX_BATCH_BYTES
+            || (entries.is_empty() && directories.is_empty())
+        {
+            return Err(crate::api::Error::DirectResnapshot);
+        }
+        self.entries = count;
+        self.directories = directory_count;
+        self.bytes = bytes;
+        self.batches.push_back((entries, directories));
+        Ok(())
+    }
+
+    fn apply(
+        &mut self,
+        preview: &mut crate::api::direct_preview::DirectPreview,
+    ) -> io::Result<bool> {
+        let batches = std::mem::take(self);
+        if batches.batches.is_empty() {
+            return Ok(false);
+        }
+        for (entries, directories) in batches.batches {
+            preview.ingest(&entries, &directories)?;
+        }
+        Ok(true)
+    }
+}
 
 enum DirectFeedError {
     Retry(String),
@@ -852,7 +918,7 @@ impl LocalScanFeed {
                 // Keep the provisional result fenced to its source after the
                 // first scan finishes. A changed source invalidates the view.
                 let mut stream_open = true;
-                let mut pending = false;
+                let mut pending = PendingDirectFollow::default();
                 let mut tick = tokio::time::interval(PREVIEW_INTERVAL);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 tick.tick().await;
@@ -866,13 +932,7 @@ impl LocalScanFeed {
                                 }
                                 Err(error) => return Err(error.into()),
                                 Ok(DirectLiveEvent::Batch { entries, directories, .. }) => {
-                                    if let Err(error) = preview.ingest(&entries, &directories) {
-                                        if error.kind() == io::ErrorKind::InvalidData {
-                                            return Err(crate::api::Error::DirectResnapshot.into());
-                                        }
-                                        return Err(error.into());
-                                    }
-                                    pending = true;
+                                    pending.push(entries, directories)?;
                                 }
                                 Ok(_) => return Err(crate::api::Error::DirectResnapshot.into()),
                             }
@@ -880,11 +940,16 @@ impl LocalScanFeed {
                         _ = tick.tick() => {
                             if cancelled.load(Ordering::Acquire) { return Ok(()); }
                             client.verify_direct_mft_root(&root, &instance).await?;
-                            if pending {
+                            let applied = match pending.apply(&mut preview) {
+                                Ok(applied) => applied,
+                                Err(error) if error.kind() == io::ErrorKind::InvalidData => return Err(crate::api::Error::DirectResnapshot.into()),
+                                Err(error) => return Err(error.into()),
+                            };
+                            if applied {
+                                client.verify_direct_mft_root(&root, &instance).await?;
                                 if !preview.publish()? { return Err("requested directory disappeared from the refresh".into()); }
                                 state.progress = LoadingProgress { kind: LoadingKind::Files, completed: preview.files(), total: Some(preview.files()) };
                                 updates.send_replace(state.clone());
-                                pending = false;
                             }
                         }
                     }
@@ -1731,6 +1796,84 @@ impl Drop for LocalScanFeed {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn direct_follow_batches_wait_for_publication_and_are_bounded() {
+        use super::*;
+        use crate::api::direct_mft::{LinkIdentity, ObservedLink};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let path = root.join("file");
+        let entry = |size| {
+            ObservedLink {
+                id: 2,
+                parent_id: 1,
+                link: LinkIdentity {
+                    parent: 1,
+                    reference: 2,
+                    name: "file".into(),
+                },
+                observation: crate::scan::Observation {
+                    path: path.clone(),
+                    kind: EntryKind::File,
+                    object: Some(crate::snapshot::ObjectId {
+                        volume: 1,
+                        file: 42,
+                    }),
+                    links: Some(1),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(size),
+                        allocated: Bytes::Known(size),
+                    },
+                    observed_at: SystemTime::now(),
+                    modified_at: None,
+                    created_at: None,
+                },
+            }
+            .into_provisional_indexed()
+        };
+        let mut preview =
+            crate::api::direct_preview::DirectPreview::new(root.clone(), root.clone()).unwrap();
+        preview.ingest(&[entry(0)], &[]).unwrap();
+        preview.publish().unwrap();
+        let mut pending = PendingDirectFollow::default();
+        for size in 1..=120 {
+            pending.push(vec![entry(size)], Vec::new()).unwrap();
+        }
+        let before = crate::index::Index::read_existing(preview.database()).unwrap();
+        assert_eq!(
+            before
+                .by_path(&root, &path)
+                .unwrap()
+                .unwrap()
+                .entry
+                .observed_bytes
+                .apparent,
+            Bytes::Known(0)
+        );
+        drop(before);
+        assert!(pending.apply(&mut preview).unwrap());
+        preview.publish().unwrap();
+        let after = crate::index::Index::read_existing(preview.database()).unwrap();
+        assert_eq!(
+            after
+                .by_path(&root, &path)
+                .unwrap()
+                .unwrap()
+                .entry
+                .observed_bytes
+                .apparent,
+            Bytes::Known(120)
+        );
+        assert_eq!(preview.files(), 1);
+        assert!(!pending.apply(&mut preview).unwrap());
+        let too_many = vec![entry(1); crate::api::direct_live::MAX_BATCH_ITEMS + 1];
+        assert!(matches!(
+            pending.push(too_many, Vec::new()),
+            Err(crate::api::Error::DirectResnapshot)
+        ));
+        assert!(pending.batches.is_empty());
+    }
+
     #[test]
     fn retained_direct_view_is_stale_without_mutating_or_recopying_the_original() {
         use super::*;

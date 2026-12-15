@@ -12,9 +12,9 @@ use tokio::sync::{broadcast, watch};
 use super::direct_mft::{DirectRequestSender, DirectoryProgress};
 use crate::{flow::ThrottledBatch, index::IndexedEntry};
 
-pub(super) const MAX_BATCH_ITEMS: usize = 8192;
-pub(super) const MAX_DIRECTORY_UPDATES: usize = 512;
-const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_BATCH_ITEMS: usize = 8192;
+pub(crate) const MAX_DIRECTORY_UPDATES: usize = 512;
+pub(crate) const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORK: usize = 256;
 const MAX_CHILDREN: usize = 64;
 const MAX_FOLLOW_CHILDREN: usize = 1024;
@@ -49,11 +49,15 @@ fn account_entry(budget: &mut EntryBudget, entry: &IndexedEntry) -> io::Result<u
 /// Match the producer's encoded-entry budget without building another encoded
 /// batch. Each entry includes the same comma allowance used by the producer.
 pub(super) fn validate_entry_bytes(entries: &[IndexedEntry]) -> io::Result<()> {
+    encoded_entry_bytes(entries).map(|_| ())
+}
+
+pub(crate) fn encoded_entry_bytes(entries: &[IndexedEntry]) -> io::Result<usize> {
     let mut budget = EntryBudget(MAX_BATCH_BYTES);
     for entry in entries {
         account_entry(&mut budget, entry)?;
     }
-    Ok(())
+    Ok(MAX_BATCH_BYTES - budget.0)
 }
 
 fn metadata_complete_for_migration(indexed: &IndexedEntry) -> bool {
