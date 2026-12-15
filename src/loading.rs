@@ -1,11 +1,46 @@
 //! Shared progress model for scans, local index reads and remote loading.
 use crate::flow::{InputFlowThrottle, TimedGate};
 use std::{
+    future::Future,
     io::{self, IsTerminal, Write},
     sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InactivityTimeout;
+
+/// Bound an operation by inactivity. Only increasing completed work extends
+/// the deadline; repeated reports and a closed progress channel do not.
+pub async fn timeout_on_inactivity<F: Future>(
+    initial: Duration,
+    idle: Duration,
+    mut activity: tokio::sync::watch::Receiver<u64>,
+    future: F,
+) -> Result<F::Output, InactivityTimeout> {
+    let mut completed = *activity.borrow_and_update();
+    let timer = tokio::time::sleep(initial);
+    tokio::pin!(future, timer);
+    let mut open = true;
+    loop {
+        tokio::select! {
+            result = &mut future => return Ok(result),
+            _ = &mut timer => return Err(InactivityTimeout),
+            changed = activity.changed(), if open => {
+                if changed.is_err() {
+                    open = false;
+                } else {
+                    let next = *activity.borrow_and_update();
+                    if next > completed {
+                        completed = next;
+                        timer.as_mut().reset(tokio::time::Instant::now() + idle);
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]

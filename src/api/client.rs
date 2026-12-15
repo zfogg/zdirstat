@@ -1804,7 +1804,8 @@ impl Client {
         progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
     ) -> Result<R, Error> {
         static RESPONSES: Count = Count::new("zdirstat.http.client.responses", "{response}");
-        let response = timeout(REQUEST_TIMEOUT, async {
+        let (activity, activity_rx) = tokio::sync::watch::channel(0_u64);
+        let request = async {
             let uri: Uri = path.parse().map_err(protocol)?;
             let mut request = Request::builder()
                 .method(method)
@@ -1859,6 +1860,7 @@ impl Client {
                             bytes.try_reserve(data.len()).map_err(protocol)?;
                             bytes.extend_from_slice(&data);
                             let completed = bytes.len() as u64;
+                            activity.send_replace(completed);
                             gate.changed();
                             if gate.take_ready(Instant::now()) {
                                 progress(completed, length.filter(|total| completed <= *total));
@@ -1884,9 +1886,21 @@ impl Client {
                     result.await
                 }
             }
-        })
-        .await
-        .map_err(|_| Error::Timeout)??;
+        };
+        let response = if progress.is_some() {
+            crate::loading::timeout_on_inactivity(
+                REQUEST_TIMEOUT,
+                REQUEST_TIMEOUT,
+                activity_rx,
+                request,
+            )
+            .await
+            .map_err(|_| Error::Timeout)??
+        } else {
+            timeout(REQUEST_TIMEOUT, request)
+                .await
+                .map_err(|_| Error::Timeout)??
+        };
         let (status, bytes) = response;
         RESPONSES.add(
             1,

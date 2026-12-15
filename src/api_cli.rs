@@ -1100,9 +1100,11 @@ async fn first_snapshot(
             Err(error) if retryable(&error) => {}
             Err(error) => return Err(connect_error(client, error)),
         }
+        let (activity, activity_rx) = tokio::sync::watch::channel(0_u64);
         let fetch = async {
             if let Some(tracker) = tracker {
                 let report = |completed, total| {
+                    activity.send_replace(completed);
                     tracker.update(
                         zdirstat::loading::LoadingKind::RemoteIndexBytes,
                         completed,
@@ -1114,7 +1116,11 @@ async fn first_snapshot(
                 client.snapshot(root).await
             }
         };
-        match timeout_at(deadline, fetch).await.map_err(|_| expired())? {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match zdirstat::loading::timeout_on_inactivity(remaining, idle_timeout, activity_rx, fetch)
+            .await
+            .map_err(|_| expired())?
+        {
             Ok(latest) => {
                 if let Some(snapshot) = latest.snapshot {
                     return snapshot.into_snapshot().map_err(|error| error.to_string());
