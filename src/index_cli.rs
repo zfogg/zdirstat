@@ -145,6 +145,22 @@ pub fn default_root() -> Result<PathBuf, FrameError> {
     env::home_dir().ok_or_else(|| "cannot resolve the current user's home; supply --root".into())
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn user_state_dir(
+    state: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+) -> Result<PathBuf, FrameError> {
+    let base = state
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            home.filter(|path| path.is_absolute())
+                .map(|path| path.join(".local/state"))
+        })
+        .ok_or("cannot resolve an absolute user state directory; supply --data-dir")?;
+    Ok(base.join("zdirstat/zdirstat"))
+}
+
 pub fn default_data_dir() -> Result<PathBuf, FrameError> {
     let elevated = crate::local_input::is_elevated()?;
     #[cfg(windows)]
@@ -174,11 +190,7 @@ pub fn default_data_dir() -> Result<PathBuf, FrameError> {
         .ok_or("home is unavailable")?
         .join("Library/Application Support/zdirstat/zdirstat/state");
     #[cfg(all(unix, not(target_os = "macos")))]
-    let base = env::var_os("XDG_STATE_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| env::home_dir().unwrap_or_default().join(".local/state"))
-        .join("zdirstat/zdirstat");
+    let base = user_state_dir(env::var_os("XDG_STATE_HOME"), env::home_dir())?;
     Ok(base)
 }
 
@@ -341,6 +353,27 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn user_state_directory_requires_an_absolute_base() {
+        assert_eq!(
+            user_state_dir(Some("/custom/state".into()), None).unwrap(),
+            PathBuf::from("/custom/state/zdirstat/zdirstat")
+        );
+        assert_eq!(
+            user_state_dir(Some("relative".into()), Some(PathBuf::from("/home/user"))).unwrap(),
+            PathBuf::from("/home/user/.local/state/zdirstat/zdirstat")
+        );
+        assert!(
+            user_state_dir(
+                Some("relative".into()),
+                Some(PathBuf::from("also-relative"))
+            )
+            .is_err()
+        );
+        assert!(user_state_dir(None, None).is_err());
+    }
 
     #[tokio::test]
     async fn direct_progress_reaches_the_bridge_and_completes() {
