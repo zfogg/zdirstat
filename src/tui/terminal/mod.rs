@@ -2314,7 +2314,11 @@ pub fn run_direct_appearance(
                 app.draw_in(frame, area, cell_aspect(area.width, area.height))
                     .map_err(io::Error::other)
             })?;
-            let feed = LocalScanFeed::start_direct(client, root, live)?;
+            let feed = if client.is_in_process() && !live {
+                LocalScanFeed::start_local_direct(client, root)?
+            } else {
+                LocalScanFeed::start_direct(client, root, live)?
+            };
             let workspace = Workspace {
                 local_scan: Some(feed),
                 file_message: Some(

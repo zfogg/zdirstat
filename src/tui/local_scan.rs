@@ -151,6 +151,15 @@ impl Drop for DirectLiveTask {
     }
 }
 
+struct DirectTotalsTask(Option<tokio::task::JoinHandle<Result<Snapshot, crate::api::Error>>>);
+impl Drop for DirectTotalsTask {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 #[derive(Debug)]
 enum ForwardedDirectEvent {
     Batches(PendingDirectFollow),
@@ -493,6 +502,65 @@ fn local_direct_unavailable() -> DirectFeedError {
     )
 }
 
+/// Overlay a completed read-only traversal onto a visible directory page.
+/// Identity and observed file metadata must agree: an aggregate from a
+/// different observation must never be presented as the page's own value.
+fn apply_direct_totals(page: &Snapshot, totals: &Snapshot) -> Result<Snapshot, crate::api::Error> {
+    if page.root().id != totals.root().id || page.root().path != totals.root().path {
+        return Err(crate::api::Error::DirectResnapshot);
+    }
+    let mut entries = Vec::new();
+    for item in page.entries() {
+        let aggregate = totals
+            .entry(item.id)
+            .ok_or(crate::api::Error::DirectResnapshot)?;
+        if item.path != aggregate.path
+            || item.parent != aggregate.parent
+            || item.kind != aggregate.kind
+            || item.object != aggregate.object
+            || (item.kind == EntryKind::File
+                && (item.observed_bytes != aggregate.observed_bytes
+                    || item.modified_at != aggregate.modified_at
+                    || item.created_at != aggregate.created_at))
+        {
+            return Err(crate::api::Error::DirectResnapshot);
+        }
+        let mut entry = item.clone();
+        entry.subtree_bytes = aggregate.subtree_bytes;
+        entry.descendants = aggregate.descendants;
+        entries.push(entry);
+    }
+    Snapshot::new(
+        page.root().id,
+        entries,
+        page.times(),
+        totals.attribution(),
+        totals.issues().to_vec(),
+    )
+    .map_err(|error| crate::api::Error::Protocol(format!("invalid direct MFT totals: {error}")))
+}
+
+fn attach_direct_totals(
+    page: Snapshot,
+    totals: &mut Option<Snapshot>,
+    problem: &mut Option<String>,
+) -> Snapshot {
+    let Some(aggregate) = totals.as_ref() else {
+        return page;
+    };
+    match apply_direct_totals(&page, aggregate) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            *totals = None;
+            *problem = Some(
+                "MFT observations changed while calculating directory totals; reopen the view"
+                    .into(),
+            );
+            page
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct LocalScanView {
     pub snapshot: Option<Arc<Snapshot>>,
@@ -828,8 +896,21 @@ impl LocalScanFeed {
     /// Display a direct-MFT directory while it loads and revalidate the
     /// service instance on navigation.
     pub fn start_direct(client: crate::api::Client, root: PathBuf, live: bool) -> io::Result<Self> {
+        Self::start_direct_source(client, root, live, false)
+    }
+
+    /// Open a socket-free local MFT source without starting a refresh.
+    pub fn start_local_direct(client: crate::api::Client, root: PathBuf) -> io::Result<Self> {
+        Self::start_direct_source(client, root, false, true)
+    }
+
+    fn start_direct_source(
+        client: crate::api::Client,
+        root: PathBuf,
+        live: bool,
+        local: bool,
+    ) -> io::Result<Self> {
         use crate::api::source::{DirectMftPageSource, IncrementalDirectorySource};
-        let local = client.is_in_process();
         let root_kind = if local {
             LoadingKind::LocalMftRoot
         } else {
@@ -908,6 +989,18 @@ impl LocalScanFeed {
                         }
                     };
                     let base = handle.id;
+                    let totals_progress = Arc::new(LoadingTracker::new(LoadingKind::LocalMftDirectory));
+                    let mut totals_task = DirectTotalsTask(if local {
+                        let reader = client.clone();
+                        let scope = root.clone();
+                        let progress = totals_progress.clone();
+                        Some(tokio::spawn(async move {
+                            crate::api::direct_snapshot::load_existing(&reader, &scope, progress.as_ref()).await
+                        }))
+                    } else { None });
+                    let mut totals = None::<Snapshot>;
+                    let mut totals_problem = None::<String>;
+                    let mut next_totals_progress = tokio::time::Instant::now() + PREVIEW_INTERVAL;
                     let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(8);
                     let invalid = Arc::new(AtomicBool::new(false));
                     let _live_task = if live {
@@ -928,6 +1021,7 @@ impl LocalScanFeed {
                     });
                     let desired = || requested.lock().map(|value| value.directory.unwrap_or(base)).map_err(|_| "direct MFT navigation state is unavailable".to_owned());
                     let mut finished = false;
+                    let mut page_published_for = None::<EntryId>;
                     let mut stream_finished = false;
                     let mut scan_complete = false;
                     let mut queued = None;
@@ -935,6 +1029,42 @@ impl LocalScanFeed {
                     loop {
                         if cancelled.load(Ordering::Acquire) { return Ok(()); }
                         if invalid.load(Ordering::Acquire) { return Err(DirectFeedError::Retry("direct MFT stream invalidated or exceeded its bounded queue".into())); }
+                        if totals_task.0.as_ref().is_some_and(|task| task.is_finished()) {
+                            let task = totals_task.0.take().expect("finished totals task exists");
+                            match task.await {
+                                Ok(Ok(snapshot)) => {
+                                    // The traversal can retry on a changed generation; never mix it
+                                    // with a page whose original source has since been revoked.
+                                    if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
+                                    totals = Some(snapshot);
+                                    let current = source.directory_id();
+                                    let page = updates.borrow().snapshot.clone();
+                                    if desired()? == current && page_published_for == Some(current) && let Some(page) = page {
+                                        let enriched = attach_direct_totals((*page).clone(), &mut totals, &mut totals_problem);
+                                        updates.send_modify(|state| {
+                                            state.snapshot = Some(Arc::new(enriched));
+                                            state.active = !finished;
+                                            state.problem = totals_problem.clone();
+                                        });
+                                    }
+                                }
+                                Ok(Err(error)) => totals_problem = Some(format!("MFT directory totals unavailable: {error}")),
+                                Err(error) => totals_problem = Some(format!("MFT directory totals worker failed: {error}")),
+                            }
+                            if totals_problem.is_some() {
+                                updates.send_modify(|state| { state.active = !finished; state.problem = totals_problem.clone(); });
+                            }
+                        }
+                        if totals_task.0.is_some() && tokio::time::Instant::now() >= next_totals_progress {
+                            let mut progress = totals_progress.progress();
+                            progress.kind = LoadingKind::LocalMftDirectory;
+                            updates.send_if_modified(|state| {
+                                if state.progress == progress && state.active { false } else {
+                                    state.progress = progress; state.active = true; true
+                                }
+                            });
+                            next_totals_progress = tokio::time::Instant::now() + PREVIEW_INTERVAL;
+                        }
                         let event = queued.take().or_else(|| live_rx.try_recv().ok());
                         if let Some(event) = event {
                             let event = match event {
@@ -970,6 +1100,7 @@ impl LocalScanFeed {
                         if target != source.directory_id() {
                             source = source.navigate_to(target).map_err(direct_feed_error)?.ok_or_else(|| "direct MFT navigation did not change".to_owned())?;
                             finished = false;
+                            page_published_for = None;
                             updates.send_modify(|state| { state.active = true; state.problem = None; });
                         }
                         if finished {
@@ -1027,6 +1158,7 @@ impl LocalScanFeed {
                                 let target = desired()?;
                                 source = if target == current { source.restart() } else { source.navigate_to(target).and_then(|next| next.ok_or_else(|| crate::api::Error::Protocol("direct MFT navigation did not change".into()))) }.map_err(direct_feed_error)?;
                                 finished = false;
+                                page_published_for = None;
                                 updates.send_modify(|state| { state.active = true; state.problem = None; });
                             }
                             Step::Page(Ok(Some(page))) => {
@@ -1034,18 +1166,20 @@ impl LocalScanFeed {
                                 if let Some(snapshot) = page.snapshot {
                                     if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
                                     if desired()? != current { continue; }
+                                    let snapshot = attach_direct_totals(snapshot, &mut totals, &mut totals_problem);
+                                    page_published_for = Some(current);
                                     last_browse_path = direct_browse_path(Some(&snapshot), Some(current), &root);
                                     let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
                                     updates.send_modify(|state| {
                                         state.snapshot = Some(Arc::new(snapshot));
-                                        state.progress = LoadingProgress { kind: directory_kind, completed: count, total: (!page.has_more).then_some(count) };
-                                        state.active = page.has_more;
-                                        state.problem = None;
+                                        if totals_task.0.is_none() { state.progress = LoadingProgress { kind: directory_kind, completed: count, total: (!page.has_more).then_some(count) }; }
+                                        state.active = page.has_more || totals_task.0.is_some();
+                                        state.problem = totals_problem.clone();
                                     });
                                 }
-                                if !page.has_more { finished = true; updates.send_modify(|state| { state.active = false; }); }
+                                if !page.has_more { finished = true; updates.send_modify(|state| { state.active = totals_task.0.is_some(); }); }
                             }
-                            Step::Page(Ok(None)) => { finished = true; updates.send_modify(|state| { state.active = false; }); }
+                            Step::Page(Ok(None)) => { finished = true; updates.send_modify(|state| { state.active = totals_task.0.is_some(); }); }
                             Step::Page(Err(error)) => return Err(direct_feed_error(error)),
                         }
                     }
@@ -3161,7 +3295,7 @@ mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let api = api::Api::new(index, Arc::new(NoRefresh(requests.clone()))).unwrap();
         let feed =
-            LocalScanFeed::start_direct(api::Client::in_process(api.clone()), root, false).unwrap();
+            LocalScanFeed::start_local_direct(api::Client::in_process(api.clone()), root).unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let state = feed.view.borrow().clone();
@@ -3433,10 +3567,12 @@ mod tests {
             ) -> io::Result<QueryPage> {
                 if id == 2 && self.block.load(Ordering::Acquire) {
                     self.entered.store(true, Ordering::Release);
-                    while cancelled().is_continue() {
+                    while self.block.load(Ordering::Acquire) && cancelled().is_continue() {
                         thread::sleep(Duration::from_millis(1));
                     }
-                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                    if self.block.load(Ordering::Acquire) {
+                        return Err(io::Error::from(io::ErrorKind::Interrupted));
+                    }
                 }
                 if id == 1 {
                     self.root_calls.fetch_add(1, Ordering::AcqRel);
@@ -3457,7 +3593,8 @@ mod tests {
                     observation: crate::scan::Observation {
                         path,
                         kind,
-                        object: None,
+                        object: (kind == EntryKind::File)
+                            .then_some(crate::snapshot::ObjectId { volume: 1, file: 3 }),
                         links: Some(1),
                         bytes: ByteSizes {
                             apparent: Bytes::Known(3),
@@ -3586,6 +3723,112 @@ mod tests {
         }
         assert_eq!(scan_calls.load(Ordering::Acquire), 0);
         drop(existing);
+        block.store(true, Ordering::Release);
+        let local =
+            LocalScanFeed::start_local_direct(api::Client::in_process(api.clone()), root.clone())
+                .unwrap();
+        let local_deadline = Instant::now() + Duration::from_secs(8);
+        while !entered.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < local_deadline,
+                "local MFT traversal did not begin"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let state = local.view.borrow();
+            assert!(state.active);
+            assert!(
+                state.snapshot.is_some(),
+                "the TUI must show its map while loading"
+            );
+        }
+        assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+        block.store(false, Ordering::Release);
+        loop {
+            let state = local.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if !state.active
+                && state.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.root().subtree_bytes.apparent == Bytes::Partial(3)
+                        && snapshot
+                            .entry(EntryId(2))
+                            .is_some_and(|entry| entry.subtree_bytes.apparent == Bytes::Partial(3))
+                })
+            {
+                let snapshot = state.snapshot.as_ref().unwrap();
+                let mut changed: Vec<_> = snapshot.entries().cloned().collect();
+                changed
+                    .iter_mut()
+                    .find(|entry| entry.id == EntryId(2))
+                    .unwrap()
+                    .path = root.join("renamed");
+                let changed = Snapshot::new(
+                    snapshot.root().id,
+                    changed,
+                    snapshot.times(),
+                    snapshot.attribution(),
+                    snapshot.issues().to_vec(),
+                )
+                .unwrap();
+                assert!(matches!(
+                    apply_direct_totals(&changed, snapshot),
+                    Err(crate::api::Error::DirectResnapshot)
+                ));
+                break;
+            }
+            assert!(
+                Instant::now() < local_deadline,
+                "local MFT totals did not load"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+        local.browse_remote_directory(Some(EntryId(2)));
+        loop {
+            let state = local.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if !state.active
+                && state.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot
+                        .entry(EntryId(3))
+                        .is_some_and(|entry| entry.subtree_bytes.apparent == Bytes::Partial(3))
+                        && snapshot
+                            .entry(EntryId(2))
+                            .is_some_and(|entry| entry.subtree_bytes.apparent == Bytes::Partial(3))
+                })
+            {
+                let snapshot = state.snapshot.as_ref().unwrap();
+                let mut changed: Vec<_> = snapshot.entries().cloned().collect();
+                changed
+                    .iter_mut()
+                    .find(|entry| entry.id == EntryId(3))
+                    .unwrap()
+                    .observed_bytes
+                    .apparent = Bytes::Partial(9);
+                let changed = Snapshot::new(
+                    snapshot.root().id,
+                    changed,
+                    snapshot.times(),
+                    snapshot.attribution(),
+                    snapshot.issues().to_vec(),
+                )
+                .unwrap();
+                assert!(matches!(
+                    apply_direct_totals(&changed, snapshot),
+                    Err(crate::api::Error::DirectResnapshot)
+                ));
+                break;
+            }
+            assert!(
+                Instant::now() < local_deadline,
+                "local MFT child totals did not load"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+        drop(local);
+        entered.store(false, Ordering::Release);
         let feed =
             LocalScanFeed::start_direct(api::Client::in_process(api.clone()), root.clone(), true)
                 .unwrap();
