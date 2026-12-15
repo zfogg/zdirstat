@@ -780,4 +780,199 @@ mod tests {
         ));
         assert!(!totals.state.lock().unwrap().valid);
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with sample/hello.txt and sample/sub/hardlink.txt"]
+    fn snapshot_free_view_attributes_real_ntfs_image_hardlinks() {
+        use crate::api::{
+            self, Refresh, RefreshReply,
+            direct_mft::{
+                self, Checkpoint, DirectoryNode, Guarded, MemoryFrontier, QuerySession, Raw,
+                VerifiedObservation, WithMetadata,
+            },
+            source::{DirectMftPageSource, IncrementalDirectorySource},
+        };
+        use crate::scan::ntfs_index::DirectoryIndex;
+        use std::{io, ops::ControlFlow, path::Path};
+
+        struct NoRefresh;
+        impl Refresh for NoRefresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                panic!("a read-only view requested refresh")
+            }
+        }
+
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let stage = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = api::Api::new(index, Arc::new(NoRefresh)).unwrap();
+        let worker_root = root.clone();
+        let (sender, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            let volume = ntfs_mft::Volume::from_device_path(&image).map_err(io::Error::other)?;
+            let mft = volume.raw_mft().map_err(io::Error::other)?;
+            let mut directory_index = DirectoryIndex::new(std::fs::File::open(&image)?)?;
+            let volume_root = directory_index.root_reference()?;
+            let mut sample = None;
+            directory_index.visit_children(
+                volume_root,
+                || false,
+                |child| {
+                    if child.directory
+                        && String::from_utf16(&child.name).ok().as_deref() == Some("sample")
+                    {
+                        sample = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )?;
+            let reference = sample.ok_or_else(|| io::Error::other("sample directory missing"))?;
+            let metadata = VerifiedObservation::new(&mft, directory_index, 0, || Ok(()))?;
+            // The unmounted fixture is immutable during this test; this is not
+            // evidence of continuity on a live volume.
+            let checkpoint = Checkpoint {
+                instance: [1; 16],
+                volume: [2; 16],
+                journal: 1,
+                generation: 1,
+                continuity: DirectContinuity::Observed,
+            };
+            let guarded = Guarded::new(
+                Raw(&mft),
+                || Ok(checkpoint.clone()),
+                |_, path: &Path| {
+                    if path.starts_with(&worker_root) {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                },
+            );
+            let source = WithMetadata::new(
+                guarded,
+                |parent: &Path, link: &direct_mft::LinkIdentity| metadata.read(parent, link),
+                |_, path: &Path| {
+                    if path.starts_with(&worker_root) {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                },
+            );
+            let mut query = QuerySession::new(
+                source,
+                DirectoryNode {
+                    reference,
+                    id: 1,
+                    path: worker_root.clone(),
+                },
+                MemoryFrontier::new(128)?,
+                128,
+            )?;
+            direct_mft::serve_direct_requests(&mut query, requests);
+            Ok(())
+        })
+        .unwrap();
+        sender.mark_test_observed();
+        api.attach_direct(root.clone(), sender).unwrap();
+        let client = api::Client::in_process(api.clone())
+            .with_direct_stage_directory(stage.path().to_owned());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let handle = client
+                .resolve_direct_mft_directory(&root, 128)
+                .await
+                .unwrap()
+                .unwrap();
+            let totals = DirectReadTotals::with_hardlink_settlement(&handle);
+            let tracker =
+                crate::loading::LoadingTracker::new(crate::loading::LoadingKind::LocalMftDirectory);
+            crate::api::direct_snapshot::visit_existing_observed(&client, &root, &tracker, &totals)
+                .await
+                .unwrap();
+            let mut page = DirectMftPageSource::new(client.clone(), handle, 128).unwrap();
+            let root_page = page
+                .next_snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .unwrap();
+            let (root_view, _) = totals.project(&root_page).unwrap();
+            assert_eq!(root_view.root().subtree_bytes.apparent, Bytes::Partial(5));
+            assert_eq!(root_view.root().descendants.files, 2);
+            let hello = root_view
+                .entries()
+                .find(|entry| entry.path.ends_with("hello.txt"))
+                .unwrap();
+            assert_eq!(hello.subtree_bytes.apparent, Bytes::Partial(5));
+            use crate::map::{
+                CellRect, Glyphs, LayoutRequest, MapLayout, TerminalFrame, TerminalMetrics,
+                TerminalText, TerminalViewport, TileId,
+            };
+            use crate::snapshot::ByteMetric;
+            let metrics = TerminalMetrics::default();
+            let layout = metrics
+                .treemap()
+                .layout(
+                    &root_view,
+                    LayoutRequest {
+                        root: root_view.root().id,
+                        metric: ByteMetric::Apparent,
+                        bounds: metrics.bounds(40, 12),
+                    },
+                )
+                .unwrap();
+            assert!(
+                layout
+                    .tiles
+                    .iter()
+                    .any(|tile| tile.id == TileId::Entry(hello.id))
+            );
+            let clip = CellRect {
+                left: 0,
+                top: 0,
+                right: 40,
+                bottom: 12,
+            };
+            let frame = TerminalFrame::quantize(&layout, metrics, TerminalViewport::new(clip));
+            let text = TerminalText {
+                glyphs: Glyphs::Ascii,
+            }
+            .render(&root_view, &layout, &frame, clip, ByteMetric::Apparent);
+            assert!(text.contains("hello.txt"), "{text}");
+            let sub = root_view
+                .entries()
+                .find(|entry| entry.path.ends_with("sub"))
+                .unwrap();
+            assert_eq!(sub.subtree_bytes.apparent, Bytes::Unknown);
+            let mut sub_page = page.navigate_to(sub.id).unwrap().unwrap();
+            let sub_snapshot = sub_page
+                .next_snapshot()
+                .await
+                .unwrap()
+                .unwrap()
+                .snapshot
+                .unwrap();
+            let (sub_view, _) = totals.project(&sub_snapshot).unwrap();
+            let alias = sub_view
+                .entries()
+                .find(|entry| entry.path.ends_with("hardlink.txt"))
+                .unwrap();
+            assert_eq!(alias.object, hello.object);
+            assert_eq!(alias.subtree_bytes.apparent, Bytes::Unknown);
+            totals.invalidate();
+            assert!(std::fs::read_dir(stage.path()).unwrap().next().is_none());
+        });
+        api.detach_direct(&root).unwrap();
+        worker.join().unwrap().unwrap();
+    }
 }
