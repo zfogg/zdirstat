@@ -3203,6 +3203,9 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
             cancelled,
         )?;
         if page.checkpoint != self.checkpoint {
+            if let Some(next) = &page.next {
+                source.release_position(&next.next);
+            }
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "MFT traversal changed during directory query",
@@ -3227,6 +3230,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
         max_children: usize,
         mut cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<ObservedDirectoryPage<P>> {
+        let mut pending_position = None;
         let result = (|| {
             let parent = self.lookup_directory(source, id)?.ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "MFT directory identity expired")
@@ -3246,6 +3250,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                 .saturating_mul(4);
             let limit = max_children.min((MAX_BATCH_PATH_BYTES / path_cost).max(1));
             let page = self.directory_page(source, id, cursor, max_work, limit, &mut cancelled)?;
+            pending_position = page.next.as_ref().map(|next| next.next.clone());
             let mut entries = Vec::with_capacity(page.children.len());
             let mut directories = Vec::new();
             for child in page.children {
@@ -3316,6 +3321,11 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                 next: page.next,
             })
         })();
+        if result.is_err()
+            && let Some(position) = pending_position.as_ref()
+        {
+            source.release_position(position);
+        }
         if result
             .as_ref()
             .is_err_and(|error| !stream_capacity_error(error))
