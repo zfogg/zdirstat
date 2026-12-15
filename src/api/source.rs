@@ -597,6 +597,7 @@ impl DirectPageAccumulator {
     ) -> Result<Snapshot, Error> {
         let mut fresh = Vec::new();
         let mut replacements = std::collections::BTreeMap::new();
+        let mut reconciled = Vec::new();
         let mut ids = std::collections::HashSet::with_capacity(incoming.len());
         let mut paths = std::collections::HashSet::with_capacity(incoming.len());
         for child in incoming {
@@ -610,16 +611,26 @@ impl DirectPageAccumulator {
                     || old.parent != entry.parent
                     || old.kind != entry.kind
                     || old.object != entry.object
-                    || (!live && !self.live_ids.contains(&entry.id))
                 {
-                    return Err(Error::Protocol("conflicting direct MFT entry".into()));
+                    return Err(Error::DirectResnapshot);
                 }
-                if !live {
+                if !live && !self.live_ids.contains(&entry.id) {
+                    return Err(Error::Protocol("duplicate direct MFT page entry".into()));
+                }
+                if live {
+                    if old.object.is_none() && existing != &child {
+                        return Err(Error::DirectResnapshot);
+                    }
                     replacements.insert(entry.id, child);
+                } else {
+                    // A page that overlaps a live observation can have been
+                    // read earlier. Keep the live value and retire only its
+                    // pending-page marker.
+                    reconciled.push(entry.id);
                 }
             } else {
                 if self.paths.contains(&entry.path) {
-                    return Err(Error::Protocol("conflicting direct MFT path".into()));
+                    return Err(Error::DirectResnapshot);
                 }
                 fresh.push(child);
             }
@@ -665,8 +676,10 @@ impl DirectPageAccumulator {
                 .collect(),
         )?;
         for (id, child) in replacements {
-            self.live_ids.remove(&id);
             self.entries.insert(id, child);
+        }
+        for id in reconciled {
+            self.live_ids.remove(&id);
         }
         for child in fresh {
             if live {
@@ -850,6 +863,58 @@ mod direct_page_tests {
     }
 
     #[test]
+    fn live_updates_replace_verified_entries_and_survive_late_pages() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut accumulator =
+            DirectPageAccumulator::new(directory.path().to_owned(), EntryId(1), 2, 1_000_000)
+                .unwrap();
+        let mut first = child(directory.path());
+        first.entry.object = Some(crate::snapshot::ObjectId {
+            volume: 1,
+            file: 42,
+        });
+        accumulator.accept_live(vec![first.clone()]).unwrap();
+        let mut updated = first.clone();
+        updated.entry.observed_bytes.apparent = Bytes::Known(25);
+        updated.entry.subtree_bytes.apparent = Bytes::Partial(25);
+        let live = accumulator.accept_live(vec![updated.clone()]).unwrap();
+        assert_eq!(live.root().descendants.files, 1);
+        assert_eq!(live.root().subtree_bytes.apparent, Bytes::Partial(25));
+        let page = accumulator.accept(vec![first]).unwrap();
+        assert_eq!(page.root().subtree_bytes.apparent, Bytes::Partial(25));
+        let mut wrong = updated;
+        wrong.entry.object = Some(crate::snapshot::ObjectId {
+            volume: 1,
+            file: 43,
+        });
+        assert!(matches!(
+            accumulator.accept_live(vec![wrong]),
+            Err(Error::DirectResnapshot)
+        ));
+        assert_eq!(
+            accumulator
+                .entries
+                .get(&EntryId(2))
+                .unwrap()
+                .entry
+                .observed_bytes
+                .apparent,
+            Bytes::Known(25)
+        );
+
+        let mut unknown =
+            DirectPageAccumulator::new(directory.path().to_owned(), EntryId(1), 2, 1_000_000)
+                .unwrap();
+        let mut first = child(directory.path());
+        unknown.accept(vec![first.clone()]).unwrap();
+        first.entry.observed_bytes.apparent = Bytes::Known(50);
+        assert!(matches!(
+            unknown.accept_live(vec![first]),
+            Err(Error::DirectResnapshot)
+        ));
+    }
+
+    #[test]
     fn live_and_page_overlap_is_deduplicated_but_conflicts_are_rejected() {
         let directory = tempfile::tempdir().unwrap();
         let mut accumulator =
@@ -890,7 +955,11 @@ mod direct_page_tests {
         };
         let mut source =
             DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap();
-        let item = child(&root);
+        let mut item = child(&root);
+        item.entry.object = Some(crate::snapshot::ObjectId {
+            volume: 1,
+            file: 42,
+        });
         let snapshot = source
             .apply_live(vec![item.clone()], Vec::new())
             .await
@@ -898,6 +967,8 @@ mod direct_page_tests {
             .unwrap();
         assert_eq!(snapshot.root().descendants.files, 1);
         let start = tokio::time::Instant::now();
+        item.entry.observed_bytes.apparent = Bytes::Known(9);
+        item.entry.subtree_bytes.apparent = Bytes::Partial(9);
         let snapshot = source
             .apply_live(vec![item], Vec::new())
             .await
@@ -905,6 +976,7 @@ mod direct_page_tests {
             .unwrap();
         assert!(start.elapsed() >= Duration::from_millis(450));
         assert_eq!(snapshot.root().descendants.files, 1);
+        assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(9));
     }
 
     #[tokio::test]
