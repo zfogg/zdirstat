@@ -5735,7 +5735,16 @@ mod tests {
 
         // The synthetic checkpoint is valid only while this image is not
         // mounted or modified; it is not a live-volume continuity proof.
-        let file_reference = *expected_files.get("hello.txt").expect("hello.txt missing");
+        let file_name = if expected_files.contains_key("single.txt") {
+            "single.txt"
+        } else {
+            assert!(
+                std::env::var_os("ZDIRSTAT_NTFS_REQUIRE_SINGLE").is_none(),
+                "single-link fixture missing"
+            );
+            "hello.txt"
+        };
+        let file_reference = *expected_files.get(file_name).expect("fixture file missing");
         let traversal = Traversal::<Cursor, _>::new(
             checkpoint.clone(),
             DirectoryNode {
@@ -5746,6 +5755,34 @@ mod tests {
             MemoryFrontier::new(4).unwrap(),
         )
         .unwrap();
+        let hard_reference = *expected_files.get("hello.txt").expect("hello.txt missing");
+        let hard_link = LinkIdentity {
+            parent: reference,
+            reference: hard_reference,
+            name: "hello.txt".into(),
+        };
+        if metadata.read(&root, &hard_link).unwrap().links != Some(1) {
+            let mut hard_ids = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
+            hard_ids.intern(&checkpoint, hard_link).unwrap();
+            let hard_path = root.join("hello.txt");
+            let hard_hints = super::super::direct_changes::ChangeHints {
+                directories: HashSet::new(),
+                paths: HashSet::from([hard_path.clone()]),
+                file_updates_only: true,
+            };
+            assert!(
+                traversal
+                    .resolve_known_file_updates(
+                        &source,
+                        &hard_ids,
+                        &root,
+                        &hard_hints,
+                        &[hard_path],
+                        || ControlFlow::Continue(())
+                    )
+                    .is_err()
+            );
+        }
         let mut identities = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
         let id = identities
             .intern(
@@ -5753,35 +5790,52 @@ mod tests {
                 LinkIdentity {
                     parent: reference,
                     reference: file_reference,
-                    name: "hello.txt".into(),
+                    name: file_name.into(),
                 },
             )
             .unwrap();
-        let path = root.join("hello.txt");
+        let path = root.join(file_name);
         let hints = super::super::direct_changes::ChangeHints {
             directories: HashSet::new(),
             paths: HashSet::from([path.clone()]),
             file_updates_only: true,
         };
-        let updates = traversal
-            .resolve_known_file_updates(
-                &source,
-                &identities,
+        let updates = traversal.resolve_known_file_updates(
+            &source,
+            &identities,
+            &root,
+            &hints,
+            std::slice::from_ref(&path),
+            || ControlFlow::Continue(()),
+        );
+        let observed = metadata
+            .read(
                 &root,
-                &hints,
-                std::slice::from_ref(&path),
-                || ControlFlow::Continue(()),
+                &LinkIdentity {
+                    parent: reference,
+                    reference: file_reference,
+                    name: file_name.into(),
+                },
             )
             .unwrap();
-        assert_eq!(updates.len(), 1);
-        assert_eq!(
-            (updates[0].id, updates[0].link.reference),
-            (id, file_reference)
-        );
-        assert_eq!(
-            updates[0].observation.bytes.apparent,
-            crate::snapshot::Bytes::Known(5)
-        );
+        if observed.links == Some(1) {
+            let updates = updates.unwrap();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(
+                (updates[0].id, updates[0].link.reference),
+                (id, file_reference)
+            );
+            assert_eq!(
+                updates[0].observation.bytes.apparent,
+                crate::snapshot::Bytes::Known(5)
+            );
+        } else {
+            assert!(
+                std::env::var_os("ZDIRSTAT_NTFS_REQUIRE_SINGLE").is_none(),
+                "fixture must be single-link"
+            );
+            assert!(updates.is_err());
+        }
 
         let mut stale = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
         stale
@@ -5790,7 +5844,7 @@ mod tests {
                 LinkIdentity {
                     parent: reference,
                     reference: file_reference ^ (1_u64 << 48),
-                    name: "hello.txt".into(),
+                    name: file_name.into(),
                 },
             )
             .unwrap();
