@@ -723,7 +723,7 @@ fn disconnected(
 impl LiveView {
     #[cfg(test)]
     pub fn status(&self, displayed: Option<Revision>) -> String {
-        self.status_with_loading(displayed, 0, false)
+        self.status_with_loading(displayed, 0, true)
     }
 
     pub(super) fn status_with_loading(
@@ -732,15 +732,20 @@ impl LiveView {
         frame: usize,
         unicode: bool,
     ) -> String {
+        let separator = if unicode { " · " } else { " - " };
         let caption = |status: &str| {
             displayed.map_or_else(
                 || status.into(),
-                |revision| format!("{status} · revision {}", revision.0),
+                |revision| format!("{status}{separator}revision {}", revision.0),
             )
         };
         if let Some(problem) = &self.problem {
             let status = if displayed.is_some() {
-                "Disconnected · stale"
+                if unicode {
+                    "Disconnected · stale"
+                } else {
+                    "Disconnected - stale"
+                }
             } else {
                 "Disconnected"
             };
@@ -757,7 +762,11 @@ impl LiveView {
                 }
                 RefreshPhase::Queued | RefreshPhase::Scanning | RefreshPhase::Committing => {
                     let stage = if self.preview.is_some() {
-                        "Scanning · provisional"
+                        if unicode {
+                            "Scanning · provisional"
+                        } else {
+                            "Scanning - provisional"
+                        }
                     } else if self.snapshot.is_some() {
                         "Refreshing"
                     } else {
@@ -801,7 +810,11 @@ impl LiveView {
             }
         }
         if self.preview.is_some() {
-            return caption("Scanning · provisional");
+            return caption(if unicode {
+                "Scanning · provisional"
+            } else {
+                "Scanning - provisional"
+            });
         }
         if let Some(snapshot) = &self.snapshot {
             if self.catching_up {
@@ -810,7 +823,8 @@ impl LiveView {
             let coverage = match snapshot.root().coverage {
                 _ if snapshot.root().stale => "Stale",
                 Coverage::Complete => "Live",
-                _ => "Live · partial scan",
+                _ if unicode => "Live · partial scan",
+                _ => "Live - partial scan",
             };
             caption(coverage)
         } else {

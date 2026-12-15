@@ -621,6 +621,22 @@ async fn websocket_progress_preserves_file_and_mft_counts() {
     server.abort();
 }
 
+#[test]
+fn live_status_uses_ascii_separators_in_ascii_mode() {
+    let view = LiveView {
+        problem: Some("connection lost".into()),
+        ..LiveView::default()
+    };
+    assert_eq!(
+        view.status_with_loading(Some(Revision(7)), 0, false),
+        "Disconnected - stale - revision 7 | connection lost"
+    );
+    assert_eq!(
+        view.status_with_loading(Some(Revision(7)), 0, true),
+        "Disconnected · stale · revision 7 | connection lost"
+    );
+}
+
 #[tokio::test]
 async fn websocket_preview_burst_materializes_at_most_twice_per_second() {
     use crate::snapshot::LocalSnapshotProvider;
