@@ -155,10 +155,25 @@ impl Drop for DirectLiveHub {
     }
 }
 
-async fn request<T>(future: impl std::future::Future<Output = io::Result<T>>) -> io::Result<T> {
-    tokio::time::timeout(REQUEST_TIMEOUT, future)
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct MFT live request timed out"))?
+/// A busy worker queue is backpressure, not evidence that the source changed.
+/// Bound the entire retry window so a permanently busy source still fails.
+async fn request_when_ready<T, F, Fut>(mut operation: F) -> io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        loop {
+            match operation().await {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                result => return result,
+            }
+        }
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "direct MFT live request timed out"))?
 }
 
 async fn run(
@@ -186,7 +201,11 @@ async fn run(
             }
             tokio::time::sleep(INTERVAL).await;
             if !matches!(
-                tokio::time::timeout(Duration::from_secs(5), source.verify()).await,
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    request_when_ready(|| source.verify())
+                )
+                .await,
                 Ok(Ok(()))
             ) {
                 break;
@@ -245,8 +264,9 @@ async fn pump(
             tokio::time::sleep_until(next_publication).await;
             // Recheck immediately before publication: results buffered while a
             // generation changes must never be presented as current.
-            let directories = request(source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
-            request(source.verify()).await?;
+            let directories =
+                request_when_ready(|| source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
+            request_when_ready(|| source.verify()).await?;
             *sequence = sequence
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("direct MFT live sequence exhausted"))?;
@@ -268,8 +288,9 @@ async fn pump(
         }
         if finished {
             tokio::time::sleep_until(next_publication).await;
-            let directories = request(source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
-            request(source.verify()).await?;
+            let directories =
+                request_when_ready(|| source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
+            request_when_ready(|| source.verify()).await?;
             if directories.is_empty() {
                 return Ok(());
             }
@@ -288,7 +309,7 @@ async fn pump(
             next_publication = tokio::time::Instant::now() + INTERVAL;
             continue;
         }
-        match request(source.scan_next(MAX_WORK, MAX_CHILDREN)).await {
+        match request_when_ready(|| source.scan_next(MAX_WORK, MAX_CHILDREN)).await {
             Ok(Some(entries)) => {
                 if entries.len() > MAX_CHILDREN {
                     return Err(io::Error::new(
@@ -302,12 +323,13 @@ async fn pump(
                         continue;
                     }
                     let directories =
-                        request(source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
+                        request_when_ready(|| source.directory_updates(MAX_DIRECTORY_UPDATES))
+                            .await?;
                     if directories.is_empty() {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     } else {
                         tokio::time::sleep_until(next_publication).await;
-                        request(source.verify()).await?;
+                        request_when_ready(|| source.verify()).await?;
                         *sequence = sequence.checked_add(1).ok_or_else(|| {
                             io::Error::other("direct MFT live sequence exhausted")
                         })?;
@@ -326,9 +348,6 @@ async fn pump(
                 pending.extend(entries);
             }
             Ok(None) => finished = true,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                tokio::time::sleep(Duration::from_millis(10)).await
-            }
             Err(error) => return Err(error),
         }
     }
@@ -344,7 +363,7 @@ mod tests {
     };
     use std::{
         ops::ControlFlow,
-        sync::atomic::{AtomicBool, Ordering},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     fn entry(id: u64) -> IndexedEntry {
@@ -431,6 +450,90 @@ mod tests {
                 },
             }])
         }
+    }
+
+    #[tokio::test]
+    async fn transient_worker_backpressure_does_not_invalidate_the_stream() {
+        struct Busy {
+            source: Stub,
+            verifies: AtomicUsize,
+            updates: usize,
+        }
+        impl DirectQuery for Busy {
+            fn verify(&self) -> io::Result<()> {
+                if self.verifies.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    self.source.verify()
+                }
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                work: usize,
+                limit: usize,
+                cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                self.source.scan_next(work, limit, cancelled)
+            }
+            fn lookup(&self, _: u64) -> io::Result<Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(
+                &mut self,
+                limit: usize,
+            ) -> io::Result<Vec<DirectoryProgress>> {
+                self.updates += 1;
+                if self.updates <= 2 {
+                    Err(io::ErrorKind::WouldBlock.into())
+                } else {
+                    self.source.take_directory_updates(limit)
+                }
+            }
+        }
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut Busy {
+                    source: Stub {
+                        valid: Arc::new(AtomicBool::new(true)),
+                        scanned: false,
+                        updates_sent: false,
+                    },
+                    verifies: AtomicUsize::new(0),
+                    updates: 0,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut receiver) = DirectLiveHub::start(source.clone());
+        let mut saw_batch = false;
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event.as_ref() {
+                DirectLiveEvent::Batch { entries, .. } => saw_batch |= !entries.is_empty(),
+                DirectLiveEvent::Finished { .. } => break,
+                DirectLiveEvent::Invalidated { .. } => {
+                    panic!("temporary backpressure invalidated the stream")
+                }
+            }
+        }
+        assert!(saw_batch);
+        source.shutdown();
+        worker.join().unwrap().unwrap();
     }
 
     #[tokio::test]
