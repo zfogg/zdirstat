@@ -67,6 +67,17 @@ fn observed(
     .into_provisional_indexed()
 }
 
+fn hardlink(root: &Path, id: u64, size: u64) -> IndexedEntry {
+    let mut entry = observed(root, id, "file", EntryKind::File, size, 1);
+    entry.entry.object.as_mut().unwrap().file = 2;
+    entry.links = Some(2);
+    entry.entry.subtree_bytes = ByteSizes {
+        apparent: Bytes::Unknown,
+        allocated: Bytes::Unknown,
+    };
+    entry
+}
+
 struct Source {
     root: PathBuf,
     allow_update: Arc<AtomicBool>,
@@ -74,6 +85,8 @@ struct Source {
     duplicate_once: bool,
     duplicate_path_pages: bool,
     nested_same_name: bool,
+    hardlinks: bool,
+    conflicting_hardlinks: bool,
     root_reads: Arc<AtomicUsize>,
     scan_calls: Arc<AtomicUsize>,
 }
@@ -108,7 +121,11 @@ impl DirectQuery for Source {
                 self.root_reads.fetch_add(1, Ordering::AcqRel);
                 Ok(QueryPage {
                     entries: vec![
-                        observed(&self.root, 2, "file", EntryKind::File, 1, 1),
+                        if self.hardlinks {
+                            hardlink(&self.root, 2, 1)
+                        } else {
+                            observed(&self.root, 2, "file", EntryKind::File, 1, 1)
+                        },
                         observed(&self.root, 3, "nested", EntryKind::Directory, 0, 1),
                     ],
                     next: None,
@@ -121,9 +138,16 @@ impl DirectQuery for Source {
                         observed(&self.root.join("nested"), 2, "other", EntryKind::File, 1, 1);
                     child.entry.parent = Some(EntryId(3));
                     vec![child]
-                } else if self.nested_same_name {
-                    let mut child =
-                        observed(&self.root.join("nested"), 4, "file", EntryKind::File, 1, 1);
+                } else if self.nested_same_name || self.hardlinks {
+                    let mut child = if self.hardlinks {
+                        hardlink(
+                            &self.root.join("nested"),
+                            4,
+                            1 + u64::from(self.conflicting_hardlinks),
+                        )
+                    } else {
+                        observed(&self.root.join("nested"), 4, "file", EntryKind::File, 1, 1)
+                    };
                     child.entry.parent = Some(EntryId(3));
                     vec![child]
                 } else {
@@ -207,6 +231,8 @@ async fn text_snapshot_applies_file_update_received_while_loading_pages() {
         duplicate_once: false,
         duplicate_path_pages: false,
         nested_same_name: false,
+        hardlinks: false,
+        conflicting_hardlinks: false,
         root_reads: Arc::new(AtomicUsize::new(0)),
         scan_calls: Arc::new(AtomicUsize::new(0)),
     };
@@ -304,6 +330,8 @@ async fn existing_snapshot_retries_inconsistent_pages_without_starting_a_scan() 
         duplicate_once: true,
         duplicate_path_pages: false,
         nested_same_name: true,
+        hardlinks: false,
+        conflicting_hardlinks: false,
         root_reads: root_reads.clone(),
         scan_calls: scan_calls.clone(),
     };
@@ -347,6 +375,8 @@ async fn duplicate_names_across_directory_pages_are_rejected() {
         duplicate_once: false,
         duplicate_path_pages: true,
         nested_same_name: false,
+        hardlinks: false,
+        conflicting_hardlinks: false,
         root_reads: root_reads.clone(),
         scan_calls: scan_calls.clone(),
     };
@@ -368,4 +398,66 @@ async fn duplicate_names_across_directory_pages_are_rejected() {
     assert_eq!(scan_calls.load(Ordering::Acquire), 0);
     assert!(api.detach_direct(&root).unwrap());
     worker.join().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn direct_snapshot_accounts_verified_hard_links_once_and_rejects_conflicts() {
+    for conflict in [false, true] {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = Index::open(temporary.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let source = Source {
+            root: root.clone(),
+            allow_update: Arc::new(AtomicBool::new(false)),
+            sent: false,
+            duplicate_once: false,
+            duplicate_path_pages: false,
+            nested_same_name: false,
+            hardlinks: true,
+            conflicting_hardlinks: conflict,
+            root_reads: Arc::new(AtomicUsize::new(0)),
+            scan_calls: Arc::new(AtomicUsize::new(0)),
+        };
+        let (sender, worker) = direct_mft::spawn_direct_worker(8, move |requests| {
+            direct_mft::serve_direct_requests(&mut { source }, requests);
+            Ok(())
+        })
+        .unwrap();
+        api.attach_direct(root.clone(), sender).unwrap();
+        let client = Client::in_process(api.clone());
+        let progress =
+            zdirstat::loading::LoadingTracker::new(zdirstat::loading::LoadingKind::RemoteIndex);
+        let result = zdirstat::api::direct_snapshot::load_existing(&client, &root, &progress).await;
+        if conflict {
+            assert!(matches!(
+                result,
+                Err(zdirstat::api::Error::DirectResnapshot)
+            ));
+        } else {
+            let snapshot = result.unwrap();
+            assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(1));
+            assert_eq!(
+                snapshot
+                    .entries()
+                    .find(|entry| entry.path == root.join("file"))
+                    .unwrap()
+                    .subtree_bytes
+                    .apparent,
+                Bytes::Partial(1)
+            );
+            assert_eq!(
+                snapshot
+                    .entries()
+                    .find(|entry| entry.path == root.join("nested").join("file"))
+                    .unwrap()
+                    .subtree_bytes
+                    .apparent,
+                Bytes::Unknown
+            );
+        }
+        assert!(api.detach_direct(&root).unwrap());
+        worker.join().unwrap().unwrap();
+    }
 }

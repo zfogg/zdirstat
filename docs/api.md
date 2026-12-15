@@ -415,6 +415,9 @@ loading; conflicting identities, excessive buffered updates, or a newer update d
 materialization require a fresh snapshot. The client retries an invalidated snapshot at most twice,
 discarding the earlier attempt and resetting its loading progress. Its current limits are one million entries and 256 MiB
 of native paths. Stream delivery and filesystem notifications do not prove atomic live continuity.
+After the requested tree has been read, its text snapshot attributes each verified filesystem
+object to one lexical hard-link path. Conflicting observations invalidate the attempt; all
+resulting totals remain provisional.
 The direct worker supervisor can restart a failed source with a fresh instance while retaining an
 unavailable advertisement during recovery. A fenced source factory requires independent
 continuity evidence; supervision and filesystem notifications do not establish that evidence.

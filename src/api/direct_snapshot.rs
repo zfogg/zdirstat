@@ -437,6 +437,7 @@ fn materialize(
     started: SystemTime,
     continuity: super::direct_mft::DirectContinuity,
 ) -> Result<Snapshot, Error> {
+    attribute_provisional_files(&mut entries)?;
     let positions: HashMap<_, _> = entries
         .iter()
         .enumerate()
@@ -524,6 +525,76 @@ fn materialize(
     .map_err(|error| Error::Protocol(format!("invalid direct MFT snapshot: {error}")))
 }
 
+// Once the complete requested tree has been read, its verified object IDs
+// let us choose the same lexical hard-link owner as the local scanner. This
+// does not prove that the live volume was stable; every amount stays partial.
+fn attribute_provisional_files(entries: &mut [Entry]) -> Result<(), Error> {
+    use crate::snapshot::ObjectId;
+    struct Object {
+        owner: usize,
+        bytes: ByteSizes,
+        modified: Option<SystemTime>,
+        created: Option<SystemTime>,
+        consistent: bool,
+    }
+    let mut objects: HashMap<ObjectId, Object> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let (EntryKind::File, Some(id)) = (entry.kind, entry.object) else {
+            continue;
+        };
+        match objects.entry(id) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(Object {
+                    owner: index,
+                    bytes: entry.observed_bytes,
+                    modified: entry.modified_at,
+                    created: entry.created_at,
+                    consistent: true,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let object = slot.get_mut();
+                let contradicts = |left, right| matches!((left, right), (Bytes::Known(a) | Bytes::Partial(a), Bytes::Known(b) | Bytes::Partial(b)) if a != b);
+                if contradicts(object.bytes.apparent, entry.observed_bytes.apparent)
+                    || contradicts(object.bytes.allocated, entry.observed_bytes.allocated)
+                    || matches!((object.modified, entry.modified_at), (Some(a), Some(b)) if a != b)
+                    || matches!((object.created, entry.created_at), (Some(a), Some(b)) if a != b)
+                {
+                    return Err(Error::DirectResnapshot);
+                }
+                object.consistent &= object.bytes == entry.observed_bytes;
+                object.modified = object.modified.or(entry.modified_at);
+                object.created = object.created.or(entry.created_at);
+                if entry.path < entries[object.owner].path {
+                    object.owner = index;
+                }
+            }
+        }
+    }
+    let unknown = ByteSizes {
+        apparent: Bytes::Unknown,
+        allocated: Bytes::Unknown,
+    };
+    for entry in entries.iter_mut() {
+        if entry.kind == EntryKind::File && entry.object.is_some() {
+            entry.subtree_bytes = unknown;
+        }
+    }
+    let partial = |value| match value {
+        Bytes::Known(value) | Bytes::Partial(value) => Bytes::Partial(value),
+        Bytes::Unknown => Bytes::Unknown,
+    };
+    for object in objects.values() {
+        if object.consistent {
+            entries[object.owner].subtree_bytes = ByteSizes {
+                apparent: partial(object.bytes.apparent),
+                allocated: partial(object.bytes.allocated),
+            };
+        }
+    }
+    Ok(())
+}
+
 fn partial(value: Bytes) -> Result<Option<u64>, Error> {
     match value {
         Bytes::Partial(value) => Ok(Some(value)),
@@ -535,6 +606,24 @@ fn partial(value: Bytes) -> Result<Option<u64>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hard_link_attribution_rejects_conflicting_later_timestamps() {
+        let temporary = tempfile::tempdir().unwrap();
+        let first = live_file(temporary.path(), 1, 1).entry;
+        let mut second = first.clone();
+        second.id = EntryId(3);
+        second.path = temporary.path().join("second");
+        second.modified_at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1));
+        let mut third = second.clone();
+        third.id = EntryId(4);
+        third.path = temporary.path().join("third");
+        third.modified_at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(2));
+        assert!(matches!(
+            attribute_provisional_files(&mut [first, second, third]),
+            Err(Error::DirectResnapshot)
+        ));
+    }
 
     #[tokio::test]
     async fn direct_snapshot_retries_only_changed_generations_with_reset_progress() {
