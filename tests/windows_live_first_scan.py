@@ -5,6 +5,7 @@
 """Exercise TUI previews during a real service's first, paced scan."""
 
 import json
+import contextlib
 import os
 import pathlib
 import queue
@@ -12,6 +13,7 @@ import re
 import select
 import socket
 import socketserver
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -38,8 +40,51 @@ def main():
             (selected / f"file-{number:04}.txt").write_bytes(b"x")
         environment = os.environ.copy()
         environment["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "30"
-        server = subprocess.Popen(
-            [
+        separate = "--separate" in sys.argv[2:]
+        database = base / "index.sqlite3"
+        indexer = None
+        server = None
+        if separate:
+            indexer = subprocess.Popen(
+                [
+                    str(binary),
+                    "index",
+                    "--scan-method",
+                    "walk",
+                    "--root",
+                    str(root),
+                    "--index-file",
+                    str(database),
+                    "--data-dir",
+                    str(base / "state"),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=environment,
+            )
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    with contextlib.closing(
+                        sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)
+                    ) as connection:
+                        if connection.execute(
+                            "SELECT 1 FROM sqlite_master WHERE name='entries'"
+                        ).fetchone():
+                            break
+                except sqlite3.Error:
+                    pass
+                if indexer.poll() is not None:
+                    raise RuntimeError(f"indexer exited: {indexer.returncode}")
+                time.sleep(0.05)
+            else:
+                indexer.terminate()
+                indexer.wait(timeout=10)
+                raise TimeoutError("index database was not initialized")
+        server_args = (
+            [str(binary), "server", "--port", "0", "--index-file", str(database)]
+            if separate
+            else [
                 str(binary),
                 "server",
                 "--index",
@@ -51,7 +96,10 @@ def main():
                 str(root),
                 "--data-dir",
                 str(base / "state"),
-            ],
+            ]
+        )
+        server = subprocess.Popen(
+            server_args,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -217,6 +265,9 @@ def main():
                 proxy.server_close()
             server.terminate()
             server.wait(timeout=10)
+            if indexer:
+                indexer.terminate()
+                indexer.wait(timeout=10)
 
 
 if __name__ == "__main__":

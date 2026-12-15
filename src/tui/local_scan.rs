@@ -1421,11 +1421,26 @@ impl LocalScanFeed {
                                 else { None };
                             if let Some(path) = direct { Ok((Err(path), None)) }
                             else {
-                                let existing = client.existing_index_directory(&root, &canonical, !live, !live).await?;
-                                let initial_scope = if live && existing.is_none() {
-                                    client.configured_refresh_scope(&root).await?
-                                } else { None };
-                                Ok((Ok(existing), initial_scope))
+                                let existing = client.existing_index_directory(&root, &canonical, !live, !live).await;
+                                if !live || matches!(&existing, Ok(Some(_))) {
+                                    return existing.map(|existing| (Ok(existing), None));
+                                }
+                                // A separate server can bind before its local bridge has
+                                // authenticated and advertised the indexer's roots.
+                                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                                loop {
+                                    let scope = client.configured_refresh_scope(&root).await?;
+                                    if let Some(scope) = scope {
+                                        return Ok((Ok(None), Some(scope)));
+                                    }
+                                    if tokio::time::Instant::now() >= deadline {
+                                        return match existing {
+                                            Err(error) => Err(error),
+                                            Ok(_) => Err(crate::api::Error::Protocol("no configured service root covers the requested directory".into())),
+                                        };
+                                    }
+                                    tokio::time::sleep(Duration::from_millis(100)).await;
+                                }
                             }
                         } => result.map_err(|error: crate::api::Error| error.to_string()),
                         _ = async { while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; } } => Err("loading cancelled".to_owned()),
@@ -1449,7 +1464,7 @@ impl LocalScanFeed {
                         state.remote_follow = Some(RemoteFollow { client: None, root: selected, directory: None,
                             live_canonical: None, direct: None, refresh_probe: Some(RemoteRefreshProbe::Initial), revision: None, initial: None });
                     }
-                    Ok((Ok(None), _)) | Err(_) if live => {
+                    Ok((Ok(None), _)) if live => {
                         state.remote_follow = Some(RemoteFollow { client: None, root, directory: None,
                             live_canonical: Some(canonical), direct: None, refresh_probe: None, revision: None, initial: None });
                     }
