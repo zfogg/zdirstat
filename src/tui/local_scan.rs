@@ -3954,9 +3954,13 @@ mod tests {
         drop(existing);
         block.store(true, Ordering::Release);
         slow.store(true, Ordering::Release);
-        let local =
-            LocalScanFeed::start_local_direct(api::Client::in_process(api.clone()), root.clone())
-                .unwrap();
+        let local_stage = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let local = LocalScanFeed::start_local_direct(
+            api::Client::in_process(api.clone())
+                .with_direct_stage_directory(local_stage.path().to_owned()),
+            root.clone(),
+        )
+        .unwrap();
         let local_deadline = Instant::now() + Duration::from_secs(8);
         while !entered.load(Ordering::Acquire) {
             assert!(
@@ -4100,9 +4104,12 @@ mod tests {
         assert_eq!(scan_calls.load(Ordering::Acquire), 0);
         drop(local);
         fail_later.store(true, Ordering::Release);
-        let failing =
-            LocalScanFeed::start_local_direct(api::Client::in_process(api.clone()), root.clone())
-                .unwrap();
+        let failing = LocalScanFeed::start_local_direct(
+            api::Client::in_process(api.clone())
+                .with_direct_stage_directory(local_stage.path().to_owned()),
+            root.clone(),
+        )
+        .unwrap();
         let failure_deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let state = failing.view.borrow().clone();

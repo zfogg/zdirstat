@@ -420,10 +420,47 @@ async fn load_mode(
     };
     let mut entries = vec![root];
     let mut parents = vec![usize::MAX];
-    let mut ids = HashSet::from([handle.id]);
+    let mut stage = if observer.is_some() {
+        let directory = client
+            .direct_stage_directory()
+            .ok_or_else(|| Error::Protocol("local MFT staging directory is unavailable".into()))?;
+        Some(super::direct_traversal_stage::DirectTraversalStage::new(
+            handle.id,
+            &handle.path,
+            directory,
+        )?)
+    } else {
+        None
+    };
+    let mut ids = if stage.is_none() {
+        HashSet::from([handle.id])
+    } else {
+        HashSet::new()
+    };
     let mut path_bytes = handle.path.as_os_str().len().saturating_mul(8);
-    let mut queue = VecDeque::from([0usize]);
-    while let Some(parent_index) = queue.pop_front() {
+    let mut queue = if stage.is_none() {
+        VecDeque::from([0usize])
+    } else {
+        VecDeque::new()
+    };
+    loop {
+        let parent_index = if let Some(stage) = stage.as_mut() {
+            let Some((id, path, position)) = stage.next()? else {
+                break;
+            };
+            if entries
+                .get(position)
+                .is_none_or(|entry| entry.id != id || entry.path != path)
+            {
+                return Err(Error::DirectResnapshot);
+            }
+            position
+        } else {
+            let Some(position) = queue.pop_front() else {
+                break;
+            };
+            position
+        };
         let parent = entries[parent_index].id;
         let directory = entries[parent_index].path.clone();
         // Every parent has already been accepted under a unique path. Within
@@ -454,11 +491,11 @@ async fn load_mode(
                 let entry = &indexed.entry;
                 if entry.parent != Some(parent)
                     || entry.path.parent() != Some(directory.as_path())
-                    || !ids.insert(entry.id)
+                    || (stage.is_none() && !ids.insert(entry.id))
                     || !entry
                         .path
                         .file_name()
-                        .is_some_and(|name| names.insert(name.to_os_string()))
+                        .is_some_and(|name| stage.is_some() || names.insert(name.to_os_string()))
                 {
                     return Err(Error::DirectResnapshot);
                 }
@@ -475,12 +512,15 @@ async fn load_mode(
                     ));
                 }
             }
+            if let Some(stage) = stage.as_mut() {
+                stage.append(parent, &page.entries, entries.len())?;
+            }
             if let Some(observer) = observer {
                 observer.page(&page.entries)?;
             }
             for indexed in page.entries {
                 let entry = indexed.entry;
-                if entry.kind == EntryKind::Directory {
+                if stage.is_none() && entry.kind == EntryKind::Directory {
                     queue.push_back(entries.len());
                 }
                 if entry.kind == EntryKind::File {

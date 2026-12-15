@@ -83,12 +83,14 @@ pub struct LocalDirectMft {
     api: Api,
     candidate: DirectCandidate,
     root: PathBuf,
+    stage_directory: PathBuf,
 }
 
 impl LocalDirectMft {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub fn open(root: &Path) -> io::Result<Self> {
         let directory = Arc::new(PreviewDirectory::create(None)?);
+        let stage_directory = directory.path().to_owned();
         let database = directory.path().join("local-api.sqlite3");
         drop(Index::open(&database).map_err(io::Error::other)?);
         let owner: Arc<dyn Send + Sync> = directory;
@@ -111,6 +113,7 @@ impl LocalDirectMft {
             api,
             candidate,
             root,
+            stage_directory,
         })
     }
 
@@ -127,6 +130,7 @@ impl LocalDirectMft {
     }
     pub fn client(&self) -> Client {
         Client::in_process(self.api.clone())
+            .with_direct_stage_directory(self.stage_directory.clone())
     }
 
     /// The worker's actual startup failure, when it has already exited.

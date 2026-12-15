@@ -149,6 +149,7 @@ type Socket = Box<dyn Transport>;
 pub struct Client {
     identity: Arc<()>,
     in_process: Option<super::Api>,
+    direct_stage_directory: Option<std::path::PathBuf>,
     authority: Authority,
     host: String,
     port: u16,
@@ -373,6 +374,7 @@ impl Client {
         Ok(Self {
             identity: Arc::new(()),
             in_process: None,
+            direct_stage_directory: None,
             authority,
             host,
             port,
@@ -711,6 +713,15 @@ impl Client {
     /// Whether requests use an in-process transport instead of a network socket.
     pub fn is_in_process(&self) -> bool {
         self.in_process.is_some()
+    }
+
+    pub(crate) fn with_direct_stage_directory(mut self, directory: std::path::PathBuf) -> Self {
+        self.direct_stage_directory = Some(directory);
+        self
+    }
+
+    pub(crate) fn direct_stage_directory(&self) -> Option<&Path> {
+        self.direct_stage_directory.as_deref()
     }
 
     pub async fn snapshot(&self, root: &Path) -> Result<SnapshotResponse, Error> {
