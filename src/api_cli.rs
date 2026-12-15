@@ -370,6 +370,7 @@ pub(super) fn server(
                 ..WatchSettings::default()
             };
             let rate = settings.observations_per_second.get() as usize;
+            let reconcile_interval = settings.reconcile_interval;
             let worker = WatchRuntime::start_revisions_with_preview(
                 index.clone(),
                 settings,
@@ -384,7 +385,7 @@ pub(super) fn server(
             if classify {
                 for (root, legacy) in candidates {
                     classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
-                        root, legacy, api.clone(), refresh.clone(), rate, true, false, true, stopped.clone(),
+                        root, legacy, api.clone(), refresh.clone(), rate, true, false, true, reconcile_interval, stopped.clone(),
                     )));
                 }
             }

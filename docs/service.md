@@ -97,6 +97,11 @@ starts a traversal promptly; subsequent change-triggered traversals start at
 most once per ten minutes. During that wait the previous generation is invalid,
 and an explicit refresh can request a new one immediately. Direct-MFT change
 handling still rescans the root rather than only the changed paths.
+After a direct traversal finishes, the service also schedules a full
+reconciliation at the configured `reconcile_seconds`, even if no watcher
+event arrives. The timer starts after completion, so periodic work does not
+interrupt or overlap the initial traversal. This provides another opportunity
+to discover missed changes; it does not make interim results authoritative.
 When bounded watcher hints are available, the replacement traversal visits
 affected directory branches first. Ambiguous, out-of-scope, or oversized
 change sets fall back to the normal traversal order. Reported change paths are

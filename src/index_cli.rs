@@ -258,6 +258,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         ..Settings::default()
     };
     let rate = settings.observations_per_second.get() as usize;
+    let reconcile_interval = settings.reconcile_interval;
     let handle = RefreshHandle::new(walk_roots)?;
     let refresh: Arc<dyn api::Refresh> = if classify {
         Arc::new(crate::daemon_cli::ClassifiedRefresh {
@@ -310,6 +311,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                 true,
                 false,
                 true,
+                reconcile_interval,
                 stopped.clone(),
             )));
         }

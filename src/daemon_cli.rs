@@ -475,11 +475,13 @@ async fn monitor_managed_direct(
     stop: &mut tokio::sync::watch::Receiver<bool>,
     limit: Duration,
     background: bool,
+    reconcile_interval: Duration,
 ) -> Option<String> {
     use api::direct_supervisor::DirectSupervisorStatus;
     let mut status = supervisor.subscribe();
     let mut recovery = DirectRecovery::default();
     let mut deferred_background = None;
+    let mut periodic: Option<(String, tokio::time::Instant)> = None;
     loop {
         if *stop.borrow() {
             supervisor.shutdown().await;
@@ -490,6 +492,7 @@ async fn monitor_managed_direct(
         match current {
             DirectSupervisorStatus::Starting => {
                 deferred_background = None;
+                periodic = None;
             }
             DirectSupervisorStatus::Ready { instance } => {
                 recovery.ready();
@@ -497,7 +500,7 @@ async fn monitor_managed_direct(
                 if background {
                     match api.start_background_direct(root, &instance) {
                         Ok(true) => deferred_background = None,
-                        Ok(false) => deferred_background = Some(instance),
+                        Ok(false) => deferred_background = Some(instance.clone()),
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
                             let _ = supervisor.restarter().try_restart_after_change(&instance);
                             deferred_background = None;
@@ -510,10 +513,40 @@ async fn monitor_managed_direct(
                             return Some(format!("could not start direct MFT traversal: {error}"));
                         }
                     }
+                    if api
+                        .background_direct_finished(root, &instance)
+                        .unwrap_or(false)
+                    {
+                        let now = tokio::time::Instant::now();
+                        if periodic
+                            .as_ref()
+                            .is_none_or(|(current, _)| current != &instance)
+                        {
+                            periodic = Some((instance.clone(), now + reconcile_interval));
+                        }
+                        if periodic
+                            .as_ref()
+                            .is_some_and(|(_, deadline)| now >= *deadline)
+                        {
+                            let delay = if supervisor
+                                .restarter()
+                                .try_restart_after_change(&instance)
+                                .is_ok()
+                            {
+                                reconcile_interval
+                            } else {
+                                Duration::from_secs(1)
+                            };
+                            periodic = Some((instance.clone(), now + delay));
+                        }
+                    } else {
+                        periodic = None;
+                    }
                 }
             }
             DirectSupervisorStatus::Recovering { message } => {
                 deferred_background = None;
+                periodic = None;
                 if recovery.failed(Instant::now(), limit) {
                     supervisor.shutdown().await;
                     return Some(format!("direct MFT recovery did not succeed: {message}"));
@@ -529,6 +562,7 @@ async fn monitor_managed_direct(
             }
             DirectSupervisorStatus::WaitingForChanges { .. } => {
                 deferred_background = None;
+                periodic = None;
                 recovery.ready();
                 api.progress(api::Progress {
                     root: root.to_owned(),
@@ -781,6 +815,7 @@ pub(super) async fn classify_managed_root(
     estimate_initial_rate: bool,
     on_demand: bool,
     background: bool,
+    reconcile_interval: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     use api::direct_supervisor::{DirectCandidate, DirectCandidateState};
@@ -943,6 +978,7 @@ pub(super) async fn classify_managed_root(
         &mut stop,
         Duration::from_secs(15),
         background,
+        reconcile_interval,
     )
     .await;
     migration_stop.send_replace(true);
@@ -1003,6 +1039,7 @@ async fn serve(
     let classify = false;
     let rate = settings.observations_per_second.get() as usize;
     let estimate_initial_rate = settings.estimate_initial_walk_rate;
+    let reconcile_interval = settings.reconcile_interval;
     let read = index.read()?;
     let indexed_roots = read.roots()?;
     let mut candidates = Vec::new();
@@ -1083,6 +1120,7 @@ async fn serve(
                 estimate_initial_rate,
                 false,
                 true,
+                reconcile_interval,
                 stopped.clone(),
             )));
         }
@@ -1482,6 +1520,7 @@ mod tests {
                     &mut stopped,
                     Duration::from_millis(10),
                     false,
+                    Duration::from_secs(900),
                 )
                 .await
             });
@@ -1532,6 +1571,150 @@ mod tests {
             super::fallback_to_walk(&root, &api, &walk, false, &stopped, &message);
             assert_eq!(walk.roots(), vec![root]);
         }
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn background_direct_reconciles_without_a_watcher_event() {
+        use std::{
+            io,
+            ops::ControlFlow,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+        use zdirstat::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        struct Source(Arc<AtomicUsize>, Arc<AtomicBool>);
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<zdirstat::index::IndexedEntry>>> {
+                if !self.1.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.0.fetch_add(1, Ordering::AcqRel);
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<zdirstat::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let api = zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk))).unwrap();
+        let scans = Arc::new(AtomicUsize::new(0));
+        let starts = Arc::new(AtomicUsize::new(0));
+        let finish = Arc::new(AtomicBool::new(false));
+        let supervisor =
+            zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+                let scans = scans.clone();
+                let starts = starts.clone();
+                let finish = finish.clone();
+                move || {
+                    starts.fetch_add(1, Ordering::AcqRel);
+                    let scans = scans.clone();
+                    let finish = finish.clone();
+                    direct_mft::spawn_direct_worker(2, move |requests| {
+                        direct_mft::serve_direct_requests(&mut Source(scans, finish), requests);
+                        Ok(())
+                    })
+                }
+            });
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let monitor = tokio::spawn({
+            let api = api.clone();
+            let root = root.clone();
+            async move {
+                super::monitor_managed_direct(
+                    supervisor,
+                    &root,
+                    &api,
+                    &mut stopped,
+                    Duration::from_secs(15),
+                    true,
+                    Duration::from_millis(200),
+                )
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while api.bridge_direct_source(&root).is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(
+            starts.load(Ordering::Acquire),
+            1,
+            "periodic work must not overlap an active scan"
+        );
+        finish.store(true, Ordering::Release);
+        let first = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(source) = api.bridge_direct_source(&root)
+                    && api
+                        .background_direct_finished(&root, &source.instance)
+                        .unwrap_or(false)
+                {
+                    break source.instance;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(source) = api.bridge_direct_source(&root)
+                    && source.instance != first
+                    && api
+                        .background_direct_finished(&root, &source.instance)
+                        .unwrap_or(false)
+                {
+                    break source.instance;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(first, second);
+        assert!(scans.load(Ordering::Acquire) >= 2);
+        stop.send_replace(true);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), monitor)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -1654,6 +1837,7 @@ mod tests {
                 &mut stopped,
                 Duration::from_secs(15),
                 true,
+                Duration::from_secs(900),
             )
             .await
         });
@@ -1750,6 +1934,7 @@ mod tests {
             false,
             false,
             false,
+            std::time::Duration::from_secs(900),
             stopped,
         )
         .await;
@@ -1781,6 +1966,7 @@ mod tests {
                 &mut stopped,
                 std::time::Duration::ZERO,
                 false,
+                std::time::Duration::from_secs(900),
             ),
         )
         .await
@@ -1795,6 +1981,7 @@ mod tests {
             false,
             false,
             false,
+            std::time::Duration::from_secs(900),
             stopped,
         )
         .await;
@@ -1829,6 +2016,7 @@ mod tests {
             false,
             false,
             false,
+            std::time::Duration::from_secs(900),
             stopped,
         )
         .await;
@@ -1973,6 +2161,7 @@ mod tests {
                     &mut stopped,
                     Duration::from_secs(15),
                     true,
+                    Duration::from_secs(900),
                 )
                 .await
             }

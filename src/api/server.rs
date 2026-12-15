@@ -862,6 +862,31 @@ impl Api {
         }
     }
 
+    /// True only while the exact live generation has completed its traversal.
+    #[doc(hidden)]
+    pub fn background_direct_finished(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+    ) -> io::Result<bool> {
+        let roots = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        let backend = roots
+            .get(root)
+            .filter(|backend| backend.instance == instance)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "direct MFT source changed"))?;
+        let live = backend
+            .live
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT live state unavailable"))?;
+        Ok(live
+            .as_ref()
+            .is_some_and(super::direct_live::DirectLiveHub::initial_finished))
+    }
+
     /// A remote indexer may resend an older per-root status when another root
     /// changes. An active local direct stream owns that root's progress until
     /// it invalidates or its source is detached.

@@ -60,6 +60,13 @@ pub struct DirectLiveHub {
 type Observer = Arc<dyn Fn(&DirectLiveEvent) + Send + Sync>;
 
 impl DirectLiveHub {
+    pub(crate) fn initial_finished(&self) -> bool {
+        matches!(
+            self.terminal.borrow().as_deref(),
+            Some(DirectLiveEvent::Finished { .. })
+        )
+    }
+
     pub fn is_terminal(&self) -> bool {
         matches!(
             self.terminal.borrow().as_deref(),
