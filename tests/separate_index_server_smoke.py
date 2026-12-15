@@ -1,0 +1,149 @@
+"""Opt-in real-process smoke test: python tests/separate_index_server_smoke.py BINARY."""
+
+import contextlib
+import json
+import os
+import pathlib
+import queue
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+
+def stop(process):
+    if process is None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def main():
+    binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="zdirstat-separated-") as temp:
+        temp = pathlib.Path(temp).resolve()
+        root = temp / "root"
+        root.mkdir()
+        sample = root / "sample.txt"
+        sample.write_bytes(b"x" * 32)
+        database = temp / "custom" / "index.sqlite3"
+        indexer = subprocess.Popen(
+            [
+                str(binary),
+                "index",
+                "--scan-method",
+                "walk",
+                "--root",
+                str(root),
+                "--data-dir",
+                str(temp / "state"),
+                "--index-file",
+                str(database),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        server = None
+        try:
+            path = (
+                str(sample).encode("utf-16-le")
+                if os.name == "nt"
+                else os.fsencode(sample)
+            )
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if indexer.poll() is not None:
+                    raise RuntimeError(f"indexer exited: {indexer.returncode}")
+                try:
+                    with contextlib.closing(
+                        sqlite3.connect(f"file:{database.as_posix()}?mode=ro", uri=True)
+                    ) as db:
+                        found = db.execute(
+                            "SELECT 1 FROM entries WHERE path=?", (path,)
+                        ).fetchone()
+                    if found:
+                        break
+                except sqlite3.Error:
+                    pass
+                time.sleep(0.05)
+            else:
+                raise TimeoutError("indexer did not commit the initial file")
+            server = subprocess.Popen(
+                [str(binary), "server", "--port", "0", "--index-file", str(database)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            lines = queue.Queue()
+
+            def read_output():
+                for line in server.stdout:
+                    lines.put(line)
+
+            threading.Thread(target=read_output, daemon=True).start()
+            endpoint = None
+            while time.monotonic() < deadline:
+                if server.poll() is not None:
+                    raise RuntimeError(f"server exited: {server.returncode}")
+                try:
+                    line = lines.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                prefix = "zdirstat API listening at "
+                if line.startswith(prefix) and "127.0.0.1" in line:
+                    endpoint = line[len(prefix) :].strip()
+                    break
+            if endpoint is None:
+                raise TimeoutError("server did not announce an endpoint")
+
+            def read_cli():
+                return subprocess.run(
+                    [
+                        str(binary),
+                        "--indexed",
+                        "--server",
+                        endpoint,
+                        "--metric",
+                        "apparent",
+                        str(root),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=5,
+                )
+
+            initial = read_cli()
+            if initial.returncode or "32 B" not in initial.stdout:
+                raise RuntimeError(f"initial server read failed: {initial.stderr}")
+            with urllib.request.urlopen(endpoint + "/v1/status", timeout=2) as response:
+                before = json.load(response)["watermark"]
+            sample.write_bytes(b"x" * 128)
+            deadline = time.monotonic() + 12
+            while time.monotonic() < deadline:
+                with urllib.request.urlopen(
+                    endpoint + "/v1/status", timeout=2
+                ) as response:
+                    after = json.load(response)["watermark"]
+                if after > before:
+                    result = read_cli()
+                    if result.returncode == 0 and "128 B" in result.stdout:
+                        break
+                time.sleep(0.1)
+            else:
+                raise TimeoutError("server did not expose the indexer's file update")
+            print("PASS: separate indexer and server expose the live file update")
+        finally:
+            stop(server)
+            stop(indexer)
+
+
+if __name__ == "__main__":
+    main()
