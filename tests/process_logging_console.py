@@ -1,16 +1,22 @@
 # /// script
 # requires-python = ">=3.10,<3.16"
-# dependencies = ["pywinpty>=3.0"]
+# dependencies = ["pywinpty>=3.0; sys_platform == 'win32'", "pyte>=0.8.2"]
 # ///
-"""Exercise CLI and TUI PID-specific logs using real Windows processes."""
+"""Exercise CLI and TUI PID-specific logs using real processes."""
 
+import os
 import pathlib
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
-from winpty import Backend, PtyProcess
+import pyte
+
+sys.dont_write_bytecode = True
+from live_first_scan_console import spawn_terminal
 
 
 def wait_for_log(path, process_running):
@@ -26,13 +32,26 @@ def wait_for_log(path, process_running):
 
 def main():
     binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
-    logs = pathlib.Path(tempfile.gettempdir()) / "zdirstat"
     with tempfile.TemporaryDirectory(prefix="zdirstat-process-logs-") as temporary:
-        root = pathlib.Path(temporary)
+        temporary = pathlib.Path(temporary)
+        root = temporary / "root"
+        root.mkdir()
+        log_home = temporary / "log-home"
+        log_home.mkdir()
+        environment = os.environ.copy()
+        if os.name == "nt":
+            environment["TEMP"] = environment["TMP"] = str(log_home)
+            logs = log_home / "zdirstat"
+        else:
+            environment["XDG_STATE_HOME"] = str(log_home)
+            logs = log_home / "zdirstat" / "logs"
         (root / "sample.txt").write_text("fixture", encoding="utf-8")
         common = ["--indexed=false", "--scan-method", "walk", str(root)]
         cli = subprocess.Popen(
-            [str(binary), *common], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+            [str(binary), *common],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=environment,
         )
         try:
             code = cli.wait(timeout=15)
@@ -49,14 +68,37 @@ def main():
                 cli.kill()
                 cli.wait()
 
-        terminal = PtyProcess.spawn(
-            [str(binary), "--tui", *common],
-            dimensions=(30, 100),
-            backend=Backend.ConPTY,
-        )
+        terminal = spawn_terminal([str(binary), "--tui", *common], environment)
+        events = queue.Queue()
+
+        def read_terminal():
+            try:
+                while chunk := terminal.read(65536):
+                    events.put(chunk)
+            except (EOFError, OSError):
+                pass
+            finally:
+                events.put(None)
+
+        threading.Thread(target=read_terminal, daemon=True).start()
         try:
             tui_log = logs / f"tui.{terminal.pid}.log"
             wait_for_log(tui_log, terminal.isalive)
+            screen = pyte.Screen(100, 35)
+            stream = pyte.Stream(screen)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                try:
+                    chunk = events.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if chunk is None:
+                    raise RuntimeError("TUI exited before its first frame")
+                stream.feed(chunk)
+                if "Root" in "\n".join(screen.display):
+                    break
+            else:
+                raise TimeoutError("TUI did not display its first frame")
             terminal.write("q")
             deadline = time.monotonic() + 10
             while terminal.isalive() and time.monotonic() < deadline:

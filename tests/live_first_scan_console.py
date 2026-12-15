@@ -33,20 +33,23 @@ else:
     import termios
 
 
-def spawn_terminal(args):
+def spawn_terminal(args, environment=None):
     if os.name == "nt":
         return PtyProcess.spawn(
-            subprocess.list2cmdline(args), dimensions=(35, 100), backend=Backend.ConPTY
+            subprocess.list2cmdline(args),
+            env=environment,
+            dimensions=(35, 100),
+            backend=Backend.ConPTY,
         )
-    return UnixTerminal(args)
+    return UnixTerminal(args, environment)
 
 
 class UnixTerminal:
-    def __init__(self, args):
+    def __init__(self, args, environment=None):
         self.master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 100, 0, 0))
 
-        environment = os.environ.copy()
+        environment = os.environ.copy() if environment is None else environment.copy()
         environment["TERM"] = "xterm-256color"
         launcher = (
             "import fcntl,os,sys,termios; "
@@ -75,6 +78,17 @@ class UnixTerminal:
 
     def isalive(self):
         return self.process.poll() is None
+
+    @property
+    def pid(self):
+        return self.process.pid
+
+    @property
+    def exitstatus(self):
+        return self.process.poll()
+
+    def write(self, text):
+        os.write(self.master, text.encode("utf-8"))
 
     def terminate(self, force=False):
         if self.isalive():

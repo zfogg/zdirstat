@@ -90,6 +90,8 @@ changing UTF-8 animation frames before scanning finishes. It uses a temporary
 fixture and does not connect to the managed service. An optional second argument
 sets the number of small files (1–1200) for a constrained host. The earlier
 Windows-specific entry point remains available.
+`uv run tests/process_logging_console.py BINARY` verifies CLI and TUI PID-named
+logs and clean exit messages in an isolated temporary log directory.
 `uv run tests/windows_index_loading_console.py target/debug/zdirstat.exe`
 checks CLI and TUI loading animations for an existing index, both directly and
 through a real local service. It uses a temporary SQLite lock and a delayed
