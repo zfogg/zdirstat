@@ -1406,7 +1406,7 @@ impl LocalScanFeed {
                     Ok(Ok(Some(initial))) => {
                         state.remote_follow = Some(RemoteFollow { client: None,
                             root: initial.source.path.clone(), directory: Some(initial.directory.id),
-                            live_canonical: None, direct: None, refresh_probe: None, revision: None, initial: Some(initial),
+                            live_canonical: live.then(|| initial.source.path.clone()), direct: None, refresh_probe: None, revision: None, initial: Some(initial),
                         });
                     }
                     Ok(Err(path)) => {

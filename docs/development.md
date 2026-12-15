@@ -93,6 +93,9 @@ checks CLI and TUI loading animations for an existing index, both directly and
 through a real local service. It uses a temporary SQLite lock and a delayed
 loopback proxy to make loading visible, and verifies intermediate download-byte
 counts; it is not a performance benchmark.
+`uv run tests/windows_live_subdirectory.py target/debug/zdirstat.exe` uses a
+temporary server and observes its loopback traffic to check that live TUI
+subdirectories request refresh while `--indexed` remains read-only.
 On Linux, `python tests/partial_index_probe.py target/debug/zdirstat --automatic`
 checks recovery after a denied directory becomes readable and verifies that
 later changes in that directory are indexed. Run it as a non-root user.
