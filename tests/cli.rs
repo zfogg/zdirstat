@@ -24,6 +24,36 @@ fn zdirstat() -> Command {
     Command::new(env!("CARGO_BIN_EXE_zdirstat"))
 }
 
+#[test]
+fn foreground_indexers_reject_an_invalid_rate_before_creating_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    for (command, extra) in [("index", None), ("server", Some("--index"))] {
+        let state = temp.path().join(command);
+        let mut process = zdirstat();
+        process.arg(command);
+        if let Some(flag) = extra {
+            process.arg(flag);
+        }
+        let output = process
+            .arg("--root")
+            .arg(&root)
+            .arg("--data-dir")
+            .arg(&state)
+            .current_dir(temp.path())
+            .env("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND", "0")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must be a positive integer"),
+            "{output:?}"
+        );
+        assert!(!state.exists(), "invalid rate created index state");
+    }
+}
+
 fn render(root: &Path) -> Command {
     let mut command = zdirstat();
     // Rendering acceptance checks use the deterministic walk provider, even

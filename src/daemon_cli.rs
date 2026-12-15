@@ -169,26 +169,7 @@ impl FileConfig {
         let environment = Environment::capture()
             .with_dotenv(&dotenv)
             .map_err(|error| format!("managed environment file {dotenv:?}: {error}"))?;
-        let name = "ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND";
-        let rate = if let Some(value) = environment.process(name) {
-            Some(
-                value
-                    .to_str()
-                    .and_then(|value| value.trim().parse().ok())
-                    .ok_or_else(|| {
-                        format!("{name} in the process environment must be a positive integer")
-                    })?,
-            )
-        } else if let Some((value, source)) = environment.dotenv(name) {
-            Some(
-                value
-                    .trim()
-                    .parse()
-                    .map_err(|_| format!("{name} in {source:?} must be a positive integer"))?,
-            )
-        } else {
-            None
-        };
+        let rate = observation_rate(&environment)?;
         Ok(Settings {
             roots: self.daemon.roots.clone(),
             ntfs_mft: self.daemon.ntfs_mft.unwrap_or(defaults.ntfs_mft),
@@ -208,6 +189,34 @@ impl FileConfig {
             resumable_initial_walk: true,
         })
     }
+}
+
+fn observation_rate(environment: &Environment) -> Result<Option<NonZeroU32>, RunError> {
+    let name = "ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND";
+    if let Some(value) = environment.process(name) {
+        Ok(Some(
+            value
+                .to_str()
+                .and_then(|value| value.trim().parse().ok())
+                .ok_or_else(|| {
+                    format!("{name} in the process environment must be a positive integer")
+                })?,
+        ))
+    } else if let Some((value, source)) = environment.dotenv(name) {
+        Ok(Some(value.trim().parse().map_err(|_| {
+            format!("{name} in {source:?} must be a positive integer")
+        })?))
+    } else {
+        Ok(None)
+    }
+}
+
+pub(super) fn foreground_observation_rate() -> Result<Option<NonZeroU32>, RunError> {
+    let dotenv = std::env::current_dir()?.join(".env");
+    let environment = Environment::capture()
+        .with_dotenv(&dotenv)
+        .map_err(|error| format!("foreground environment file {dotenv:?}: {error}"))?;
+    observation_rate(&environment)
 }
 
 pub(super) fn validate_managed_config(path: &Path) -> RunResult {
@@ -1282,6 +1291,42 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
 mod tests {
     use super::FileConfig;
     use sha2::{Digest, Sha256};
+
+    #[test]
+    fn observation_rate_uses_process_then_dotenv_and_rejects_zero() {
+        use zdirstat::util::env::Environment;
+        let temp = tempfile::tempdir().unwrap();
+        let dotenv = temp.path().join(".env");
+        std::fs::write(&dotenv, "ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND=9\n").unwrap();
+        let environment = Environment::from_process([]).with_dotenv(&dotenv).unwrap();
+        assert_eq!(
+            super::observation_rate(&environment)
+                .unwrap()
+                .unwrap()
+                .get(),
+            9
+        );
+        let environment = Environment::from_process([(
+            "ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND".into(),
+            " 4 ".into(),
+        )])
+        .with_dotenv(&dotenv)
+        .unwrap();
+        assert_eq!(
+            super::observation_rate(&environment)
+                .unwrap()
+                .unwrap()
+                .get(),
+            4
+        );
+        let environment = Environment::from_process([(
+            "ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND".into(),
+            "0".into(),
+        )])
+        .with_dotenv(&dotenv)
+        .unwrap();
+        assert!(super::observation_rate(&environment).is_err());
+    }
 
     #[test]
     fn explicit_managed_rate_disables_initial_estimation() {

@@ -213,6 +213,7 @@ pub fn data_dir_for_index(
 }
 
 pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
+    let observation_rate = crate::daemon_cli::foreground_observation_rate()?;
     let requested = matches
         .get_one::<PathBuf>("root")
         .cloned()
@@ -278,6 +279,8 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         resumable_initial_walk: true,
         state_directory: Some(data.clone()),
         index_file: Some(database.clone()),
+        observations_per_second: observation_rate
+            .unwrap_or(Settings::default().observations_per_second),
         ..Settings::default()
     };
     let rate = settings.observations_per_second.get() as usize;

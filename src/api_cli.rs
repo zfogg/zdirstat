@@ -151,6 +151,11 @@ pub(super) fn server(
     password: Option<Zeroizing<Vec<u8>>>,
 ) -> Result<(), FrameError> {
     let runs_indexer = matches.get_flag("index");
+    let observation_rate = if runs_indexer {
+        crate::daemon_cli::foreground_observation_rate()?
+    } else {
+        None
+    };
     let roots = match matches.get_many::<PathBuf>("root") {
         Some(roots) => roots
             .map(PathBuf::as_path)
@@ -362,6 +367,7 @@ pub(super) fn server(
                 resumable_initial_walk: true,
                 state_directory: Some(dunce::canonicalize(&data_dir)?),
                 index_file: Some(database.clone()),
+                observations_per_second: observation_rate.unwrap_or(WatchSettings::default().observations_per_second),
                 ..WatchSettings::default()
             };
             let rate = settings.observations_per_second.get() as usize;
