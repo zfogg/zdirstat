@@ -253,7 +253,7 @@ pub async fn load(
     progress: &dyn LoadingReporter,
 ) -> Result<Snapshot, Error> {
     retry_resnapshot(progress, SNAPSHOT_RETRY_DELAY, || {
-        load_mode(client, requested, progress, true, None)
+        load_mode(client, requested, progress, true)
     })
     .await
 }
@@ -265,7 +265,7 @@ pub async fn load_existing(
     progress: &dyn LoadingReporter,
 ) -> Result<Snapshot, Error> {
     retry_resnapshot(progress, SNAPSHOT_RETRY_DELAY, || {
-        load_mode(client, requested, progress, false, None)
+        load_mode(client, requested, progress, false)
     })
     .await
 }
@@ -275,7 +275,17 @@ pub async fn load_existing(
 /// provisional state on both `begin` and `invalidate`.
 pub(crate) trait DirectReadObserver: Send + Sync {
     fn begin(&self, handle: &super::DirectDirectoryHandle) -> Result<(), Error>;
+    fn attach_stage(
+        &self,
+        _stage: Arc<Mutex<super::direct_traversal_stage::DirectTraversalStage>>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
     fn page(&self, entries: &[crate::index::IndexedEntry]) -> Result<(), Error>;
+    /// Settle a bounded amount of final attribution. Return true when done.
+    fn finish_batch(&self, _limit: usize) -> Result<bool, Error> {
+        Ok(true)
+    }
     fn invalidate(&self);
 }
 
@@ -292,46 +302,9 @@ impl Drop for ReadAttempt<'_> {
     }
 }
 
-pub(crate) async fn load_existing_observed(
-    client: &Client,
-    requested: &Path,
-    progress: &dyn LoadingReporter,
-    observer: &dyn DirectReadObserver,
-) -> Result<Snapshot, Error> {
-    for number in 0..SNAPSHOT_ATTEMPTS {
-        let mut attempt = ReadAttempt {
-            observer,
-            complete: false,
-        };
-        match load_mode(client, requested, progress, false, Some(observer)).await {
-            Ok(snapshot) => {
-                attempt.complete = true;
-                return Ok(snapshot);
-            }
-            Err(error) => {
-                drop(attempt);
-                if !matches!(error, Error::DirectResnapshot) || number + 1 == SNAPSHOT_ATTEMPTS {
-                    return Err(error);
-                }
-                progress.set_progress(LoadingProgress {
-                    kind: LoadingKind::RemoteMftDirectory,
-                    completed: 0,
-                    total: None,
-                });
-                tokio::time::sleep(SNAPSHOT_RETRY_DELAY.saturating_mul((number + 1) as u32)).await;
-            }
-        }
-    }
-    unreachable!("snapshot attempts is nonzero")
-}
-
 /// Visit a read-only MFT tree without retaining a full per-file snapshot.
 /// The consumer must settle hard-link attribution before claiming final byte
 /// totals; this function only supplies validated, parent-first pages.
-#[allow(
-    dead_code,
-    reason = "the bounded local totals consumer is being integrated"
-)]
 pub(crate) async fn visit_existing_observed(
     client: &Client,
     requested: &Path,
@@ -381,13 +354,18 @@ async fn visit_existing_attempt(
     let directory = client
         .direct_stage_directory()
         .ok_or_else(|| Error::Protocol("local MFT staging directory is unavailable".into()))?;
-    let mut stage = super::direct_traversal_stage::DirectTraversalStage::new(
-        handle.id,
-        &handle.path,
-        directory,
-    )?;
+    let stage = Arc::new(Mutex::new(
+        super::direct_traversal_stage::DirectTraversalStage::new(
+            handle.id,
+            &handle.path,
+            directory,
+        )?,
+    ));
+    observer.attach_stage(stage.clone())?;
     let mut position = 1usize;
-    while let Some((parent, path, _)) = stage.next()? {
+    loop {
+        let next = stage.lock().map_err(|_| Error::DirectResnapshot)?.next()?;
+        let Some((parent, path, _)) = next else { break };
         let mut pager = DirectDirectoryPager::new(
             handle.root.clone(),
             Some(parent),
@@ -401,7 +379,11 @@ async fn visit_existing_attempt(
             }) {
                 return Err(Error::DirectResnapshot);
             }
-            stage.append(parent, &page.entries, position)?;
+            stage.lock().map_err(|_| Error::DirectResnapshot)?.append(
+                parent,
+                &page.entries,
+                position,
+            )?;
             observer.page(&page.entries)?;
             for item in &page.entries {
                 if item.entry.kind == EntryKind::File {
@@ -412,6 +394,12 @@ async fn visit_existing_attempt(
                 .checked_add(page.entries.len())
                 .ok_or_else(|| Error::Protocol("direct MFT traversal position overflow".into()))?;
         }
+    }
+    client
+        .verify_direct_mft_root(&handle.root, &handle.instance)
+        .await?;
+    while !observer.finish_batch(256)? {
+        tokio::task::yield_now().await;
     }
     client
         .verify_direct_mft_root(&handle.root, &handle.instance)
@@ -484,16 +472,12 @@ async fn load_mode(
     requested: &Path,
     progress: &dyn LoadingReporter,
     live: bool,
-    observer: Option<&dyn DirectReadObserver>,
 ) -> Result<Snapshot, Error> {
     let handle = wait_for_directory(
         || client.resolve_direct_mft_directory(requested, 1_000_000),
         progress,
     )
     .await?;
-    if let Some(observer) = observer {
-        observer.begin(&handle)?;
-    }
     let pending = Arc::new(Mutex::new(PendingUpdates::new(handle.path.clone())));
     let mut stream = if live {
         let subscription = client
@@ -535,47 +519,10 @@ async fn load_mode(
     };
     let mut entries = vec![root];
     let mut parents = vec![usize::MAX];
-    let mut stage = if observer.is_some() {
-        let directory = client
-            .direct_stage_directory()
-            .ok_or_else(|| Error::Protocol("local MFT staging directory is unavailable".into()))?;
-        Some(super::direct_traversal_stage::DirectTraversalStage::new(
-            handle.id,
-            &handle.path,
-            directory,
-        )?)
-    } else {
-        None
-    };
-    let mut ids = if stage.is_none() {
-        HashSet::from([handle.id])
-    } else {
-        HashSet::new()
-    };
+    let mut ids = HashSet::from([handle.id]);
     let mut path_bytes = handle.path.as_os_str().len().saturating_mul(8);
-    let mut queue = if stage.is_none() {
-        VecDeque::from([0usize])
-    } else {
-        VecDeque::new()
-    };
-    loop {
-        let parent_index = if let Some(stage) = stage.as_mut() {
-            let Some((id, path, position)) = stage.next()? else {
-                break;
-            };
-            if entries
-                .get(position)
-                .is_none_or(|entry| entry.id != id || entry.path != path)
-            {
-                return Err(Error::DirectResnapshot);
-            }
-            position
-        } else {
-            let Some(position) = queue.pop_front() else {
-                break;
-            };
-            position
-        };
+    let mut queue = VecDeque::from([0usize]);
+    while let Some(parent_index) = queue.pop_front() {
         let parent = entries[parent_index].id;
         let directory = entries[parent_index].path.clone();
         // Every parent has already been accepted under a unique path. Within
@@ -606,11 +553,11 @@ async fn load_mode(
                 let entry = &indexed.entry;
                 if entry.parent != Some(parent)
                     || entry.path.parent() != Some(directory.as_path())
-                    || (stage.is_none() && !ids.insert(entry.id))
+                    || !ids.insert(entry.id)
                     || !entry
                         .path
                         .file_name()
-                        .is_some_and(|name| stage.is_some() || names.insert(name.to_os_string()))
+                        .is_some_and(|name| names.insert(name.to_os_string()))
                 {
                     return Err(Error::DirectResnapshot);
                 }
@@ -627,15 +574,9 @@ async fn load_mode(
                     ));
                 }
             }
-            if let Some(stage) = stage.as_mut() {
-                stage.append(parent, &page.entries, entries.len())?;
-            }
-            if let Some(observer) = observer {
-                observer.page(&page.entries)?;
-            }
             for indexed in page.entries {
                 let entry = indexed.entry;
-                if stage.is_none() && entry.kind == EntryKind::Directory {
+                if entry.kind == EntryKind::Directory {
                     queue.push_back(entries.len());
                 }
                 if entry.kind == EntryKind::File {

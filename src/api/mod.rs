@@ -10,7 +10,7 @@ pub mod direct_mft;
 pub(crate) mod direct_preview;
 pub mod direct_snapshot;
 pub mod direct_supervisor;
-mod direct_traversal_stage;
+pub(crate) mod direct_traversal_stage;
 mod forced_refresh;
 mod foreground;
 mod freshness_session;

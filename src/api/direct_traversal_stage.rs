@@ -1,24 +1,32 @@
 //! Disposable uniqueness and directory queue for a direct-MFT read.
 //!
-//! This stage stores path identity only, never file sizes or timestamps. It
-//! lives in a protected temporary directory and is removed when dropped.
+//! This stage stores identities and observation digests, never raw file sizes
+//! or timestamps. It lives in a protected directory and is removed on drop.
 use std::{
     io,
     path::{Path, PathBuf},
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
 
 use crate::{
     index::{IndexedEntry, NativePath, preview::require_preview_space},
-    snapshot::{EntryId, EntryKind},
+    snapshot::{Entry, EntryId, EntryKind, Snapshot},
 };
 
 use super::Error;
 
 const SPACE_CHECK_INTERVAL: usize = 256;
 
-pub(super) struct DirectTraversalStage {
+struct StoredIdentity {
+    parent: Vec<u8>,
+    name: Vec<u8>,
+    kind: i64,
+    digest: Option<Vec<u8>>,
+}
+
+pub(crate) struct DirectTraversalStage {
     // The connection must close before the temporary file is removed on Windows.
     connection: Connection,
     _file: tempfile::TempPath,
@@ -60,7 +68,8 @@ impl DirectTraversalStage {
         let connection = Connection::open(&file).map_err(storage)?;
         connection.execute_batch(
             "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
-             CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, UNIQUE(parent, name)) WITHOUT ROWID;\
+             CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
+             CREATE TABLE objects (identity BLOB PRIMARY KEY, singleton INTEGER NOT NULL, links BLOB) WITHOUT ROWID;\
              CREATE TABLE queue (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, position INTEGER NOT NULL);",
         ).map_err(storage)?;
         let mut stage = Self {
@@ -72,7 +81,7 @@ impl DirectTraversalStage {
         stage
             .connection
             .execute(
-                "INSERT INTO seen(id, parent, name) VALUES (?1, ?1, X'')",
+                "INSERT INTO seen(id, parent, name, kind, digest) VALUES (?1, ?1, X'', 1, NULL)",
                 params![root.0.to_be_bytes().as_slice()],
             )
             .map_err(storage)?;
@@ -104,44 +113,141 @@ impl DirectTraversalStage {
             self.since_space_check = 0;
         }
         let transaction = self.connection.transaction().map_err(storage)?;
-        for (offset, indexed) in entries.iter().enumerate() {
-            let entry = &indexed.entry;
-            if entry.parent != Some(parent) {
-                return Err(Error::DirectResnapshot);
-            }
-            let name = entry.path.file_name().ok_or(Error::DirectResnapshot)?;
-            let id = entry.id.0.to_be_bytes();
-            let parent_bytes = parent.0.to_be_bytes();
-            let name = NativePath::new(Path::new(name));
-            match transaction.execute(
-                "INSERT INTO seen(id, parent, name) VALUES (?1, ?2, ?3)",
-                params![id.as_slice(), parent_bytes.as_slice(), name.0],
-            ) {
-                Ok(_) => {}
-                Err(rusqlite::Error::SqliteFailure(error, _))
-                    if error.code == rusqlite::ErrorCode::ConstraintViolation =>
-                {
+        {
+            let mut insert_seen = transaction
+                .prepare_cached(
+                    "INSERT INTO seen(id, parent, name, kind, digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+                )
+                .map_err(storage)?;
+            let mut insert_object = transaction.prepare_cached(
+            "INSERT INTO objects(identity, singleton, links) VALUES (?1, ?2, ?3) ON CONFLICT(identity) DO UPDATE SET links = COALESCE(objects.links, excluded.links) WHERE objects.singleton = 0 AND excluded.singleton = 0 AND (objects.links IS NULL OR excluded.links IS NULL OR objects.links = excluded.links)"
+        ).map_err(storage)?;
+            let mut insert_queue = transaction
+                .prepare_cached("INSERT INTO queue(id, path, position) VALUES (?1, ?2, ?3)")
+                .map_err(storage)?;
+            for (offset, indexed) in entries.iter().enumerate() {
+                let entry = &indexed.entry;
+                if entry.parent != Some(parent) {
                     return Err(Error::DirectResnapshot);
                 }
-                Err(error) => return Err(storage(error)),
-            }
-            if entry.kind == EntryKind::Directory {
-                let position = start
-                    .checked_add(offset)
-                    .and_then(|value| i64::try_from(value).ok())
-                    .ok_or_else(|| {
-                        Error::Protocol("temporary MFT traversal position overflow".into())
-                    })?;
-                transaction
-                    .execute(
-                        "INSERT INTO queue(id, path, position) VALUES (?1, ?2, ?3)",
-                        params![id.as_slice(), NativePath::new(&entry.path).0, position],
-                    )
-                    .map_err(storage)?;
+                let name = entry.path.file_name().ok_or(Error::DirectResnapshot)?;
+                let id = entry.id.0.to_be_bytes();
+                let parent_bytes = parent.0.to_be_bytes();
+                let name = NativePath::new(Path::new(name));
+                let digest = (entry.kind == EntryKind::File)
+                    .then(|| observation_digest(entry))
+                    .transpose()?;
+                match insert_seen.execute(params![
+                    id.as_slice(),
+                    parent_bytes.as_slice(),
+                    name.0,
+                    entry_kind(entry.kind),
+                    digest.as_ref().map(|value| value.as_slice())
+                ]) {
+                    Ok(_) => {}
+                    Err(rusqlite::Error::SqliteFailure(error, _))
+                        if error.code == rusqlite::ErrorCode::ConstraintViolation =>
+                    {
+                        return Err(Error::DirectResnapshot);
+                    }
+                    Err(error) => return Err(storage(error)),
+                }
+                if entry.kind == EntryKind::File
+                    && let Some(object) = entry.object
+                {
+                    let mut identity = [0_u8; 24];
+                    identity[..8].copy_from_slice(&object.volume.to_be_bytes());
+                    identity[8..].copy_from_slice(&object.file.to_be_bytes());
+                    let singleton = indexed.links == Some(1);
+                    let links = indexed.links.map(u64::to_be_bytes);
+                    if insert_object
+                        .execute(params![
+                            identity.as_slice(),
+                            singleton,
+                            links.as_ref().map(|value| value.as_slice())
+                        ])
+                        .map_err(storage)?
+                        != 1
+                    {
+                        return Err(Error::DirectResnapshot);
+                    }
+                }
+                if entry.kind == EntryKind::Directory {
+                    let position = start
+                        .checked_add(offset)
+                        .and_then(|value| i64::try_from(value).ok())
+                        .ok_or_else(|| {
+                            Error::Protocol("temporary MFT traversal position overflow".into())
+                        })?;
+                    insert_queue
+                        .execute(params![
+                            id.as_slice(),
+                            NativePath::new(&entry.path).0,
+                            position
+                        ])
+                        .map_err(storage)?;
+                }
             }
         }
         transaction.commit().map_err(storage)?;
         self.since_space_check = self.since_space_check.saturating_add(entries.len());
+        Ok(())
+    }
+
+    /// Validate visible identities and file observations without storing raw metadata.
+    #[cfg(test)]
+    pub fn verify_entries(&self, page: &Snapshot) -> Result<(), Error> {
+        self.verify_entries_cancellable(page, &|| false)
+    }
+
+    pub fn verify_entries_cancellable(
+        &self,
+        page: &Snapshot,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), Error> {
+        let mut query = self
+            .connection
+            .prepare_cached("SELECT parent, name, kind, digest FROM seen WHERE id = ?1")
+            .map_err(storage)?;
+        for (index, entry) in page
+            .entries()
+            .filter(|entry| entry.id != page.root().id)
+            .enumerate()
+        {
+            if index % 256 == 0 && cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let id = entry.id.0.to_be_bytes();
+            let row: Option<StoredIdentity> = query
+                .query_row(params![id.as_slice()], |row| {
+                    Ok(StoredIdentity {
+                        parent: row.get(0)?,
+                        name: row.get(1)?,
+                        kind: row.get(2)?,
+                        digest: row.get(3)?,
+                    })
+                })
+                .optional()
+                .map_err(storage)?;
+            let Some(stored) = row else {
+                return Err(Error::DirectResnapshot);
+            };
+            let expected_parent = entry.parent.ok_or(Error::DirectResnapshot)?.0.to_be_bytes();
+            let expected_name = NativePath::new(Path::new(
+                entry.path.file_name().ok_or(Error::DirectResnapshot)?,
+            ));
+            let expected_digest = (entry.kind == EntryKind::File)
+                .then(|| observation_digest(entry))
+                .transpose()?;
+            if stored.parent != expected_parent
+                || stored.name != expected_name.0
+                || stored.kind != entry_kind(entry.kind)
+                || stored.digest.as_deref()
+                    != expected_digest.as_ref().map(|value| value.as_slice())
+            {
+                return Err(Error::DirectResnapshot);
+            }
+        }
         Ok(())
     }
 
@@ -169,6 +275,26 @@ impl DirectTraversalStage {
         let position = usize::try_from(position).map_err(storage)?;
         Ok(Some((EntryId(u64::from_be_bytes(id)), path, position)))
     }
+}
+
+fn entry_kind(kind: EntryKind) -> i64 {
+    match kind {
+        EntryKind::File => 0,
+        EntryKind::Directory => 1,
+        EntryKind::Symlink => 2,
+        EntryKind::Other => 3,
+    }
+}
+
+fn observation_digest(entry: &Entry) -> Result<[u8; 32], Error> {
+    let data = bincode::serialize(&(
+        entry.object,
+        entry.observed_bytes,
+        entry.modified_at,
+        entry.created_at,
+    ))
+    .map_err(|error| Error::Protocol(format!("cannot encode MFT observation: {error}")))?;
+    Ok(Sha256::digest(data).into())
 }
 
 #[cfg(test)]
@@ -225,6 +351,7 @@ mod tests {
         #[cfg(not(unix))]
         let first = root.join("directory");
         let directory = entry(2, 1, first.clone(), EntryKind::Directory);
+        let directory_entry = directory.entry.clone();
         let file = entry(3, 1, root.join("file"), EntryKind::File);
         let oversized = vec![file.clone(); super::super::MAX_QUERY_PAGE as usize + 1];
         assert!(matches!(
@@ -238,6 +365,52 @@ mod tests {
         stage
             .append(EntryId(1), &[directory, file.clone()], 1)
             .unwrap();
+        let mut root_entry = entry(1, 1, root.join("root"), EntryKind::Directory).entry;
+        root_entry.parent = None;
+        root_entry.path = root.to_owned();
+        let page = |file: Entry| {
+            Snapshot::new(
+                EntryId(1),
+                [root_entry.clone(), directory_entry.clone(), file],
+                crate::snapshot::SnapshotTimes {
+                    started_at: SystemTime::UNIX_EPOCH,
+                    finished_at: SystemTime::UNIX_EPOCH,
+                    reference_at: SystemTime::UNIX_EPOCH,
+                },
+                crate::snapshot::ByteAttribution::OncePerObject,
+                Vec::new(),
+            )
+            .unwrap()
+        };
+        stage.verify_entries(&page(file.entry.clone())).unwrap();
+        assert!(matches!(
+            stage.verify_entries_cancellable(&page(file.entry.clone()), &|| true),
+            Err(Error::Cancelled)
+        ));
+        let mut changed = file.entry.clone();
+        changed.observed_bytes.apparent = Bytes::Known(9);
+        assert!(matches!(
+            stage.verify_entries(&page(changed)),
+            Err(Error::DirectResnapshot)
+        ));
+        let mut changed_directory = directory_entry.clone();
+        changed_directory.path = root.join("renamed");
+        let changed_page = Snapshot::new(
+            EntryId(1),
+            [root_entry.clone(), changed_directory, file.entry.clone()],
+            crate::snapshot::SnapshotTimes {
+                started_at: SystemTime::UNIX_EPOCH,
+                finished_at: SystemTime::UNIX_EPOCH,
+                reference_at: SystemTime::UNIX_EPOCH,
+            },
+            crate::snapshot::ByteAttribution::OncePerObject,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(matches!(
+            stage.verify_entries(&changed_page),
+            Err(Error::DirectResnapshot)
+        ));
         assert_eq!(stage.next().unwrap(), Some((EntryId(2), first, 1)));
         assert_eq!(stage.next().unwrap(), None);
         assert!(matches!(
@@ -249,6 +422,46 @@ mod tests {
             stage.append(EntryId(1), &[duplicate_name], 3),
             Err(Error::DirectResnapshot)
         ));
+        let object = crate::snapshot::ObjectId {
+            volume: 1,
+            file: 50,
+        };
+        let mut one = entry(5, 1, root.join("one"), EntryKind::File);
+        one.entry.object = Some(object);
+        let mut conflicting = entry(6, 1, root.join("alias"), EntryKind::File);
+        conflicting.entry.object = Some(object);
+        conflicting.links = Some(2);
+        assert!(matches!(
+            stage.append(EntryId(1), &[one.clone(), conflicting], 3),
+            Err(Error::DirectResnapshot)
+        ));
+        stage.append(EntryId(1), &[one], 3).unwrap();
+        let mut multi = entry(7, 1, root.join("multi-a"), EntryKind::File);
+        multi.entry.object = Some(crate::snapshot::ObjectId {
+            volume: 1,
+            file: 70,
+        });
+        multi.links = Some(2);
+        let mut alias = entry(8, 1, root.join("multi-b"), EntryKind::File);
+        alias.entry.object = multi.entry.object;
+        alias.links = Some(2);
+        stage.append(EntryId(1), &[multi, alias], 4).unwrap();
+        let mut changed_links = entry(9, 1, root.join("multi-c"), EntryKind::File);
+        changed_links.entry.object = Some(crate::snapshot::ObjectId {
+            volume: 1,
+            file: 70,
+        });
+        changed_links.links = Some(3);
+        assert!(matches!(
+            stage.append(EntryId(1), &[changed_links], 6),
+            Err(Error::DirectResnapshot)
+        ));
+        let later = entry(10, 1, root.join("later"), EntryKind::Directory);
+        stage.append(EntryId(1), &[later], 1_000_001).unwrap();
+        assert_eq!(
+            stage.next().unwrap(),
+            Some((EntryId(10), root.join("later"), 1_000_001))
+        );
         drop(stage);
         assert!(!stage_path.exists());
         assert!(crate::scan::internal_paths::contains(&stage_path));
