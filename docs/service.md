@@ -6,6 +6,9 @@ be no committed snapshot yet. Status reports progress and the last committed
 revision while a scan runs. Initial-scan status includes the issue count and
 up to three affected paths and error kinds as they are encountered; if the scan
 cannot finish, its final status reports the examples and retry state.
+Before the first complete scan report exists, snapshots describe committed
+stale directories as unverified without guessing the original error. Consult
+service status for the detailed error; a successful retry clears that gap.
 
 For a directory beneath an indexed root, the local reader and server can return
 a scoped snapshot without materializing the rest of the root. A scoped snapshot is

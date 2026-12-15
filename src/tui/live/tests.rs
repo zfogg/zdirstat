@@ -803,6 +803,48 @@ async fn paged_feed_requests_first_scan_when_no_index_exists() {
 }
 
 #[test]
+fn initial_gap_issue_tracks_stale_directory_across_materializations() {
+    let (_temp, root, _index, snapshot) = indexed_tree();
+    let mut data = SnapshotData::from_snapshot(snapshot, None, Vec::new());
+    let branch = data
+        .entries
+        .iter_mut()
+        .find(|entry| entry.path == root.join("branch"))
+        .unwrap();
+    let id = branch.id;
+    branch.stale = true;
+    branch.coverage = crate::snapshot::Coverage::Unobserved;
+    let mut replica = Replica::default();
+    replica
+        .reset(
+            &root,
+            SnapshotResponse {
+                watermark: Revision(1),
+                snapshot: Some(data),
+            },
+        )
+        .unwrap();
+    replica.dirty = true;
+    replica.materialize().unwrap();
+    assert!(
+        replica
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .issues()
+            .iter()
+            .any(|issue| issue.path == root.join("branch")
+                && issue.message.contains("original scan error is unavailable"))
+    );
+    let branch = replica.entries.get_mut(&id).unwrap();
+    branch.stale = false;
+    branch.coverage = crate::snapshot::Coverage::Complete;
+    replica.dirty = true;
+    replica.materialize().unwrap();
+    assert!(replica.snapshot.as_ref().unwrap().issues().is_empty());
+}
+
+#[test]
 fn preview_is_uncommitted_and_reset_is_generation_fenced() {
     let (_temp, root, _index, snapshot) = indexed_tree();
     let data = SnapshotData::from_snapshot(snapshot, None, Vec::new());

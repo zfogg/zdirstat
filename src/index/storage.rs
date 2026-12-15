@@ -24,6 +24,29 @@ const MAX_ANCESTORS: u32 = 4096;
 const MAX_PAGE_ROWS: u32 = 4096;
 pub(super) const MAX_PAYLOAD_BYTES: u32 = 32 * 1024 * 1024;
 
+// During the first managed traversal, an unobserved directory can be committed as
+// stale before there is a completed scan report. Describe that committed
+// state without guessing the underlying OS error, which remains in status.
+pub(crate) fn describe_unreported_initial_gaps<'a>(
+    entries: impl Iterator<Item = &'a Entry>,
+    issues: &mut Vec<ScanIssue>,
+) {
+    let reported: std::collections::HashSet<_> = issues.iter().map(|issue| &issue.path).collect();
+    let capacity = (MAX_SCAN_ISSUES as usize).saturating_sub(issues.len());
+    let added: Vec<_> = entries.filter(|entry| {
+        entry.kind == EntryKind::Directory
+            && entry.stale
+            && entry.coverage != Coverage::Complete
+            && !reported.contains(&entry.path)
+    }).take(capacity).map(|entry| ScanIssue {
+        path: entry.path.clone(),
+        kind: std::io::ErrorKind::Other,
+        message: "directory has stale or incomplete observations; the original scan error is unavailable in this index".into(),
+    }).collect();
+    drop(reported);
+    issues.extend(added);
+}
+
 fn check_page(limit: u32) -> Result<(), Error> {
     if limit > MAX_PAGE_ROWS {
         return Err(Error::limit("index page", MAX_PAGE_ROWS, "rows"));
@@ -1115,6 +1138,7 @@ impl Read {
         }
         let indexed_root_id = indexed.entry.id;
         let scan = self.completed_scan(&root)?;
+        let initial_without_report = scan.is_none();
         let root_key = NativePath::new(&root);
         let reference_at = decode_reference(
             ReadRootReference::builder()
@@ -1170,6 +1194,9 @@ impl Read {
             entries.push(entry);
             Ok(ControlFlow::Continue(()))
         })?;
+        if initial_without_report {
+            describe_unreported_initial_gaps(entries.iter(), &mut issues);
+        }
         Snapshot::new(
             indexed_root_id,
             entries,
@@ -1212,6 +1239,7 @@ impl Read {
             return Ok(None);
         };
         let scan = self.completed_scan(&root.decode()?)?;
+        let initial_without_report = scan.is_none();
         let reference_at = decode_reference(
             ReadRootReference::builder()
                 .path(&root.0)
@@ -1252,6 +1280,9 @@ impl Read {
                 inspect(&indexed)?;
                 Ok(indexed.entry)
             })?;
+        if initial_without_report {
+            describe_unreported_initial_gaps(entries.iter(), &mut issues);
+        }
         Snapshot::new(
             entry.id,
             entries,

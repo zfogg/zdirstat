@@ -1104,6 +1104,9 @@ impl Replica {
             issues.retain(|issue| !issue.path.starts_with(&branch.path));
             issues.extend(branch.scan.issues.iter().cloned());
         }
+        if self.scan.is_none() {
+            crate::index::describe_unreported_initial_gaps(self.entries.values(), &mut issues);
+        }
         self.snapshot = self
             .root
             .zip(self.times)

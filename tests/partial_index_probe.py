@@ -97,6 +97,19 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-partial-probe-") as tmp:
                     )
                 if failed["issues"] < 1 or "PermissionDenied" not in failed["message"]:
                     raise AssertionError("status omitted the permission failure")
+                matching = [
+                    issue
+                    for issue in snapshot["issues"]
+                    if issue["path"] == blocked_key
+                ]
+                if (
+                    len(matching) != 1
+                    or "original scan error is unavailable"
+                    not in matching[0]["message"]
+                ):
+                    raise AssertionError(
+                        f"snapshot omitted the unobserved-directory explanation: {matching}"
+                    )
                 for options in (
                     ["--index-file", str(tmp / "state" / "index.sqlite3")],
                     ["--server", endpoint],
@@ -149,6 +162,13 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-partial-probe-") as tmp:
                             and not entries[blocked_key]["stale"]
                             and entries[blocked_key]["coverage"] == "Complete"
                         ):
+                            if any(
+                                issue["path"] == blocked_key
+                                for issue in latest["issues"]
+                            ):
+                                raise AssertionError(
+                                    "recovered directory retained its initial gap issue"
+                                )
                             print(
                                 "PASS: a forced refresh clears the stale directory after access returns"
                             )
