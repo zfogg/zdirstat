@@ -2724,6 +2724,64 @@ mod tests {
     }
 
     #[test]
+    fn successful_branch_during_initial_retry_does_not_delay_new_changes() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let initial = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[initial]).unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let publication = Publication::Revisions(Box::new(|_| Ok(())));
+        let mut writer = RuntimeWriter::new(index, &publication);
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            ..Settings::default()
+        };
+        let now = Instant::now();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.managed_initial_pending = true;
+            state.initial_retry_attempts = 1;
+            state.managed_change_gate = Some(now);
+            state.retry(&root, root.clone(), now + Duration::from_secs(300));
+            state.enqueue(&root, root.join("a"), now);
+            state.ready_at = now;
+        }
+        let (status, _, _) = take_job(&handle.0, None, now, ScanClass::Changed, None).unwrap();
+        finish_scan(
+            ScanOutcome {
+                status,
+                retries: BTreeSet::new(),
+                update: Ok(Update::changes(root.clone(), revision, Vec::new())),
+            },
+            &settings,
+            &handle.0,
+            &mut writer,
+            &publication,
+            &|_| {},
+        );
+        let gate = {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            assert!(state.managed_initial_pending);
+            assert!(state.retries.contains_key(&root));
+            state.enqueue(&root, root.join("b"), now);
+            state.ready_at = now;
+            state.managed_change_gate.unwrap()
+        };
+        assert!(gate < now + Duration::from_secs(5));
+        let (next, _, _) = take_job(&handle.0, None, gate, ScanClass::Changed, None).unwrap();
+        assert_eq!(next.path, root.join("b"));
+    }
+
+    #[test]
     fn unindexed_initial_branch_does_not_escalate_to_a_root_scan() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
