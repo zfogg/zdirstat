@@ -55,7 +55,7 @@ UPDATE commit_object SET owner = :owner WHERE root = :root AND object_key = :obj
 SELECT owner FROM commit_object WHERE root = :root AND object_key = :object_key;
 
 -- name: PageCommitObjectAliases :many
-SELECT id FROM entries
+SELECT id, path, parent, data FROM entries
 WHERE root = :root AND object = :object_key AND id > :after
 ORDER BY id LIMIT :limit;
 

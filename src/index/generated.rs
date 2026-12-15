@@ -839,10 +839,18 @@ impl<'a> ReadCommitObjectOwnerBuilder<'a, (&'a [u8], &'a [u8])> {
 }
 pub struct PageCommitObjectAliasesRow {
     pub id: i64,
+    pub path: Vec<u8>,
+    pub parent: Option<i64>,
+    pub data: Vec<u8>,
 }
 impl PageCommitObjectAliasesRow {
     pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
-        Ok(Self { id: row.get(0)? })
+        Ok(Self {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            parent: row.get(2)?,
+            data: row.get(3)?,
+        })
     }
 }
 pub struct PageCommitObjectAliases<'a> {
@@ -853,7 +861,7 @@ pub struct PageCommitObjectAliases<'a> {
 }
 impl TypedQuery for PageCommitObjectAliases<'_> {
     const NAME: &'static str = "PageCommitObjectAliases";
-    const SQL: &'static str = r#"SELECT id FROM entries
+    const SQL: &'static str = r#"SELECT id, path, parent, data FROM entries
 WHERE root = :root AND object = :object_key AND id > :after
 ORDER BY id LIMIT :limit"#;
 

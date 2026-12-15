@@ -1423,26 +1423,31 @@ fn visit_object_aliases(
     object: &[u8],
     mut visit: impl FnMut(Record) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    const PAGE_SIZE: u32 = 256;
     let mut after = 0_i64;
     loop {
         let page = PageCommitObjectAliases::builder()
             .root(&root.0)
             .object_key(Some(object))
             .after(after)
-            .limit(256)
+            .limit(i64::from(PAGE_SIZE))
             .build()
-            .map(connection, Ok::<_, rusqlite::Error>)?;
+            .map_bounded(connection, PAGE_SIZE, |item| {
+                u64::try_from(item.id).map_err(|_| Error::Invalid("invalid alias entry ID"))?;
+                record(item.id, item.path, item.parent, &item.data)
+            })?;
         if page.is_empty() {
             return Ok(());
         }
-        for item in page {
-            after = item.id;
-            let id = EntryId(
-                u64::try_from(item.id).map_err(|_| Error::Invalid("invalid alias entry ID"))?,
-            );
-            let alias =
-                by_id(connection, root, id)?.ok_or(Error::Invalid("index alias is missing"))?;
+        // Callers may update alias metadata, but do not insert aliases or
+        // change their object IDs while visiting this transaction's page.
+        let full_page = page.len() == PAGE_SIZE as usize;
+        for alias in page {
+            after = alias.id.0 as i64;
             visit(alias)?;
+        }
+        if !full_page {
+            return Ok(());
         }
     }
 }
