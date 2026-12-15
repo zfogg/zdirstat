@@ -3351,7 +3351,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
         totals: &mut ProvisionalTotals,
         max_work: usize,
         max_children: usize,
-        cancelled: impl FnMut() -> ControlFlow<()>,
+        mut cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<Option<Vec<ObservedLink>>> {
         if totals.failed || totals.checkpoint != self.checkpoint {
             totals.failed = true;
@@ -3361,15 +3361,26 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                 "MFT aggregate checkpoint changed",
             ));
         }
-        let result = self.next_batch(source, identities, max_work, max_children, cancelled);
+        let result = self.next_batch(source, identities, max_work, max_children, &mut cancelled);
         match result {
             Ok(Some(batch)) => {
+                if cancelled().is_break() {
+                    totals.failed = true;
+                    self.failed = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 if let Err(error) = totals.store.batch("BEGIN") {
                     totals.failed = true;
                     self.failed = true;
                     return Err(error);
                 }
                 for item in &batch {
+                    if cancelled().is_break() {
+                        let _ = totals.store.batch("ROLLBACK");
+                        totals.failed = true;
+                        self.failed = true;
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
                     if let Err(error) = totals.apply(totals.next_sequence, item) {
                         let _ = totals.store.batch("ROLLBACK");
                         self.failed = true;
@@ -3391,11 +3402,22 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                         )
                     }));
                 }
+                if cancelled().is_break() {
+                    let _ = totals.store.batch("ROLLBACK");
+                    totals.failed = true;
+                    self.failed = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
                 if let Err(error) = totals.store.batch("COMMIT") {
                     let _ = totals.store.batch("ROLLBACK");
                     totals.failed = true;
                     self.failed = true;
                     return Err(error);
+                }
+                if cancelled().is_break() {
+                    totals.failed = true;
+                    self.failed = true;
+                    return Err(io::ErrorKind::Interrupted.into());
                 }
                 let checkpoint = source.checkpoint();
                 if !matches!(&checkpoint, Ok(current) if *current == self.checkpoint) {
@@ -3409,6 +3431,11 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                     }));
                 }
                 Ok(Some(batch))
+            }
+            Ok(None) if cancelled().is_break() => {
+                totals.failed = true;
+                self.failed = true;
+                Err(io::ErrorKind::Interrupted.into())
             }
             Ok(None) => Ok(None),
             Err(error) => {
@@ -8375,6 +8402,101 @@ mod tests {
                 .is_err()
         );
         assert!(traversal.failed);
+    }
+
+    #[test]
+    fn cancellation_after_discovery_invalidates_provisional_totals() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+
+        // Cancel before starting the aggregate transaction and after its first
+        // item. Both cases must discard the whole provisional generation.
+        for cancel_at in [1, 3] {
+            let root = std::env::temp_dir().join("zdirstat-direct-root");
+            let observed = Cell::new(0);
+            let checks = Cell::new(0);
+            let source = WithMetadata::new(
+                source(),
+                |parent: &Path, link: &LinkIdentity| {
+                    observed.set(observed.get() + 1);
+                    Ok(crate::scan::Observation {
+                        path: parent.join(&link.name),
+                        kind: EntryKind::File,
+                        object: None,
+                        links: Some(1),
+                        bytes: ByteSizes {
+                            apparent: Bytes::Known(1),
+                            allocated: Bytes::Unknown,
+                        },
+                        observed_at: std::time::SystemTime::UNIX_EPOCH,
+                        modified_at: None,
+                        created_at: None,
+                    })
+                },
+                |_, _: &Path| Ok(()),
+            );
+            let checkpoint = source.checkpoint().unwrap();
+            let mut ids = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
+            let mut totals = ProvisionalTotals::temporary(checkpoint.clone()).unwrap();
+            let mut traversal = Traversal::new(
+                checkpoint,
+                DirectoryNode {
+                    reference: 1_u64 << 48,
+                    id: 1,
+                    path: root,
+                },
+                MemoryFrontier::new(4).unwrap(),
+            )
+            .unwrap();
+            let error = traversal
+                .next_batch_with_totals(&source, &mut ids, &mut totals, 3, 2, || {
+                    if observed.get() == 2 {
+                        checks.set(checks.get() + 1);
+                    }
+                    if checks.get() == cancel_at {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .err()
+                .expect("cancelled aggregate must fail");
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(observed.get(), 2);
+            assert_eq!(checks.get(), cancel_at);
+            assert!(totals.failed && traversal.failed);
+            assert!(totals.get(&source, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn cancellation_on_exhausted_frontier_does_not_report_completion() {
+        let source = WithMetadata::new(
+            source(),
+            |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> { unreachable!() },
+            |_, _: &Path| Ok(()),
+        );
+        let checkpoint = source.checkpoint().unwrap();
+        let mut ids = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
+        let mut totals = ProvisionalTotals::temporary(checkpoint.clone()).unwrap();
+        let mut traversal = Traversal::new(
+            checkpoint,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir().join("zdirstat-direct-root"),
+            },
+            MemoryFrontier::new(4).unwrap(),
+        )
+        .unwrap();
+        assert!(traversal.frontier.dequeue().unwrap().is_some());
+        let error = traversal
+            .next_batch_with_totals(&source, &mut ids, &mut totals, 3, 1, || {
+                ControlFlow::Break(())
+            })
+            .err()
+            .expect("cancellation must not report a completed traversal");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(totals.failed && traversal.failed);
     }
 
     #[test]
