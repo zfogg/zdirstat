@@ -17,6 +17,7 @@ use super::{
 };
 
 pub type DirectWorker = (DirectRequestSender, JoinHandle<io::Result<()>>);
+const CHANGE_BATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DirectCandidateState {
@@ -460,7 +461,7 @@ impl DirectSupervisor {
     where
         F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
     {
-        Self::start_inner_with_interval(api, root, registration, factory, Duration::from_secs(600))
+        Self::start_inner_with_interval(api, root, registration, factory, CHANGE_BATCH_INTERVAL)
     }
 
     fn start_inner_with_interval<F>(
@@ -835,19 +836,19 @@ mod tests {
     };
 
     #[test]
-    fn change_gate_admits_first_batch_then_waits_ten_minutes() {
+    fn change_gate_batches_restarts_without_a_long_stale_interval() {
         let mut gate = ChangeGate {
             last: None,
-            interval: Duration::from_secs(600),
+            interval: CHANGE_BATCH_INTERVAL,
         };
         let now = tokio::time::Instant::now();
         assert_eq!(gate.deadline(now), now);
         gate.started(now);
         assert_eq!(
-            gate.deadline(now + Duration::from_secs(4)),
-            now + Duration::from_secs(600)
+            gate.deadline(now + Duration::from_millis(100)),
+            now + CHANGE_BATCH_INTERVAL
         );
-        let later = now + Duration::from_secs(700);
+        let later = now + Duration::from_secs(1);
         assert_eq!(gate.deadline(later), later);
     }
 

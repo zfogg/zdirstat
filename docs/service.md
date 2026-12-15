@@ -105,10 +105,11 @@ and streamed with updated directory totals. The service checks the observed
 watcher generation throughout the pass; this detects reported changes but
 does not prove that no notification was missed. Unknown identities, hard
 links, ambiguous or oversized events, watcher failure, and changes during
-the pass invalidate the generation and require another traversal. The first
-such change-triggered traversal starts promptly; later ones start at most once
-per ten minutes. During that wait the previous generation is invalid, and an
-explicit refresh can request a new one immediately.
+the pass invalidate the generation and require another traversal. Restarts
+are batched at a 500 ms minimum interval and do not overlap for the same root.
+The previous generation remains invalid until replacement data is available;
+an explicit refresh can request a new one immediately. Large roots can take
+longer to traverse, and existing scan pacing limits their resource use.
 After a direct traversal finishes, the service also schedules a full
 reconciliation at the configured `reconcile_seconds`, even if no watcher
 event arrives. The timer starts after completion, so periodic work does not
@@ -365,7 +366,7 @@ For managed walk roots, watcher changes wait for the first initial traversal
 attempt. If it remains incomplete, changes under already indexed directories
 can still be processed between root retries; unindexed branches wait for the
 initial traversal. The first accumulated batch runs immediately; subsequent
-batches start at least ten minutes apart. Changes arriving during a batch join
+batches start at least 500 ms apart. Changes arriving during a batch join
 the next batch. Explicit forced refreshes do not wait for this watcher schedule.
 Foreground and direct-MFT sources use their own refresh behavior.
 

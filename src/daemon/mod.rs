@@ -1824,7 +1824,13 @@ fn finish_scan(
             && status.path != status.root
             && state.managed_batch.is_empty()
         {
-            state.managed_change_gate = Some(now + Duration::from_secs(600));
+            state.managed_change_gate = Some(
+                now + if status.error.is_some() {
+                    Duration::from_secs(600)
+                } else {
+                    MANAGED_CHANGE_BATCH_INTERVAL
+                },
+            );
         }
         let retry_at = now + retry_delay;
         for path in retries {
