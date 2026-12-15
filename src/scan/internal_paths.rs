@@ -78,18 +78,16 @@ pub(crate) fn contains(path: &Path) -> bool {
         .iter()
         .any(|directory| {
             let directory = dunce::simplified(directory);
-            if path.starts_with(directory) {
-                return true;
-            }
             #[cfg(target_os = "macos")]
             {
-                private_alias
-                    .as_ref()
-                    .is_some_and(|alias| alias.starts_with(directory))
+                path.starts_with(directory)
+                    || private_alias
+                        .as_ref()
+                        .is_some_and(|alias| alias.starts_with(directory))
             }
             #[cfg(not(target_os = "macos"))]
             {
-                false
+                path.starts_with(directory)
             }
         })
 }
