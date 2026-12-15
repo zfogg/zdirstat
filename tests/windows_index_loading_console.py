@@ -190,7 +190,17 @@ def main():
                         )
                         self.send_header("Content-Length", str(len(data)))
                         self.end_headers()
-                        self.wfile.write(data)
+                        if (
+                            self.path == "/v1/scoped-snapshot"
+                            and response.status == 200
+                        ):
+                            step = max(1, (len(data) + 7) // 8)
+                            for start in range(0, len(data), step):
+                                self.wfile.write(data[start : start + step])
+                                self.wfile.flush()
+                                time.sleep(0.15)
+                        else:
+                            self.wfile.write(data)
 
                 do_GET = forward
                 do_POST = forward
@@ -294,6 +304,12 @@ def main():
             frames = set(
                 re.findall(r"Loading index from server\s+\d+/\?\s+([·►◄● ]{4})", output)
             )
+            downloads = [
+                (int(loaded), int(total))
+                for loaded, total in re.findall(
+                    r"Downloading index bytes\s+(\d+)/(\d+)", output
+                )
+            ]
             if (
                 terminal.isalive()
                 or terminal.exitstatus != 0
@@ -303,11 +319,17 @@ def main():
                     not no_directory
                     and not re.search(r"Loading index from server\s+0/1", output)
                 )
+                or (
+                    not no_directory
+                    and not any(0 < loaded < total for loaded, total in downloads)
+                )
             ):
                 raise RuntimeError(
                     f"remote CLI loading failed: exit={terminal.exitstatus}, frames={frames}, output={output!r}"
                 )
             print("PASS: remote CLI loading animates before its indexed output")
+            if not no_directory:
+                print("PASS: remote CLI reports intermediate download-byte progress")
             if race and (
                 len(scoped_statuses) < 2
                 or ("--revision-race" in sys.argv[2:] and 409 not in scoped_statuses)

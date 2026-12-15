@@ -15,6 +15,7 @@ pub enum LoadingKind {
     LocalIndex,
     IndexMigration,
     RemoteIndex,
+    RemoteIndexBytes,
     RemoteMftRoot,
     RemoteMftDirectory,
 }
@@ -26,6 +27,7 @@ impl LoadingKind {
             Self::LocalIndex => "Loading index",
             Self::IndexMigration => "Copying index",
             Self::RemoteIndex => "Loading index from server",
+            Self::RemoteIndexBytes => "Downloading index bytes",
             Self::RemoteMftRoot => "Checking server MFT root entries",
             Self::RemoteMftDirectory => "Loading server MFT directory entries",
         }
@@ -154,6 +156,7 @@ pub fn progress_line_for_width(
         LoadingKind::Files => "Scanning",
         LoadingKind::Mft => "MFT",
         LoadingKind::LocalIndex | LoadingKind::RemoteIndex => "Loading",
+        LoadingKind::RemoteIndexBytes => "Downloading bytes",
         LoadingKind::IndexMigration => "Copying",
         LoadingKind::RemoteMftRoot | LoadingKind::RemoteMftDirectory => "MFT loading",
     };

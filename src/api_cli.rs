@@ -734,6 +734,13 @@ pub(super) fn open_existing(
             .map_err(|error| connect_error(&client, error).into());
     }
     let runtime = runtime()?;
+    let download = |completed, total| {
+        tracker.update(
+            zdirstat::loading::LoadingKind::RemoteIndexBytes,
+            completed,
+            total,
+        );
+    };
     let resolve =
         || runtime.block_on(client.existing_index_directory(&root, &canonical, true, true));
     let mut initial = match resolve() {
@@ -749,10 +756,11 @@ pub(super) fn open_existing(
             0,
             Some(selected.directory.descendants.files),
         );
-        let response = runtime.block_on(client.scoped_snapshot_at(
+        let response = runtime.block_on(client.scoped_snapshot_at_with_progress(
             &selected.source.path,
             &selected.directory.path,
             Some(selected.revision),
+            &download,
         ));
         match response {
             Ok(response) if response.watermark != selected.revision => {}
@@ -765,9 +773,12 @@ pub(super) fn open_existing(
             // Keep existing reads available on a busy service. The count
             // from the older revision is no longer reliable.
             tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
-            match runtime
-                .block_on(client.scoped_snapshot(&selected.source.path, &selected.directory.path))
-            {
+            match runtime.block_on(client.scoped_snapshot_at_with_progress(
+                &selected.source.path,
+                &selected.directory.path,
+                None,
+                &download,
+            )) {
                 Ok(response) => return finish_scoped_snapshot(response, selected, &tracker),
                 Err(api::Error::Response { status: 404, .. }) => break,
                 Err(error) => {

@@ -740,6 +740,32 @@ impl Client {
         .await
     }
 
+    /// Report bytes received while downloading a scoped snapshot response.
+    /// The synchronous callback must not block; intermediate reports are
+    /// coalesced to at most two per second, with an initial and final report.
+    pub async fn scoped_snapshot_at_with_progress(
+        &self,
+        root: &Path,
+        scope: &Path,
+        watermark: Option<Revision>,
+        progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<SnapshotResponse, Error> {
+        let request = super::ScopedSnapshotAtRequest {
+            root: root.into(),
+            scope: scope.into(),
+            watermark,
+        };
+        let body = serde_json::to_vec(&request).map_err(protocol)?;
+        self.request_with_progress(
+            Method::POST,
+            "/v1/scoped-snapshot",
+            body.into(),
+            false,
+            Some(progress),
+        )
+        .await
+    }
+
     pub async fn query(&self, query: &QueryRequest) -> Result<QueryResult, Error> {
         self.post("/v1/query", query, false).await
     }
@@ -1710,6 +1736,18 @@ impl Client {
         body: Bytes,
         allow_busy: bool,
     ) -> Result<R, Error> {
+        self.request_with_progress(method, path, body, allow_busy, None)
+            .await
+    }
+
+    async fn request_with_progress<R: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &'static str,
+        body: Bytes,
+        allow_busy: bool,
+        progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
+    ) -> Result<R, Error> {
         let operation = telemetry::operation_with_kind(
             "http.client.request",
             &Context::current(),
@@ -1725,7 +1763,14 @@ impl Client {
             },
         );
         let result = self
-            .send_request(method, path, body, allow_busy, operation.context())
+            .send_request(
+                method,
+                path,
+                body,
+                allow_busy,
+                operation.context(),
+                progress,
+            )
             .await;
         operation.finish_result(&result);
         result
@@ -1738,6 +1783,7 @@ impl Client {
         body: Bytes,
         allow_busy: bool,
         context: &Context,
+        progress: Option<&(dyn Fn(u64, Option<u64>) + Send + Sync)>,
     ) -> Result<R, Error> {
         static RESPONSES: Count = Count::new("zdirstat.http.client.responses", "{response}");
         let response = timeout(REQUEST_TIMEOUT, async {
@@ -1768,11 +1814,48 @@ impl Client {
                     }
                     _ => MAX_RESPONSE,
                 };
-                let bytes = Limited::new(response.into_body(), response_limit)
-                    .collect()
-                    .await
-                    .map_err(protocol)?
-                    .to_bytes();
+                let length = response
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.parse::<u64>().ok());
+                if progress.is_some()
+                    && status.is_success()
+                    && length.is_some_and(|length| length > response_limit as u64)
+                {
+                    return Err(protocol("response length limit exceeded"));
+                }
+                let mut body = Limited::new(response.into_body(), response_limit);
+                let bytes = if let Some(progress) = progress.filter(|_| status.is_success()) {
+                    use crate::flow::{InputFlowThrottle, TimedGate};
+                    let mut bytes = Vec::new();
+                    let now = Instant::now();
+                    let mut gate = TimedGate::new(Duration::from_millis(500), now);
+                    gate.changed();
+                    let _ = gate.take_ready(now);
+                    let mut last_reported = 0;
+                    progress(0, length);
+                    while let Some(frame) = body.frame().await {
+                        let frame = frame.map_err(protocol)?;
+                        if let Ok(data) = frame.into_data() {
+                            bytes.try_reserve(data.len()).map_err(protocol)?;
+                            bytes.extend_from_slice(&data);
+                            let completed = bytes.len() as u64;
+                            gate.changed();
+                            if gate.take_ready(Instant::now()) {
+                                progress(completed, length.filter(|total| completed <= *total));
+                                last_reported = completed;
+                            }
+                        }
+                    }
+                    let completed = bytes.len() as u64;
+                    if completed != last_reported {
+                        progress(completed, length.filter(|total| completed <= *total));
+                    }
+                    Bytes::from(bytes)
+                } else {
+                    body.collect().await.map_err(protocol)?.to_bytes()
+                };
                 Ok::<_, Error>((status, bytes))
             };
             tokio::pin!(connection, result);
