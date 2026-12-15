@@ -46,6 +46,9 @@ pub async fn timeout_on_inactivity<F: Future>(
 #[serde(rename_all = "snake_case")]
 pub enum LoadingKind {
     Files,
+    /// A client-side display phase; this is never sent over the wire.
+    #[serde(skip)]
+    RecheckingFiles,
     Mft,
     LocalIndex,
     IndexMigration,
@@ -58,6 +61,7 @@ impl LoadingKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Files => "Scanning files",
+            Self::RecheckingFiles => "Rechecking files",
             Self::Mft => "Scanning MFT",
             Self::LocalIndex => "Loading index",
             Self::IndexMigration => "Copying index",
@@ -145,7 +149,10 @@ pub fn progress_line(progress: LoadingProgress, frame: usize, unicode: bool) -> 
     let total = progress
         .total
         .map_or_else(|| "?".to_owned(), |total| total.to_string());
-    let bar = if progress.kind == LoadingKind::Files {
+    let bar = if matches!(
+        progress.kind,
+        LoadingKind::Files | LoadingKind::RecheckingFiles
+    ) {
         progress
             .total
             .map(|found| {
@@ -189,6 +196,7 @@ pub fn progress_line_for_width(
     }
     let label = match progress.kind {
         LoadingKind::Files => "Scanning",
+        LoadingKind::RecheckingFiles => "Rechecking",
         LoadingKind::Mft => "MFT",
         LoadingKind::LocalIndex | LoadingKind::RemoteIndex => "Loading",
         LoadingKind::RemoteIndexBytes => "Downloading bytes",

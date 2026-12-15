@@ -251,6 +251,8 @@ pub enum ForcedRefreshUpdate {
     Committed {
         watermark: Revision,
     },
+    /// Scan progress adapted for a local loading display.
+    Progress(crate::loading::LoadingProgress),
     Preview(Snapshot),
     /// A bounded paged preview and its scan-local progress.
     Paged {
@@ -401,6 +403,7 @@ async fn initial_scan_attempt(
         Result<Option<super::PreviewDirectoryPage>, super::Error>,
     )>::new();
     let mut last = None;
+    let mut last_loading: Option<(crate::loading::LoadingProgress, Instant)> = None;
     let mut requested = None;
     let mut poll = tokio::time::interval(Duration::from_millis(250));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -427,6 +430,13 @@ async fn initial_scan_attempt(
             }
             _ = poll.tick() => {
                 let status = client.status().await.map_err(InitialScanError::api)?;
+                if let Some(progress) = status.progress.iter().find(|progress| dunce::simplified(&progress.root) == dunce::simplified(root))
+                    && let Some(loading) = progress.display_loading()
+                    && last_loading.is_none_or(|(previous, at)| previous.kind != loading.kind || (previous != loading && at.elapsed() >= PREVIEW_PAGE_INTERVAL))
+                {
+                    publish(ForcedRefreshUpdate::Progress(loading));
+                    last_loading = Some((loading, Instant::now()));
+                }
                 let selected = status.roots.iter().find(|item| dunce::simplified(&item.root) == dunce::simplified(root)).ok_or_else(|| InitialScanError::Retry("configured root is temporarily unavailable".into()))?;
                 if selected.revision != Revision(0) {
                     match client.resolve_directory_scope(root, scope, status.watermark, 4096).await {

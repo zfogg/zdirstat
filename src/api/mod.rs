@@ -181,6 +181,22 @@ pub struct Progress {
     pub loading: Option<crate::loading::LoadingProgress>,
 }
 
+impl Progress {
+    /// Adapt a compatible wire progress message to the local display phase.
+    pub fn display_loading(&self) -> Option<crate::loading::LoadingProgress> {
+        let mut loading = self.loading?;
+        if loading.kind == crate::loading::LoadingKind::Files
+            && self
+                .message
+                .as_deref()
+                .is_some_and(|message| message.starts_with(CATCH_UP_MESSAGE))
+        {
+            loading.kind = crate::loading::LoadingKind::RecheckingFiles;
+        }
+        Some(loading)
+    }
+}
+
 impl From<crate::daemon::Progress> for Progress {
     fn from(progress: crate::daemon::Progress) -> Self {
         let phase = if progress.committing {

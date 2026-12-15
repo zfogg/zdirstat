@@ -7,8 +7,8 @@ revision while a scan runs. Initial-scan status includes the issue count and
 up to three affected paths and error kinds as they are encountered; if the scan
 cannot finish, its final status reports the examples and retry state.
 After an interrupted initial walk resumes, it performs a catch-up pass over
-previously visited directories before reporting completion. The TUI labels
-this phase “Rechecking” and status reports it in the message field. File
+previously visited directories before reporting completion. CLI loading and
+the TUI label this phase “Rechecking,” and status reports it in the message field. File
 progress counts restart for that pass; the cumulative observation count can
 therefore exceed the number of files. Both passes obey the configured scan
 pacing, so a restart can take longer than a single traversal.

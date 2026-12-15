@@ -107,6 +107,8 @@ add `--separate` to run the indexer and server as independent processes,
 checks the view and later updates recover through the local bridge. Add
 `--small` to use a smaller, more slowly paced tree for constrained hosts, and
 `--expect-catch-up` with `--restart-indexer` to check the rechecking label.
+Adding `--hold-preview-until-catch-up` verifies that label and counts before
+the first committed-page handoff.
 On Linux, `python tests/partial_index_probe.py target/debug/zdirstat --automatic`
 checks recovery after a denied directory becomes readable and verifies that
 later changes in that directory are indexed. Run it as a non-root user.

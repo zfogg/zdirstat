@@ -102,8 +102,11 @@ def main():
         environment["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "12" if small else "30"
         separate = "--separate" in sys.argv[2:]
         restart_indexer = "--restart-indexer" in sys.argv[2:]
+        hold_preview = "--hold-preview-until-catch-up" in sys.argv[2:]
         if restart_indexer and not separate:
             raise ValueError("--restart-indexer requires --separate")
+        if hold_preview and not restart_indexer:
+            raise ValueError("--hold-preview-until-catch-up requires --restart-indexer")
         database = base / "index.sqlite3"
         indexer = None
         server = None
@@ -197,6 +200,7 @@ def main():
             disconnect_stream = "--disconnect-stream" in sys.argv[2:]
             disconnected = threading.Event()
             indexer_restarted = threading.Event()
+            release_preview = threading.Event()
             injection_lock = threading.Lock()
             port = int(endpoint.rsplit(":", 1)[1])
 
@@ -218,6 +222,7 @@ def main():
                                         restart_indexer
                                         and not indexer_restarted.is_set()
                                     )
+                                    or (hold_preview and not release_preview.is_set())
                                 ) and line.startswith(b"POST /v1/directory ")
                                 if should_inject:
                                     injected.set()
@@ -307,7 +312,19 @@ def main():
                 captured = (captured + chunk)[-12000:]
                 stream.feed(chunk)
                 text = "\n".join(screen.display)
-                saw_catch_up |= "Rechecking" in text
+                if hold_preview:
+                    catch_up = re.search(r"Rechecking files\s+(\d+)/(\d+)", text)
+                    if catch_up:
+                        completed, found = map(int, catch_up.groups())
+                        if completed > found or (small and completed >= 96):
+                            raise AssertionError(
+                                "preview replaced catch-up counts with the earlier scan totals"
+                            )
+                        saw_catch_up = True
+                else:
+                    saw_catch_up |= "Rechecking" in text
+                if saw_catch_up:
+                    release_preview.set()
                 saw_progress |= bool(re.search(r"Scanning files\s+\d+/\d+", text))
                 if "a-leader" in text or re.search(r"file-\d{4}", text):
                     with urllib.request.urlopen(
@@ -373,6 +390,8 @@ def main():
                         raise AssertionError(
                             "resumed scan never displayed its catch-up phase"
                         )
+                    if hold_preview and not release_preview.is_set():
+                        raise AssertionError("initial preview did not display catch-up")
                     if inject_conflict and not injected.is_set():
                         raise AssertionError(
                             "no directory request received the fixture conflict"

@@ -97,6 +97,20 @@ fn resumed_initial_walk_reports_its_catch_up_pass() {
         api_progress.message.as_deref(),
         Some("Rechecking previously visited directories")
     );
+    let display = api_progress.display_loading().unwrap();
+    assert_eq!(
+        display.kind,
+        zdirstat::loading::LoadingKind::RecheckingFiles
+    );
+    assert!(zdirstat::loading::progress_line(display, 0, true).contains("Rechecking files 0/0"));
+    assert_eq!(
+        serde_json::to_value(&api_progress).unwrap()["loading"]["kind"],
+        "files"
+    );
+    assert!(
+        serde_json::to_value(display).is_err(),
+        "the display-only phase must never be sent on the wire"
+    );
     drop(runtime);
 }
 

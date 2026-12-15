@@ -947,6 +947,9 @@ pub(super) fn open_server_refreshed(
             &refresh_root,
             |update| match update {
                 api::ForcedRefreshUpdate::Committed { .. } => {}
+                api::ForcedRefreshUpdate::Progress(progress) => {
+                    tracker.update(progress.kind, progress.completed, progress.total)
+                }
                 api::ForcedRefreshUpdate::Preview(snapshot) => {
                     let files = snapshot
                         .entries()
@@ -1073,7 +1076,7 @@ async fn first_snapshot(
                             {
                                 deadline = Instant::now() + idle_timeout;
                                 if let Some(tracker) = tracker {
-                                    let loading = progress.loading.unwrap_or(
+                                    let loading = progress.display_loading().unwrap_or(
                                         zdirstat::loading::LoadingProgress {
                                             kind: zdirstat::loading::LoadingKind::RemoteIndex,
                                             completed: progress.observed,
@@ -1129,7 +1132,7 @@ async fn first_snapshot(
                 if let Some(tracker) = tracker {
                     let loading = last_progress
                         .as_ref()
-                        .and_then(|progress| progress.loading)
+                        .and_then(|progress| progress.display_loading())
                         .unwrap_or(zdirstat::loading::LoadingProgress {
                             kind: zdirstat::loading::LoadingKind::RemoteIndex,
                             completed: 0,

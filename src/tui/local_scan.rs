@@ -596,9 +596,11 @@ impl LocalScanView {
             self.clear_remote_preview(placeholder);
             *epoch = Some(descriptor.epoch);
         }
-        self.progress.kind = LoadingKind::Files;
-        self.progress.completed = descriptor.files_sized;
-        self.progress.total = Some(descriptor.files_found.max(descriptor.files_sized));
+        if self.progress.kind != LoadingKind::RecheckingFiles {
+            self.progress.kind = LoadingKind::Files;
+            self.progress.completed = descriptor.files_sized;
+            self.progress.total = Some(descriptor.files_found.max(descriptor.files_sized));
+        }
         if let Some(page) = page
             && let Ok(snapshot) = provisional_page_snapshot(page)
         {
@@ -1248,13 +1250,16 @@ impl LocalScanFeed {
                         }
                         updates.send_modify(|state| match update {
                             crate::api::ForcedRefreshUpdate::Committed { .. } => {}
+                            crate::api::ForcedRefreshUpdate::Progress(progress) => state.progress = progress,
                             crate::api::ForcedRefreshUpdate::Preview(snapshot) => {
                                 preview_epoch = None;
                                 if let Ok(mut page) = published_page.lock() { *page = None; }
                                 let files = snapshot.entries().filter(|entry| entry.kind == EntryKind::File).count();
-                                state.progress.kind = LoadingKind::Files;
-                                state.progress.completed = files as u64;
-                                state.progress.total = None;
+                                if state.progress.kind != LoadingKind::RecheckingFiles {
+                                    state.progress.kind = LoadingKind::Files;
+                                    state.progress.completed = files as u64;
+                                    state.progress.total = None;
+                                }
                                 let scoped = snapshot.entries().find(|entry| entry.path == selected_scope).and_then(|entry| snapshot.subtree(entry.id));
                                 state.snapshot = Some(scoped.map(Arc::new).unwrap_or_else(|| placeholder.clone()));
                                 state.problem = None;
