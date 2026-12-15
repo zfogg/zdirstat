@@ -4453,9 +4453,15 @@ where
         .clone();
     // Include notifications seen while the volume was reopening. If that
     // interval lost coverage, discard ordering hints and scan normally.
-    let hints = match &continuous_owner {
-        Some(watch) => super::direct_changes::merge_complete_batches(hints, watch.drain()),
-        None => hints,
+    let (continuous, hints) = match &continuous_owner {
+        Some(watch) => {
+            let (signal, baseline, later) = watch.begin_batch()?;
+            (
+                Some((signal, baseline)),
+                super::direct_changes::merge_complete_batches(hints, later),
+            )
+        }
+        None => (None, hints),
     };
     let changed_paths = hints
         .as_ref()
@@ -4481,22 +4487,23 @@ where
     } else {
         None
     };
-    let signal = match (&continuous_owner, &local_watch) {
-        (Some(watch), _) => watch.signal(),
+    let signal = match (&continuous, &local_watch) {
+        (Some((signal, _)), _) => signal.clone(),
         (None, Some(watch)) => watch.signal(),
         (None, None) => return Err(io::Error::other("direct MFT watcher unavailable")),
     };
-    let baseline_for_worker = signal.generation()?;
-    let continuous = continuous_owner.as_ref().map(|watch| watch.signal());
-    // When present these are clones of the same watch; one read avoids a
-    // change slipping between two independently sampled baselines.
-    let continuous_baseline = continuous.as_ref().map(|_| baseline_for_worker);
+    let baseline_for_worker = match &continuous {
+        Some((_, baseline)) => *baseline,
+        None => signal.generation()?,
+    };
     let change_observed = requests.startup.change_observed.clone();
     let checked_checkpoint = || {
         checked_observed_checkpoint(
             &signal,
             baseline_for_worker,
-            continuous.as_ref().zip(continuous_baseline),
+            continuous
+                .as_ref()
+                .map(|(signal, baseline)| (signal, *baseline)),
             &change_observed,
             &checkpoint,
         )

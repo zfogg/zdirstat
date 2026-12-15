@@ -183,6 +183,18 @@ impl ContinuousHints {
         }
         self.pending.drain()
     }
+
+    /// Fence setup before consuming hints. Notifications arriving during or
+    /// after the drain must invalidate the replacement, even if its source
+    /// has not finished opening yet.
+    pub(super) fn begin_batch(
+        &self,
+    ) -> io::Result<(ProvisionalChangeSignal, u64, Option<ChangeHints>)> {
+        let signal = self.signal();
+        let baseline = signal.generation()?;
+        let hints = self.drain();
+        Ok((signal, baseline, hints))
+    }
 }
 
 #[derive(Default)]
@@ -452,6 +464,28 @@ mod tests {
             .record(Err(notify::Error::generic("lost events")));
         assert!(continuous.drain().is_none());
         assert!(signal.generation().is_err());
+    }
+
+    #[test]
+    fn replacement_baseline_precedes_setup_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let continuous = ContinuousHints::open(&root).unwrap();
+        let (signal, baseline, hints) = continuous.begin_batch().unwrap();
+        assert!(hints.unwrap().paths.is_empty());
+        // Model a notification after draining hints but before the replacement
+        // source finishes opening. Its baseline must not absorb the event.
+        signal.0.record(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("during-setup"))
+        ));
+        assert!(signal.ensure_unchanged(baseline).is_err());
+        assert!(
+            continuous
+                .drain()
+                .unwrap()
+                .paths
+                .contains(&root.join("during-setup"))
+        );
     }
 
     #[test]
