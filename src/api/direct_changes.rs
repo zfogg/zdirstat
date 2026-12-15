@@ -262,17 +262,24 @@ impl State {
         }
         // Reading the source itself should not continuously invalidate it.
         // Some backends report every open with an unknown mode, including
-        // our own read opens. Ignore those, but not explicit write opens or
-        // close-after-write events. This remains only best-effort detection.
-        if matches!(
+        // our own read opens. Ignore those when they include a path, but not
+        // pathless unknown opens, explicit write opens or close-after-write
+        // events. This remains only best-effort detection.
+        let unknown_open = matches!(
             event.kind,
-            EventKind::Access(
-                AccessKind::Read
-                    | AccessKind::Open(AccessMode::Read)
-                    | AccessKind::Open(AccessMode::Any)
-                    | AccessKind::Close(AccessMode::Read)
-            ) | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
-        ) {
+            EventKind::Access(AccessKind::Open(AccessMode::Any))
+        );
+        if (!unknown_open || !event.paths.is_empty())
+            && matches!(
+                event.kind,
+                EventKind::Access(
+                    AccessKind::Read
+                        | AccessKind::Open(AccessMode::Read)
+                        | AccessKind::Open(AccessMode::Any)
+                        | AccessKind::Close(AccessMode::Read)
+                ) | EventKind::Modify(ModifyKind::Metadata(MetadataKind::AccessTime))
+            )
+        {
             return;
         }
         if let Some(changed) = &self.changed {
@@ -718,12 +725,27 @@ mod tests {
         assert_eq!(state.generation().unwrap(), 1);
         state.record(Ok(Event::new(EventKind::Access(AccessKind::Open(
             AccessMode::Any,
-        )))));
+        )))
+        .add_path(PathBuf::from("/fixture/file"))));
         assert_eq!(state.generation().unwrap(), 1);
         state.record(Ok(Event::new(EventKind::Access(AccessKind::Close(
             AccessMode::Write,
         )))));
         assert_eq!(state.generation().unwrap(), 2);
+    }
+
+    #[test]
+    fn pathless_unknown_open_invalidates_the_provisional_view() {
+        let pending = Arc::new(PendingChanges::new(Path::new("/fixture")));
+        let state = State {
+            pending: Some(pending.clone()),
+            ..State::default()
+        };
+        state.record(Ok(Event::new(EventKind::Access(AccessKind::Open(
+            AccessMode::Any,
+        )))));
+        assert_eq!(state.generation().unwrap(), 1);
+        assert!(pending.take().is_none());
     }
 
     #[test]
