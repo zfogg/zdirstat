@@ -263,6 +263,14 @@ pub struct RootRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSnapshotRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    #[serde(with = "codec::path")]
+    pub scope: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotResponse {
     pub watermark: Revision,
     pub snapshot: Option<SnapshotData>,

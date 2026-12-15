@@ -1185,6 +1185,7 @@ impl Api {
         let router = Router::new()
             .route("/v1/status", get(status))
             .route("/v1/snapshot", post(snapshot))
+            .route("/v1/scoped-snapshot", post(scoped_snapshot))
             .route("/v1/query", post(query))
             .route("/v2/freshness/start", post(freshness_start))
             .route("/v2/freshness/step", post(freshness_step))
@@ -1572,6 +1573,28 @@ async fn snapshot(
         let response = SnapshotResponse {
             watermark: read.watermark(),
             snapshot,
+        };
+        drop(read);
+        let bytes = serde_json::to_vec(&response).map_err(|_| Failure::Internal)?;
+        Ok(([(header::CONTENT_TYPE, "application/json")], bytes).into_response())
+    })
+    .await
+}
+
+async fn scoped_snapshot(
+    State(api): State<Api>,
+    request: Result<Json<super::ScopedSnapshotRequest>, JsonRejection>,
+) -> Result<Response, Failure> {
+    let Json(request) = request.map_err(|_| Failure::BadRequest)?;
+    api.read(move |read| {
+        let root = indexed_root(&read, &request.root)?;
+        let scope = report::scope_in_root(&request.scope, &root).ok_or(Failure::BadRequest)?;
+        let snapshot = read
+            .snapshot_scope(&root, &scope)?
+            .ok_or(Failure::MissingDirectory)?;
+        let response = SnapshotResponse {
+            watermark: read.watermark(),
+            snapshot: Some(SnapshotData::from_snapshot(snapshot, None, Vec::new())),
         };
         drop(read);
         let bytes = serde_json::to_vec(&response).map_err(|_| Failure::Internal)?;

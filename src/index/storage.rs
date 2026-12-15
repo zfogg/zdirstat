@@ -1091,6 +1091,86 @@ impl Read {
         self.snapshot_with(root, |_| Ok(()))
     }
 
+    /// Materialize only a scoped subtree, keeping the source root's scan evidence.
+    pub fn snapshot_scope(&self, root: &Path, scope: &Path) -> Result<Option<Snapshot>, Error> {
+        let root = normalized(root)?;
+        let scope = normalized(scope)?;
+        if !scope.starts_with(&root) {
+            return Err(Error::Invalid("snapshot scope is outside its indexed root"));
+        }
+        let Some(indexed) = self.by_path(&root, &scope)? else {
+            return Ok(None);
+        };
+        if indexed.entry.kind != EntryKind::Directory {
+            return Err(Error::Invalid("snapshot scope is not a directory"));
+        }
+        let indexed_root_id = indexed.entry.id;
+        let scan = self.completed_scan(&root)?;
+        let root_key = NativePath::new(&root);
+        let reference_at = decode_reference(
+            ReadRootReference::builder()
+                .path(&root_key.0)
+                .build()
+                .one(&self.connection)?,
+        )?;
+        let (times, mut issues) = scan.map_or_else(
+            || {
+                (
+                    SnapshotTimes {
+                        started_at: reference_at,
+                        finished_at: reference_at,
+                        reference_at,
+                    },
+                    Vec::new(),
+                )
+            },
+            |scan| {
+                (
+                    SnapshotTimes {
+                        reference_at,
+                        ..scan.times
+                    },
+                    scan.issues,
+                )
+            },
+        );
+        for scan in self.completed_subtree_scans(&root)? {
+            issues.retain(|issue| !issue.path.starts_with(&scan.path));
+            issues.extend(scan.scan.issues);
+        }
+        issues.retain(|issue| issue.path.starts_with(&scope));
+        let mut entries = Vec::new();
+        let mut bytes = 0_u64;
+        self.visit_query_entries::<Error>(&root, Some(&scope), None, &mut |indexed| {
+            if entries.len() >= MAX_ENTRIES as usize {
+                return Err(Error::limit("scoped snapshot", MAX_ENTRIES, "entries"));
+            }
+            bytes = bytes.saturating_add(bincode::serialized_size(&indexed)?);
+            if bytes > u64::from(MAX_MATERIALIZED_BYTES) {
+                return Err(Error::limit(
+                    "scoped snapshot",
+                    MAX_MATERIALIZED_BYTES,
+                    "bytes",
+                ));
+            }
+            let mut entry = indexed.entry;
+            if entry.id == indexed_root_id {
+                entry.parent = None;
+            }
+            entries.push(entry);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Snapshot::new(
+            indexed_root_id,
+            entries,
+            times,
+            ByteAttribution::OncePerObject,
+            issues,
+        )
+        .map(Some)
+        .map_err(Error::Snapshot)
+    }
+
     /// Inspect link evidence while building the same pinned snapshot used by the map.
     pub(crate) fn snapshot_with(
         &self,

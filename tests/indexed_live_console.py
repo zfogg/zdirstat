@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import urllib.error
 
 import pyte
 from winpty import Backend, PtyProcess
@@ -96,6 +97,41 @@ def main():
                 ),
                 server,
             )
+
+            def wire_path(path):
+                return "utf16le:" + str(path).encode("utf-16-le").hex()
+
+            scope_request = urllib.request.Request(
+                endpoint + "/v1/scoped-snapshot",
+                data=json.dumps(
+                    {"root": wire_path(root), "scope": wire_path(requested)}
+                ).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(scope_request, timeout=5) as response:
+                scoped = json.load(response)["snapshot"]
+            paths = {entry["path"] for entry in scoped["entries"]}
+            if (
+                wire_path(sample) not in paths
+                or wire_path(root / "outside-sibling.txt") in paths
+            ):
+                raise RuntimeError("scoped snapshot included the wrong entries")
+            outside_request = urllib.request.Request(
+                endpoint + "/v1/scoped-snapshot",
+                data=json.dumps(
+                    {"root": wire_path(root), "scope": wire_path(temp)}
+                ).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(outside_request, timeout=5).close()
+            except urllib.error.HTTPError as error:
+                if error.code != 400:
+                    raise
+            else:
+                raise RuntimeError("server accepted a snapshot scope outside its root")
 
             cli = subprocess.run(
                 [

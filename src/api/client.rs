@@ -617,6 +617,22 @@ impl Client {
             .await
     }
 
+    pub async fn scoped_snapshot(
+        &self,
+        root: &Path,
+        scope: &Path,
+    ) -> Result<SnapshotResponse, Error> {
+        self.post(
+            "/v1/scoped-snapshot",
+            &super::ScopedSnapshotRequest {
+                root: root.into(),
+                scope: scope.into(),
+            },
+            false,
+        )
+        .await
+    }
+
     pub async fn query(&self, query: &QueryRequest) -> Result<QueryResult, Error> {
         self.post("/v1/query", query, false).await
     }

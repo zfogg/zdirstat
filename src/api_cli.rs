@@ -782,6 +782,35 @@ pub(super) fn open_existing(
             .map_err(|error| connect_error(&client, error).into());
     }
     let initial = existing_remote_directory(&client, &root, &canonical)?;
+    if let Some(initial) = &initial {
+        match runtime()?
+            .block_on(client.scoped_snapshot(&initial.source.path, &initial.directory.path))
+        {
+            Ok(response) => {
+                let snapshot = response
+                    .snapshot
+                    .ok_or("requested indexed directory is unavailable")?
+                    .into_snapshot()?;
+                if snapshot.root().id != initial.directory.id
+                    || snapshot.root().path != initial.directory.path
+                {
+                    return Err("requested indexed directory changed while loading; retry".into());
+                }
+                tracker.update(
+                    zdirstat::loading::LoadingKind::RemoteIndex,
+                    snapshot
+                        .entries()
+                        .filter(|entry| entry.kind == zdirstat::snapshot::EntryKind::File)
+                        .count() as u64,
+                    None,
+                );
+                tracker.finish();
+                return Ok(snapshot);
+            }
+            Err(api::Error::Response { status: 404, .. }) => {} // Older servers lack scoped snapshots.
+            Err(error) => return Err(format!("indexed API {}: {error}", client.endpoint()).into()),
+        }
+    }
     let (source_root, source_canonical) = initial.as_ref().map_or_else(
         || (root.clone(), canonical.clone()),
         |initial| (initial.source.path.clone(), initial.source.path.clone()),

@@ -7,6 +7,11 @@ revision while a scan runs. Initial-scan status includes the issue count and
 up to three affected paths and error kinds as they are encountered; if the scan
 cannot finish, its final status reports the examples and retry state.
 
+For a directory beneath an indexed root, the server can return a scoped
+snapshot without materializing the rest of the root. A scoped snapshot is
+limited to 100,000 entries and 64 MiB of encoded entry data. Older servers
+fall back to a full root snapshot, which has its own entry limit.
+
 ## Install and configure
 
 `zdirstat service` runs the indexer and API together in the foreground. If its
