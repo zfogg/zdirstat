@@ -703,6 +703,55 @@ fn server_endpoint(server: &str) -> String {
     format!("{}://{}", if local { "http" } else { "https" }, authority)
 }
 
+/// Select a nested directory from committed pages without requesting a refresh.
+pub(super) fn existing_remote_directory(
+    client: &Client,
+    requested: &Path,
+    canonical: &Path,
+) -> Result<Option<api::LocalDirectory>, FrameError> {
+    runtime()?.block_on(async {
+        let status = client.status().await?;
+        let selected = status
+            .roots
+            .iter()
+            .filter_map(|root| {
+                [requested, canonical]
+                    .into_iter()
+                    .find(|path| path.starts_with(&root.root))
+                    .map(|path| (root, path))
+            })
+            .max_by_key(|(root, _)| root.root.components().count());
+        let Some((source, path)) = selected else {
+            return Ok(None);
+        };
+        if path == source.root {
+            return Ok(None);
+        }
+        let watermark = status.watermark;
+        let id = client
+            .resolve_directory_scope(&source.root, path, watermark, 1_000_000)
+            .await?
+            .ok_or_else(|| format!("indexed directory {} was not found", path.display()))?;
+        let mut request = api::DirectoryRequest {
+            root: source.root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 1,
+            watermark: Some(watermark),
+        };
+        let root_entry = client.directory(&request).await?.directory.entry;
+        request.directory = Some(id);
+        let directory = client.directory(&request).await?.directory.entry;
+        Ok(Some(api::LocalDirectory {
+            source: root_entry,
+            directory,
+            revision: watermark,
+            require_exact_revision: false,
+        }))
+    })
+}
+
 /// Fetch only the committed snapshot; never request scan admission or catch-up.
 pub(super) fn open_existing(
     config: &Config,

@@ -43,7 +43,9 @@ def main():
         temp = pathlib.Path(temp)
         root = temp / "root"
         root.mkdir()
-        sample = root / "sample.txt"
+        requested = root if "--root-view" in sys.argv[2:] else root / "nested"
+        requested.mkdir(exist_ok=True)
+        sample = requested / "sample.txt"
         sample.write_bytes(b"x" * 32)
         server = subprocess.Popen(
             [
@@ -101,7 +103,7 @@ def main():
                 endpoint,
                 "--metric",
                 "apparent",
-                str(root),
+                str(requested),
             ]
             terminal = PtyProcess.spawn(
                 subprocess.list2cmdline(command),
