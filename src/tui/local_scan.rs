@@ -2099,7 +2099,7 @@ impl LocalScanFeed {
                     if cancelled.load(Ordering::Acquire) {
                         return Err("refresh cancelled".into());
                     }
-                    index.commit_revision(&[update])?;
+                    index.commit_revision_cancellable(&[update], Arc::clone(&cancelled))?;
                     let snapshot_limit = if state.paged_ready.is_some() { 0 } else { crate::index::MAX_SNAPSHOT_ENTRIES };
                     let finished = finish_local_refresh(&index, &database, &root, snapshot_limit)?;
                     if matches!(finished, FinishedLocalRefresh::Incomplete) {

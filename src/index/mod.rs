@@ -713,6 +713,21 @@ impl Index {
         Ok(revision)
     }
 
+    pub(crate) fn commit_revision_cancellable(
+        &self,
+        updates: &[Update],
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<Revision>, Error> {
+        self.check_pinned()?;
+        let revision = writer::commit_revision_cancellable(
+            &self.database,
+            updates.iter().map(|update| (0, update)),
+            cancelled,
+        )?;
+        self.check_pinned()?;
+        Ok(revision)
+    }
+
     /// Retire one indexed root and invalidate retained journal replay. The
     /// caller must hold the index writer lease and serialize this operation
     /// with both commits and publication of the returned reset watermark.
@@ -1153,6 +1168,46 @@ mod staged_scan_tests {
         assert!(
             matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
         );
+        assert!(read.snapshot(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn cancelled_commit_rolls_back_already_written_entries() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancelled);
+        // The second update is produced only after the first has written its
+        // entries in the same transaction. Cancellation must roll them back.
+        let updates =
+            [(0, &update), (1, &update)]
+                .into_iter()
+                .enumerate()
+                .map(|(position, update)| {
+                    if position == 1 {
+                        trigger.store(true, Ordering::Release);
+                    }
+                    update
+                });
+        let result = writer::commit_revision_cancellable(&database, updates, cancelled);
+        assert!(
+            matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        let read = index.read().unwrap();
+        assert_eq!(read.watermark(), Revision(0));
         assert!(read.snapshot(&root).unwrap().is_none());
     }
 

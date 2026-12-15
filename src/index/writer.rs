@@ -13,6 +13,21 @@ use crate::{
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufReader, BufWriter, Write};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<(), Error> {
+    if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        Err(Error::Scan(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "index commit cancelled",
+        )))
+    } else {
+        Ok(())
+    }
+}
 
 #[derive(Debug)]
 pub(super) enum Changes {
@@ -293,7 +308,7 @@ pub(super) fn commit<'a>(
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
 ) -> CommitResult {
-    let (committed, rejected) = commit_inner(database, updates, isolate_rejections, true)?;
+    let (committed, rejected) = commit_inner(database, updates, isolate_rejections, true, None)?;
     let commit = committed
         .map(|value| {
             value
@@ -309,8 +324,26 @@ pub(super) fn commit_revision<'a>(
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
 ) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
-    let (committed, rejected) = commit_inner(database, updates, isolate_rejections, false)?;
+    let (committed, rejected) = commit_inner(database, updates, isolate_rejections, false, None)?;
     Ok((committed.map(|value| value.revision), rejected))
+}
+
+pub(super) fn commit_revision_cancellable<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    cancelled: Arc<AtomicBool>,
+) -> Result<Option<Revision>, Error> {
+    let result = commit_inner(
+        database,
+        updates,
+        false,
+        false,
+        Some(Arc::clone(&cancelled)),
+    );
+    if result.is_err() && cancelled.load(Ordering::Acquire) {
+        check_cancelled(Some(&cancelled))?;
+    }
+    Ok(result?.0.map(|value| value.revision))
 }
 
 fn commit_inner<'a>(
@@ -318,9 +351,15 @@ fn commit_inner<'a>(
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
     materialize: bool,
+    cancelled: Option<Arc<AtomicBool>>,
 ) -> InternalCommitResult {
     measured("sqlite.commit", || {
+        check_cancelled(cancelled.as_deref())?;
         let mut connection = connect(database, true, false)?;
+        if let Some(flag) = &cancelled {
+            let flag = Arc::clone(flag);
+            connection.progress_handler(1000, Some(move || flag.load(Ordering::Acquire)))?;
+        }
         queries::batch(
             &connection,
             "CommitTempStore",
@@ -328,7 +367,13 @@ fn commit_inner<'a>(
         )?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !telemetry::enabled() {
-            return commit_transaction(tx, updates, isolate_rejections, materialize);
+            return commit_transaction(
+                tx,
+                updates,
+                isolate_rejections,
+                materialize,
+                cancelled.as_deref(),
+            );
         }
         let mut count = 0;
         let result = commit_transaction(
@@ -336,6 +381,7 @@ fn commit_inner<'a>(
             updates.into_iter().inspect(|_| count += 1),
             isolate_rejections,
             materialize,
+            cancelled.as_deref(),
         );
         BATCH_SIZE.record(count, &[]);
         match &result {
@@ -379,7 +425,9 @@ fn commit_transaction<'a>(
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
     materialize: bool,
+    cancelled: Option<&AtomicBool>,
 ) -> InternalCommitResult {
+    check_cancelled(cancelled)?;
     queries::batch(
         &tx,
         "CreateCommitBefore",
@@ -395,7 +443,8 @@ fn commit_transaction<'a>(
                 include_str!("../../sql/savepoint_update.sql"),
             )?;
         }
-        match prepare_update(&tx, update, &writers) {
+        check_cancelled(cancelled)?;
+        match prepare_update(&tx, update, &writers, cancelled) {
             Ok(writer) => {
                 if isolate_rejections {
                     queries::batch(
@@ -430,6 +479,7 @@ fn commit_transaction<'a>(
     }
     let mut journal = Vec::new();
     for (_, mut writer) in writers {
+        check_cancelled(cancelled)?;
         writer.roll_up()?;
         if let Some(delta) = writer.finish()? {
             journal.push(delta);
@@ -441,6 +491,7 @@ fn commit_transaction<'a>(
         }
     }
     if journal.is_empty() {
+        check_cancelled(cancelled)?;
         tx.commit()?;
         return Ok((None, rejected));
     }
@@ -472,6 +523,7 @@ fn commit_transaction<'a>(
     } else {
         None
     };
+    check_cancelled(cancelled)?;
     tx.commit()?;
     Ok((Some(Committed { revision, full }), rejected))
 }
@@ -480,6 +532,7 @@ fn prepare_update<'a>(
     tx: &'a Connection,
     update: &Update,
     writers: &BTreeMap<NativePath, Writer<'a>>,
+    cancelled: Option<&'a AtomicBool>,
 ) -> Result<Writer<'a>, Error> {
     let path = normalized(&update.root)?;
     let root = NativePath::new(&path);
@@ -491,10 +544,11 @@ fn prepare_update<'a>(
         });
     }
     EnsureRoot::builder().path(&root.0).build().execute(tx)?;
-    let mut writer = Writer::new(tx, root);
+    let mut writer = Writer::new(tx, root, cancelled);
     match &update.changes {
         Changes::Incremental(changes) => {
             for change in changes {
+                check_cancelled(cancelled)?;
                 writer.apply(&path, change)?;
             }
             writer.incremental = !changes.is_empty();
@@ -518,6 +572,7 @@ fn prepare_update<'a>(
 
 struct Writer<'a> {
     db: &'a Connection,
+    cancelled: Option<&'a AtomicBool>,
     root: NativePath,
     scan: Option<Scan>,
     subtree_scans: Vec<StoredSubtreeScan>,
@@ -526,9 +581,10 @@ struct Writer<'a> {
 }
 
 impl<'a> Writer<'a> {
-    fn new(db: &'a Connection, root: NativePath) -> Self {
+    fn new(db: &'a Connection, root: NativePath, cancelled: Option<&'a AtomicBool>) -> Self {
         Self {
             db,
+            cancelled,
             root,
             scan: None,
             subtree_scans: Vec::new(),
@@ -893,6 +949,7 @@ impl<'a> Writer<'a> {
         let mut input = BufReader::new(refresh.entries.reopen()?);
         let finished = refresh.scan.reference();
         for _ in 0..refresh.entry_count {
+            check_cancelled(self.cancelled)?;
             let entry: RefreshedEntry = bincode::deserialize_from(&mut input)?;
             let parent = match &entry.parent {
                 Some(path) => Some(
@@ -918,6 +975,7 @@ impl<'a> Writer<'a> {
             )?;
         }
         for _ in 0..refresh.removed_count {
+            check_cancelled(self.cancelled)?;
             let record: Record = bincode::deserialize_from(&mut input)?;
             self.stamp(&record.path, finished)?;
             if record.data.metadata.kind == EntryKind::Directory {
@@ -1065,6 +1123,7 @@ impl<'a> Writer<'a> {
     fn roll_up(&mut self) -> Result<(), Error> {
         let mut cursor = Vec::new();
         loop {
+            check_cancelled(self.cancelled)?;
             let objects = PageCommitObjects::builder()
                 .root(&self.root.0)
                 .after(&cursor)
@@ -1075,6 +1134,7 @@ impl<'a> Writer<'a> {
                 break;
             }
             for object in objects {
+                check_cancelled(self.cancelled)?;
                 cursor = object.object_key;
                 let mut owner = None;
                 let mut latest: Option<Metadata> = None;
@@ -1117,6 +1177,7 @@ impl<'a> Writer<'a> {
             != 0
         {}
         loop {
+            check_cancelled(self.cancelled)?;
             let leaves = PageCommitAffectedLeaves::builder()
                 .root(&self.root.0)
                 .limit(1024)
@@ -1135,6 +1196,7 @@ impl<'a> Writer<'a> {
                 break;
             }
             for leaf in leaves {
+                check_cancelled(self.cancelled)?;
                 let id = EntryId(
                     u64::try_from(leaf.entry)
                         .map_err(|_| Error::Invalid("invalid affected entry ID"))?,
@@ -1193,6 +1255,7 @@ impl<'a> Writer<'a> {
         let mut removed_count = 0;
         let mut cursor = 0_i64;
         loop {
+            check_cancelled(self.cancelled)?;
             let page = PageCommitEntries::builder()
                 .root(&self.root.0)
                 .after(cursor)
@@ -1203,6 +1266,7 @@ impl<'a> Writer<'a> {
                 break;
             }
             for item in page {
+                check_cancelled(self.cancelled)?;
                 cursor = item.entry;
                 let id = EntryId(
                     u64::try_from(item.entry)
