@@ -34,6 +34,7 @@ impl Directory {
 #[derive(Default)]
 struct State {
     version: u64,
+    epoch: u64,
     valid: bool,
     directories: HashMap<EntryId, Directory>,
 }
@@ -64,9 +65,16 @@ impl DirectReadTotals {
             .version
     }
 
+    pub fn epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .epoch
+    }
+
     /// Only visible directory entries are copied. Unknown or not-yet-read
     /// directories remain unknown; files retain their page-level attribution.
-    pub fn project(&self, page: &Snapshot) -> Result<Snapshot, api::Error> {
+    pub fn project(&self, page: &Snapshot) -> Result<(Snapshot, u64), api::Error> {
         if page.root().id != self.root || page.root().path != self.path {
             return Err(api::Error::DirectResnapshot);
         }
@@ -101,6 +109,7 @@ impl DirectReadTotals {
             }
             entries.push(entry);
         }
+        let epoch = state.epoch;
         drop(state);
         Snapshot::new(
             page.root().id,
@@ -109,6 +118,7 @@ impl DirectReadTotals {
             page.attribution(),
             page.issues().to_vec(),
         )
+        .map(|snapshot| (snapshot, epoch))
         .map_err(|error| api::Error::Protocol(format!("invalid partial MFT totals: {error}")))
     }
 }
@@ -128,6 +138,7 @@ impl DirectReadObserver for DirectReadTotals {
             .insert(self.root, Directory::new(None, None));
         state.valid = true;
         state.version = state.version.saturating_add(1);
+        state.epoch = state.epoch.saturating_add(1);
         Ok(())
     }
 
@@ -215,6 +226,7 @@ impl DirectReadObserver for DirectReadTotals {
         if apply.is_err() {
             state.valid = false;
             state.directories.clear();
+            state.epoch = state.epoch.saturating_add(1);
         }
         state.version = state.version.saturating_add(1);
         apply
@@ -225,6 +237,7 @@ impl DirectReadObserver for DirectReadTotals {
         state.valid = false;
         state.directories.clear();
         state.version = state.version.saturating_add(1);
+        state.epoch = state.epoch.saturating_add(1);
     }
 }
 
@@ -309,7 +322,7 @@ mod tests {
             Vec::new(),
         )
         .unwrap();
-        let partial = totals.project(&page).unwrap();
+        let (partial, epoch) = totals.project(&page).unwrap();
         assert_eq!(partial.root().subtree_bytes.apparent, Bytes::Partial(3));
         assert_eq!(
             partial.entry(EntryId(2)).unwrap().subtree_bytes.apparent,
@@ -317,10 +330,12 @@ mod tests {
         );
         totals.invalidate();
         assert!(!totals.state.lock().unwrap().valid);
+        assert_ne!(totals.epoch(), epoch);
         assert_eq!(
             totals
                 .project(&partial)
                 .unwrap()
+                .0
                 .root()
                 .subtree_bytes
                 .apparent,

@@ -94,6 +94,7 @@ impl PendingDirectFollow {
     }
 }
 
+#[derive(Debug)]
 enum DirectFeedError {
     Retry(String),
     Fatal(String),
@@ -542,23 +543,37 @@ fn apply_direct_totals(page: &Snapshot, totals: &Snapshot) -> Result<Snapshot, c
 
 fn attach_direct_totals(
     page: Snapshot,
-    totals: &mut Option<Snapshot>,
-    problem: &mut Option<String>,
-) -> Snapshot {
+    totals: &Option<Snapshot>,
+) -> Result<Snapshot, DirectFeedError> {
     let Some(aggregate) = totals.as_ref() else {
-        return page;
+        return Ok(page);
     };
-    match apply_direct_totals(&page, aggregate) {
-        Ok(snapshot) => snapshot,
-        Err(_) => {
-            *totals = None;
-            *problem = Some(
-                "MFT observations changed while calculating directory totals; reopen the view"
-                    .into(),
-            );
-            page
+    apply_direct_totals(&page, aggregate).map_err(|_| {
+        DirectFeedError::Retry(
+            "MFT observations changed while calculating directory totals; reopen the view".into(),
+        )
+    })
+}
+
+fn clear_direct_aggregate(page: &Snapshot) -> Result<Snapshot, DirectFeedError> {
+    let entries = page.entries().cloned().map(|mut entry| {
+        if entry.kind == EntryKind::Directory {
+            entry.descendants = Counts::default();
+            entry.subtree_bytes = ByteSizes {
+                apparent: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+            };
         }
-    }
+        entry
+    });
+    Snapshot::new(
+        page.root().id,
+        entries,
+        page.times(),
+        page.attribution(),
+        page.issues().to_vec(),
+    )
+    .map_err(|error| DirectFeedError::Fatal(format!("cannot clear invalid MFT totals: {error}")))
 }
 
 #[derive(Clone)]
@@ -572,6 +587,32 @@ pub(super) struct LocalScanView {
     pub active: bool,
     pub following: bool,
     pub problem: Option<String>,
+}
+
+fn clear_restarted_partial(
+    partial: &super::direct_totals::DirectReadTotals,
+    last_epoch: &mut Option<u64>,
+    published: bool,
+    updates: &watch::Sender<LocalScanView>,
+) -> Result<bool, DirectFeedError> {
+    let epoch = partial.epoch();
+    if last_epoch.is_none_or(|previous| previous == epoch) || !published {
+        return Ok(false);
+    }
+    let page = updates.borrow().snapshot.clone();
+    if let Some(page) = page {
+        let cleared = clear_direct_aggregate(&page)?;
+        updates.send_modify(|state| {
+            state.snapshot = Some(Arc::new(cleared));
+            state.progress = LoadingProgress {
+                kind: LoadingKind::LocalMftDirectory,
+                completed: 0,
+                total: None,
+            };
+        });
+    }
+    *last_epoch = Some(epoch);
+    Ok(true)
 }
 
 #[derive(Clone)]
@@ -1005,6 +1046,7 @@ impl LocalScanFeed {
                     let mut totals_problem = None::<String>;
                     let mut next_totals_progress = tokio::time::Instant::now() + PREVIEW_INTERVAL;
                     let mut last_partial_version = 0;
+                    let mut last_partial_epoch = None::<u64>;
                     let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(8);
                     let invalid = Arc::new(AtomicBool::new(false));
                     let _live_task = if live {
@@ -1047,14 +1089,38 @@ impl LocalScanFeed {
                                 Err(error) => totals_problem = Some(format!("MFT directory totals worker failed: {error}")),
                             }
                             if totals_problem.is_some() {
-                                updates.send_modify(|state| { state.active = !finished; state.problem = totals_problem.clone(); });
+                                // An errored or panicked traversal has no publishable
+                                // aggregate. Clear any previously shown lower bounds
+                                // immediately, even if the next batch is not due yet.
+                                if let Some(partial) = &partial_totals {
+                                    crate::api::direct_snapshot::DirectReadObserver::invalidate(partial.as_ref());
+                                    let page = updates.borrow().snapshot.clone();
+                                    if page_published_for.is_some() && let Some(page) = page {
+                                        let cleared = clear_direct_aggregate(&page)?;
+                                        updates.send_modify(|state| {
+                                            state.snapshot = Some(Arc::new(cleared));
+                                            state.active = !finished;
+                                            state.problem = totals_problem.clone();
+                                        });
+                                    } else {
+                                        updates.send_modify(|state| { state.active = !finished; state.problem = totals_problem.clone(); });
+                                    }
+                                } else {
+                                    updates.send_modify(|state| { state.active = !finished; state.problem = totals_problem.clone(); });
+                                }
                             }
+                        }
+                        // Retry invalidation must not wait for the ordinary
+                        // presentation gate or leave a prior attempt visible.
+                        if totals_task.0.is_some() && let Some(partial) = &partial_totals
+                            && clear_restarted_partial(partial, &mut last_partial_epoch, page_published_for.is_some(), &updates)? {
+                            next_totals_progress = tokio::time::Instant::now() + PREVIEW_INTERVAL;
                         }
                         if final_totals_pending && tokio::time::Instant::now() >= next_totals_progress {
                             let current = source.directory_id();
                             let page = updates.borrow().snapshot.clone();
                             if desired()? == current && page_published_for == Some(current) && let Some(page) = page {
-                                let enriched = attach_direct_totals((*page).clone(), &mut totals, &mut totals_problem);
+                                let enriched = attach_direct_totals((*page).clone(), &totals)?;
                                 if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
                                 if desired()? == current {
                                     updates.send_modify(|state| {
@@ -1072,11 +1138,12 @@ impl LocalScanFeed {
                                 let current = source.directory_id();
                                 let page = updates.borrow().snapshot.clone();
                                 if finished && version != last_partial_version && page_published_for == Some(current) && desired()? == current && let Some(page) = page {
-                                    let snapshot = partial.project(&page).map_err(direct_feed_error)?;
+                                    let (snapshot, epoch) = partial.project(&page).map_err(direct_feed_error)?;
                                     if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
-                                    if desired()? == current {
+                                    if desired()? == current && partial.epoch() == epoch {
                                         updates.send_modify(|state| state.snapshot = Some(Arc::new(snapshot)));
                                         last_partial_version = version;
+                                        last_partial_epoch = Some(epoch);
                                     }
                                 }
                             }
@@ -1145,6 +1212,10 @@ impl LocalScanFeed {
                                     _ = tokio::time::sleep(Duration::from_millis(50)) => {
                                         if cancelled.load(Ordering::Acquire) { return Ok(()); }
                                         if invalid.load(Ordering::Acquire) { return Err(DirectFeedError::Retry("direct MFT stream invalidated or exceeded its bounded queue".into())); }
+                                        if totals_task.0.is_some() && let Some(partial) = &partial_totals
+                                            && clear_restarted_partial(partial, &mut last_partial_epoch, page_published_for.is_some(), &updates)? {
+                                            next_totals_progress = tokio::time::Instant::now() + PREVIEW_INTERVAL;
+                                        }
                                         if desired()? != current { break; }
                                     }
                                 }
@@ -1170,6 +1241,13 @@ impl LocalScanFeed {
                                     _ = tokio::time::sleep(Duration::from_millis(50)) => {
                                         if cancelled.load(Ordering::Acquire) { break Step::Stop; }
                                         if invalid.load(Ordering::Acquire) { break Step::StreamFailed(DirectFeedError::Retry("direct MFT stream invalidated or exceeded its bounded queue".into())); }
+                                        if totals_task.0.is_some() && let Some(partial) = &partial_totals {
+                                            match clear_restarted_partial(partial, &mut last_partial_epoch, page_published_for.is_some(), &updates) {
+                                                Ok(true) => next_totals_progress = tokio::time::Instant::now() + PREVIEW_INTERVAL,
+                                                Ok(false) => {},
+                                                Err(error) => break Step::StreamFailed(error),
+                                            }
+                                        }
                                         if desired()? != current { break Step::Navigate; }
                                     }
                                 }
@@ -1192,10 +1270,14 @@ impl LocalScanFeed {
                                     if desired()? != current { continue; }
                                     let snapshot = if totals_task.0.is_some() {
                                         match &partial_totals {
-                                            Some(partial) => partial.project(&snapshot).map_err(direct_feed_error)?,
+                                            Some(partial) => {
+                                                let (snapshot, epoch) = partial.project(&snapshot).map_err(direct_feed_error)?;
+                                                last_partial_epoch = Some(epoch);
+                                                snapshot
+                                            },
                                             None => snapshot,
                                         }
-                                    } else { attach_direct_totals(snapshot, &mut totals, &mut totals_problem) };
+                                    } else { attach_direct_totals(snapshot, &totals)? };
                                     if totals_task.0.is_none() { final_totals_pending = false; }
                                     page_published_for = Some(current);
                                     if local { next_totals_progress = tokio::time::Instant::now() + PREVIEW_INTERVAL; }
@@ -3305,6 +3387,62 @@ mod tests {
     }
 
     #[test]
+    fn retried_direct_read_clears_published_totals_without_waiting_for_a_batch() {
+        use crate::api::{direct_mft::DirectContinuity, direct_snapshot::DirectReadObserver};
+        let root = std::env::temp_dir();
+        let handle = crate::api::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root.clone(),
+            instance: "generation-a".into(),
+            id: EntryId(1),
+            continuity: DirectContinuity::Observed,
+        };
+        let partial = super::super::direct_totals::DirectReadTotals::new(&handle);
+        partial.begin(&handle).unwrap();
+        let base = LocalScanFeed::placeholder(&root).unwrap();
+        let mut entry = base.root().clone();
+        entry.subtree_bytes.apparent = Bytes::Partial(42);
+        let snapshot = Snapshot::new(
+            entry.id,
+            [entry],
+            base.times(),
+            base.attribution(),
+            Vec::new(),
+        )
+        .unwrap();
+        let (updates, view) = watch::channel(LocalScanView {
+            snapshot: Some(Arc::new(snapshot)),
+            paged_ready: None,
+            remote_revision: None,
+            remote_follow: None,
+            authority: None,
+            progress: LoadingProgress {
+                kind: LoadingKind::LocalMftDirectory,
+                completed: 1,
+                total: None,
+            },
+            active: true,
+            following: false,
+            problem: None,
+        });
+        let mut epoch = Some(partial.epoch());
+        partial.invalidate();
+        assert!(clear_restarted_partial(&partial, &mut epoch, true, &updates).unwrap());
+        assert_eq!(
+            view.borrow()
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .root()
+                .subtree_bytes
+                .apparent,
+            Bytes::Unknown
+        );
+        assert_eq!(view.borrow().progress.completed, 0);
+        assert!(!clear_restarted_partial(&partial, &mut epoch, true, &updates).unwrap());
+    }
+
+    #[test]
     fn local_direct_unavailable_reports_how_to_use_service_without_refreshing() {
         use crate::api::{self, Refresh, RefreshReply};
         use std::sync::atomic::AtomicUsize;
@@ -3572,6 +3710,7 @@ mod tests {
             root: PathBuf,
             block: Arc<AtomicBool>,
             slow: Arc<AtomicBool>,
+            fail_later: Arc<AtomicBool>,
             entered: Arc<AtomicBool>,
             root_calls: Arc<AtomicUsize>,
             scan_calls: Arc<AtomicUsize>,
@@ -3614,6 +3753,12 @@ mod tests {
                     && let Some(cursor) = cursor
                 {
                     let number = u32::from_str_radix(cursor, 16).unwrap();
+                    if number >= 16 && self.fail_later.load(Ordering::Acquire) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "injected page failure",
+                        ));
+                    }
                     let entries = match number {
                         16 | 32 => {
                             let (id, size) = if number == 16 { (4, 5) } else { (5, 7) };
@@ -3752,6 +3897,7 @@ mod tests {
         .unwrap();
         let block = Arc::new(AtomicBool::new(false));
         let slow = Arc::new(AtomicBool::new(false));
+        let fail_later = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(AtomicBool::new(false));
         let root_calls = Arc::new(AtomicUsize::new(0));
         let scan_calls = Arc::new(AtomicUsize::new(0));
@@ -3759,6 +3905,7 @@ mod tests {
         let worker_root = root.clone();
         let worker_block = block.clone();
         let worker_slow = slow.clone();
+        let worker_fail_later = fail_later.clone();
         let worker_entered = entered.clone();
         let worker_calls = root_calls.clone();
         let worker_scan_calls = scan_calls.clone();
@@ -3769,6 +3916,7 @@ mod tests {
                     root: worker_root,
                     block: worker_block,
                     slow: worker_slow,
+                    fail_later: worker_fail_later,
                     entered: worker_entered,
                     root_calls: worker_calls,
                     scan_calls: worker_scan_calls,
@@ -3893,6 +4041,10 @@ mod tests {
                     apply_direct_totals(&changed, snapshot),
                     Err(crate::api::Error::DirectResnapshot)
                 ));
+                assert!(matches!(
+                    attach_direct_totals(changed, &Some((**snapshot).clone())),
+                    Err(DirectFeedError::Retry(_))
+                ));
                 break;
             }
             assert!(
@@ -3947,6 +4099,52 @@ mod tests {
         }
         assert_eq!(scan_calls.load(Ordering::Acquire), 0);
         drop(local);
+        fail_later.store(true, Ordering::Release);
+        let failing =
+            LocalScanFeed::start_local_direct(api::Client::in_process(api.clone()), root.clone())
+                .unwrap();
+        let failure_deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = failing.view.borrow().clone();
+            if state.active
+                && state.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.root().subtree_bytes.apparent == Bytes::Partial(3)
+                })
+            {
+                break;
+            }
+            assert!(
+                state.problem.is_none(),
+                "failure arrived before partial totals: {:?}",
+                state.problem
+            );
+            assert!(
+                Instant::now() < failure_deadline,
+                "failure fixture did not publish partial totals"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        loop {
+            let state = failing.view.borrow().clone();
+            if state.problem.is_some() {
+                let snapshot = state
+                    .snapshot
+                    .expect("the view retains a placeholder or page");
+                assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Unknown);
+                if let Some(directory) = snapshot.entry(EntryId(2)) {
+                    assert_eq!(directory.subtree_bytes.apparent, Bytes::Unknown);
+                }
+                break;
+            }
+            assert!(
+                Instant::now() < failure_deadline,
+                "injected traversal failure was not reported"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+        drop(failing);
+        fail_later.store(false, Ordering::Release);
         slow.store(false, Ordering::Release);
         entered.store(false, Ordering::Release);
         let feed =
