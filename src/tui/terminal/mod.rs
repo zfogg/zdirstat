@@ -2341,7 +2341,6 @@ pub fn run_direct_appearance(
 pub fn run_remote_refresh(
     client: Client,
     root: PathBuf,
-    direct: bool,
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
     trusted_cleanup_paths: Vec<PathBuf>,
@@ -2356,7 +2355,7 @@ pub fn run_remote_refresh(
     run_remote_loading(
         client,
         root,
-        RemoteLoading::Refresh { direct },
+        RemoteLoading::Refresh,
         local_file_root,
         local_cleanup_root,
         trusted_cleanup_paths,
@@ -2371,7 +2370,7 @@ pub fn run_remote_refresh(
 }
 
 enum RemoteLoading {
-    Refresh { direct: bool },
+    Refresh,
     Existing { canonical: PathBuf },
     Live { canonical: PathBuf },
 }
@@ -2460,14 +2459,6 @@ fn run_remote_loading(
     fps: NonZeroU16,
     appearance: crate::appearance::Appearance,
 ) -> Result<(), FrameError> {
-    let direct = matches!(&mode, RemoteLoading::Refresh { direct: true });
-    if direct
-        && (local_file_root.is_some()
-            || local_cleanup_root.is_some()
-            || !trusted_cleanup_paths.is_empty())
-    {
-        return Err("direct MFT views do not grant local file actions or cleanup authority".into());
-    }
     if (local_file_root.is_some()
         || local_cleanup_root.is_some()
         || !trusted_cleanup_paths.is_empty())
@@ -2503,11 +2494,8 @@ fn run_remote_loading(
                     .map_err(io::Error::other)
             })?;
             let feed = match mode {
-                RemoteLoading::Refresh { direct: true } => {
-                    LocalScanFeed::start_direct_refresh(client.clone(), root.clone())?
-                }
-                RemoteLoading::Refresh { direct: false } => {
-                    LocalScanFeed::start_remote_refresh(client.clone(), root.clone())?
+                RemoteLoading::Refresh => {
+                    LocalScanFeed::start_refresh_probe(client.clone(), root.clone())?
                 }
                 RemoteLoading::Existing { canonical } => LocalScanFeed::start_remote_existing(
                     client.clone(),
@@ -2526,9 +2514,6 @@ fn run_remote_loading(
                 client: Some(client),
                 local_scan: Some(feed),
                 force_follow_root: Some(root),
-                file_message: direct.then(|| {
-                    "Direct MFT data is provisional; notifications can be delayed or missed".into()
-                }),
                 local_file_root,
                 trusted_cleanup_roots,
                 ..Workspace::default()
@@ -5528,7 +5513,27 @@ where
                 && workspace.force_follow_root.take().is_some()
                 && let Some(client) = workspace.client.clone()
             {
-                if let Some(live) = follow.direct {
+                if let Some(direct) = follow.refresh_probe {
+                    if direct
+                        && (workspace.local_file_root.is_some()
+                            || !workspace.trusted_cleanup_roots.is_empty())
+                    {
+                        return Err(
+                            "direct MFT views do not grant local file actions or cleanup authority"
+                                .into(),
+                        );
+                    }
+                    let feed = if direct {
+                        workspace.file_message = Some("Direct MFT data is provisional; notifications can be delayed or missed".into());
+                        LocalScanFeed::start_direct_refresh(client, follow.root.clone())?
+                    } else {
+                        LocalScanFeed::start_remote_refresh(client, follow.root.clone())?
+                    };
+                    local_scan_state = Some(feed.view.borrow().clone());
+                    workspace.local_scan = Some(feed);
+                    workspace.force_follow_root = Some(follow.root);
+                    dirty = true;
+                } else if let Some(live) = follow.direct {
                     if workspace.local_file_root.is_some()
                         || !workspace.trusted_cleanup_roots.is_empty()
                     {

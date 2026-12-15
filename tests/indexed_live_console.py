@@ -292,6 +292,8 @@ def main():
             ]
             if "--live" in sys.argv[2:]:
                 command.remove("--indexed")
+            if "--refresh" in sys.argv[2:]:
+                command.append("--refresh-index")
             if "--local-view" in sys.argv[2:]:
                 index = command.index("--server")
                 command[index : index + 2] = [
@@ -338,7 +340,14 @@ def main():
                     try:
                         text = events.get(timeout=remaining)
                     except queue.Empty as error:
-                        raise TimeoutError(f"missing {marker!r}") from error
+                        with urllib.request.urlopen(
+                            endpoint + "/v1/status", timeout=1
+                        ) as response:
+                            status = json.load(response)
+                        raise TimeoutError(
+                            f"missing {marker!r}; status={status}:\n"
+                            + "\n".join(screen.display)
+                        ) from error
                     if text is None:
                         raise RuntimeError(
                             f"TUI exited before displaying {marker!r}:\n"
@@ -363,6 +372,8 @@ def main():
                     print("PASS: indexed TUI reports an out-of-scope path")
                 else:
                     wait_for_text("32 B")
+                    if "--refresh" in sys.argv[2:]:
+                        wait_for_text("Live - revision")
                 if (
                     "--outside" not in sys.argv[2:]
                     and "--large-parent" not in sys.argv[2:]

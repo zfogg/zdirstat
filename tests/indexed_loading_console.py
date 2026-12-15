@@ -102,6 +102,8 @@ def main():
             ]
             if "--live" in sys.argv[2:]:
                 command.remove("--indexed")
+            if "--refresh" in sys.argv[2:]:
+                command.append("--refresh-index")
             terminal = PtyProcess.spawn(
                 subprocess.list2cmdline(command),
                 dimensions=(35, 100),
