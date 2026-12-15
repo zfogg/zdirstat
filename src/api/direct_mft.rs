@@ -4722,7 +4722,7 @@ pub fn serve_direct_requests(query: &mut dyn DirectQuery, requests: DirectReques
                     }
                     std::thread::sleep(remaining.min(std::time::Duration::from_millis(10)));
                 }
-                let result = if cancelled.load(Ordering::Acquire)
+                let mut result = if cancelled.load(Ordering::Acquire)
                     || reply.is_closed()
                     || requests.stopped.load(Ordering::Acquire)
                 {
@@ -4742,12 +4742,14 @@ pub fn serve_direct_requests(query: &mut dyn DirectQuery, requests: DirectReques
                     && !cancelled.load(Ordering::Acquire)
                     && !requests.stopped.load(Ordering::Acquire)
                     && !reply.is_closed()
-                    && query.verify().is_ok()
                 {
-                    requests
-                        .startup
-                        .traversal_finished
-                        .store(true, Ordering::Release);
+                    match query.verify() {
+                        Ok(()) => requests
+                            .startup
+                            .traversal_finished
+                            .store(true, Ordering::Release),
+                        Err(error) => result = Err(error),
+                    }
                 }
                 let _ = reply.send(result);
             }

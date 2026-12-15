@@ -713,6 +713,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn end_of_scan_propagates_failed_final_verification() {
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut Stub {
+                    valid: Arc::new(AtomicBool::new(false)),
+                    scanned: true,
+                    updates_sent: true,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let error = source.scan_next(4, 4).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(!source.traversal_finished());
+        source.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn failed_continuity_invalidates_without_publishing_buffered_entries() {
         let valid = Arc::new(AtomicBool::new(false));
         let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
