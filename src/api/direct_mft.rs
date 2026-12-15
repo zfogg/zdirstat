@@ -1951,6 +1951,14 @@ struct DirectFileRefresh<P> {
     failed: bool,
 }
 
+/// One provisional directory page. Consumers replace a directory only
+/// after the final page and must discard all pages if a later step fails.
+#[allow(dead_code)]
+struct DirectFilePage {
+    observations: Vec<crate::scan::Observation>,
+    totals: Option<DirectFileTotals>,
+}
+
 #[allow(dead_code)]
 impl<P: Clone + Eq> DirectFileRefresh<P> {
     fn new(
@@ -1987,8 +1995,22 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
         frontier: &Q,
         max_work: usize,
         max_children: usize,
-        mut cancelled: impl FnMut() -> ControlFlow<()>,
+        cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<Option<DirectFileTotals>> {
+        self.step_page(source, frontier, max_work, max_children, cancelled)
+            .map(|page| page.totals)
+    }
+
+    /// Return one bounded page only after its observations and checkpoint
+    /// have been verified. Pages remain provisional until the final page.
+    fn step_page<S: MetadataSource<Position = P>, Q: DirectoryFrontier>(
+        &mut self,
+        source: &S,
+        frontier: &Q,
+        max_work: usize,
+        max_children: usize,
+        mut cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<DirectFilePage> {
         if self.finished || self.failed {
             return Err(io::Error::other(
                 "MFT directory refresh is no longer active",
@@ -1999,13 +2021,28 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
             if source.checkpoint()? != self.checkpoint {
                 return Err(io::Error::other("MFT directory refresh checkpoint changed"));
             }
+            if !(1..=MAX_CHILDREN).contains(&max_children) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid MFT query bounds",
+                ));
+            }
+            let path_cost = self
+                .directory
+                .path
+                .as_os_str()
+                .len()
+                .saturating_add(MAX_NAME_BYTES)
+                .saturating_add(1)
+                .saturating_mul(4);
+            let page_children = max_children.min((MAX_BATCH_PATH_BYTES / path_cost).max(1));
             let page = children(
                 source,
                 self.directory.reference,
                 &self.directory.path,
                 self.cursor.as_ref(),
                 max_work,
-                max_children,
+                page_children,
                 &mut cancelled,
             )?;
             pending_position = page.next.as_ref().map(|next| next.next.clone());
@@ -2015,6 +2052,7 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
             self.names
                 .execute_batch("BEGIN")
                 .map_err(temporary_sqlite_error)?;
+            let mut observations = Vec::with_capacity(page.children.len());
             for child in page.children {
                 if cancelled().is_break() {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
@@ -2062,6 +2100,7 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
                 } else if item.kind == crate::snapshot::EntryKind::File {
                     self.files.observe(&item)?;
                 }
+                observations.push(item);
             }
             self.names
                 .execute_batch("COMMIT")
@@ -2072,15 +2111,24 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
             if let Some(next) = &page.next {
                 source.protect_position(&next.next)?;
             }
+            if source.checkpoint()? != self.checkpoint {
+                return Err(io::Error::other("MFT directory refresh checkpoint changed"));
+            }
             self.cursor = page.next;
             if self.cursor.is_some() {
-                return Ok(None);
+                return Ok(DirectFilePage {
+                    observations,
+                    totals: None,
+                });
             }
             if self.directories != self.expected_directories {
                 return Err(io::Error::other("MFT directory topology changed"));
             }
             self.finished = true;
-            Ok(Some(self.files))
+            Ok(DirectFilePage {
+                observations,
+                totals: Some(self.files),
+            })
         })();
         if result.is_err() {
             if let Some(position) = pending_position.as_ref() {
@@ -5398,15 +5446,37 @@ mod tests {
             expected_directories.len() as u64,
         )
         .unwrap();
+        let mut emitted_files = std::collections::HashSet::new();
         let totals = loop {
-            if let Some(totals) = refresh
-                .step(&source, &frontier, 128, 32, || ControlFlow::Continue(()))
-                .unwrap()
-            {
+            let page = refresh
+                .step_page(&source, &frontier, 128, 32, || ControlFlow::Continue(()))
+                .unwrap();
+            for observation in page.observations {
+                if observation.kind == crate::snapshot::EntryKind::File {
+                    if observation
+                        .path
+                        .file_name()
+                        .is_some_and(|name| name == "hello.txt")
+                    {
+                        assert_eq!(observation.bytes.apparent, crate::snapshot::Bytes::Known(5));
+                    }
+                    emitted_files.insert(
+                        observation
+                            .path
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_owned(),
+                    );
+                }
+            }
+            if let Some(totals) = page.totals {
                 break totals;
             }
         };
         assert_eq!(totals.files, expected_files.len() as u64);
+        assert_eq!(emitted_files, expected_files);
     }
 
     #[cfg(target_os = "linux")]
@@ -7410,20 +7480,28 @@ mod tests {
         };
         let frontier = MemoryFrontier::new(4).unwrap();
         let mut refresh = DirectFileRefresh::new(checkpoint.clone(), node.clone(), 0).unwrap();
-        assert!(
-            refresh
-                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
-                .unwrap()
-                .is_none()
-        );
+        let first = refresh
+            .step_page(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+            .unwrap();
+        assert!(first.totals.is_none());
+        assert!(first.observations.len() <= 1);
+        let mut observations = first.observations;
         let result = loop {
-            if let Some(result) = refresh
-                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
-                .unwrap()
-            {
+            let page = refresh
+                .step_page(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .unwrap();
+            assert!(page.observations.len() <= 1);
+            observations.extend(page.observations);
+            if let Some(result) = page.totals {
                 break result;
             }
         };
+        assert_eq!(observations.len(), 2);
+        assert!(
+            observations
+                .iter()
+                .all(|item| item.bytes.apparent == Bytes::Known(7))
+        );
         assert_eq!(
             (result.files, result.apparent, result.apparent_known),
             (2, 14, 2)
@@ -7467,7 +7545,7 @@ mod tests {
             .set(source.source.generation.get() + 1);
         assert!(
             stale
-                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .step_page(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
                 .is_err()
         );
         assert!(stale.failed);
