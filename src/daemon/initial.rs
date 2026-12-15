@@ -398,25 +398,22 @@ fn refresh_pending_files<F: Fn(Preview)>(
         let mut paths: Vec<_> = state
             .initial_file_hints
             .iter()
-            .filter(|path| {
-                path.as_path() != root && cursor.as_ref().is_none_or(|last| *path > last)
-            })
+            .filter(|(path, _)| cursor.as_ref().is_none_or(|last| *path > last))
             .take(8)
-            .cloned()
+            .map(|(path, sequence)| (path.clone(), *sequence))
             .collect();
         if paths.is_empty() {
             *cursor = None;
             paths = state
                 .initial_file_hints
                 .iter()
-                .filter(|path| path.as_path() != root)
                 .take(8)
-                .cloned()
+                .map(|(path, sequence)| (path.clone(), *sequence))
                 .collect();
         }
         paths
     };
-    for path in candidates {
+    for (path, sequence) in candidates {
         *cursor = Some(path.clone());
         let read = index.read()?;
         let previous = read.by_path(root, &path)?;
@@ -446,7 +443,13 @@ fn refresh_pending_files<F: Fn(Preview)>(
                 }
                 parent.entry.id
             }
-            _ => continue,
+            _ => {
+                drop(read);
+                if let Some(state) = shared.roots.lock().unwrap().get_mut(root) {
+                    state.claim_initial_hint(&path, sequence);
+                }
+                continue;
+            }
         };
         let ancestry = read.ancestry(root, anchor)?;
         let stable_ancestors = || {
@@ -460,6 +463,12 @@ fn refresh_pending_files<F: Fn(Preview)>(
             continue;
         }
         drop(read);
+        // Keep hints whose parent has not been indexed yet. Claim only the
+        // observed notification once it can be checked; a later notification
+        // remains queued even if it arrives during the check.
+        if let Some(state) = shared.roots.lock().unwrap().get_mut(root) {
+            state.claim_initial_hint(&path, sequence);
+        }
         if pacer.wait(shared).is_break() {
             return Err(
                 io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),

@@ -13,6 +13,8 @@ verifies up to eight known aliases before updating them together. Ambiguous
 changes, directory changes, hard-link topology changes, more than eight known
 aliases, and hints beyond the bounded fast-path queue remain queued for
 reconciliation. A live view can lag those changes during a long scan.
+The fast-path queue releases processed hints; notifications that arrive while a
+hint is being checked remain eligible for another pass.
 If a directory changes while it is being enumerated, the initial walk marks it
 unobserved and can retry it once after other pending directories, with at most
 64 such retries in one pass. Repeated changes or unreadable directories remain

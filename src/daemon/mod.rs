@@ -224,7 +224,8 @@ pub enum Preview {
 
 struct RootState {
     pending: BTreeSet<PathBuf>,
-    initial_file_hints: BTreeSet<PathBuf>,
+    initial_file_hints: BTreeMap<PathBuf, u64>,
+    initial_hint_sequence: u64,
     initial_hint_overflow: bool,
     retries: BTreeMap<PathBuf, Instant>,
     ready_at: Instant,
@@ -250,6 +251,41 @@ struct ReconcileRequest {
 }
 
 impl RootState {
+    fn note_initial_hint(&mut self, root: &Path, path: &Path) {
+        if !self.managed_initial_pending || path == root || !path.starts_with(root) {
+            return;
+        }
+        if self.initial_file_hints.len() >= MAX_DIRTY_BRANCHES
+            && !self.initial_file_hints.contains_key(path)
+        {
+            if !self.initial_hint_overflow {
+                self.initial_hint_overflow = true;
+                eprintln!(
+                    "initial scan file-hint limit reached for {root:?}; remaining changes await reconciliation"
+                );
+            }
+            return;
+        }
+        let Some(sequence) = self.initial_hint_sequence.checked_add(1) else {
+            self.initial_file_hints.clear();
+            if !self.initial_hint_overflow {
+                self.initial_hint_overflow = true;
+                eprintln!(
+                    "initial scan file-hint sequence exhausted for {root:?}; changes await reconciliation"
+                );
+            }
+            return;
+        };
+        self.initial_hint_sequence = sequence;
+        self.initial_file_hints.insert(path.to_owned(), sequence);
+    }
+
+    fn claim_initial_hint(&mut self, path: &Path, sequence: u64) {
+        if self.initial_file_hints.get(path) == Some(&sequence) {
+            self.initial_file_hints.remove(path);
+        }
+    }
+
     fn initial_retry_delay(&mut self, base: Duration) -> Duration {
         let limit = Duration::from_secs(600);
         let mut delay = base.min(limit);
@@ -268,6 +304,7 @@ impl RootState {
             let first = self.managed_initial_pending;
             self.managed_initial_pending = false;
             self.initial_file_hints.clear();
+            self.initial_hint_sequence = 0;
             self.initial_hint_overflow = false;
             self.managed_change_gate = Some(if first {
                 now
@@ -409,7 +446,8 @@ impl RefreshHandle {
             .map(|root| {
                 let state = RootState {
                     pending: BTreeSet::new(),
-                    initial_file_hints: BTreeSet::new(),
+                    initial_file_hints: BTreeMap::new(),
+                    initial_hint_sequence: 0,
                     initial_hint_overflow: false,
                     retries: BTreeMap::new(),
                     ready_at: now,
@@ -625,7 +663,8 @@ impl RefreshHandle {
             root,
             RootState {
                 pending: BTreeSet::new(),
-                initial_file_hints: BTreeSet::new(),
+                initial_file_hints: BTreeMap::new(),
+                initial_hint_sequence: 0,
                 initial_hint_overflow: false,
                 retries: BTreeMap::new(),
                 ready_at: now,
@@ -1141,21 +1180,7 @@ impl RootWatch {
                 && state.managed_initial_pending
             {
                 for path in &event.paths {
-                    if path == &self.path
-                        || !path.starts_with(&self.path)
-                        || state.initial_file_hints.contains(path)
-                    {
-                        continue;
-                    }
-                    if state.initial_file_hints.len() < MAX_DIRTY_BRANCHES {
-                        state.initial_file_hints.insert(path.clone());
-                    } else if !state.initial_hint_overflow {
-                        state.initial_hint_overflow = true;
-                        eprintln!(
-                            "initial scan file-hint limit reached for {:?}; remaining changes await reconciliation",
-                            self.path
-                        );
-                    }
+                    state.note_initial_hint(&self.path, path);
                 }
             }
         }
@@ -3230,12 +3255,28 @@ mod tests {
                 None,
             );
         }
-        let states = handle.0.roots.lock().unwrap();
-        let state = states.get(&root).unwrap();
+        let mut states = handle.0.roots.lock().unwrap();
+        let state = states.get_mut(&root).unwrap();
         assert_eq!(state.pending, BTreeSet::from([root.clone()]));
         assert_eq!(state.initial_file_hints.len(), MAX_DIRTY_BRANCHES);
-        assert!(state.initial_file_hints.contains(&root.join("0.txt")));
+        assert!(state.initial_file_hints.contains_key(&root.join("0.txt")));
         assert!(state.initial_hint_overflow);
+        let path = root.join("0.txt");
+        let old = state.initial_file_hints[&path];
+        state.note_initial_hint(&root, &path);
+        let newer = state.initial_file_hints[&path];
+        assert!(newer > old);
+        state.claim_initial_hint(&path, old);
+        assert_eq!(state.initial_file_hints.get(&path), Some(&newer));
+        state.claim_initial_hint(&path, newer);
+        assert!(!state.initial_file_hints.contains_key(&path));
+        state.note_initial_hint(&root, &root.join("later.txt"));
+        assert!(
+            state
+                .initial_file_hints
+                .contains_key(&root.join("later.txt"))
+        );
+        assert_eq!(state.pending, BTreeSet::from([root.clone()]));
     }
 
     #[test]
@@ -3375,7 +3416,7 @@ mod tests {
                 .get(&root)
                 .unwrap()
                 .initial_file_hints
-                .contains(&target)
+                .contains_key(&target)
             {
                 break;
             }
