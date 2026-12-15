@@ -97,7 +97,7 @@ counts; it is not a performance benchmark.
 temporary server and observes its loopback traffic to check that live TUI
 subdirectories request refresh while `--indexed` remains read-only.
 `uv run tests/managed_live_console.py BINARY ENDPOINT ROOT` connects a TUI to
-an already-running managed service and checks that a subsequent file appears.
+an already-running managed service and checks file creation, resize, and deletion.
 Use a disposable indexed root containing `sample.txt`; the test creates and
 removes `managed-live-update.bin` and refuses to overwrite an existing file.
 `uv run tests/live_first_scan_console.py target/debug/zdirstat.exe` (use

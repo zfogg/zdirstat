@@ -17,6 +17,7 @@ import time
 
 import pyte
 
+sys.dont_write_bytecode = True
 from live_first_scan_console import spawn_terminal
 
 
@@ -56,6 +57,7 @@ def main():
     screen = pyte.Screen(100, 35)
     stream = pyte.Stream(screen)
     created = False
+    phase = "initial"
     captured = ""
     try:
         deadline = time.monotonic() + 25
@@ -71,16 +73,34 @@ def main():
             captured = (captured + chunk)[-12000:]
             stream.feed(chunk)
             visible = "\n".join(screen.display)
-            if not created and "sample.txt" in visible:
+            if phase == "initial" and "sample.txt" in visible:
                 with update.open("xb") as file:
                     created = True
                     file.write(b"x" * (4 * 1024 * 1024))
+                phase = "created"
                 deadline = time.monotonic() + 20
-            elif created and "managed-live-update" in visible:
-                print("PASS: managed indexed TUI rendered a subsequent file creation")
+            elif phase == "created" and "managed-live-update" in visible:
+                with update.open("ab") as file:
+                    file.write(b"x" * (4 * 1024 * 1024))
+                phase = "resized"
+                deadline = time.monotonic() + 20
+            elif phase == "resized" and "8.0 MiB" in visible:
+                update.unlink()
+                created = False
+                phase = "deleted"
+                deadline = time.monotonic() + 20
+            elif (
+                phase == "deleted"
+                and "sample.txt" in visible
+                and "managed-live-update" not in visible
+            ):
+                print(
+                    "PASS: managed indexed TUI rendered file creation, resize, and deletion"
+                )
                 return
         raise TimeoutError(
-            "managed TUI did not render the live update:\n" + "\n".join(screen.display)
+            f"managed TUI did not complete live update phase {phase}:\n"
+            + "\n".join(screen.display)
         )
     finally:
         try:
