@@ -72,6 +72,8 @@ struct Source {
     allow_update: Arc<AtomicBool>,
     sent: bool,
     duplicate_once: bool,
+    duplicate_path_pages: bool,
+    nested_same_name: bool,
     root_reads: Arc<AtomicUsize>,
     scan_calls: Arc<AtomicUsize>,
 }
@@ -82,12 +84,26 @@ impl DirectQuery for Source {
     fn page(
         &mut self,
         id: u64,
-        _: Option<&str>,
+        cursor: Option<&str>,
         _: usize,
         _: usize,
         _: &mut dyn FnMut() -> ControlFlow<()>,
     ) -> io::Result<QueryPage> {
         match id {
+            1 if self.duplicate_path_pages => {
+                if cursor.is_none() {
+                    self.root_reads.fetch_add(1, Ordering::AcqRel);
+                    Ok(QueryPage {
+                        entries: vec![observed(&self.root, 2, "file", EntryKind::File, 1, 1)],
+                        next: Some("1".repeat(48)),
+                    })
+                } else {
+                    Ok(QueryPage {
+                        entries: vec![observed(&self.root, 4, "file", EntryKind::File, 1, 1)],
+                        next: None,
+                    })
+                }
+            }
             1 => {
                 self.root_reads.fetch_add(1, Ordering::AcqRel);
                 Ok(QueryPage {
@@ -103,6 +119,11 @@ impl DirectQuery for Source {
                     self.duplicate_once = false;
                     let mut child =
                         observed(&self.root.join("nested"), 2, "other", EntryKind::File, 1, 1);
+                    child.entry.parent = Some(EntryId(3));
+                    vec![child]
+                } else if self.nested_same_name {
+                    let mut child =
+                        observed(&self.root.join("nested"), 4, "file", EntryKind::File, 1, 1);
                     child.entry.parent = Some(EntryId(3));
                     vec![child]
                 } else {
@@ -184,6 +205,8 @@ async fn text_snapshot_applies_file_update_received_while_loading_pages() {
         allow_update: allow_update.clone(),
         sent: false,
         duplicate_once: false,
+        duplicate_path_pages: false,
+        nested_same_name: false,
         root_reads: Arc::new(AtomicUsize::new(0)),
         scan_calls: Arc::new(AtomicUsize::new(0)),
     };
@@ -279,6 +302,8 @@ async fn existing_snapshot_retries_inconsistent_pages_without_starting_a_scan() 
         allow_update: Arc::new(AtomicBool::new(false)),
         sent: false,
         duplicate_once: true,
+        duplicate_path_pages: false,
+        nested_same_name: true,
         root_reads: root_reads.clone(),
         scan_calls: scan_calls.clone(),
     };
@@ -294,8 +319,52 @@ async fn existing_snapshot_retries_inconsistent_pages_without_starting_a_scan() 
     let snapshot = zdirstat::api::direct_snapshot::load_existing(&client, &root, &progress)
         .await
         .unwrap();
-    assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(1));
+    assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(2));
+    assert!(
+        snapshot
+            .entries()
+            .any(|entry| entry.path == root.join("nested").join("file"))
+    );
     assert_eq!(root_reads.load(Ordering::Acquire), 2);
+    assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+    assert!(api.detach_direct(&root).unwrap());
+    worker.join().unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_names_across_directory_pages_are_rejected() {
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let index = Index::open(temporary.path().join("index.sqlite")).unwrap();
+    let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+    let root_reads = Arc::new(AtomicUsize::new(0));
+    let scan_calls = Arc::new(AtomicUsize::new(0));
+    let source = Source {
+        root: root.clone(),
+        allow_update: Arc::new(AtomicBool::new(false)),
+        sent: false,
+        duplicate_once: false,
+        duplicate_path_pages: true,
+        nested_same_name: false,
+        root_reads: root_reads.clone(),
+        scan_calls: scan_calls.clone(),
+    };
+    let (sender, worker) = direct_mft::spawn_direct_worker(8, move |requests| {
+        direct_mft::serve_direct_requests(&mut { source }, requests);
+        Ok(())
+    })
+    .unwrap();
+    api.attach_direct(root.clone(), sender).unwrap();
+    let client = Client::in_process(api.clone());
+    let progress =
+        zdirstat::loading::LoadingTracker::new(zdirstat::loading::LoadingKind::RemoteIndex);
+    let result = zdirstat::api::direct_snapshot::load_existing(&client, &root, &progress).await;
+    assert!(matches!(
+        result,
+        Err(zdirstat::api::Error::DirectResnapshot)
+    ));
+    assert_eq!(root_reads.load(Ordering::Acquire), 3);
     assert_eq!(scan_calls.load(Ordering::Acquire), 0);
     assert!(api.detach_direct(&root).unwrap());
     worker.join().unwrap().unwrap();

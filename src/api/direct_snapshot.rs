@@ -332,10 +332,13 @@ async fn load_mode(
     };
     let mut entries = vec![root];
     let mut ids = HashSet::from([handle.id]);
-    let mut paths = HashSet::from([handle.path.clone()]);
     let mut path_bytes = handle.path.as_os_str().len().saturating_mul(8);
     let mut queue = VecDeque::from([(handle.id, handle.path.clone())]);
     while let Some((parent, directory)) = queue.pop_front() {
+        // Every parent has already been accepted under a unique path. Within
+        // that parent, unique native names therefore imply globally unique
+        // child paths. Retain names across pages, not copies of all full paths.
+        let mut names = HashSet::new();
         let mut pager = DirectDirectoryPager::new(
             handle.root.clone(),
             Some(parent),
@@ -361,7 +364,10 @@ async fn load_mode(
                 if entry.parent != Some(parent)
                     || entry.path.parent() != Some(directory.as_path())
                     || !ids.insert(entry.id)
-                    || !paths.insert(entry.path.clone())
+                    || !entry
+                        .path
+                        .file_name()
+                        .is_some_and(|name| names.insert(name.to_os_string()))
                 {
                     return Err(Error::DirectResnapshot);
                 }
@@ -385,6 +391,9 @@ async fn load_mode(
             }
         }
     }
+    // Snapshot construction builds its own identity index. Do not retain the
+    // traversal set while calculating aggregates and freezing the result.
+    drop(ids);
     client
         .verify_direct_mft_root(&handle.root, &handle.instance)
         .await?;
@@ -478,6 +487,9 @@ fn materialize(
             }
         }
     }
+    // Snapshot::new constructs a separate identity index; the temporary
+    // aggregation lookup is no longer needed when freezing the tree.
+    drop(positions);
     for (entry, (apparent, allocated)) in entries.iter_mut().zip(totals) {
         if entry.kind == EntryKind::Directory {
             entry.coverage = Coverage::Partial;
