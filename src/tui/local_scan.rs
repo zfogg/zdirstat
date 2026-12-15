@@ -852,6 +852,10 @@ impl LocalScanFeed {
                 // Keep the provisional result fenced to its source after the
                 // first scan finishes. A changed source invalidates the view.
                 let mut stream_open = true;
+                let mut pending = false;
+                let mut tick = tokio::time::interval(PREVIEW_INTERVAL);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
                 loop {
                     tokio::select! {
                         event = stream.recv(), if stream_open => {
@@ -861,12 +865,27 @@ impl LocalScanFeed {
                                     stream_open = false;
                                 }
                                 Err(error) => return Err(error.into()),
+                                Ok(DirectLiveEvent::Batch { entries, directories, .. }) => {
+                                    if let Err(error) = preview.ingest(&entries, &directories) {
+                                        if error.kind() == io::ErrorKind::InvalidData {
+                                            return Err(crate::api::Error::DirectResnapshot.into());
+                                        }
+                                        return Err(error.into());
+                                    }
+                                    pending = true;
+                                }
                                 Ok(_) => return Err(crate::api::Error::DirectResnapshot.into()),
                             }
                         }
-                        _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                        _ = tick.tick() => {
                             if cancelled.load(Ordering::Acquire) { return Ok(()); }
                             client.verify_direct_mft_root(&root, &instance).await?;
+                            if pending {
+                                if !preview.publish()? { return Err("requested directory disappeared from the refresh".into()); }
+                                state.progress = LoadingProgress { kind: LoadingKind::Files, completed: preview.files(), total: Some(preview.files()) };
+                                updates.send_replace(state.clone());
+                                pending = false;
+                            }
                         }
                     }
                 }

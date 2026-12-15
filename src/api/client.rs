@@ -1810,7 +1810,12 @@ impl DirectSubscription {
                         return Err(Error::DirectResnapshot);
                     }
                     validate_direct_live_event(&self.root, &mut self.sequence, &frame.event)?;
-                    if self.scan_finished {
+                    if self.scan_finished
+                        && matches!(
+                            frame.event,
+                            super::direct_live::DirectLiveEvent::Finished { .. }
+                        )
+                    {
                         return Err(Error::DirectResnapshot);
                     }
                     if matches!(
@@ -1845,6 +1850,7 @@ fn validate_direct_live_event(
             if last.is_some_and(|last| last != *sequence) {
                 return Err(Error::DirectResnapshot);
             }
+            *last = Some(*sequence);
             Ok(())
         }
         DirectLiveEvent::Batch {
@@ -2029,6 +2035,60 @@ mod direct_page_validation_tests {
         scan::Observation,
         snapshot::{ByteSizes, Bytes, Coverage, EntryId, EntryKind},
     };
+
+    #[tokio::test]
+    async fn direct_subscription_accepts_ordered_updates_after_discovery_and_rejects_gaps() {
+        use super::super::direct_live::DirectLiveEvent;
+        let fixture_dir = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture_dir.path()).unwrap();
+        let observation = fixture(&root);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let instance = "a".repeat(32);
+        let server_instance = instance.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+            let ready = serde_json::json!({"type":"ready", "instance":server_instance,
+                "resnapshot":true, "provisional":true, "continuity":"observed"});
+            socket
+                .send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
+            for event in [
+                DirectLiveEvent::Finished { sequence: 5 },
+                DirectLiveEvent::Batch {
+                    sequence: 6,
+                    entries: vec![observation.clone()],
+                    directories: Vec::new(),
+                },
+                DirectLiveEvent::Batch {
+                    sequence: 8,
+                    entries: vec![observation],
+                    directories: Vec::new(),
+                },
+            ] {
+                let frame = serde_json::json!({"instance":server_instance, "event":event});
+                socket
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let mut stream = client.subscribe_direct_mft(&root, &instance).await.unwrap();
+        assert!(matches!(
+            stream.recv().await.unwrap(),
+            DirectLiveEvent::Finished { sequence: 5 }
+        ));
+        assert!(matches!(
+            stream.recv().await.unwrap(),
+            DirectLiveEvent::Batch { sequence: 6, .. }
+        ));
+        assert!(matches!(stream.recv().await, Err(Error::DirectResnapshot)));
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn legacy_direct_server_close_after_finished_is_distinct_from_invalidation() {
