@@ -20,30 +20,37 @@ const MAX_CHILDREN: usize = 64;
 const INTERVAL: Duration = Duration::from_millis(500);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Match the producer's encoded-entry budget without building another encoded
-/// batch. The extra byte per entry matches the comma
-/// allowance used by the producer.
-pub(super) fn validate_entry_bytes(entries: &[IndexedEntry]) -> io::Result<()> {
-    struct Budget(usize);
-    impl io::Write for Budget {
-        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-            self.0 = self.0.checked_sub(data.len()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "direct MFT batch byte limit exceeded",
-                )
-            })?;
-            Ok(data.len())
-        }
+struct EntryBudget(usize);
 
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+impl io::Write for EntryBudget {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.checked_sub(data.len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "direct MFT batch byte limit exceeded",
+            )
+        })?;
+        Ok(data.len())
     }
-    let mut budget = Budget(MAX_BATCH_BYTES);
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn account_entry(budget: &mut EntryBudget, entry: &IndexedEntry) -> io::Result<usize> {
+    let before = budget.0;
+    serde_json::to_writer(&mut *budget, entry).map_err(io::Error::other)?;
+    io::Write::write_all(budget, b",")?;
+    Ok(before - budget.0)
+}
+
+/// Match the producer's encoded-entry budget without building another encoded
+/// batch. Each entry includes the same comma allowance used by the producer.
+pub(super) fn validate_entry_bytes(entries: &[IndexedEntry]) -> io::Result<()> {
+    let mut budget = EntryBudget(MAX_BATCH_BYTES);
     for entry in entries {
-        serde_json::to_writer(&mut budget, entry).map_err(io::Error::other)?;
-        io::Write::write_all(&mut budget, b",")?;
+        account_entry(&mut budget, entry)?;
     }
     Ok(())
 }
@@ -291,16 +298,7 @@ async fn pump(
         while let Some(entry) = pending.pop_front() {
             // Include the comma between entries in the size bound. The frame
             // envelope is accounted for separately by the transport.
-            let size = serde_json::to_vec(&entry)?
-                .len()
-                .checked_add(1)
-                .ok_or_else(|| io::Error::other("direct MFT observation size overflow"))?;
-            if size > MAX_BATCH_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "direct MFT observation exceeds live batch limit",
-                ));
-            }
+            let size = account_entry(&mut EntryBudget(MAX_BATCH_BYTES), &entry)?;
             if let Err(entry) = batch.push(entry, size) {
                 pending.push_front(entry);
                 break;
@@ -468,6 +466,17 @@ mod tests {
         assert!(!metadata_complete_for_migration(&file));
         file.entry.kind = EntryKind::Directory;
         assert!(metadata_complete_for_migration(&file));
+    }
+
+    #[test]
+    fn live_entry_accounting_matches_wire_size() {
+        let mut observation = entry(2);
+        observation.entry.path = "folder/space \" and \u{1f4c1}".into();
+        let expected = serde_json::to_vec(&observation).unwrap().len() + 1;
+        let mut budget = EntryBudget(MAX_BATCH_BYTES);
+        assert_eq!(account_entry(&mut budget, &observation).unwrap(), expected);
+        assert_eq!(budget.0, MAX_BATCH_BYTES - expected);
+        assert!(account_entry(&mut EntryBudget(expected - 1), &observation).is_err());
     }
 
     struct Stub {
