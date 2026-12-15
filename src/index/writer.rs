@@ -1191,15 +1191,27 @@ impl<'a> Writer<'a> {
             .execute(self.db)?
             != 0
         {}
+        const LEAF_PAGE_SIZE: u32 = 128;
         let mut after = 0_i64;
         loop {
             check_cancelled(self.cancelled)?;
             let leaves = PageCommitAffectedLeaves::builder()
                 .root(&self.root.0)
                 .after(after)
-                .limit(1024)
+                .limit(i64::from(LEAF_PAGE_SIZE))
                 .build()
-                .map(self.db, Ok::<_, rusqlite::Error>)?;
+                .map_bounded(self.db, LEAF_PAGE_SIZE, |leaf| {
+                    check_cancelled(self.cancelled)?;
+                    u64::try_from(leaf.entry)
+                        .map_err(|_| Error::Invalid("invalid affected entry ID"))?;
+                    let path = leaf
+                        .path
+                        .ok_or(Error::Invalid("affected index entry is missing"))?;
+                    let data = leaf
+                        .data
+                        .ok_or(Error::Invalid("affected index entry is missing"))?;
+                    record(leaf.entry, path, leaf.parent, &data)
+                })?;
             if leaves.is_empty() {
                 // Parents often have smaller IDs than their children. Once a
                 // forward pass ends, revisit earlier IDs that became leaves.
@@ -1218,15 +1230,11 @@ impl<'a> Writer<'a> {
                 }
                 break;
             }
-            for leaf in leaves {
+            // Leaves in one page cannot be ancestors of each other, so folding
+            // one cannot change another page record before it is processed.
+            for mut record in leaves {
                 check_cancelled(self.cancelled)?;
-                after = leaf.entry;
-                let id = EntryId(
-                    u64::try_from(leaf.entry)
-                        .map_err(|_| Error::Invalid("invalid affected entry ID"))?,
-                );
-                let mut record = by_id(self.db, &self.root, id)?
-                    .ok_or(Error::Invalid("affected index entry is missing"))?;
+                after = record.id.0 as i64;
                 let rollup = fold(self.db, &self.root, &record)?;
                 if record.data.rollup != rollup {
                     self.remember_before(record.id, Some(&record))?;
@@ -1235,7 +1243,7 @@ impl<'a> Writer<'a> {
                 }
                 DeleteCommitAffected::builder()
                     .root(&self.root.0)
-                    .entry(leaf.entry)
+                    .entry(after)
                     .build()
                     .execute(self.db)?;
             }

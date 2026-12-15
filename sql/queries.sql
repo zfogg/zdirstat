@@ -23,7 +23,8 @@ JOIN commit_affected child ON child.root = e.root AND child.parent = e.id
 WHERE e.root = :root;
 
 -- name: PageCommitAffectedLeaves :many
-SELECT a.entry FROM commit_affected a
+SELECT a.entry, e.path, e.parent, e.data FROM commit_affected a
+LEFT JOIN entries e ON e.root = a.root AND e.id = a.entry
 WHERE a.root = :root AND a.entry > :after AND NOT EXISTS (
   SELECT 1 FROM commit_affected child
   WHERE child.root = a.root AND child.parent = a.entry

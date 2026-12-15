@@ -301,10 +301,18 @@ impl<'a> ExpandCommitAffectedBuilder<'a, (&'a [u8],)> {
 }
 pub struct PageCommitAffectedLeavesRow {
     pub entry: i64,
+    pub path: Option<Vec<u8>>,
+    pub parent: Option<i64>,
+    pub data: Option<Vec<u8>>,
 }
 impl PageCommitAffectedLeavesRow {
     pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
-        Ok(Self { entry: row.get(0)? })
+        Ok(Self {
+            entry: row.get(0)?,
+            path: row.get(1)?,
+            parent: row.get(2)?,
+            data: row.get(3)?,
+        })
     }
 }
 pub struct PageCommitAffectedLeaves<'a> {
@@ -314,7 +322,8 @@ pub struct PageCommitAffectedLeaves<'a> {
 }
 impl TypedQuery for PageCommitAffectedLeaves<'_> {
     const NAME: &'static str = "PageCommitAffectedLeaves";
-    const SQL: &'static str = r#"SELECT a.entry FROM commit_affected a
+    const SQL: &'static str = r#"SELECT a.entry, e.path, e.parent, e.data FROM commit_affected a
+LEFT JOIN entries e ON e.root = a.root AND e.id = a.entry
 WHERE a.root = :root AND a.entry > :after AND NOT EXISTS (
   SELECT 1 FROM commit_affected child
   WHERE child.root = a.root AND child.parent = a.entry
