@@ -23,6 +23,12 @@ if sh "$repo/scripts/service.sh" --stop --scope=user --name=fixture >"$tmp/no-co
     echo 'stop unexpectedly skipped the writer-lease check' >&2; exit 1
 fi
 [ ! -e "$CALLS" ] || { echo 'manager was touched before control preflight' >&2; exit 1; }
+sh "$repo/scripts/service.sh" --install=user --name=fixture --binary="$tmp/control"
+installed="$XDG_DATA_HOME/zdirstat/fixture/bin/zdirstat"
+[ -x "$installed" ] || { echo 'reinstall did not restore the executable' >&2; exit 1; }
+[ "$(cat "$XDG_CONFIG_HOME/zdirstat/fixture/config.toml")" = retained ]
+[ "$(cat "$XDG_STATE_HOME/zdirstat/fixture/index.sqlite3")" = retained ]
+mv -- "$installed" "$installed.test-held"
 sh "$repo/scripts/service.sh" --stop --scope=user --name=fixture --control-binary="$tmp/control"
 sh "$repo/scripts/service.sh" --remove --scope=user --name=fixture --control-binary="$tmp/control"
 [ ! -e "$XDG_CONFIG_HOME/systemd/user/fixture.service" ]
@@ -30,4 +36,4 @@ sh "$repo/scripts/service.sh" --remove --scope=user --name=fixture --control-bin
 [ -f "$XDG_STATE_HOME/zdirstat/fixture/index.sqlite3" ]
 grep -q -- '--user stop fixture.service' "$CALLS"
 grep -q -- '--user disable fixture.service' "$CALLS"
-echo 'PASS: missing binary retains lease preflight and permits stop and removal'
+echo 'PASS: missing binary retains lease preflight and permits reinstall, stop and removal'

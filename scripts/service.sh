@@ -259,7 +259,6 @@ install_files() {
     # process. Stop the previous installation before updating its files so a
     # subsequent start runs the new binary, and --start=false leaves it down.
     if [ -z "$stage" ] && [ -e "$definition" ]; then
-        [ -x "$executable" ] || die "Existing service executable is unavailable: $executable. Restore it or remove the installation before reinstalling."
         stop
     fi
     tmp=$(mktemp "$program/.install.XXXXXXXX")
@@ -302,6 +301,8 @@ select_control() {
         control=$executable
     elif [ -n "$control_binary" ] && [ -f "$control_binary" ] && [ -x "$control_binary" ]; then
         control=$control_binary
+    elif [ "$action" = install ] && [ -n "$binary" ] && [ -f "$binary" ] && [ -x "$binary" ]; then
+        control=$binary
     else
         die "The installed executable is missing: $executable. Supply --control-binary with a zdirstat executable for the writer-lease check."
     fi
