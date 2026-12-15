@@ -1272,6 +1272,59 @@ mod tests {
             totals.invalidate();
             assert!(std::fs::read_dir(stage.path()).unwrap().next().is_none());
         });
+        let paged = crate::tui::local_scan::LocalScanFeed::start_direct_source_with_limits(
+            client.clone(),
+            root.clone(),
+            false,
+            true,
+            Some((1, 1)),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+        let (hello_id, sub_id) = loop {
+            let state = paged.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if !state.active && paged.has_remote_page() {
+                let snapshot = state.snapshot.unwrap();
+                assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(5));
+                let hello = snapshot
+                    .entries()
+                    .find(|entry| entry.path.ends_with("hello.txt"))
+                    .unwrap();
+                let sub = snapshot
+                    .entries()
+                    .find(|entry| entry.path.ends_with("sub"))
+                    .unwrap();
+                assert_eq!(hello.subtree_bytes.apparent, Bytes::Partial(5));
+                break (hello.object, sub.id);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "real image did not switch to paged view"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        paged.browse_remote_directory(Some(sub_id));
+        loop {
+            let state = paged.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if paged.has_remote_page()
+                && let Some(snapshot) = state.snapshot
+                && let Some(alias) = snapshot
+                    .entries()
+                    .find(|entry| entry.path.ends_with("hardlink.txt"))
+            {
+                assert_eq!(alias.object, hello_id);
+                assert_eq!(alias.subtree_bytes.apparent, Bytes::Unknown);
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "real image child page did not load"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(paged);
         api.detach_direct(&root).unwrap();
         worker.join().unwrap().unwrap();
     }

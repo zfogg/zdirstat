@@ -9,7 +9,8 @@ use crate::{
     },
     scan::Observation,
     snapshot::{
-        ByteAttribution, ByteSizes, Bytes, Coverage, EntryKind, ScanIssue, Snapshot, SnapshotTimes,
+        ByteAttribution, ByteSizes, Bytes, Coverage, EntryId, EntryKind, ScanIssue, Snapshot,
+        SnapshotTimes,
     },
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -25,6 +26,7 @@ pub(crate) struct DirectPreview {
     identities: Connection,
     preview: PreviewIndex,
     root: PathBuf,
+    root_id: EntryId,
     scope: PathBuf,
     files: u64,
     poisoned: bool,
@@ -79,7 +81,14 @@ pub async fn load_fresh_direct(
 
 impl DirectPreview {
     pub(crate) fn new(root: PathBuf, scope: PathBuf) -> io::Result<Self> {
+        Self::new_at(root, scope, EntryId(1))
+    }
+
+    /// Use the upstream identity of an already selected directory as the
+    /// root; the private preview assigns its own IDs to projected entries.
+    pub(crate) fn new_at(root: PathBuf, scope: PathBuf, root_id: EntryId) -> io::Result<Self> {
         if !root.is_absolute()
+            || root_id.0 == 0
             || !scope.starts_with(&root)
             || scope
                 .components()
@@ -101,7 +110,7 @@ impl DirectPreview {
             .execute(
                 "INSERT INTO identities VALUES (?1, ?2, 1, ?3, NULL)",
                 params![
-                    1_u64.to_be_bytes().as_slice(),
+                    root_id.0.to_be_bytes().as_slice(),
                     NativePath::new(&root).0,
                     serde_json::to_string(&EntryKind::Directory).map_err(io::Error::other)?
                 ],
@@ -125,6 +134,7 @@ impl DirectPreview {
             identities,
             preview,
             root,
+            root_id,
             scope,
             files: 0,
             poisoned: false,
@@ -172,6 +182,7 @@ impl DirectPreview {
                 .ok_or_else(|| io::Error::other("direct preview entry has no parent"))?;
             let path = &entry.path;
             if entry.id.0 <= 1
+                || entry.id == self.root_id
                 || entry.id == parent
                 || !path.starts_with(&self.root)
                 || path == &self.root
@@ -310,6 +321,14 @@ impl DirectPreview {
         }
         result
     }
+    /// Pin one immutable publication for a paged reader. Later staged
+    /// writes cannot change pages read through this handle.
+    pub(crate) fn pinned(&mut self) -> io::Result<Option<crate::index::preview::PreviewHandle>> {
+        if !self.publish()? {
+            return Ok(None);
+        }
+        self.preview.publish(1, Revision(0)).map(Some)
+    }
     fn publish_inner(&mut self) -> io::Result<bool> {
         self.preview.flush()?;
         let kind: Option<bool> = self
@@ -407,6 +426,115 @@ impl DirectPreview {
 mod tests {
     use super::*;
     use crate::api::direct_mft::{LinkIdentity, ObservedLink};
+
+    #[test]
+    fn selected_directory_with_nonroot_identity_can_be_a_preview_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let mut preview = DirectPreview::new_at(root.clone(), root.clone(), EntryId(42)).unwrap();
+        preview
+            .ingest(&[entry(2, 42, root.join("file"), EntryKind::File)], &[])
+            .unwrap();
+        assert!(preview.publish().unwrap());
+        let snapshot = preview.snapshot().unwrap();
+        assert_eq!(snapshot.root().path, root);
+        assert_eq!(
+            snapshot
+                .entries()
+                .filter(|entry| entry.kind == EntryKind::File)
+                .count(),
+            1
+        );
+        assert_ne!(snapshot.root().coverage, Coverage::Complete);
+    }
+
+    #[test]
+    fn existing_direct_preview_supports_forward_and_backward_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let mut preview = DirectPreview::new_at(root.clone(), root.clone(), EntryId(42)).unwrap();
+        let entries = [
+            entry(2, 42, root.join("a"), EntryKind::File),
+            entry(3, 42, root.join("b"), EntryKind::File),
+            entry(4, 42, root.join("c"), EntryKind::File),
+        ];
+        preview.ingest(&entries, &[]).unwrap();
+        assert!(preview.publish().unwrap());
+        let owner: Arc<dyn Send + Sync> = preview.owner();
+        let local =
+            super::super::LocalIndex::open_with_owner(&preview.database(), Some(owner)).unwrap();
+        let client = local.client();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let mut request = super::super::DirectoryRequest {
+                root,
+                directory: None,
+                after: None,
+                before: None,
+                limit: 1,
+                watermark: None,
+            };
+            let first = client.directory(&request).await.unwrap();
+            assert_eq!(first.children.len(), 1);
+            assert!(first.previous.is_none());
+            request.after = first.next;
+            request.watermark = Some(first.watermark);
+            let second = client.directory(&request).await.unwrap();
+            assert_eq!(second.children.len(), 1);
+            assert_ne!(first.children[0].entry.id, second.children[0].entry.id);
+            request.after = None;
+            request.before = second.previous;
+            let back = client.directory(&request).await.unwrap();
+            assert_eq!(back.children[0].entry.id, first.children[0].entry.id);
+            assert_ne!(back.directory.entry.coverage, Coverage::Complete);
+        });
+    }
+
+    #[test]
+    fn pinned_direct_page_does_not_advance_with_later_staging() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let mut preview = DirectPreview::new(root.clone(), root.clone()).unwrap();
+        preview
+            .ingest(&[entry(2, 1, root.join("first"), EntryKind::File)], &[])
+            .unwrap();
+        let first = preview.pinned().unwrap().unwrap();
+        assert_eq!(
+            first
+                .directory(None, None, None, 10)
+                .unwrap()
+                .unwrap()
+                .children
+                .len(),
+            1
+        );
+        preview
+            .ingest(&[entry(3, 1, root.join("later"), EntryKind::File)], &[])
+            .unwrap();
+        let second = preview.pinned().unwrap().unwrap();
+        assert_eq!(
+            first
+                .directory(None, None, None, 10)
+                .unwrap()
+                .unwrap()
+                .children
+                .len(),
+            1
+        );
+        assert_eq!(
+            second
+                .directory(None, None, None, 10)
+                .unwrap()
+                .unwrap()
+                .children
+                .len(),
+            2
+        );
+        assert!(second.revision > first.revision);
+    }
 
     fn entry(id: u64, parent: u64, path: PathBuf, kind: EntryKind) -> IndexedEntry {
         ObservedLink {

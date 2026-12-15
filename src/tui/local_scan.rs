@@ -99,6 +99,125 @@ enum DirectFeedError {
     Retry(String),
     Fatal(String),
     Walk { root: PathBuf, scope: PathBuf },
+    PageExisting,
+}
+
+/// Stage a read-only direct traversal into a private paged preview. The
+/// upstream identities fence observations; the preview has its own local IDs.
+#[derive(Default)]
+struct ExistingDirectPreview {
+    state: Mutex<ExistingDirectPreviewState>,
+    invalid: AtomicBool,
+}
+
+#[derive(Default)]
+struct ExistingDirectPreviewState {
+    epoch: u64,
+    handle: Option<crate::api::DirectDirectoryHandle>,
+    preview: Option<crate::api::direct_preview::DirectPreview>,
+}
+
+impl ExistingDirectPreview {
+    fn epoch(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .epoch
+    }
+
+    fn publish(
+        &self,
+    ) -> Result<
+        Option<(
+            u64,
+            crate::api::DirectDirectoryHandle,
+            crate::index::preview::PreviewHandle,
+        )>,
+        crate::api::Error,
+    > {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::api::Error::DirectResnapshot)?;
+        let Some(handle) = state.handle.clone() else {
+            return Ok(None);
+        };
+        let epoch = state.epoch;
+        let preview = state
+            .preview
+            .as_mut()
+            .ok_or(crate::api::Error::DirectResnapshot)?;
+        let Some(pinned) = preview
+            .pinned()
+            .map_err(|error| crate::api::Error::Protocol(format!("direct MFT preview: {error}")))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some((epoch, handle, pinned)))
+    }
+}
+
+impl crate::api::direct_snapshot::DirectReadObserver for ExistingDirectPreview {
+    fn begin(&self, handle: &crate::api::DirectDirectoryHandle) -> Result<(), crate::api::Error> {
+        let preview = crate::api::direct_preview::DirectPreview::new_at(
+            handle.path.clone(),
+            handle.path.clone(),
+            handle.id,
+        )
+        .map_err(|error| crate::api::Error::Protocol(format!("direct MFT preview: {error}")))?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::api::Error::DirectResnapshot)?;
+        state.epoch = state.epoch.saturating_add(1);
+        state.handle = Some(handle.clone());
+        state.preview = Some(preview);
+        self.invalid.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn page(&self, entries: &[crate::index::IndexedEntry]) -> Result<(), crate::api::Error> {
+        use crate::api::direct_live::{MAX_BATCH_BYTES, encoded_entry_bytes};
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::api::Error::DirectResnapshot)?;
+        let preview = state
+            .preview
+            .as_mut()
+            .ok_or(crate::api::Error::DirectResnapshot)?;
+        let mut start = 0;
+        let mut bytes = 0usize;
+        for (index, entry) in entries.iter().enumerate() {
+            let size = encoded_entry_bytes(std::slice::from_ref(entry)).map_err(|error| {
+                crate::api::Error::Protocol(format!("direct MFT preview: {error}"))
+            })?;
+            if size > MAX_BATCH_BYTES.saturating_sub(bytes) {
+                preview
+                    .ingest(&entries[start..index], &[])
+                    .map_err(|error| {
+                        crate::api::Error::Protocol(format!("direct MFT preview: {error}"))
+                    })?;
+                start = index;
+                bytes = 0;
+            }
+            bytes += size;
+        }
+        if start < entries.len() {
+            preview.ingest(&entries[start..], &[]).map_err(|error| {
+                crate::api::Error::Protocol(format!("direct MFT preview: {error}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    fn invalidate(&self) {
+        self.invalid.store(true, Ordering::Release);
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.epoch = state.epoch.saturating_add(1);
+        state.handle = None;
+        state.preview = None;
+    }
 }
 
 /// Do not publish a throttled page after its stream has been invalidated,
@@ -899,6 +1018,16 @@ impl LocalScanFeed {
         live: bool,
         local: bool,
     ) -> io::Result<Self> {
+        Self::start_direct_source_with_limits(client, root, live, local, None)
+    }
+
+    pub(super) fn start_direct_source_with_limits(
+        client: crate::api::Client,
+        root: PathBuf,
+        live: bool,
+        local: bool,
+        limits: Option<(usize, usize)>,
+    ) -> io::Result<Self> {
         use crate::api::source::{DirectMftPageSource, IncrementalDirectorySource};
         let root_kind = if local {
             LoadingKind::LocalMftRoot
@@ -931,6 +1060,8 @@ impl LocalScanFeed {
         let cancelled = stop.clone();
         let remote_directory = Arc::new(Mutex::new(crate::api::PreviewBrowse::default()));
         let requested = remote_directory.clone();
+        let remote_page = (!live).then(|| Arc::new(Mutex::new(None)));
+        let paged_output = remote_page.clone();
         thread::Builder::new().name("zdirstat-direct-map".into()).spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime,
@@ -1008,7 +1139,11 @@ impl LocalScanFeed {
                         let _ = live_tx.try_send(Ok(ForwardedDirectEvent::Finished));
                         None
                     };
-                    let mut source = DirectMftPageSource::new(client.clone(), handle, 256).map_err(direct_feed_error)?;
+                    let mut source = match limits {
+                        Some((entries, bytes)) => DirectMftPageSource::new_bounded(client.clone(), handle, 256, entries, bytes),
+                        None if !live => DirectMftPageSource::new_bounded(client.clone(), handle, 256, 16_384, 16 * 1024 * 1024),
+                        None => DirectMftPageSource::new(client.clone(), handle, 256),
+                    }.map_err(direct_feed_error)?;
                     updates.send_modify(|state| {
                         state.progress = LoadingProgress { kind: directory_kind, completed: 0, total: None };
                     });
@@ -1238,6 +1373,7 @@ impl LocalScanFeed {
                                 if !page.has_more { finished = true; updates.send_modify(|state| { state.active = totals_task.0.is_some() || final_totals_pending; }); }
                             }
                             Step::Page(Ok(None)) => { finished = true; updates.send_modify(|state| { state.active = totals_task.0.is_some() || final_totals_pending; }); }
+                            Step::Page(Err(crate::api::Error::Protocol(message))) if !live && (message == "direct MFT view entry limit exceeded" || message == "direct MFT view path limit exceeded") => return Err(DirectFeedError::PageExisting),
                             Step::Page(Err(error)) => return Err(direct_feed_error(error)),
                         }
                     }
@@ -1250,6 +1386,23 @@ impl LocalScanFeed {
                             .and_then(|path| crate::query::scope_in_root(path, &scope))
                             .unwrap_or(scope);
                         follow_walk_fallback(&client, &walk_root, &selected_scope, &placeholder, &updates, &cancelled);
+                        break;
+                    }
+                    Err(DirectFeedError::PageExisting) => {
+                        if let Ok(mut selected) = requested.lock() { *selected = crate::api::PreviewBrowse::default(); }
+                        updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.active = true; state.problem = None; });
+                        let page = paged_output.clone().expect("read-only direct page state");
+                        match Self::start_existing_direct_paged_shared(client.clone(), root.clone(), requested.clone(), page, 256, local) {
+                            Ok(mut paged) => {
+                                while !cancelled.load(Ordering::Acquire) {
+                                    let (latest, closed) = paged.poll();
+                                    if let Some(latest) = latest { updates.send_replace(latest); }
+                                    if closed { break; }
+                                    thread::sleep(Duration::from_millis(50));
+                                }
+                            }
+                            Err(error) => { updates.send_modify(|state| { state.active = false; state.problem = Some(error.to_string()); }); }
+                        }
                         break;
                     }
                     Err(DirectFeedError::Fatal(error)) => {
@@ -1291,7 +1444,175 @@ impl LocalScanFeed {
             view,
             stop,
             remote_directory: Some(remote_directory),
-            remote_page: None,
+            remote_page,
+        })
+    }
+
+    /// Spill a large existing direct-MFT view to a private, paged preview.
+    /// This reads the current source without asking it to start a scan.
+    #[cfg(test)]
+    fn start_local_direct_paged(client: crate::api::Client, root: PathBuf) -> io::Result<Self> {
+        Self::start_existing_direct_paged_shared(
+            client,
+            root,
+            Arc::new(Mutex::new(crate::api::PreviewBrowse::default())),
+            Arc::new(Mutex::new(None)),
+            1,
+            true,
+        )
+    }
+
+    fn start_existing_direct_paged_shared(
+        mut client: crate::api::Client,
+        root: PathBuf,
+        remote_directory: Arc<Mutex<crate::api::PreviewBrowse>>,
+        remote_page: Arc<Mutex<Option<crate::api::PreviewDirectoryPage>>>,
+        page_limit: u32,
+        local: bool,
+    ) -> io::Result<Self> {
+        let stage_owner = if client.direct_stage_directory().is_none() {
+            let owner = Arc::new(crate::index::preview::PreviewDirectory::create(None)?);
+            client = client.with_direct_stage_directory(owner.path().to_owned());
+            Some(owner)
+        } else {
+            None
+        };
+        let placeholder = Self::placeholder(&root)?;
+        let initial = LocalScanView {
+            snapshot: Some(placeholder.clone()),
+            paged_ready: None,
+            remote_revision: None,
+            remote_follow: None,
+            authority: None,
+            progress: LoadingProgress {
+                kind: if local {
+                    LoadingKind::LocalMftDirectory
+                } else {
+                    LoadingKind::RemoteMftDirectory
+                },
+                completed: 0,
+                total: None,
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let (updates, view) = watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        let requested = remote_directory.clone();
+        let published_page = remote_page.clone();
+        thread::Builder::new().name("zdirstat-direct-paged".into()).spawn(move || {
+            let _stage_owner = stage_owner;
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => { updates.send_modify(|state| { state.active = false; state.problem = Some(error.to_string()); }); return; }
+            };
+            let result: Result<(), crate::api::Error> = runtime.block_on(async {
+                let observer = Arc::new(ExistingDirectPreview::default());
+                let tracker = Arc::new(LoadingTracker::new(if local { LoadingKind::LocalMftDirectory } else { LoadingKind::RemoteMftDirectory }));
+                let reader = client.clone();
+                let scope = root.clone();
+                let task_observer = observer.clone();
+                let task_tracker = tracker.clone();
+                let mut task = DirectTotalsTask(Some(tokio::spawn(async move {
+                    crate::api::direct_snapshot::visit_existing_observed(&reader, &scope, task_tracker.as_ref(), task_observer.as_ref()).await
+                })));
+                let mut epoch = observer.epoch();
+                let mut displayed = None;
+                let mut finished = false;
+                let mut next_publication = tokio::time::Instant::now();
+                let mut tick = tokio::time::interval(Duration::from_millis(50));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    if cancelled.load(Ordering::Acquire) { return Ok(()); }
+                    if task.0.as_ref().is_some_and(|task| task.is_finished()) {
+                        let result = task.0.take().expect("finished task exists").await
+                            .map_err(|error| crate::api::Error::Protocol(format!("direct MFT paging worker failed: {error}")))?;
+                        result?;
+                        finished = true;
+                    }
+                    let next_epoch = observer.epoch();
+                    if next_epoch != epoch {
+                        epoch = next_epoch;
+                        displayed = None;
+                        *requested.lock().map_err(|_| crate::api::Error::DirectResnapshot)? = crate::api::PreviewBrowse::default();
+                        *published_page.lock().map_err(|_| crate::api::Error::DirectResnapshot)? = None;
+                        updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.paged_ready = None; state.active = true; });
+                    }
+                    if tokio::time::Instant::now() >= next_publication {
+                    next_publication = tokio::time::Instant::now() + PREVIEW_INTERVAL;
+                    let mut progress = tracker.progress();
+                    if local {
+                        progress.kind = match progress.kind {
+                            LoadingKind::RemoteMftRoot => LoadingKind::LocalMftRoot,
+                            LoadingKind::RemoteMftDirectory => LoadingKind::LocalMftDirectory,
+                            kind => kind,
+                        };
+                    }
+                    updates.send_if_modified(|state| {
+                        if state.progress == progress { false } else { state.progress = progress; true }
+                    });
+                    if let Some((publication_epoch, handle, pinned)) = observer.publish()? {
+                        let selected = *requested.lock().map_err(|_| crate::api::Error::DirectResnapshot)?;
+                        let key = (publication_epoch, pinned.revision, selected);
+                        let publication = if displayed == Some(key) { None } else {
+                            let page = pinned.directory(selected.directory, selected.after, selected.before, page_limit)
+                                .map_err(|error| crate::api::Error::Protocol(format!("direct MFT page: {error}")))?
+                                .ok_or(crate::api::Error::DirectResnapshot)?;
+                            let page = crate::api::PreviewDirectoryPage {
+                                ancestors: page.ancestors,
+                                page: crate::api::DirectoryPage {
+                                    watermark: pinned.revision, reference_at: page.reference_at,
+                                    directory: page.directory, children: page.children, next: page.next, previous: page.previous,
+                                },
+                            };
+                            let snapshot = provisional_page_snapshot(page.clone())
+                                .map_err(|error| crate::api::Error::Protocol(format!("direct MFT page: {error}")))?;
+                            Some((page, snapshot))
+                        };
+                        match verify_direct_publication(client.verify_direct_mft_root(&handle.root, &handle.instance), &observer.invalid, &cancelled).await {
+                            Ok(true) => {},
+                            Ok(false) => return Ok(()),
+                            Err(DirectFeedError::Retry(_)) if observer.epoch() != publication_epoch => continue,
+                            Err(error) => return Err(crate::api::Error::Protocol(format!("direct MFT verification failed: {error:?}"))),
+                        }
+                        let selected_now = requested.lock().map_err(|_| crate::api::Error::DirectResnapshot)?;
+                        if observer.epoch() == publication_epoch && *selected_now == selected {
+                            if let Some((page, snapshot)) = publication {
+                                *published_page.lock().map_err(|_| crate::api::Error::DirectResnapshot)? = Some(page);
+                                updates.send_modify(|state| {
+                                    state.snapshot = Some(Arc::new(snapshot));
+                                    state.paged_ready = None;
+                                    state.progress = progress;
+                                    state.active = !finished;
+                                    state.problem = None;
+                                });
+                                displayed = Some(key);
+                            } else {
+                                updates.send_if_modified(|state| {
+                                    if state.active == !finished { false } else { state.active = !finished; true }
+                                });
+                            }
+                        }
+                    }
+                    }
+                    tokio::select! {
+                        _ = tick.tick() => {},
+                        _ = async { while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; } } => return Ok(()),
+                    }
+                }
+            });
+            if !cancelled.load(Ordering::Acquire) && let Err(error) = result {
+                if let Ok(mut page) = published_page.lock() { *page = None; }
+                updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.paged_ready = None; state.active = false; state.problem = Some(error.to_string()); });
+            }
+        })?;
+        Ok(Self {
+            view,
+            stop,
+            remote_directory: Some(remote_directory),
+            remote_page: Some(remote_page),
         })
     }
 
@@ -3956,6 +4277,147 @@ mod tests {
                 .next()
                 .is_none()
         );
+        let paged =
+            LocalScanFeed::start_local_direct_paged(visitor_client.clone(), root.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = paged.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if !state.active && paged.has_remote_page() {
+                let snapshot = state.snapshot.unwrap();
+                assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(3));
+                assert_ne!(snapshot.root().coverage, Coverage::Complete);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "paged existing MFT view did not finish"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut idle = paged.view.clone();
+        idle.borrow_and_update();
+        thread::sleep(Duration::from_millis(1100));
+        assert!(
+            !idle.has_changed().unwrap(),
+            "idle direct pages should not be republished"
+        );
+        drop(paged);
+        let scoped =
+            LocalScanFeed::start_local_direct_paged(visitor_client.clone(), root.join("sub"))
+                .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = scoped.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if !state.active && scoped.has_remote_page() {
+                let snapshot = state.snapshot.unwrap();
+                assert_eq!(snapshot.root().path, root.join("sub"));
+                assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(3));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "scoped paged MFT view did not finish"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(scoped);
+        assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+        let fallback = LocalScanFeed::start_direct_source_with_limits(
+            visitor_client.clone(),
+            root.clone(),
+            false,
+            true,
+            Some((1, 1)),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = fallback.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if !state.active && fallback.has_remote_page() {
+                let snapshot = state.snapshot.unwrap();
+                assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(3));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "bounded direct view did not switch to pages"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        valid.store(false, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = fallback.view.borrow().clone();
+            if state.problem.is_some() {
+                assert!(state.paged_ready.is_none());
+                assert!(!fallback.has_remote_page());
+                assert!(state.snapshot.is_some());
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "invalidated paged MFT view remained visible"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        valid.store(true, Ordering::Release);
+        drop(fallback);
+        assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+        let network_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = network_runtime
+            .block_on(
+                api::ListenerConfig {
+                    port: 0,
+                    ..Default::default()
+                }
+                .bind(api.clone()),
+            )
+            .unwrap();
+        let address = *listener
+            .addresses()
+            .iter()
+            .find(|address| address.is_ipv4())
+            .unwrap();
+        let (shutdown, stopped) = tokio::sync::oneshot::channel();
+        let server = network_runtime.spawn(listener.serve(async {
+            let _ = stopped.await;
+        }));
+        let network_client = api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let remote_fallback = LocalScanFeed::start_direct_source_with_limits(
+            network_client,
+            root.clone(),
+            false,
+            false,
+            Some((1, 1)),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = remote_fallback.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if !state.active && remote_fallback.has_remote_page() {
+                assert_eq!(state.progress.kind, LoadingKind::RemoteMftDirectory);
+                assert_eq!(
+                    state.snapshot.unwrap().root().subtree_bytes.apparent,
+                    Bytes::Partial(3)
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "remote read-only view did not switch to pages"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(remote_fallback);
+        assert_eq!(scan_calls.load(Ordering::Acquire), 0);
         block.store(true, Ordering::Release);
         entered.store(false, Ordering::Release);
         runtime.block_on(async {
@@ -4015,6 +4477,91 @@ mod tests {
                 .apparent,
             Bytes::Partial(8)
         );
+        let paged_linked =
+            LocalScanFeed::start_local_direct_paged(visitor_client.clone(), root.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = paged_linked.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if !state.active && paged_linked.has_remote_page() {
+                let snapshot = state.snapshot.unwrap();
+                assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(8));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "paged hard-link totals did not finish"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let child = paged_linked
+            .view
+            .borrow()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .entries()
+            .find(|entry| entry.path == root.join("sub"))
+            .unwrap()
+            .id;
+        paged_linked.browse_remote_directory(Some(child));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let first = loop {
+            let page = paged_linked
+                .remote_page
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(page) = page
+                && page.page.directory.entry.id == child
+            {
+                assert!(page.page.next.is_some());
+                break page.page.children[0].entry.id;
+            }
+            assert!(Instant::now() < deadline, "paged child did not load");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert!(paged_linked.browse_remote_page(true));
+        loop {
+            let page = paged_linked
+                .remote_page
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(page) = page
+                && page.page.children[0].entry.id != first
+            {
+                assert!(page.page.previous.is_some());
+                break;
+            }
+            assert!(Instant::now() < deadline, "next direct page did not load");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(paged_linked.browse_remote_page(false));
+        loop {
+            let page = paged_linked
+                .remote_page
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(page) = page
+                && page.page.children[0].entry.id == first
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "previous direct page did not load"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(paged_linked);
         assert!(
             std::fs::read_dir(local_stage.path())
                 .unwrap()
@@ -4438,6 +4985,14 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         drop(feed);
+        let _ = shutdown.send(());
+        network_runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+        });
         worker.join().unwrap().unwrap();
     }
 
