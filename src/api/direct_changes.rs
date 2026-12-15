@@ -25,15 +25,29 @@ const MAX_PRIORITY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bounded hints for ordering a replacement traversal. These are never proof
 /// of completeness and never remove the need to traverse the remaining root.
-#[derive(Default)]
 pub(super) struct ChangeHints {
     pub(super) directories: HashSet<PathBuf>,
     /// Exact paths reported by the watcher, distinct from priority ancestors.
     pub(super) paths: HashSet<PathBuf>,
+    /// All observed events were single-path content or write-time candidates.
+    /// This is a hint only: identity, scope and continuity still need proof;
+    /// an empty batch does not establish that no changes occurred.
+    pub(super) file_updates_only: bool,
+}
+
+impl Default for ChangeHints {
+    fn default() -> Self {
+        Self {
+            directories: HashSet::new(),
+            paths: HashSet::new(),
+            file_updates_only: true,
+        }
+    }
 }
 
 impl ChangeHints {
     pub(super) fn merge(mut self, other: Self) -> Option<Self> {
+        self.file_updates_only &= other.file_updates_only;
         self.directories.extend(other.directories);
         self.paths.extend(other.paths);
         if self.directories.len().saturating_add(self.paths.len()) > MAX_PRIORITY_PATHS {
@@ -93,6 +107,14 @@ impl PendingChanges {
             *state = None;
             return;
         }
+        use notify::event::DataChange;
+        hints.file_updates_only &= event.paths.len() == 1
+            && matches!(
+                event.kind,
+                EventKind::Modify(ModifyKind::Data(DataChange::Content | DataChange::Size))
+                    | EventKind::Modify(ModifyKind::Metadata(MetadataKind::WriteTime))
+                    | EventKind::Access(AccessKind::Close(AccessMode::Write))
+            );
         let root = dunce::simplified(&self.root);
         for path in &event.paths {
             let path = dunce::simplified(path);
@@ -378,6 +400,55 @@ mod tests {
     use notify::event::CreateKind;
 
     #[test]
+    fn file_change_candidates_never_hide_topology_or_ambiguous_events() {
+        use notify::event::{DataChange, RenameMode};
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let content = || {
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                .add_path(root.join("file"))
+        };
+        let pending = PendingChanges::new(&root);
+        pending.record(&content());
+        let candidate = pending.take().unwrap();
+        assert!(candidate.file_updates_only);
+        assert_eq!(candidate.paths, HashSet::from([root.join("file")]));
+
+        for event in [
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("new")),
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(root.join("old"))
+                .add_path(root.join("new")),
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(root.join("file")),
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Size)))
+                .add_path(root.join("a"))
+                .add_path(root.join("b")),
+        ] {
+            let pending = PendingChanges::new(&root);
+            pending.record(&content());
+            pending.record(&event);
+            assert!(!pending.take().unwrap().file_updates_only);
+        }
+
+        let first = PendingChanges::new(&root);
+        let second = PendingChanges::new(&root);
+        first.record(&content());
+        second.record(&Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("new")));
+        assert!(
+            !first
+                .take()
+                .unwrap()
+                .merge(second.take().unwrap())
+                .unwrap()
+                .file_updates_only
+        );
+        let unknown = PendingChanges::new(&root);
+        unknown.record(&Event::new(EventKind::Any));
+        assert!(unknown.take().is_none());
+    }
+
+    #[test]
     fn lost_hints_force_one_full_traversal_before_new_batch() {
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
@@ -415,6 +486,7 @@ mod tests {
             paths: (0..=MAX_PRIORITY_PATHS)
                 .map(|n| root.join(n.to_string()))
                 .collect(),
+            file_updates_only: false,
         };
         assert!(ChangeHints::default().merge(oversized).is_none());
     }

@@ -6548,6 +6548,7 @@ mod tests {
         let hints = super::super::direct_changes::ChangeHints {
             directories: std::collections::HashSet::from([root.clone(), target.clone()]),
             paths: std::collections::HashSet::from([target.clone()]),
+            file_updates_only: false,
         };
         let mut queue = TemporaryFrontier::with_hints(Some(hints)).unwrap();
         queue
