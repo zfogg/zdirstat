@@ -156,7 +156,8 @@ that response at half-second intervals, and its wait can be cancelled.
 Retirement rewrites retained history in one transaction, during which other
 index writes wait. Stopping the daemon cancels and rolls back an unfinished
 retirement. The service also checks the direct source during retirement and
-cancels the transaction if it observes a failure. This is best-effort: a
+cancels the transaction if it observes a failure. The source's change signal
+is checked during database work and immediately before commit. This is best-effort: a
 change observed only after the transaction commits cannot restore the retired
 index, so the service falls back to a new walk if the handoff fails.
 

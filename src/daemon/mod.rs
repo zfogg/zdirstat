@@ -330,6 +330,7 @@ struct Retirement {
     guard: PathBuf,
     expected: Revision,
     cancelled: Arc<AtomicBool>,
+    source_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     completion: tokio::sync::oneshot::Sender<Result<Revision, String>>,
 }
 
@@ -456,6 +457,17 @@ impl RefreshHandle {
         expected: Revision,
         cancelled: Arc<AtomicBool>,
     ) -> io::Result<tokio::sync::oneshot::Receiver<Result<Revision, String>>> {
+        self.retire_root_guarded(root, expected, cancelled, None)
+    }
+
+    /// Also checks a synchronous source guard during the retirement transaction.
+    pub fn retire_root_guarded(
+        &self,
+        root: PathBuf,
+        expected: Revision,
+        cancelled: Arc<AtomicBool>,
+        source_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<Result<Revision, String>>> {
         if !root.is_absolute()
             || root
                 .components()
@@ -522,6 +534,7 @@ impl RefreshHandle {
             guard,
             expected,
             cancelled,
+            source_guard,
             completion,
         });
         drop(pending);
@@ -1656,13 +1669,14 @@ fn process_retirement(
         guard,
         expected,
         cancelled,
+        source_guard,
         completion,
     } = request;
     let result = if completion.is_closed() || shared.stopping() || cancelled.load(Ordering::Acquire)
     {
         Err("root retirement was cancelled".to_owned())
     } else if let Publication::Revisions(publish) = publication {
-        match index.retire_root_cancellable(&root, expected, cancelled) {
+        match index.retire_root_guarded(&root, expected, cancelled, source_guard) {
             Ok(revision) => {
                 let mut delay = Duration::from_millis(200);
                 loop {

@@ -701,8 +701,20 @@ impl Index {
         expected: Revision,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Revision, Error> {
+        self.retire_root_guarded(root, expected, cancelled, None)
+    }
+
+    /// Cancel an in-progress retirement when a synchronous source guard fails.
+    #[doc(hidden)]
+    pub fn retire_root_guarded(
+        &self,
+        root: &Path,
+        expected: Revision,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        guard: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<Revision, Error> {
         self.check_pinned()?;
-        let revision = retire::root(&self.database, root, expected, cancelled)?;
+        let revision = retire::root(&self.database, root, expected, cancelled, guard)?;
         self.check_pinned()?;
         Ok(revision)
     }

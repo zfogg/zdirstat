@@ -3376,6 +3376,8 @@ struct DirectStartupState {
     priority_hints: std::sync::Mutex<Option<super::direct_changes::ChangeHints>>,
     continuous_hints:
         std::sync::Mutex<Option<std::sync::Arc<super::direct_changes::ContinuousHints>>>,
+    retirement_fence:
+        std::sync::Mutex<Option<(super::direct_changes::ProvisionalChangeSignal, u64)>>,
     retired_directories: std::sync::Mutex<Option<RetiredDirectories>>,
 }
 
@@ -3762,6 +3764,28 @@ impl DirectRequests {
 }
 
 impl DirectRequestSender {
+    /// Best-effort synchronous invalidation check for a retirement transaction.
+    /// This detects observed changes only; it is not journal continuity proof.
+    #[doc(hidden)]
+    pub fn retirement_guard(&self) -> io::Result<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> {
+        let fence = self
+            .startup
+            .retirement_fence
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT retirement fence unavailable"))?
+            .clone();
+        let stopped = self.stopped.clone();
+        let startup = self.startup.clone();
+        Ok(std::sync::Arc::new(move || {
+            use std::sync::atomic::Ordering;
+            stopped.load(Ordering::Acquire)
+                || startup.phase.load(Ordering::Acquire) != DIRECT_READY
+                || fence
+                    .as_ref()
+                    .is_some_and(|(signal, baseline)| signal.ensure_unchanged(*baseline).is_err())
+        }))
+    }
+
     pub(super) fn continuous_hints(
         &self,
     ) -> io::Result<Option<std::sync::Arc<super::direct_changes::ContinuousHints>>> {
@@ -4057,6 +4081,7 @@ pub fn direct_request_channel(
         pending_changes: std::sync::Mutex::new(None),
         priority_hints: std::sync::Mutex::new(None),
         continuous_hints: std::sync::Mutex::new(None),
+        retirement_fence: std::sync::Mutex::new(None),
         retired_directories: std::sync::Mutex::new(None),
     });
     Ok((
@@ -4496,6 +4521,12 @@ where
         Some((_, baseline)) => *baseline,
         None => signal.generation()?,
     };
+    *requests
+        .startup
+        .retirement_fence
+        .lock()
+        .map_err(|_| io::Error::other("direct MFT retirement fence unavailable"))? =
+        Some((signal.clone(), baseline_for_worker));
     let change_observed = requests.startup.change_observed.clone();
     let checked_checkpoint = || {
         checked_observed_checkpoint(
@@ -4772,6 +4803,33 @@ mod tests {
     use super::*;
     use crate::scan::direct_mft::{Link, Record, Slot};
     use std::cell::Cell;
+
+    #[test]
+    fn retirement_guard_detects_observed_changes_and_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let watch = super::super::direct_changes::ProvisionalChangeWatch::open(&root).unwrap();
+        let signal = watch.signal();
+        let baseline = signal.generation().unwrap();
+        let (sender, requests) = direct_request_channel(1).unwrap();
+        *requests.startup.retirement_fence.lock().unwrap() = Some((signal, baseline));
+        let guard = sender.retirement_guard().unwrap();
+        assert!(!guard());
+        std::fs::write(root.join("changed"), b"test").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !guard() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not report the change"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let (sender, _requests) = direct_request_channel(1).unwrap();
+        let stopped_guard = sender.retirement_guard().unwrap();
+        assert!(!stopped_guard());
+        sender.shutdown();
+        assert!(stopped_guard());
+    }
 
     #[test]
     fn direct_scan_pacer_limits_work_and_preserves_the_rate_budget() {

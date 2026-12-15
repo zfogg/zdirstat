@@ -618,8 +618,11 @@ async fn retire_legacy_for_direct(
     }
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+    let source_guard = sender
+        .retirement_guard()
+        .map_err(|error| error.to_string())?;
     let mut retirement = walk
-        .retire_root_cancellable(root, expected, Arc::clone(&cancelled))
+        .retire_root_guarded(root, expected, Arc::clone(&cancelled), Some(source_guard))
         .map_err(|error| error.to_string())?;
     loop {
         tokio::select! {

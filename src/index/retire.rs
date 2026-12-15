@@ -19,17 +19,39 @@ pub(super) fn root(
     root: &Path,
     expected: Revision,
     cancelled: Arc<AtomicBool>,
+    guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 ) -> Result<Revision, Error> {
+    check_guard(&cancelled, guard.as_deref());
     check_cancelled(&cancelled)?;
     let root = NativePath::new(&normalized(root)?);
     let mut connection = connect(database, true, false)?;
     let interrupt = Arc::clone(&cancelled);
-    connection.progress_handler(10_000, Some(move || interrupt.load(Ordering::Acquire)))?;
-    let result = retire_transaction(&mut connection, database, &root, expected, &cancelled);
+    let progress_guard = guard.clone();
+    connection.progress_handler(
+        10_000,
+        Some(move || {
+            check_guard(&interrupt, progress_guard.as_deref());
+            interrupt.load(Ordering::Acquire)
+        }),
+    )?;
+    let result = retire_transaction(
+        &mut connection,
+        database,
+        &root,
+        expected,
+        &cancelled,
+        guard.as_deref(),
+    );
     if result.is_err() && cancelled.load(Ordering::Acquire) {
         return Err(interrupted());
     }
     result
+}
+
+fn check_guard(cancelled: &AtomicBool, guard: Option<&(dyn Fn() -> bool + Send + Sync)>) {
+    if guard.is_some_and(|guard| guard()) {
+        cancelled.store(true, Ordering::Release);
+    }
 }
 
 fn interrupted() -> Error {
@@ -53,6 +75,7 @@ fn retire_transaction(
     root: &NativePath,
     expected: Revision,
     cancelled: &AtomicBool,
+    guard: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> Result<Revision, Error> {
     let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current: Option<i64> = tx
@@ -134,6 +157,7 @@ fn retire_transaction(
     if tx.execute("UPDATE state SET revision = ?1", params![next])? != 1 {
         return Err(Error::Invalid("invalid index watermark"));
     }
+    check_guard(cancelled, guard);
     check_cancelled(cancelled)?;
     tx.commit()?;
     Ok(Revision(next as u64))
@@ -204,6 +228,41 @@ mod tests {
         assert_eq!(
             read.commits_after(Revision(0), 10).unwrap()[0].roots.len(),
             2
+        );
+    }
+
+    #[test]
+    fn source_guard_cancels_retirement_before_commit() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (_temp, index, first, second) = fixture();
+        let read = index.read().unwrap();
+        let revision = read.root_revision(&first).unwrap();
+        let watermark = read.watermark();
+        drop(read);
+        let checks = Arc::new(AtomicUsize::new(0));
+        let guard_checks = checks.clone();
+        let guard: Arc<dyn Fn() -> bool + Send + Sync> =
+            Arc::new(move || guard_checks.fetch_add(1, Ordering::AcqRel) > 0);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        assert!(
+            index
+                .retire_root_guarded(&first, revision, cancelled.clone(), Some(guard))
+                .is_err()
+        );
+        assert!(checks.load(Ordering::Acquire) >= 2);
+        assert!(cancelled.load(Ordering::Acquire));
+        let read = index.read().unwrap();
+        assert_eq!(read.watermark(), watermark);
+        assert!(
+            read.by_path(&first, &first.join("retire-me"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            read.by_path(&second, &second.join("keep-me"))
+                .unwrap()
+                .is_some()
         );
     }
 
