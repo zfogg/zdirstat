@@ -109,6 +109,9 @@ checks the view and later updates recover through the local bridge. Add
 `--expect-catch-up` with `--restart-indexer` to check the rechecking label.
 Adding `--hold-preview-until-catch-up` verifies that label and counts before
 the first committed-page handoff.
+With `--restart-indexer`, `--cli-catch-up` temporarily hides snapshot responses
+through the fixture proxy, then checks the CLI's changing catch-up animation
+and its rendered result after the responses are released.
 On Linux, `python tests/partial_index_probe.py target/debug/zdirstat --automatic`
 checks recovery after a denied directory becomes readable and verifies that
 later changes in that directory are indexed. Run it as a non-root user.

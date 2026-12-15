@@ -102,11 +102,14 @@ def main():
         environment["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "12" if small else "30"
         separate = "--separate" in sys.argv[2:]
         restart_indexer = "--restart-indexer" in sys.argv[2:]
+        cli_catch_up = "--cli-catch-up" in sys.argv[2:]
         hold_preview = "--hold-preview-until-catch-up" in sys.argv[2:]
         if restart_indexer and not separate:
             raise ValueError("--restart-indexer requires --separate")
         if hold_preview and not restart_indexer:
             raise ValueError("--hold-preview-until-catch-up requires --restart-indexer")
+        if cli_catch_up and not restart_indexer:
+            raise ValueError("--cli-catch-up requires --restart-indexer")
         database = base / "index.sqlite3"
         indexer = None
         server = None
@@ -173,6 +176,7 @@ def main():
             env=environment,
         )
         terminal = None
+        cli_terminal = None
         proxy = None
         try:
             lines = queue.Queue()
@@ -201,6 +205,10 @@ def main():
             disconnected = threading.Event()
             indexer_restarted = threading.Event()
             release_preview = threading.Event()
+            hide_snapshot = threading.Event()
+            cli_saw_catch_up = threading.Event()
+            cli_finished = threading.Event()
+            cli_capture = [""]
             injection_lock = threading.Lock()
             port = int(endpoint.rsplit(":", 1)[1])
 
@@ -214,6 +222,23 @@ def main():
                             first = self.request.recv(65536)
                             line = first.split(b"\r\n", 1)[0]
                             requests.put(line)
+                            if hide_snapshot.is_set() and line.startswith(
+                                b"POST /v1/snapshot "
+                            ):
+                                with urllib.request.urlopen(
+                                    endpoint + "/v1/status", timeout=2
+                                ) as response:
+                                    status = json.load(response)
+                                body = json.dumps(
+                                    {"watermark": status["watermark"], "snapshot": None}
+                                ).encode()
+                                self.request.sendall(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                                    + str(len(body)).encode()
+                                    + b"\r\n\r\n"
+                                    + body
+                                )
+                                return
                             with injection_lock:
                                 should_inject = (
                                     (inject_conflict and not injected.is_set())
@@ -360,6 +385,71 @@ def main():
                     )
                     restarted = True
                     indexer_restarted.set()
+                    if cli_catch_up:
+                        bridge_deadline = time.monotonic() + 8
+                        cli_root = None
+                        while time.monotonic() < bridge_deadline:
+                            with urllib.request.urlopen(
+                                endpoint + "/v1/status", timeout=2
+                            ) as response:
+                                state = json.load(response)
+                            configured = next(
+                                (
+                                    item
+                                    for item in state["roots"]
+                                    if item.get("configured")
+                                ),
+                                None,
+                            )
+                            if configured:
+                                encoding, data = configured["root"].split(":", 1)
+                                raw = bytes.fromhex(data)
+                                cli_root = (
+                                    raw.decode("utf-16-le")
+                                    if encoding == "utf16le"
+                                    else os.fsdecode(raw)
+                                )
+                                break
+                            time.sleep(0.1)
+                        if cli_root is None:
+                            raise TimeoutError(
+                                "indexer root was not advertised after restart"
+                            )
+                        hide_snapshot.set()
+                        cli_terminal = spawn_terminal(
+                            [
+                                str(binary),
+                                "--server",
+                                client_endpoint,
+                                "--glyphs",
+                                "utf8",
+                                cli_root,
+                            ]
+                        )
+
+                        def read_cli(process):
+                            output = ""
+                            try:
+                                while chunk := process.read(65536):
+                                    output = (output + chunk)[-12000:]
+                                    cli_capture[0] = output
+                                    frames = set(
+                                        re.findall(
+                                            r"Rechecking files\s+\d+/\d+[^\r\n]*?\s{2}([·►◄● ]{4})",
+                                            output,
+                                        )
+                                    )
+                                    if len(frames) >= 2:
+                                        cli_saw_catch_up.set()
+                                        hide_snapshot.clear()
+                            except (EOFError, OSError):
+                                pass
+                            finally:
+                                cli_finished.set()
+
+                        threading.Thread(
+                            target=read_cli, args=(cli_terminal,), daemon=True
+                        ).start()
                     deadline = time.monotonic() + 30
                 if saw_progress and saw_partial and not handed_off:
                     if selected != root and "outside-only" in text:
@@ -386,6 +476,29 @@ def main():
                             )
                             deadline = time.monotonic() + 15
                 if handed_off and "new-after-commit" in text:
+                    if cli_catch_up and not cli_saw_catch_up.wait(5):
+                        raise AssertionError(
+                            "CLI did not animate catch-up progress: " + cli_capture[0]
+                        )
+                    if cli_catch_up:
+                        if not cli_finished.wait(5):
+                            raise AssertionError(
+                                "CLI did not finish after the snapshot was released"
+                            )
+                        code = (
+                            cli_terminal.exitstatus
+                            if os.name == "nt"
+                            else cli_terminal.process.poll()
+                        )
+                        if (
+                            code != 0
+                            or "Area: " not in cli_capture[0]
+                            or "file" not in cli_capture[0]
+                        ):
+                            raise AssertionError(
+                                f"CLI did not render the indexed result (exit={code}): "
+                                + cli_capture[0]
+                            )
                     if "--expect-catch-up" in sys.argv[2:] and not saw_catch_up:
                         raise AssertionError(
                             "resumed scan never displayed its catch-up phase"
@@ -425,6 +538,8 @@ def main():
                     print("PASS: initial view did not request a forced refresh")
                     if restarted:
                         print("PASS: first-scan view recovered after indexer restart")
+                    if cli_catch_up:
+                        print("PASS: CLI animated catch-up progress")
                     return
             try:
                 with urllib.request.urlopen(
@@ -441,6 +556,8 @@ def main():
         finally:
             if terminal and terminal.isalive():
                 terminal.terminate(force=True)
+            if cli_terminal and cli_terminal.isalive():
+                cli_terminal.terminate(force=True)
             if proxy:
                 proxy.shutdown()
                 proxy.server_close()
