@@ -448,6 +448,16 @@ fn run_with_observer(
                 return Err(examples.failure().into());
             }
             if checkpoint.begin_catch_up()? {
+                // Catch-up revisits the same files. Report this pass on its
+                // own rather than counting those files twice as new finds.
+                found = 0;
+                sized = 0;
+                status.loading = Some(crate::loading::LoadingProgress {
+                    kind: crate::loading::LoadingKind::Files,
+                    completed: 0,
+                    total: Some(0),
+                });
+                report(status.clone());
                 continue;
             }
             break;
@@ -606,9 +616,9 @@ fn run_with_observer(
             if child.kind == EntryKind::File {
                 if issues.is_empty() {
                     live.accept(ScanEvent::FileFound);
+                    sized = sized.saturating_add(1);
                 }
                 found = found.saturating_add(1);
-                sized = sized.saturating_add(1);
                 status.loading = Some(crate::loading::LoadingProgress {
                     kind: crate::loading::LoadingKind::Files,
                     completed: sized,
@@ -1187,6 +1197,15 @@ mod tests {
                 )
             };
             assert!(run_once(&mut status).is_err());
+            assert_eq!(
+                status.loading,
+                Some(crate::loading::LoadingProgress {
+                    kind: crate::loading::LoadingKind::Files,
+                    completed: 0,
+                    total: Some(1),
+                }),
+                "an incomplete file is discovered but not successfully sized"
+            );
             let watermark = index.read().unwrap().watermark();
             let retained = index
                 .read()
@@ -1201,6 +1220,14 @@ mod tests {
             assert_eq!(index.read().unwrap().watermark(), watermark);
             fail.set(false);
             assert!(run_once(&mut status).unwrap());
+            assert_eq!(
+                status.loading,
+                Some(crate::loading::LoadingProgress {
+                    kind: crate::loading::LoadingKind::Files,
+                    completed: 1,
+                    total: Some(1),
+                })
+            );
             let fresh = index
                 .read()
                 .unwrap()
