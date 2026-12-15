@@ -1937,10 +1937,11 @@ impl DirectFileTotals {
 /// result is usable only after the caller has independently established that
 /// this checkpoint covers all changes since the previous traversal.
 #[allow(dead_code)]
-struct DirectFileRefresh<P> {
+struct DirectFileRefresh<'a, S: FencedMft> {
+    source: &'a S,
     checkpoint: Checkpoint,
     directory: DirectoryNode,
-    cursor: Option<DirectoryCursor<P>>,
+    cursor: Option<DirectoryCursor<S::Position>>,
     names: rusqlite::Connection,
     _directory: crate::index::preview::PreviewDirectory,
     entries_since_space_check: usize,
@@ -1968,8 +1969,9 @@ struct DirectFileObservation {
 }
 
 #[allow(dead_code)]
-impl<P: Clone + Eq> DirectFileRefresh<P> {
+impl<'a, S: FencedMft> DirectFileRefresh<'a, S> {
     fn new(
+        source: &'a S,
         checkpoint: Checkpoint,
         directory: DirectoryNode,
         expected_directories: u64,
@@ -1987,6 +1989,7 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
         names.execute_batch("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-512; CREATE TABLE names (name BLOB PRIMARY KEY) WITHOUT ROWID;")
             .map_err(temporary_sqlite_error)?;
         Ok(Self {
+            source,
             checkpoint,
             directory,
             cursor: None,
@@ -2003,28 +2006,33 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
 
     /// Consume one bounded page. New, missing, moved, or replaced child
     /// directories require a full traversal instead of a file-only update.
-    fn step<S: MetadataSource<Position = P>, Q: DirectoryFrontier>(
+    fn step<Q: DirectoryFrontier>(
         &mut self,
-        source: &S,
         frontier: &Q,
         max_work: usize,
         max_children: usize,
         cancelled: impl FnMut() -> ControlFlow<()>,
-    ) -> io::Result<Option<DirectFileTotals>> {
-        self.step_page(source, frontier, max_work, max_children, cancelled)
+    ) -> io::Result<Option<DirectFileTotals>>
+    where
+        S: MetadataSource,
+    {
+        self.step_page(frontier, max_work, max_children, cancelled)
             .map(|page| page.totals)
     }
 
     /// Return one bounded page only after its observations and checkpoint
     /// have been verified. Pages remain provisional until the final page.
-    fn step_page<S: MetadataSource<Position = P>, Q: DirectoryFrontier>(
+    fn step_page<Q: DirectoryFrontier>(
         &mut self,
-        source: &S,
         frontier: &Q,
         max_work: usize,
         max_children: usize,
         mut cancelled: impl FnMut() -> ControlFlow<()>,
-    ) -> io::Result<DirectFilePage> {
+    ) -> io::Result<DirectFilePage>
+    where
+        S: MetadataSource,
+    {
+        let source = self.source;
         if self.finished || self.failed {
             return Err(io::Error::other(
                 "MFT directory refresh is no longer active",
@@ -2157,13 +2165,21 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
             if let Some(position) = pending_position.as_ref() {
                 source.release_position(position);
             }
-            if let Some(cursor) = &self.cursor {
+            if let Some(cursor) = self.cursor.take() {
                 source.release_position(&cursor.next);
             }
             let _ = self.names.execute_batch("ROLLBACK");
             self.failed = true;
         }
         result
+    }
+}
+
+impl<S: FencedMft> Drop for DirectFileRefresh<'_, S> {
+    fn drop(&mut self) {
+        if let Some(cursor) = self.cursor.take() {
+            self.source.release_position(&cursor.next);
+        }
     }
 }
 
@@ -5466,6 +5482,7 @@ mod tests {
                 .unwrap();
         }
         let mut refresh = DirectFileRefresh::new(
+            &source,
             checkpoint.clone(),
             DirectoryNode {
                 reference,
@@ -5478,7 +5495,7 @@ mod tests {
         let mut emitted_files = std::collections::HashMap::new();
         let totals = loop {
             let page = refresh
-                .step_page(&source, &frontier, 128, 32, || ControlFlow::Continue(()))
+                .step_page(&frontier, 128, 32, || ControlFlow::Continue(()))
                 .unwrap();
             for item in page.observations {
                 assert_eq!(item.link.parent, reference);
@@ -7467,16 +7484,16 @@ mod tests {
             id: 1,
             path: std::env::temp_dir().join("duplicate-refresh"),
         };
-        let mut refresh = DirectFileRefresh::new(checkpoint.clone(), node, 0).unwrap();
+        let mut refresh = DirectFileRefresh::new(&source, checkpoint.clone(), node, 0).unwrap();
         let frontier = MemoryFrontier::new(1).unwrap();
         assert!(
             refresh
-                .step(&source, &frontier, 1, 1, || ControlFlow::Continue(()))
+                .step(&frontier, 1, 1, || ControlFlow::Continue(()))
                 .unwrap()
                 .is_none()
         );
         let error = refresh
-            .step(&source, &frontier, 1, 1, || ControlFlow::Continue(()))
+            .step(&frontier, 1, 1, || ControlFlow::Continue(()))
             .err()
             .expect("duplicate must fail");
         assert!(error.to_string().contains("duplicate"));
@@ -7496,8 +7513,8 @@ mod tests {
             path: std::env::temp_dir().join("x".repeat(MAX_BATCH_PATH_BYTES / 4)),
         };
         let frontier = MemoryFrontier::new(4).unwrap();
-        let mut refresh = DirectFileRefresh::new(checkpoint, node, 0).unwrap();
-        let result = refresh.step_page(&source, &frontier, 1, 1, || ControlFlow::Continue(()));
+        let mut refresh = DirectFileRefresh::new(&source, checkpoint, node, 0).unwrap();
+        let result = refresh.step_page(&frontier, 1, 1, || ControlFlow::Continue(()));
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
         assert!(refresh.failed);
     }
@@ -7513,7 +7530,7 @@ mod tests {
                 id: 1,
                 path: std::env::temp_dir().join("unfenced-refresh"),
             };
-            let result = DirectFileRefresh::<Cursor>::new(checkpoint.clone(), node, 0);
+            let result = DirectFileRefresh::new(&source, checkpoint.clone(), node, 0);
             assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
 
             let mut totals = ProvisionalTotals::new(checkpoint, 4).unwrap();
@@ -7553,16 +7570,17 @@ mod tests {
             path: root,
         };
         let frontier = MemoryFrontier::new(4).unwrap();
-        let mut refresh = DirectFileRefresh::new(checkpoint.clone(), node.clone(), 0).unwrap();
+        let mut refresh =
+            DirectFileRefresh::new(&source, checkpoint.clone(), node.clone(), 0).unwrap();
         let first = refresh
-            .step_page(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+            .step_page(&frontier, 3, 1, || ControlFlow::Continue(()))
             .unwrap();
         assert!(first.totals.is_none());
         assert!(first.observations.len() <= 1);
         let mut observations = first.observations;
         let result = loop {
             let page = refresh
-                .step_page(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .step_page(&frontier, 3, 1, || ControlFlow::Continue(()))
                 .unwrap();
             assert!(page.observations.len() <= 1);
             observations.extend(page.observations);
@@ -7590,28 +7608,29 @@ mod tests {
         assert_eq!(bytes.apparent, Bytes::Partial(14));
         assert!(
             refresh
-                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .step(&frontier, 3, 1, || ControlFlow::Continue(()))
                 .is_err()
         );
 
-        let mut topology = DirectFileRefresh::new(checkpoint.clone(), node.clone(), 1).unwrap();
+        let mut topology =
+            DirectFileRefresh::new(&source, checkpoint.clone(), node.clone(), 1).unwrap();
         assert!(
             topology
-                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .step(&frontier, 3, 1, || ControlFlow::Continue(()))
                 .unwrap()
                 .is_none()
         );
         loop {
-            match topology.step(&source, &frontier, 3, 1, || ControlFlow::Continue(())) {
+            match topology.step(&frontier, 3, 1, || ControlFlow::Continue(())) {
                 Ok(None) => continue,
                 Err(_) => break,
                 Ok(Some(_)) => panic!("changed topology must be rejected"),
             }
         }
-        let mut stale = DirectFileRefresh::new(checkpoint, node, 0).unwrap();
+        let mut stale = DirectFileRefresh::new(&source, checkpoint, node, 0).unwrap();
         assert!(
             stale
-                .step(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .step(&frontier, 3, 1, || ControlFlow::Continue(()))
                 .unwrap()
                 .is_none()
         );
@@ -7621,7 +7640,7 @@ mod tests {
             .set(source.source.generation.get() + 1);
         assert!(
             stale
-                .step_page(&source, &frontier, 3, 1, || ControlFlow::Continue(()))
+                .step_page(&frontier, 3, 1, || ControlFlow::Continue(()))
                 .is_err()
         );
         assert!(stale.failed);
@@ -7674,6 +7693,7 @@ mod tests {
             |_, _: &Path| Ok(()),
         );
         let mut refresh = DirectFileRefresh::new(
+            &source,
             checkpoint,
             DirectoryNode {
                 reference: 1,
@@ -7686,7 +7706,7 @@ mod tests {
         let frontier = MemoryFrontier::new(1).unwrap();
         assert!(
             refresh
-                .step(&source, &frontier, 1, 1, || ControlFlow::Continue(()))
+                .step(&frontier, 1, 1, || ControlFlow::Continue(()))
                 .unwrap()
                 .is_none()
         );
@@ -7694,7 +7714,7 @@ mod tests {
         assert!(
             matches!(raw.page(2, None, 1, 1, &mut || ControlFlow::Continue(())), Err(error) if stream_capacity_error(&error))
         );
-        let result = refresh.step(&source, &frontier, 1, 1, || {
+        let result = refresh.step(&frontier, 1, 1, || {
             if cancelled.get() {
                 ControlFlow::Break(())
             } else {
@@ -7703,6 +7723,31 @@ mod tests {
         });
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
         cancelled.set(false);
+        let page = raw
+            .page(2, None, 1, 1, &mut || ControlFlow::Continue(()))
+            .unwrap();
+        raw.release_position(&page.next.unwrap());
+        let mut abandoned = DirectFileRefresh::new(
+            &source,
+            source.checkpoint().unwrap(),
+            DirectoryNode {
+                reference: 1,
+                id: 1,
+                path: std::env::temp_dir(),
+            },
+            0,
+        )
+        .unwrap();
+        assert!(
+            abandoned
+                .step(&frontier, 1, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            matches!(raw.page(2, None, 1, 1, &mut || ControlFlow::Continue(())), Err(error) if stream_capacity_error(&error))
+        );
+        drop(abandoned);
         assert!(
             raw.page(2, None, 1, 1, &mut || ControlFlow::Continue(()))
                 .is_ok()
