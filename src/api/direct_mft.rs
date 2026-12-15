@@ -396,7 +396,6 @@ impl IdentityCache {
     /// Look up an already observed exact link. Absence (including eviction)
     /// requires a fresh traversal; a returned identity still needs scope and
     /// full-reference verification before use.
-    #[allow(dead_code)]
     fn known_link(
         &self,
         checkpoint: &Checkpoint,
@@ -2970,6 +2969,113 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
             ));
         }
         Ok(directories.into_values().collect())
+    }
+
+    /// Re-observe one bounded subset of a file-only change batch. This does
+    /// not establish that the batch covers the interval since a prior view;
+    /// callers must separately prove continuity and update directory totals
+    /// before publishing. Unknown links or ambiguous topology require a scan.
+    #[allow(dead_code)]
+    fn resolve_known_file_updates<S: MetadataSource<Position = P>>(
+        &self,
+        source: &S,
+        identities: &IdentityCache,
+        root: &Path,
+        hints: &super::direct_changes::ChangeHints,
+        paths: &[PathBuf],
+        mut cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Vec<ObservedLink>> {
+        if self.failed
+            || self.checkpoint.continuity != DirectContinuity::Fenced
+            || source.checkpoint()? != self.checkpoint
+            || !hints.file_updates_only
+            || paths.is_empty()
+            || paths.len() > MAX_CHILDREN
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT file update requires a current fenced file-only batch",
+            ));
+        }
+        let root = dunce::simplified(root);
+        let verified_root = self
+            .lookup_directory(source, 1)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "MFT root unavailable"))?;
+        if dunce::simplified(&verified_root.path) != root {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "MFT update root mismatch",
+            ));
+        }
+        let mut used_bytes = 0usize;
+        let mut seen = HashSet::with_capacity(paths.len());
+        let mut updates = Vec::with_capacity(paths.len());
+        for path in paths {
+            if cancelled().is_break() {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            let path = dunce::simplified(path);
+            used_bytes = used_bytes
+                .checked_add(path.as_os_str().len().saturating_mul(4))
+                .ok_or_else(|| io::Error::other("MFT update path budget overflow"))?;
+            if used_bytes > MAX_BATCH_PATH_BYTES
+                || !path.is_absolute()
+                || path == root
+                || !path.starts_with(root)
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                || !hints.paths.contains(path)
+                || !seen.insert(path)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid MFT file update path",
+                ));
+            }
+            let parent_path = path.parent().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "MFT update has no parent")
+            })?;
+            let parent = self
+                .lookup_directory_path(source, parent_path)?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "MFT update parent was not discovered",
+                    )
+                })?;
+            let name = path.file_name().ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "MFT update has no name")
+            })?;
+            let (id, link) = identities
+                .known_link(&self.checkpoint, parent.reference, name)?
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "MFT update identity expired")
+                })?;
+            let item = observation(source, &self.checkpoint, &parent.path, link)?;
+            if item.kind != crate::snapshot::EntryKind::File
+                || item.object.is_none()
+                || item.links != Some(1)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT update needs a full traversal",
+                ));
+            }
+            updates.push(ObservedLink {
+                id,
+                parent_id: parent.id,
+                link: link.clone(),
+                observation: item,
+            });
+        }
+        if source.checkpoint()? != self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT changed during file update",
+            ));
+        }
+        Ok(updates)
     }
 
     /// Re-read an entry by its process-local ID. Evicted identities and stale
@@ -6733,6 +6839,155 @@ mod tests {
             .unwrap();
         assert_eq!(queue.dequeue().unwrap().unwrap().path, target);
         assert_eq!(queue.dequeue().unwrap().unwrap().path, root.join("other"));
+    }
+
+    #[test]
+    fn file_change_candidates_require_known_verified_single_link_files() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+        let root = std::env::temp_dir().join("zdirstat-known-file-update");
+        let path = root.join("file");
+        let reference = (3_u64 << 48) | 42;
+        let current_reference = Cell::new(reference);
+        let links = Cell::new(1_u64);
+        let source = WithMetadata::new(
+            source(),
+            |parent: &Path, link: &LinkIdentity| {
+                if link.reference != current_reference.get() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "replaced reference",
+                    ));
+                }
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: Some(ObjectId {
+                        volume: 2,
+                        file: u128::from(link.reference),
+                    }),
+                    links: Some(links.get()),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(7),
+                        allocated: Bytes::Known(8),
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let checkpoint = source.checkpoint().unwrap();
+        let parent = 1_u64 << 48;
+        let traversal = Traversal::<Cursor, _>::new(
+            checkpoint.clone(),
+            DirectoryNode {
+                reference: parent,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(2).unwrap(),
+        )
+        .unwrap();
+        let mut identities = IdentityCache::new(checkpoint.clone(), 2, 128).unwrap();
+        let id = identities
+            .intern(
+                &checkpoint,
+                LinkIdentity {
+                    parent,
+                    reference,
+                    name: "file".into(),
+                },
+            )
+            .unwrap();
+        let mut hints = super::super::direct_changes::ChangeHints {
+            directories: HashSet::new(),
+            paths: HashSet::from([path.clone()]),
+            file_updates_only: true,
+        };
+        let resolve = |hints: &super::super::direct_changes::ChangeHints, paths: &[PathBuf]| {
+            traversal.resolve_known_file_updates(&source, &identities, &root, hints, paths, || {
+                ControlFlow::Continue(())
+            })
+        };
+        let result = resolve(&hints, std::slice::from_ref(&path)).unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            (result[0].id, result[0].parent_id, result[0].link.reference),
+            (id, 1, reference)
+        );
+        hints.file_updates_only = false;
+        assert!(resolve(&hints, std::slice::from_ref(&path)).is_err());
+        hints.file_updates_only = true;
+        let unknown = root.join("unknown");
+        hints.paths.insert(unknown.clone());
+        assert_eq!(
+            resolve(&hints, &[unknown]).err().unwrap().kind(),
+            io::ErrorKind::NotFound
+        );
+        current_reference.set(reference + (1_u64 << 48));
+        assert!(resolve(&hints, std::slice::from_ref(&path)).is_err());
+        current_reference.set(reference);
+        links.set(2);
+        assert!(resolve(&hints, std::slice::from_ref(&path)).is_err());
+        links.set(1);
+        source.source.allowed.set(false);
+        assert!(resolve(&hints, std::slice::from_ref(&path)).is_err());
+        source.source.allowed.set(true);
+        assert_eq!(
+            traversal
+                .resolve_known_file_updates(
+                    &source,
+                    &identities,
+                    &root,
+                    &hints,
+                    std::slice::from_ref(&path),
+                    || ControlFlow::Break(())
+                )
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert!(resolve(&hints, &[path.clone(), path.clone()]).is_err());
+        source.source.generation.set(checkpoint.generation + 1);
+        assert!(resolve(&hints, std::slice::from_ref(&path)).is_err());
+        source.source.generation.set(checkpoint.generation);
+        source.source.evidence.set(DirectContinuity::Observed);
+        let observed = source.checkpoint().unwrap();
+        let observed_traversal = Traversal::<Cursor, _>::new(
+            observed.clone(),
+            DirectoryNode {
+                reference: parent,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(2).unwrap(),
+        )
+        .unwrap();
+        let mut observed_ids = IdentityCache::new(observed.clone(), 2, 128).unwrap();
+        observed_ids
+            .intern(
+                &observed,
+                LinkIdentity {
+                    parent,
+                    reference,
+                    name: "file".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            observed_traversal
+                .resolve_known_file_updates(
+                    &source,
+                    &observed_ids,
+                    &root,
+                    &hints,
+                    std::slice::from_ref(&path),
+                    || ControlFlow::Continue(())
+                )
+                .is_err()
+        );
     }
 
     #[test]
