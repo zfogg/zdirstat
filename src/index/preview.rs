@@ -1108,6 +1108,66 @@ mod tests {
     }
 
     #[test]
+    fn flushed_preview_matches_final_scan_entries_with_hard_links() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::ops::ControlFlow;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("file"), b"contents").unwrap();
+        std::fs::hard_link(root.join("file"), root.join("nested/alias")).unwrap();
+        let mut sparse = std::fs::File::create(root.join("nested/sparse")).unwrap();
+        sparse.seek(SeekFrom::Start(1024 * 1024)).unwrap();
+        sparse.write_all(b"x").unwrap();
+        drop(sparse);
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(fixture.path().join("index.sqlite")).unwrap();
+        let mut preview = PreviewIndex::new(root.clone()).unwrap();
+        let mut observations = 0;
+        let scan = index
+            .scan_with_method(&root, false, |event| {
+                if matches!(event, ScanEvent::Observed(_)) {
+                    observations += 1;
+                }
+                preview.accept(event).unwrap();
+                // Exercise separate transactions, as during live publication.
+                if observations == 2 {
+                    preview.flush().unwrap();
+                    observations += 1;
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        preview.flush().unwrap();
+        index.commit_revision(&[scan]).unwrap();
+
+        let preview_read = preview.index.read().unwrap();
+        let final_read = index.read().unwrap();
+        let preview_snapshot = preview_read.snapshot(&root).unwrap().unwrap();
+        let final_snapshot = final_read.snapshot(&root).unwrap().unwrap();
+        let normalize = |snapshot: &crate::snapshot::Snapshot| {
+            let mut entries: Vec<_> = snapshot
+                .entries()
+                .map(|entry| {
+                    let parent = entry
+                        .parent
+                        .map(|id| snapshot.entry(id).unwrap().path.clone());
+                    let mut entry = entry.clone();
+                    entry.id = EntryId(0);
+                    entry.parent = None;
+                    (entry, parent)
+                })
+                .collect();
+            entries.sort_by(|left, right| left.0.path.cmp(&right.0.path));
+            entries
+        };
+        assert_eq!(normalize(&preview_snapshot), normalize(&final_snapshot));
+        assert!(preview_snapshot.issues().is_empty());
+        assert!(final_snapshot.issues().is_empty());
+    }
+
+    #[test]
     fn preview_space_checks_preserve_writer_reserve_and_reject_overflow() {
         let needed = PREVIEW_RESERVE_BYTES + PREVIEW_WRITE_HEADROOM + 4096;
         assert!(require_preview_space(needed, 4096).is_ok());
