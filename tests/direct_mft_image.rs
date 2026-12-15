@@ -5,7 +5,10 @@ use std::{cell::Cell, ops::ControlFlow, path::Path};
 
 use zdirstat::{
     api::direct_mft::{Checkpoint, DirectContinuity, Guarded, Raw, children},
-    scan::{direct_mft::RecordSource, ntfs_index::DirectoryIndex},
+    scan::{
+        direct_mft::{RecordSource, read_reference},
+        ntfs_index::DirectoryIndex,
+    },
 };
 
 #[test]
@@ -55,6 +58,14 @@ fn bounded_direct_queries_reject_a_changed_generation_on_ntfs_image() {
         },
     );
 
+    let outside = children(&source, sample, Path::new("/outside"), None, 64, 2, || {
+        ControlFlow::Continue(())
+    });
+    assert_eq!(
+        outside.err().unwrap().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+
     let mut cursor = None;
     let mut found = false;
     let mut pages = 0;
@@ -70,10 +81,26 @@ fn bounded_direct_queries_reject_a_changed_generation_on_ntfs_image() {
         )
         .unwrap();
         assert!(page.children.len() <= 2);
-        found |= page
-            .children
-            .iter()
-            .any(|child| child.name == "hello.txt" && !child.directory);
+        for child in &page.children {
+            if child.name == "hello.txt" && !child.directory {
+                let record = read_reference(&Raw(&mft), child.reference).unwrap();
+                assert_eq!(record.reference, child.reference);
+                assert!(
+                    record
+                        .links
+                        .iter()
+                        .any(|link| link.parent == sample && link.name == child.name)
+                );
+                let stale_sequence = child.reference ^ (1_u64 << 48);
+                assert_eq!(
+                    read_reference(&Raw(&mft), stale_sequence)
+                        .unwrap_err()
+                        .kind(),
+                    std::io::ErrorKind::NotFound
+                );
+                found = true;
+            }
+        }
         pages += 1;
         assert!(pages <= (mft.count() as usize / 64 + 128));
         if let Some(next) = page.next {
