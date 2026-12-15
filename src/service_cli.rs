@@ -286,10 +286,7 @@ fn validate_install_config(options: &ArgMatches) -> RunResult {
                     .into(),
             );
         }
-        std::fs::read_dir(&root)
-            .map_err(|error| format!("cannot read existing service root {root:?}: {error}"))?;
-        std::fs::metadata(root.join("."))
-            .map_err(|error| format!("cannot traverse existing service root {root:?}: {error}"))?;
+        crate::local_input::check_scan_root(&root)?;
         roots.push(root);
     }
     if options.get_flag("check-root") {
@@ -376,10 +373,7 @@ pub fn run(matches: &ArgMatches) -> RunResult {
                     .into(),
             );
         }
-        std::fs::read_dir(&root).map_err(|e| format!("cannot read service root {root:?}: {e}"))?;
-        // Listing a directory does not necessarily grant permission to traverse it.
-        std::fs::metadata(root.join("."))
-            .map_err(|e| format!("cannot traverse service root {root:?}: {e}"))?;
+        crate::local_input::check_scan_root(&root)?;
         let root = root
             .to_str()
             .ok_or("service root must be representable in TOML")?;

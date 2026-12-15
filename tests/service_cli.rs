@@ -141,13 +141,68 @@ fn unreadable_user_root_is_rejected_before_installation() {
         .unwrap();
     fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read service root"));
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("permission denied") && error.contains("sudo"),
+        "{error}"
+    );
     assert!(
         !config.exists(),
         "installer wrote configuration for an unreadable root"
     );
     assert!(
         !state.join("zdirstat/zdirstat").exists(),
+        "installer created service state for an unreadable root"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn unreadable_user_root_is_rejected_before_installation() {
+    use std::fs;
+    use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
+
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("restricted");
+    let config = temporary.path().join("appdata");
+    let state = temporary.path().join("local");
+    fs::create_dir(&root).unwrap();
+    let acl = windows_security::DenyAcl::apply(&root, FILE_LIST_DIRECTORY).unwrap();
+    if fs::read_dir(&root).is_ok() {
+        eprintln!("process can bypass fixture ACL; skipping access check");
+        return;
+    }
+    let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .args(["service", "install", "--user", "--start=false", "--root"])
+        .arg(&root)
+        .env("PROGRAMDATA", temporary.path().join("programdata"))
+        .env("APPDATA", &config)
+        .env("LOCALAPPDATA", &state)
+        .env("USERPROFILE", temporary.path())
+        .env("HOME", temporary.path())
+        .env("TEMP", temporary.path())
+        .env("TMP", temporary.path())
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    drop(acl);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{error}");
+    assert!(
+        error.contains("permission denied")
+            && error.contains("Windows+X")
+            && error.contains("then A"),
+        "{error}"
+    );
+    assert!(
+        !config.exists(),
+        "installer wrote configuration for an unreadable root"
+    );
+    assert!(
+        !state.exists(),
         "installer created service state for an unreadable root"
     );
 }
