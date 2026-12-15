@@ -623,7 +623,7 @@ impl Index {
         worker_limit: usize,
         ntfs_mft: bool,
         cancelled: impl Fn() -> bool,
-        mut progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
         let root = storage::normalized(root)?;
         let read = self.read()?;
@@ -646,6 +646,33 @@ impl Index {
         };
         drop(read);
 
+        let staged = self.scan_staged(&path, &ancestors, worker_limit, ntfs_mft, progress)?;
+        let staging = self
+            .database
+            .parent()
+            .ok_or(Error::Invalid("index has no staging directory"))?;
+        let read = self.read()?;
+        let refresh = writer::Refresh::prepare_staged(
+            staged, &read, &root, &path, subtree, parent, staging, &cancelled,
+        )?;
+        Ok(Update {
+            root,
+            expected,
+            changes: writer::Changes::Refresh(Box::new(refresh)),
+        })
+    }
+
+    /// Collect a bounded staged scan independently of the index that will
+    /// later reconcile it. The caller must still prepare and commit an update.
+    pub(crate) fn scan_staged(
+        &self,
+        path: &Path,
+        ancestors: &[Entry],
+        worker_limit: usize,
+        ntfs_mft: bool,
+        mut progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<crate::scan::StagedScan, Error> {
+        let path = storage::normalized(path)?;
         let staging = self
             .database
             .parent()
@@ -654,7 +681,7 @@ impl Index {
         let mut limit_error = None;
         let staged = NativeSnapshotProvider.scan_index_staged(
             &path,
-            &ancestors,
+            ancestors,
             worker_limit,
             ntfs_mft,
             staging,
@@ -676,10 +703,26 @@ impl Index {
         if let Some(error) = limit_error {
             return Err(error);
         }
-        let staged = staged?;
+        staged.map_err(Error::from)
+    }
+
+    /// Reconcile a completed scan into an exclusively owned temporary index.
+    /// The caller must serialize all writes to this index while scanning.
+    pub(crate) fn prepare_private_staged_root(
+        &self,
+        root: &Path,
+        staged: crate::scan::StagedScan,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Update, Error> {
+        let root = storage::normalized(root)?;
         let read = self.read()?;
+        let expected = read.root_revision(&root)?;
+        let staging = self
+            .database
+            .parent()
+            .ok_or(Error::Invalid("index has no staging directory"))?;
         let refresh = writer::Refresh::prepare_staged(
-            staged, &read, &root, &path, subtree, parent, staging, &cancelled,
+            staged, &read, &root, &root, None, None, staging, &cancelled,
         )?;
         Ok(Update {
             root,

@@ -788,6 +788,10 @@ impl PreviewIndex {
     pub fn database(&self) -> PathBuf {
         self.directory.directory.path().join("preview.sqlite")
     }
+    /// Only the preview's owner may write through this handle.
+    pub(crate) fn private_index(&self) -> Index {
+        self.index.clone()
+    }
     pub fn owner(&self) -> Arc<PreviewDirectory> {
         Arc::clone(&self.directory)
     }

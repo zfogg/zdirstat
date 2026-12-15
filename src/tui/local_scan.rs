@@ -518,6 +518,31 @@ enum FinishedLocalRefresh {
     Incomplete,
 }
 
+/// A private preview can be reconciled in place only when the scan supplies
+/// complete directory evidence. Partial scans keep the separate final index,
+/// so provisional rows cannot become retained prior data.
+fn reusable_local_stage(
+    staged: &crate::scan::StagedScan,
+    cancelled: &AtomicBool,
+) -> io::Result<bool> {
+    if !staged.issues.is_empty() || !staged.failed_paths.is_empty() || staged.root_error.is_some() {
+        return Ok(false);
+    }
+    let mut complete = true;
+    staged.stage.visit_nodes_by_path::<io::Error>(|node| {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if node.entry.kind == EntryKind::Directory
+            && (node.entry.coverage != Coverage::Complete || node.retain_missing)
+        {
+            complete = false;
+        }
+        Ok(())
+    })?;
+    Ok(complete)
+}
+
 pub(super) fn provisional_page_snapshot(
     mut page: crate::api::PreviewDirectoryPage,
 ) -> Result<Snapshot, super::FrameError> {
@@ -1972,6 +1997,9 @@ impl LocalScanFeed {
         thread::Builder::new()
             .name("zdirstat-local-index-refresh".into())
             .spawn(move || {
+                let mut final_owner = database_owner;
+                let mut final_database = database.clone();
+                let may_reuse_preview = final_owner.is_some() && !ntfs_mft;
                 let mut state = updates.borrow().clone();
                 state.authority = crate::cleanup::NativeCleanupRoot::capture(&root)
                     .ok()
@@ -1993,7 +2021,7 @@ impl LocalScanFeed {
                     let mut denied = None;
                     let mut preview_failure = None;
                     let mut next = Instant::now();
-                    let update = index.scan_with_method_cancellable(&root, ntfs_mft, || cancelled.load(Ordering::Acquire), |event| {
+                    let mut on_event = |event: ScanEvent<'_>| -> ControlFlow<()> {
                         if cancelled.load(Ordering::Acquire) {
                             return ControlFlow::Break(());
                         }
@@ -2102,20 +2130,43 @@ impl LocalScanFeed {
                             next = Instant::now() + preview_interval;
                         }
                         ControlFlow::Continue(())
-                    });
+                    };
+                    enum Prepared {
+                        Staged(Box<Result<crate::scan::StagedScan, crate::index::Error>>),
+                        Update(Result<crate::index::Update, crate::index::Error>),
+                    }
+                    let prepared = if may_reuse_preview {
+                        Prepared::Staged(Box::new(index.scan_staged(&root, &[], usize::MAX, false, &mut on_event)))
+                    } else {
+                        Prepared::Update(index.scan_with_method_cancellable(&root, ntfs_mft, || cancelled.load(Ordering::Acquire), &mut on_event))
+                    };
+                    drop(on_event);
                     if let Some(error) = denied {
                         return Err(error.into());
                     }
                     if let Some(error) = preview_failure {
                         return Err(error.into());
                     }
-                    let update = update?;
+                    let mut final_index = index.clone();
+                    let update = match prepared {
+                        Prepared::Update(update) => update?,
+                        Prepared::Staged(staged) => {
+                            let staged = (*staged)?;
+                            if reusable_local_stage(&staged, &cancelled)? {
+                                builder.flush()?;
+                                final_index = builder.private_index();
+                                final_database = builder.database();
+                                final_owner = Some(builder.owner());
+                            }
+                            final_index.prepare_private_staged_root(&root, staged, || cancelled.load(Ordering::Acquire))?
+                        }
+                    };
                     if cancelled.load(Ordering::Acquire) {
                         return Err("refresh cancelled".into());
                     }
-                    index.commit_revision_cancellable(&[update], Arc::clone(&cancelled))?;
+                    final_index.commit_revision_cancellable(&[update], Arc::clone(&cancelled))?;
                     let snapshot_limit = if state.paged_ready.is_some() { 0 } else { crate::index::MAX_SNAPSHOT_ENTRIES };
-                    let finished = finish_local_refresh(&index, &database, &root, snapshot_limit, || cancelled.load(Ordering::Acquire))?;
+                    let finished = finish_local_refresh(&final_index, &final_database, &root, snapshot_limit, || cancelled.load(Ordering::Acquire))?;
                     if matches!(finished, FinishedLocalRefresh::Incomplete) {
                         builder.flush()?;
                     }
@@ -2134,7 +2185,7 @@ impl LocalScanFeed {
                         state.progress.total = Some(state.progress.completed);
                     }
                     Ok(FinishedLocalRefresh::Paged(mut ready)) => {
-                        ready.database_owner = database_owner;
+                        ready.database_owner = final_owner.clone();
                         state.paged_ready = Some(ready);
                         state.problem = None;
                         state.progress.total = Some(state.progress.completed);
@@ -2148,7 +2199,7 @@ impl LocalScanFeed {
                 }
                 updates.send_replace(state.clone());
                 if should_follow {
-                    match Self::start_index(root, database) {
+                    match Self::start_index(root, final_database) {
                         Ok(mut follower) => {
                             while !cancelled.load(Ordering::Acquire) {
                                 let (latest, closed) = follower.poll();
@@ -4192,12 +4243,57 @@ mod tests {
     }
 
     #[test]
+    fn preview_reuse_requires_complete_uncancelled_scan() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(fixture.path().join("index.sqlite")).unwrap();
+        let mut staged = index
+            .scan_staged(&root, &[], 1, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        assert!(reusable_local_stage(&staged, &cancelled).unwrap());
+        let (position, mut directory) = staged.stage.find(&root).unwrap().unwrap();
+        directory.entry.coverage = Coverage::Partial;
+        staged.stage.finish_directory(position, &directory).unwrap();
+        assert!(!reusable_local_stage(&staged, &cancelled).unwrap());
+        directory.entry.coverage = Coverage::Complete;
+        directory.retain_missing = true;
+        staged.stage.finish_directory(position, &directory).unwrap();
+        assert!(!reusable_local_stage(&staged, &cancelled).unwrap());
+        directory.retain_missing = false;
+        staged.stage.finish_directory(position, &directory).unwrap();
+        staged.failed_paths.insert(root.join("file"));
+        assert!(!reusable_local_stage(&staged, &cancelled).unwrap());
+        staged.failed_paths.clear();
+        staged.root_error = Some(io::Error::other("incomplete root"));
+        assert!(!reusable_local_stage(&staged, &cancelled).unwrap());
+        staged.root_error = None;
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            reusable_local_stage(&staged, &cancelled)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
     fn ephemeral_scan_keeps_index_until_last_reader_closes() {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("root");
         std::fs::create_dir(&root).unwrap();
         std::fs::write(root.join("fresh"), b"data").unwrap();
+        std::fs::hard_link(root.join("fresh"), root.join("alias")).unwrap();
         let root = dunce::canonicalize(root).unwrap();
+        let baseline = crate::index::Index::open(fixture.path().join("baseline.sqlite")).unwrap();
+        let update = baseline
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        baseline.commit_revision(&[update]).unwrap();
+        let baseline_snapshot = baseline.read().unwrap().snapshot(&root).unwrap().unwrap();
         let feed = LocalScanFeed::start_ephemeral(root.clone(), false).unwrap();
         let deadline = Instant::now() + Duration::from_secs(30);
         let ready = loop {
@@ -4217,12 +4313,41 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         };
         assert!(ready.preview.is_none());
+        assert!(
+            ready
+                .database
+                .to_string_lossy()
+                .contains("zdirstat-preview-"),
+            "a complete ephemeral walk should retain its preview database"
+        );
         let directory = ready.database.parent().unwrap().to_owned();
         let local =
             crate::api::LocalIndex::open_with_owner(&ready.database, ready.database_owner.clone())
                 .unwrap();
         let read = local.index().read().unwrap();
-        assert!(read.by_path(&root, &root.join("fresh")).unwrap().is_some());
+        let fresh = read.by_path(&root, &root.join("fresh")).unwrap().unwrap();
+        let alias = read.by_path(&root, &root.join("alias")).unwrap().unwrap();
+        assert!(fresh.entry.object.is_some());
+        assert_eq!(fresh.entry.object, alias.entry.object);
+        assert_eq!(fresh.entry.observed_bytes, alias.entry.observed_bytes);
+        assert!(read.completed_scan(&root).unwrap().is_some());
+        let completed_snapshot = read.snapshot(&root).unwrap().unwrap();
+        assert_eq!(fresh.entry.parent, Some(completed_snapshot.root().id));
+        assert_eq!(alias.entry.parent, Some(completed_snapshot.root().id));
+        let normalize = |snapshot: &Snapshot| {
+            let mut entries: Vec<_> = snapshot.entries().cloned().collect();
+            for entry in &mut entries {
+                entry.id = EntryId(0);
+                entry.parent = None;
+                entry.observed_at = None;
+            }
+            entries.sort_by(|a, b| a.path.cmp(&b.path));
+            entries
+        };
+        assert_eq!(
+            normalize(&completed_snapshot),
+            normalize(&baseline_snapshot)
+        );
         drop(ready);
         drop(feed);
         drop(local);
