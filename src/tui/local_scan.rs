@@ -178,11 +178,10 @@ impl ExistingDirectPreview {
             .as_mut()
             .ok_or(crate::api::Error::DirectResnapshot)?;
         let mut changed = false;
+        let mut summaries = std::collections::BTreeMap::new();
         for (mut entries, directories) in std::mem::take(pending).batches {
-            // Aggregate-only changes do not identify the affected paths here.
-            // Rescan instead of presenting an obsolete directory total.
-            if !directories.is_empty() {
-                return Err(crate::api::Error::DirectResnapshot);
+            for directory in directories {
+                summaries.insert(directory.id, directory);
             }
             entries
                 .retain(|entry| entry.entry.path != scope && entry.entry.path.starts_with(&scope));
@@ -200,6 +199,17 @@ impl ExistingDirectPreview {
                     _ => crate::api::Error::DirectResnapshot,
                 })?;
             changed = true;
+        }
+        if !summaries.is_empty() {
+            let summaries = summaries.into_values().collect::<Vec<_>>();
+            if !preview
+                .matches_directory_progress(&summaries)
+                .map_err(|error| {
+                    crate::api::Error::Protocol(format!("direct MFT preview: {error}"))
+                })?
+            {
+                return Err(crate::api::Error::DirectResnapshot);
+            }
         }
         Ok(changed)
     }
@@ -3273,16 +3283,19 @@ mod tests {
                 .apparent,
             Bytes::Known(2)
         );
-        let mut replaced = entry(3);
-        replaced.entry.object = Some(crate::snapshot::ObjectId {
-            volume: 1,
-            file: 999,
-        });
-        pending.push(vec![replaced], Vec::new()).unwrap();
-        assert!(matches!(
-            observer.follow(&mut pending),
-            Err(crate::api::Error::DirectResnapshot)
-        ));
+        let root_entry = after
+            .directory(None, None, None, 8)
+            .unwrap()
+            .unwrap()
+            .directory
+            .entry;
+        let matching = crate::api::direct_mft::DirectoryProgress {
+            id: EntryId(1),
+            descendants: root_entry.descendants,
+            subtree_bytes: root_entry.subtree_bytes,
+        };
+        pending.push(vec![entry(2)], vec![matching]).unwrap();
+        assert!(observer.follow(&mut pending).unwrap());
         pending
             .push(
                 Vec::new(),
@@ -3296,6 +3309,16 @@ mod tests {
                 }],
             )
             .unwrap();
+        assert!(matches!(
+            observer.follow(&mut pending),
+            Err(crate::api::Error::DirectResnapshot)
+        ));
+        let mut replaced = entry(3);
+        replaced.entry.object = Some(crate::snapshot::ObjectId {
+            volume: 1,
+            file: 999,
+        });
+        pending.push(vec![replaced], Vec::new()).unwrap();
         assert!(matches!(
             observer.follow(&mut pending),
             Err(crate::api::Error::DirectResnapshot)
@@ -4273,6 +4296,7 @@ mod tests {
             root_calls: Arc<AtomicUsize>,
             scan_calls: Arc<AtomicUsize>,
             follow_size: Arc<AtomicUsize>,
+            follow_summary: Arc<AtomicUsize>,
             valid: Arc<AtomicBool>,
             scanned: bool,
         }
@@ -4458,6 +4482,7 @@ mod tests {
                 if size == 0 {
                     return Ok(None);
                 }
+                self.follow_summary.store(size, Ordering::Release);
                 let path = self.root.join("sub").join("leaf");
                 Ok(Some(vec![
                     ObservedLink {
@@ -4486,7 +4511,21 @@ mod tests {
                 ]))
             }
             fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
-                Ok(Vec::new())
+                let size = self.follow_summary.swap(0, Ordering::AcqRel);
+                if size == 0 {
+                    return Ok(Vec::new());
+                }
+                Ok(vec![DirectoryProgress {
+                    id: EntryId(2),
+                    descendants: Counts {
+                        files: 1,
+                        directories: 0,
+                    },
+                    subtree_bytes: ByteSizes {
+                        apparent: Bytes::Partial(size as u64),
+                        allocated: Bytes::Partial(size as u64),
+                    },
+                }])
             }
         }
         let temp = tempfile::tempdir().unwrap();
@@ -4515,6 +4554,7 @@ mod tests {
         let root_calls = Arc::new(AtomicUsize::new(0));
         let scan_calls = Arc::new(AtomicUsize::new(0));
         let follow_size = Arc::new(AtomicUsize::new(0));
+        let follow_summary = Arc::new(AtomicUsize::new(0));
         let valid = Arc::new(AtomicBool::new(true));
         let worker_root = root.clone();
         let worker_block = block.clone();
@@ -4526,6 +4566,7 @@ mod tests {
         let worker_calls = root_calls.clone();
         let worker_scan_calls = scan_calls.clone();
         let worker_follow_size = follow_size.clone();
+        let worker_follow_summary = follow_summary.clone();
         let worker_valid = valid.clone();
         let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
             api::direct_mft::serve_direct_requests(
@@ -4540,6 +4581,7 @@ mod tests {
                     root_calls: worker_calls,
                     scan_calls: worker_scan_calls,
                     follow_size: worker_follow_size,
+                    follow_summary: worker_follow_summary,
                     valid: worker_valid,
                     scanned: false,
                 },

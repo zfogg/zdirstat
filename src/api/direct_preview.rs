@@ -329,6 +329,41 @@ impl DirectPreview {
         }
         self.preview.publish(1, Revision(0)).map(Some)
     }
+
+    /// Check stream aggregates against the same pinned provisional index that
+    /// will supply pages. Upstream entry IDs are not preview entry IDs.
+    pub(crate) fn matches_directory_progress(
+        &mut self,
+        directories: &[super::direct_mft::DirectoryProgress],
+    ) -> io::Result<bool> {
+        let Some(pinned) = self.pinned()? else {
+            return Ok(false);
+        };
+        for directory in directories {
+            let row: Option<(Vec<u8>, bool)> = self
+                .identities
+                .query_row(
+                    "SELECT path, directory FROM identities WHERE id = ?1",
+                    [directory.id.0.to_be_bytes().as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(io::Error::other)?;
+            let Some((path, true)) = row else {
+                return Ok(false);
+            };
+            let path = NativePath(path).decode().map_err(io::Error::other)?;
+            let Some(entry) = pinned.directory_for_path(&path).map_err(io::Error::other)? else {
+                return Ok(false);
+            };
+            if entry.entry.descendants != directory.descendants
+                || entry.entry.subtree_bytes != directory.subtree_bytes
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     fn publish_inner(&mut self) -> io::Result<bool> {
         self.preview.flush()?;
         let kind: Option<bool> = self
