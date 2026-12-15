@@ -402,7 +402,10 @@ The server bounds each batch and disconnects lagging
 clients rather than silently dropping observations. `Client::subscribe_direct_mft` validates the
 instance, batch sequence, scope and provisional coverage; callers must still buffer and reconcile
 the initial snapshot. The live-server TUI selects this adapter when the service advertises a
-matching direct scope; it clears its provisional view if the stream fails. Explicit existing-index
+matching direct scope. It buffers ordered updates within bounded item and byte limits, coalesces
+compatible observations of the same identity, and materializes the view at most twice per second.
+An identity conflict, unverified change, buffer overflow, or stream failure invalidates the provisional view.
+Explicit existing-index
 mode reads direct directory pages without starting a background scan. A forced refresh consumes the
 reserved stream into temporary, paged preview databases and does not preload earlier observations.
 The TUI clears an invalidated preview and retries with a fresh source generation, with bounded

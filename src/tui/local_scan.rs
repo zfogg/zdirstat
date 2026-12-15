@@ -31,7 +31,7 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Retain ordered follow batches until the next preview publication. A slow
 /// consumer must restart instead of dropping updates or growing without bound.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct PendingDirectFollow {
     batches: VecDeque<(
         Vec<crate::index::IndexedEntry>,
@@ -151,14 +151,29 @@ impl Drop for DirectLiveTask {
     }
 }
 
-// Never let a slow directory page hide an invalidation behind a full batch
-// queue. If the consumer cannot keep up, discard the provisional generation
-// and reopen it rather than dropping observations or waiting indefinitely.
+#[derive(Debug)]
+enum ForwardedDirectEvent {
+    Batches(PendingDirectFollow),
+    Finished,
+}
+
+fn flush_direct_live(
+    pending: &mut PendingDirectFollow,
+    sender: &tokio::sync::mpsc::Sender<Result<ForwardedDirectEvent, crate::api::Error>>,
+) -> Result<(), ()> {
+    if pending.batches.is_empty() {
+        return Ok(());
+    }
+    sender
+        .try_send(Ok(ForwardedDirectEvent::Batches(std::mem::take(pending))))
+        .map_err(|_| ())
+}
+
+// The subscription validates each wire sequence. Preserve batch order in a
+// bounded local envelope, while invalidation bypasses the queue.
 async fn forward_direct_live<S>(
     events: S,
-    sender: tokio::sync::mpsc::Sender<
-        Result<crate::api::direct_live::DirectLiveEvent, crate::api::Error>,
-    >,
+    sender: tokio::sync::mpsc::Sender<Result<ForwardedDirectEvent, crate::api::Error>>,
     invalid: Arc<AtomicBool>,
 ) where
     S: futures_util::Stream<
@@ -169,30 +184,60 @@ async fn forward_direct_live<S>(
     use futures_util::StreamExt;
     futures_util::pin_mut!(events);
     let mut finished = false;
-    while let Some(event) = events.next().await {
-        match &event {
-            Ok(DirectLiveEvent::Finished { .. }) => finished = true,
-            Err(Error::Disconnected) if finished => {
-                let _ = sender.send(event).await;
-                return;
+    let mut pending = PendingDirectFollow::default();
+    let mut tick = tokio::time::interval(PREVIEW_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            event = events.next() => match event {
+                Some(Ok(DirectLiveEvent::Batch { entries, directories, .. })) => {
+                    if pending.push(entries, directories).is_err() {
+                        invalid.store(true, Ordering::Release);
+                        return;
+                    }
+                }
+                Some(Ok(DirectLiveEvent::Finished { .. })) => {
+                    if flush_direct_live(&mut pending, &sender).is_err()
+                        || sender.try_send(Ok(ForwardedDirectEvent::Finished)).is_err()
+                    {
+                        invalid.store(true, Ordering::Release);
+                        return;
+                    }
+                    finished = true;
+                }
+                Some(Err(Error::Disconnected)) if finished => {
+                    if flush_direct_live(&mut pending, &sender).is_err() {
+                        invalid.store(true, Ordering::Release);
+                        return;
+                    }
+                    let _ = sender.send(Err(Error::Disconnected)).await;
+                    return;
+                }
+                Some(Err(error)) => {
+                    invalid.store(true, Ordering::Release);
+                    let _ = sender.try_send(Err(error));
+                    return;
+                }
+                Some(Ok(DirectLiveEvent::Invalidated { .. })) => {
+                    invalid.store(true, Ordering::Release);
+                    let _ = sender.try_send(Err(Error::DirectResnapshot));
+                    return;
+                }
+                None => {
+                    invalid.store(true, Ordering::Release);
+                    return;
+                }
+            },
+            _ = tick.tick(), if !pending.batches.is_empty() => {
+                if flush_direct_live(&mut pending, &sender).is_err() {
+                    invalid.store(true, Ordering::Release);
+                    return;
+                }
             }
-            Err(_) | Ok(DirectLiveEvent::Invalidated { .. }) => {
-                invalid.store(true, Ordering::Release);
-                let _ = sender.try_send(event);
-                return;
-            }
-            _ => {}
-        }
-        match sender.try_send(event) {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                invalid.store(true, Ordering::Release);
-                return;
-            }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
         }
     }
-    invalid.store(true, Ordering::Release);
 }
 
 /// Continue following the configured walk index when a pending direct source
@@ -846,7 +891,7 @@ impl LocalScanFeed {
                         });
                         Some(DirectLiveTask(tokio::spawn(forward_direct_live(events, live_tx, invalid.clone()))))
                     } else {
-                        let _ = live_tx.try_send(Ok(crate::api::direct_live::DirectLiveEvent::Finished { sequence: 0 }));
+                        let _ = live_tx.try_send(Ok(ForwardedDirectEvent::Finished));
                         None
                     };
                     let mut source = DirectMftPageSource::new(client.clone(), handle, 256).map_err(direct_feed_error)?;
@@ -873,8 +918,8 @@ impl LocalScanFeed {
                                 other => other.map_err(direct_feed_error)?,
                             };
                             match event {
-                                crate::api::direct_live::DirectLiveEvent::Batch { entries, directories, .. } => {
-                                    if let Some(snapshot) = source.apply_live(entries, directories).await.map_err(direct_feed_error)? {
+                                ForwardedDirectEvent::Batches(pending) => {
+                                    if let Some(snapshot) = source.apply_live_ordered(pending.batches).await.map_err(direct_feed_error)? {
                                         let current = source.directory_id();
                                         if desired()? != current { continue; }
                                         if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
@@ -888,8 +933,7 @@ impl LocalScanFeed {
                                         });
                                     }
                                 }
-                                crate::api::direct_live::DirectLiveEvent::Finished { .. } => { scan_complete = true; stream_finished = !live; },
-                                crate::api::direct_live::DirectLiveEvent::Invalidated { .. } => return Err(DirectFeedError::Retry("direct MFT stream invalidated".into())),
+                                ForwardedDirectEvent::Finished => { scan_complete = true; stream_finished = !live; },
                             }
                         } else if !stream_finished && live_rx.is_closed() {
                             return Err(DirectFeedError::Retry("direct MFT stream disconnected".into()));
@@ -2443,6 +2487,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_live_batches_120hz_without_overflow_or_losing_latest_update() {
+        use super::*;
+        use crate::api::{
+            Error,
+            direct_live::DirectLiveEvent,
+            direct_mft::{LinkIdentity, ObservedLink},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        let item = ObservedLink {
+            id: 2,
+            parent_id: 1,
+            link: LinkIdentity {
+                parent: 1,
+                reference: 2,
+                name: "file".into(),
+            },
+            observation: crate::scan::Observation {
+                path,
+                kind: EntryKind::File,
+                object: Some(crate::snapshot::ObjectId {
+                    volume: 1,
+                    file: 42,
+                }),
+                links: Some(1),
+                bytes: ByteSizes {
+                    apparent: Bytes::Known(0),
+                    allocated: Bytes::Known(0),
+                },
+                observed_at: SystemTime::now(),
+                modified_at: None,
+                created_at: None,
+            },
+        }
+        .into_provisional_indexed();
+        let events =
+            futures_util::stream::unfold((1_u64, item), |(sequence, mut item)| async move {
+                let event = if sequence <= 120 {
+                    tokio::time::sleep(Duration::from_millis(8)).await;
+                    item.entry.observed_bytes.apparent = Bytes::Known(sequence);
+                    item.entry.subtree_bytes.apparent = Bytes::Partial(sequence);
+                    Ok(DirectLiveEvent::Batch {
+                        sequence,
+                        entries: vec![item.clone()],
+                        directories: Vec::new(),
+                    })
+                } else if sequence == 121 {
+                    Ok(DirectLiveEvent::Finished { sequence })
+                } else if sequence == 122 {
+                    Err(Error::Disconnected)
+                } else {
+                    return None;
+                };
+                Some((event, (sequence + 1, item)))
+            });
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let invalid = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(forward_direct_live(events, sender, invalid.clone()));
+        let root = temp.path().to_owned();
+        let handle = crate::api::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root,
+            instance: "a".repeat(32),
+            id: EntryId(1),
+            continuity: crate::api::direct_mft::DirectContinuity::Observed,
+        };
+        let client = crate::api::Client::new("http://127.0.0.1:8118", None, None).unwrap();
+        let mut source =
+            crate::api::source::DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000)
+                .unwrap();
+        let mut batches = 0;
+        let mut latest = None;
+        let mut last_publication: Option<tokio::time::Instant> = None;
+        let mut finished = false;
+        while let Some(event) = receiver.recv().await {
+            match event {
+                Ok(ForwardedDirectEvent::Batches(pending)) => {
+                    batches += 1;
+                    let snapshot = source
+                        .apply_live_ordered(pending.batches)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(snapshot.root().descendants.files, 1);
+                    let Some(Bytes::Partial(bytes)) = Some(snapshot.root().subtree_bytes.apparent)
+                    else {
+                        panic!("missing file size")
+                    };
+                    latest = Some(Bytes::Known(bytes));
+                    use crate::map::{
+                        CellRect, Glyphs, LayoutRequest, MapLayout, TerminalFrame, TerminalMetrics,
+                        TerminalText, TerminalViewport,
+                    };
+                    let metrics = TerminalMetrics::default();
+                    let clip = CellRect {
+                        left: 0,
+                        top: 0,
+                        right: 80,
+                        bottom: 24,
+                    };
+                    let layout = metrics
+                        .treemap()
+                        .layout(
+                            &snapshot,
+                            LayoutRequest {
+                                root: snapshot.root().id,
+                                metric: crate::snapshot::ByteMetric::Apparent,
+                                bounds: metrics.bounds(80, 24),
+                            },
+                        )
+                        .unwrap();
+                    assert!(
+                        layout
+                            .tiles
+                            .iter()
+                            .any(|tile| tile.id == crate::map::TileId::Entry(EntryId(2))
+                                && tile.weight == Bytes::Partial(bytes))
+                    );
+                    let frame =
+                        TerminalFrame::quantize(&layout, metrics, TerminalViewport::new(clip));
+                    let text = TerminalText {
+                        glyphs: Glyphs::Ascii,
+                    }
+                    .render(
+                        &snapshot,
+                        &layout,
+                        &frame,
+                        clip,
+                        crate::snapshot::ByteMetric::Apparent,
+                    );
+                    assert!(text.contains("file"));
+                    let now = tokio::time::Instant::now();
+                    if let Some(previous) = last_publication {
+                        assert!(now.duration_since(previous) >= Duration::from_millis(450));
+                    }
+                    last_publication = Some(now);
+                }
+                Ok(ForwardedDirectEvent::Finished) => finished = true,
+                Err(Error::Disconnected) => break,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        task.await.unwrap();
+        assert!(!invalid.load(Ordering::Acquire));
+        assert!(finished);
+        assert!(batches < 120, "events were not coalesced");
+        assert_eq!(latest, Some(Bytes::Known(120)));
+    }
+
+    #[tokio::test]
     async fn direct_live_errors_and_overflow_bypass_a_full_queue() {
         use super::*;
         use crate::api::{Error, direct_live::DirectLiveEvent};
@@ -2450,13 +2644,33 @@ mod tests {
         let batch = || DirectLiveEvent::Batch {
             sequence: 1,
             entries: Vec::new(),
-            directories: Vec::new(),
+            directories: vec![crate::api::direct_mft::DirectoryProgress {
+                id: EntryId(1),
+                descendants: Counts::default(),
+                subtree_bytes: ByteSizes {
+                    apparent: Bytes::Partial(0),
+                    allocated: Bytes::Partial(0),
+                },
+            }],
         };
-        for events in [
-            vec![Ok(batch()), Err(Error::DirectResnapshot)],
-            vec![Ok(batch()), Ok(batch())],
+        for (events, fill) in [
+            (vec![Ok(batch()), Err(Error::DirectResnapshot)], false),
+            (
+                vec![
+                    Ok(batch()),
+                    Ok(DirectLiveEvent::Invalidated { sequence: 2 }),
+                ],
+                false,
+            ),
+            (
+                vec![Ok(batch()), Ok(DirectLiveEvent::Finished { sequence: 2 })],
+                true,
+            ),
         ] {
-            let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            if fill {
+                sender.try_send(Ok(ForwardedDirectEvent::Finished)).unwrap();
+            }
             let invalid = Arc::new(AtomicBool::new(false));
             tokio::time::timeout(
                 Duration::from_secs(1),
@@ -2465,6 +2679,13 @@ mod tests {
             .await
             .unwrap();
             assert!(invalid.load(Ordering::Acquire));
+            if !fill {
+                assert!(matches!(
+                    receiver.try_recv(),
+                    Ok(Err(Error::DirectResnapshot))
+                ));
+                assert!(receiver.try_recv().is_err());
+            }
         }
 
         let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
@@ -2481,7 +2702,7 @@ mod tests {
         assert!(!invalid.load(Ordering::Acquire));
         assert!(matches!(
             receiver.recv().await,
-            Some(Ok(DirectLiveEvent::Finished { .. }))
+            Some(Ok(ForwardedDirectEvent::Finished))
         ));
         assert!(matches!(
             receiver.recv().await,

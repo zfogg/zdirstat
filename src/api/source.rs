@@ -202,6 +202,181 @@ impl DirectMftPageSource {
             .await
     }
 
+    /// Collapse a bounded sequence only after selecting the visible directory.
+    /// This keeps root aggregate updates that precede an unrelated observation
+    /// of the current directory, while retaining wire-order semantics for its
+    /// children. Invalid intermediate observations still invalidate the source.
+    pub(crate) async fn apply_live_ordered(
+        &mut self,
+        batches: std::collections::VecDeque<(
+            Vec<crate::index::IndexedEntry>,
+            Vec<super::direct_mft::DirectoryProgress>,
+        )>,
+    ) -> Result<Option<Snapshot>, Error> {
+        use crate::snapshot::{Bytes, Coverage, EntryKind};
+        if self.failed.is_some() {
+            return Err(Error::Protocol(
+                "direct MFT page source must be restarted".into(),
+            ));
+        }
+        let prepared = (|| {
+            fn contribution(bytes: crate::snapshot::Bytes) -> Result<u128, Error> {
+                match bytes {
+                    Bytes::Partial(value) => Ok(u128::from(value)),
+                    Bytes::Unknown => Ok(0),
+                    Bytes::Known(_) => Err(Error::DirectResnapshot),
+                }
+            }
+            fn replace_sizes(
+                totals: &mut [u128; 2],
+                previous: Option<crate::snapshot::ByteSizes>,
+                next: crate::snapshot::ByteSizes,
+            ) -> Result<(), Error> {
+                let previous = previous.unwrap_or(crate::snapshot::ByteSizes {
+                    apparent: Bytes::Unknown,
+                    allocated: Bytes::Unknown,
+                });
+                for ((total, old), new) in totals
+                    .iter_mut()
+                    .zip([previous.apparent, previous.allocated])
+                    .zip([next.apparent, next.allocated])
+                {
+                    let old = contribution(old)?;
+                    let new = contribution(new)?;
+                    *total = total
+                        .checked_sub(old)
+                        .and_then(|value| value.checked_add(new))
+                        .ok_or(Error::DirectResnapshot)?;
+                }
+                Ok(())
+            }
+            let mut entries = std::collections::BTreeMap::<_, crate::index::IndexedEntry>::new();
+            let mut directories =
+                std::collections::BTreeMap::<_, super::direct_mft::DirectoryProgress>::new();
+            let mut sizes = std::collections::HashMap::new();
+            let mut totals = [0_u128; 2];
+            for entry in self.accumulated.entries.values() {
+                totals[0] = totals[0]
+                    .checked_add(contribution(entry.entry.subtree_bytes.apparent)?)
+                    .ok_or(Error::DirectResnapshot)?;
+                totals[1] = totals[1]
+                    .checked_add(contribution(entry.entry.subtree_bytes.allocated)?)
+                    .ok_or(Error::DirectResnapshot)?;
+            }
+            for (batch_entries, batch_directories) in batches {
+                let mut ids = std::collections::HashSet::new();
+                let mut paths = std::collections::HashSet::new();
+                let mut batch_progress = std::collections::BTreeMap::new();
+                for progress in &batch_directories {
+                    if batch_progress.insert(progress.id, progress).is_some() {
+                        return Err(Error::DirectResnapshot);
+                    }
+                }
+                for entry in batch_entries {
+                    let item = &entry.entry;
+                    if !ids.insert(item.id) || !paths.insert(item.path.clone()) {
+                        return Err(Error::DirectResnapshot);
+                    }
+                    if item.parent != Some(self.current.id) {
+                        continue;
+                    }
+                    if item.id == self.current.id
+                        || item.path.parent() != Some(self.current.path.as_path())
+                        || item.coverage == Coverage::Complete
+                        || entry.direct_coverage == Coverage::Complete
+                        || item.stale
+                        || matches!(item.subtree_bytes.apparent, Bytes::Known(_))
+                        || matches!(item.subtree_bytes.allocated, Bytes::Known(_))
+                    {
+                        return Err(Error::DirectResnapshot);
+                    }
+                    if let Some(previous) = entries
+                        .get(&item.id)
+                        .or_else(|| self.accumulated.entries.get(&item.id))
+                    {
+                        let old = &previous.entry;
+                        if old.path != item.path
+                            || old.parent != item.parent
+                            || old.kind != item.kind
+                            || old.object != item.object
+                        {
+                            return Err(Error::DirectResnapshot);
+                        }
+                        if old.object.is_none() {
+                            let mut effective = previous.clone();
+                            if let Some(progress) = directories.get(&item.id) {
+                                effective.entry.descendants = progress.descendants;
+                                effective.entry.subtree_bytes = progress.subtree_bytes;
+                            }
+                            let mut incoming = entry.clone();
+                            if let Some(progress) = batch_progress.get(&item.id) {
+                                effective.entry.descendants = progress.descendants;
+                                effective.entry.subtree_bytes = progress.subtree_bytes;
+                                incoming.entry.descendants = progress.descendants;
+                                incoming.entry.subtree_bytes = progress.subtree_bytes;
+                            }
+                            if effective != incoming {
+                                return Err(Error::DirectResnapshot);
+                            }
+                        }
+                    }
+                    // A later visible child observation supersedes its older
+                    // aggregate. An observation of the current directory has
+                    // another parent and must not erase the root aggregate.
+                    directories.remove(&item.id);
+                    let previous = sizes.get(&item.id).copied().or_else(|| {
+                        self.accumulated
+                            .entries
+                            .get(&item.id)
+                            .map(|old| old.entry.subtree_bytes)
+                    });
+                    replace_sizes(&mut totals, previous, item.subtree_bytes)?;
+                    sizes.insert(item.id, item.subtree_bytes);
+                    entries.insert(item.id, entry);
+                }
+                for progress in batch_directories {
+                    let stored = self.accumulated.entries.get(&progress.id);
+                    let pending = entries.get(&progress.id);
+                    if progress.id != self.current.id && stored.is_none() && pending.is_none() {
+                        continue;
+                    }
+                    if matches!(progress.subtree_bytes.apparent, Bytes::Known(_))
+                        || matches!(progress.subtree_bytes.allocated, Bytes::Known(_))
+                        || stored
+                            .into_iter()
+                            .chain(pending)
+                            .any(|entry| entry.entry.kind != EntryKind::Directory)
+                    {
+                        return Err(Error::DirectResnapshot);
+                    }
+                    if progress.id != self.current.id {
+                        let previous = sizes
+                            .get(&progress.id)
+                            .copied()
+                            .or_else(|| stored.map(|entry| entry.entry.subtree_bytes));
+                        replace_sizes(&mut totals, previous, progress.subtree_bytes)?;
+                        sizes.insert(progress.id, progress.subtree_bytes);
+                    }
+                    directories.insert(progress.id, progress);
+                }
+                if totals.iter().any(|total| *total > u128::from(u64::MAX)) {
+                    return Err(Error::DirectResnapshot);
+                }
+            }
+            Ok((
+                entries.into_values().collect(),
+                directories.into_values().collect(),
+            ))
+        })();
+        match prepared {
+            Ok((entries, directories)) => self.apply_live(entries, directories).await,
+            Err(error) => {
+                self.failed = Some(DirectSourceFailure::Invalid);
+                Err(error)
+            }
+        }
+    }
+
     /// Merge observations for the visible directory. Paging may later return
     /// the same links; matching identities are reconciled without double
     /// counting, while conflicting identities invalidate the view.
@@ -838,6 +1013,238 @@ mod direct_page_tests {
             },
         }
         .into_provisional_indexed()
+    }
+
+    #[tokio::test]
+    async fn ordered_live_updates_keep_current_directory_aggregate() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let mut current = child(&root);
+        current.entry.kind = EntryKind::Directory;
+        let handle = super::super::DirectDirectoryHandle {
+            root: root.clone(),
+            path: current.entry.path.clone(),
+            instance: "a".repeat(32),
+            id: current.entry.id,
+            continuity: Default::default(),
+        };
+        let client = Client::new("http://127.0.0.1:8118", None, None).unwrap();
+        let mut source =
+            DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap();
+        let progress = super::super::direct_mft::DirectoryProgress {
+            id: current.entry.id,
+            descendants: crate::snapshot::Counts {
+                files: 7,
+                directories: 0,
+            },
+            subtree_bytes: ByteSizes {
+                apparent: Bytes::Partial(23),
+                allocated: Bytes::Partial(24),
+            },
+        };
+        // This observation describes the current directory as its parent's
+        // child, so it is irrelevant to the visible children. It must not
+        // erase the root aggregate that arrived in the preceding batch.
+        let batches = std::collections::VecDeque::from([
+            (Vec::new(), vec![progress]),
+            (vec![current], Vec::new()),
+        ]);
+        let snapshot = source.apply_live_ordered(batches).await.unwrap().unwrap();
+        assert_eq!(snapshot.root().descendants.files, 7);
+        assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(23));
+    }
+
+    #[tokio::test]
+    async fn ordered_live_updates_reject_hidden_conflicts_and_keep_child_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().to_owned();
+        let make_source = || {
+            let handle = super::super::DirectDirectoryHandle {
+                root: root.clone(),
+                path: root.clone(),
+                instance: "a".repeat(32),
+                id: EntryId(1),
+                continuity: Default::default(),
+            };
+            let client = Client::new("http://127.0.0.1:8118", None, None).unwrap();
+            DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap()
+        };
+        let mut first = child(&root);
+        first.entry.object = Some(crate::snapshot::ObjectId {
+            volume: 1,
+            file: 42,
+        });
+        let mut changed = first.clone();
+        changed.entry.object.as_mut().unwrap().file += 1;
+        let mut source = make_source();
+        let batches = std::collections::VecDeque::from([
+            (vec![first.clone()], Vec::new()),
+            (vec![changed], Vec::new()),
+            (vec![first.clone()], Vec::new()),
+        ]);
+        assert!(matches!(
+            source.apply_live_ordered(batches).await,
+            Err(Error::DirectResnapshot)
+        ));
+
+        let mut large = first.clone();
+        large.entry.subtree_bytes.apparent = Bytes::Partial(u64::MAX);
+        let mut second = first.clone();
+        second.entry.id = EntryId(3);
+        second.entry.path = root.join("two");
+        second.entry.object.as_mut().unwrap().file += 1;
+        second.entry.subtree_bytes.apparent = Bytes::Partial(1);
+        let mut later = second.clone();
+        later.entry.subtree_bytes.apparent = Bytes::Partial(0);
+        let mut source = make_source();
+        let batches = std::collections::VecDeque::from([
+            (vec![large], Vec::new()),
+            (vec![second], Vec::new()),
+            (vec![later], Vec::new()),
+        ]);
+        assert!(matches!(
+            source.apply_live_ordered(batches).await,
+            Err(Error::DirectResnapshot)
+        ));
+
+        let mut unverified = first.clone();
+        unverified.entry.object = None;
+        let mut unverified_change = unverified.clone();
+        unverified_change.entry.subtree_bytes.apparent = Bytes::Partial(4);
+        let mut source = make_source();
+        let batches = std::collections::VecDeque::from([
+            (vec![unverified], Vec::new()),
+            (vec![unverified_change], Vec::new()),
+        ]);
+        assert!(matches!(
+            source.apply_live_ordered(batches).await,
+            Err(Error::DirectResnapshot)
+        ));
+
+        let invalid_progress = super::super::direct_mft::DirectoryProgress {
+            id: EntryId(1),
+            descendants: crate::snapshot::Counts::default(),
+            subtree_bytes: ByteSizes {
+                apparent: Bytes::Known(1),
+                allocated: Bytes::Unknown,
+            },
+        };
+        let valid_progress = super::super::direct_mft::DirectoryProgress {
+            subtree_bytes: ByteSizes {
+                apparent: Bytes::Partial(1),
+                allocated: Bytes::Unknown,
+            },
+            ..invalid_progress.clone()
+        };
+        let mut source = make_source();
+        let batches = std::collections::VecDeque::from([
+            (Vec::new(), vec![invalid_progress]),
+            (Vec::new(), vec![valid_progress]),
+        ]);
+        assert!(matches!(
+            source.apply_live_ordered(batches).await,
+            Err(Error::DirectResnapshot)
+        ));
+
+        let mut invalid = first.clone();
+        invalid.entry.subtree_bytes.apparent = Bytes::Known(3);
+        let mut source = make_source();
+        let batches = std::collections::VecDeque::from([
+            (vec![invalid], Vec::new()),
+            (vec![first.clone()], Vec::new()),
+        ]);
+        assert!(matches!(
+            source.apply_live_ordered(batches).await,
+            Err(Error::DirectResnapshot)
+        ));
+
+        let mut source = make_source();
+        let batches =
+            std::collections::VecDeque::from([(vec![first.clone(), first.clone()], Vec::new())]);
+        assert!(matches!(
+            source.apply_live_ordered(batches).await,
+            Err(Error::DirectResnapshot)
+        ));
+
+        let mut unverified_directory = first.clone();
+        unverified_directory.entry.kind = EntryKind::Directory;
+        unverified_directory.entry.object = None;
+        let mut source = make_source();
+        source
+            .apply_live(vec![unverified_directory.clone()], Vec::new())
+            .await
+            .unwrap();
+        let unverified_progress = super::super::direct_mft::DirectoryProgress {
+            id: unverified_directory.entry.id,
+            descendants: crate::snapshot::Counts {
+                files: 1,
+                directories: 0,
+            },
+            subtree_bytes: ByteSizes {
+                apparent: Bytes::Partial(99),
+                allocated: Bytes::Partial(99),
+            },
+        };
+        let batches = std::collections::VecDeque::from([
+            (Vec::new(), vec![unverified_progress.clone()]),
+            (vec![unverified_directory.clone()], Vec::new()),
+        ]);
+        assert!(matches!(
+            source.apply_live_ordered(batches).await,
+            Err(Error::DirectResnapshot)
+        ));
+
+        let mut source = make_source();
+        source
+            .apply_live(vec![unverified_directory.clone()], Vec::new())
+            .await
+            .unwrap();
+        let newer_progress = super::super::direct_mft::DirectoryProgress {
+            subtree_bytes: ByteSizes {
+                apparent: Bytes::Partial(5),
+                allocated: Bytes::Partial(5),
+            },
+            ..unverified_progress.clone()
+        };
+        let batches = std::collections::VecDeque::from([
+            (Vec::new(), vec![unverified_progress]),
+            (vec![unverified_directory], vec![newer_progress]),
+        ]);
+        let snapshot = source.apply_live_ordered(batches).await.unwrap().unwrap();
+        assert_eq!(
+            snapshot.entry(EntryId(2)).unwrap().subtree_bytes.apparent,
+            Bytes::Partial(5)
+        );
+
+        let mut child_directory = first;
+        child_directory.entry.kind = EntryKind::Directory;
+        child_directory.entry.subtree_bytes.apparent = Bytes::Partial(1);
+        let mut source = make_source();
+        source
+            .apply_live(vec![child_directory.clone()], Vec::new())
+            .await
+            .unwrap();
+        let old = super::super::direct_mft::DirectoryProgress {
+            id: child_directory.entry.id,
+            descendants: crate::snapshot::Counts {
+                files: 3,
+                directories: 0,
+            },
+            subtree_bytes: ByteSizes {
+                apparent: Bytes::Partial(99),
+                allocated: Bytes::Partial(99),
+            },
+        };
+        child_directory.entry.subtree_bytes.apparent = Bytes::Partial(5);
+        let batches = std::collections::VecDeque::from([
+            (Vec::new(), vec![old]),
+            (vec![child_directory], Vec::new()),
+        ]);
+        let snapshot = source.apply_live_ordered(batches).await.unwrap().unwrap();
+        assert_eq!(
+            snapshot.entry(EntryId(2)).unwrap().subtree_bytes.apparent,
+            Bytes::Partial(5)
+        );
     }
 
     #[test]
