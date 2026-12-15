@@ -66,17 +66,49 @@ pub(crate) fn contains(path: &Path) -> bool {
         return false;
     }
     let path = dunce::simplified(path);
+    #[cfg(target_os = "macos")]
+    let private_alias = ["/tmp", "/var", "/etc"]
+        .iter()
+        .find(|prefix| path.starts_with(*prefix))
+        .and_then(|_| path.strip_prefix("/").ok())
+        .map(|suffix| Path::new("/private").join(suffix));
     paths()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
-        .any(|directory| path.starts_with(dunce::simplified(directory)))
+        .any(|directory| {
+            let directory = dunce::simplified(directory);
+            if path.starts_with(directory) {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            {
+                private_alias
+                    .as_ref()
+                    .is_some_and(|alias| alias.starts_with(directory))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                false
+            }
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, ops::ControlFlow};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_temp_alias_matches_registered_directory_for_missing_events() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let internal = temp.path().join("internal");
+        fs::create_dir(&internal).unwrap();
+        let _registration = InternalDirectory::register(&internal).unwrap();
+        assert!(contains(&internal.join("already-deleted")));
+        assert!(!contains(&temp.path().join("user-file")));
+    }
 
     #[test]
     fn active_preview_directory_is_excluded_but_similar_user_files_are_scanned() {
