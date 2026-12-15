@@ -104,39 +104,39 @@ impl PendingUpdates {
 
 fn apply_pending_updates(
     entries: &mut [Entry],
-    updates: HashMap<EntryId, (Entry, usize)>,
+    mut updates: HashMap<EntryId, (Entry, usize)>,
 ) -> Result<(), Error> {
     if updates.is_empty() {
         return Ok(());
     }
-    let positions: HashMap<_, _> = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| (entry.id, index))
-        .collect();
-    for (id, (updated, _)) in updates {
-        let index = *positions.get(&id).ok_or(Error::DirectResnapshot)?;
-        let old = &entries[index];
+    for old in entries {
+        let Some((updated, _)) = updates.remove(&old.id) else {
+            continue;
+        };
         if old.path != updated.path
             || old.parent != updated.parent
             || old.kind != updated.kind
             || old.object != updated.object
-            || (old.object.is_none() && old != &updated)
+            || (old.object.is_none() && *old != updated)
         {
             return Err(Error::DirectResnapshot);
         }
         match (old.observed_at, updated.observed_at) {
             (Some(page), Some(update)) if page > update => continue,
-            (Some(page), Some(update)) if page == update && old != &updated => {
+            (Some(page), Some(update)) if page == update && *old != updated => {
                 return Err(Error::DirectResnapshot);
             }
             (Some(_), Some(_)) => {}
-            _ if old == &updated => continue,
+            _ if *old == updated => continue,
             _ => return Err(Error::DirectResnapshot),
         }
-        entries[index] = updated;
+        *old = updated;
     }
-    Ok(())
+    if updates.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::DirectResnapshot)
+    }
 }
 
 fn ensure_no_pending_updates(pending: &Mutex<PendingUpdates>) -> Result<(), Error> {
@@ -331,10 +331,13 @@ async fn load_mode(
         stale: false,
     };
     let mut entries = vec![root];
+    let mut parents = vec![usize::MAX];
     let mut ids = HashSet::from([handle.id]);
     let mut path_bytes = handle.path.as_os_str().len().saturating_mul(8);
-    let mut queue = VecDeque::from([(handle.id, handle.path.clone())]);
-    while let Some((parent, directory)) = queue.pop_front() {
+    let mut queue = VecDeque::from([0usize]);
+    while let Some(parent_index) = queue.pop_front() {
+        let parent = entries[parent_index].id;
+        let directory = entries[parent_index].path.clone();
         // Every parent has already been accepted under a unique path. Within
         // that parent, unique native names therefore imply globally unique
         // child paths. Retain names across pages, not copies of all full paths.
@@ -382,12 +385,13 @@ async fn load_mode(
                     ));
                 }
                 if entry.kind == EntryKind::Directory {
-                    queue.push_back((entry.id, entry.path.clone()));
+                    queue.push_back(entries.len());
                 }
                 if entry.kind == EntryKind::File {
                     progress.advance(1);
                 }
                 entries.push(entry);
+                parents.push(parent_index);
             }
         }
     }
@@ -410,7 +414,7 @@ async fn load_mode(
     }
     let updates = pending.lock().map_err(|_| Error::DirectResnapshot)?.take();
     apply_pending_updates(&mut entries, updates)?;
-    let snapshot = materialize(handle.id, entries, started, handle.continuity)?;
+    let snapshot = materialize(handle.id, entries, parents, started, handle.continuity)?;
     // Materializing a large tree can take time, too. Do not publish a view
     // whose generation was revoked while calculating its aggregates.
     client
@@ -434,15 +438,14 @@ async fn load_mode(
 fn materialize(
     root: EntryId,
     mut entries: Vec<Entry>,
+    parents: Vec<usize>,
     started: SystemTime,
     continuity: super::direct_mft::DirectContinuity,
 ) -> Result<Snapshot, Error> {
+    if parents.len() != entries.len() {
+        return Err(Error::DirectResnapshot);
+    }
     attribute_provisional_files(&mut entries)?;
-    let positions: HashMap<_, _> = entries
-        .iter()
-        .enumerate()
-        .map(|(index, entry)| (entry.id, index))
-        .collect();
     let mut totals = vec![(None::<u64>, None::<u64>); entries.len()];
     for (index, entry) in entries.iter_mut().enumerate() {
         if entry.kind != EntryKind::Directory {
@@ -455,11 +458,17 @@ fn materialize(
         }
     }
     for index in (0..entries.len()).rev() {
-        let Some(parent) = entries[index].parent else {
+        let parent_index = parents[index];
+        if parent_index == usize::MAX
+            && entries[index].id == root
+            && entries[index].parent.is_none()
+        {
             continue;
-        };
-        let parent_index = *positions.get(&parent).ok_or(Error::DirectResnapshot)?;
-        if parent_index >= index || entries[parent_index].kind != EntryKind::Directory {
+        }
+        if parent_index >= index
+            || entries[parent_index].kind != EntryKind::Directory
+            || entries[index].parent != Some(entries[parent_index].id)
+        {
             return Err(Error::DirectResnapshot);
         }
         let child_counts = entries[index].descendants;
@@ -488,9 +497,7 @@ fn materialize(
             }
         }
     }
-    // Snapshot::new constructs a separate identity index; the temporary
-    // aggregation lookup is no longer needed when freezing the tree.
-    drop(positions);
+    drop(parents);
     for (entry, (apparent, allocated)) in entries.iter_mut().zip(totals) {
         if entry.kind == EntryKind::Directory {
             entry.coverage = Coverage::Partial;
@@ -940,6 +947,7 @@ mod tests {
         let snapshot = materialize(
             EntryId(1),
             entries,
+            vec![usize::MAX, 0],
             SystemTime::now(),
             super::super::direct_mft::DirectContinuity::Observed,
         )
@@ -1076,6 +1084,7 @@ mod tests {
                     Bytes::Unknown,
                 ),
             ],
+            vec![usize::MAX, 0, 1, 1],
             SystemTime::now(),
             super::super::direct_mft::DirectContinuity::Observed,
         )
@@ -1117,6 +1126,7 @@ mod tests {
                         Bytes::Unknown
                     ),
                 ],
+                vec![usize::MAX, 2, 0],
                 SystemTime::now(),
                 super::super::direct_mft::DirectContinuity::Fenced,
             )
@@ -1135,10 +1145,53 @@ mod tests {
                         Bytes::Known(1)
                     ),
                 ],
+                vec![usize::MAX, 0],
                 SystemTime::now(),
                 super::super::direct_mft::DirectContinuity::Fenced,
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn rejects_mismatched_and_missing_parent_positions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let entries = vec![
+            entry(1, None, root, EntryKind::Directory, Bytes::Unknown),
+            entry(
+                2,
+                Some(1),
+                &root.join("a"),
+                EntryKind::Directory,
+                Bytes::Unknown,
+            ),
+            entry(
+                3,
+                Some(1),
+                &root.join("b"),
+                EntryKind::Directory,
+                Bytes::Unknown,
+            ),
+            entry(
+                4,
+                Some(2),
+                &root.join("a/file"),
+                EntryKind::File,
+                Bytes::Partial(1),
+            ),
+        ];
+        for parents in [vec![usize::MAX, 0, 0, 2], vec![usize::MAX, 0, 0]] {
+            assert!(matches!(
+                materialize(
+                    EntryId(1),
+                    entries.clone(),
+                    parents,
+                    SystemTime::now(),
+                    super::super::direct_mft::DirectContinuity::Observed,
+                ),
+                Err(Error::DirectResnapshot)
+            ));
+        }
     }
 }
