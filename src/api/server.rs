@@ -3577,12 +3577,10 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
                         sent_finished = true;
                     }
                     let terminal = matches!(event.as_ref(), DirectLiveEvent::Invalidated { .. });
-                    let frame = serde_json::json!({"instance":request.instance, "event":event.as_ref()});
-                    let frame = serde_json::to_string(&frame)?;
-                    if frame.len() > MAX_STREAM_MESSAGE {
+                    let Some(frame) = encode_direct_frame(&request.instance, event.as_ref())? else {
                         direct_stream_resnapshot(&mut socket, &request.instance).await?;
                         return Ok(());
-                    }
+                    };
                     send(&mut socket, Message::Text(frame.into())).await?;
                     if terminal { return send(&mut socket, Message::Close(None)).await; }
                 }
@@ -3775,6 +3773,28 @@ impl Drop for LagSlot<'_> {
 }
 
 struct CommitFrame(Vec<u8>);
+
+/// Encode without constructing a second, fully materialized JSON value.
+/// An oversized frame asks the caller to resnapshot rather than disconnecting
+/// with a partial frame.
+fn encode_direct_frame(
+    instance: &str,
+    event: &super::direct_live::DirectLiveEvent,
+) -> serde_json::Result<Option<String>> {
+    #[derive(serde::Serialize)]
+    struct DirectFrame<'a> {
+        instance: &'a str,
+        event: &'a super::direct_live::DirectLiveEvent,
+    }
+    let mut frame = CommitFrame(Vec::new());
+    match serde_json::to_writer(&mut frame, &DirectFrame { instance, event }) {
+        Ok(()) => String::from_utf8(frame.0)
+            .map(Some)
+            .map_err(|error| serde_json::Error::io(io::Error::other(error))),
+        Err(error) if error.is_io() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
 
 impl Write for CommitFrame {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -4152,6 +4172,23 @@ mod tests {
         assert!(pending.is_some());
         expire_direct_reservation(&mut pending, now + DIRECT_RESERVATION_TIME);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn direct_frame_encoding_preserves_wire_format_and_rejects_oversize() {
+        use super::super::direct_live::DirectLiveEvent;
+        let event = DirectLiveEvent::Finished { sequence: 42 };
+        let actual = encode_direct_frame("instance", &event).unwrap().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&actual).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({"instance":"instance", "event":event})
+        );
+        assert!(
+            encode_direct_frame(&"x".repeat(MAX_STREAM_MESSAGE), &event)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
