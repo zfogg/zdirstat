@@ -5732,6 +5732,75 @@ mod tests {
         };
         assert_eq!(totals.files, expected_files.len() as u64);
         assert_eq!(emitted_files, expected_files);
+
+        // The synthetic checkpoint is valid only while this image is not
+        // mounted or modified; it is not a live-volume continuity proof.
+        let file_reference = *expected_files.get("hello.txt").expect("hello.txt missing");
+        let traversal = Traversal::<Cursor, _>::new(
+            checkpoint.clone(),
+            DirectoryNode {
+                reference,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+        )
+        .unwrap();
+        let mut identities = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
+        let id = identities
+            .intern(
+                &checkpoint,
+                LinkIdentity {
+                    parent: reference,
+                    reference: file_reference,
+                    name: "hello.txt".into(),
+                },
+            )
+            .unwrap();
+        let path = root.join("hello.txt");
+        let hints = super::super::direct_changes::ChangeHints {
+            directories: HashSet::new(),
+            paths: HashSet::from([path.clone()]),
+            file_updates_only: true,
+        };
+        let updates = traversal
+            .resolve_known_file_updates(
+                &source,
+                &identities,
+                &root,
+                &hints,
+                std::slice::from_ref(&path),
+                || ControlFlow::Continue(()),
+            )
+            .unwrap();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(
+            (updates[0].id, updates[0].link.reference),
+            (id, file_reference)
+        );
+        assert_eq!(
+            updates[0].observation.bytes.apparent,
+            crate::snapshot::Bytes::Known(5)
+        );
+
+        let mut stale = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
+        stale
+            .intern(
+                &checkpoint,
+                LinkIdentity {
+                    parent: reference,
+                    reference: file_reference ^ (1_u64 << 48),
+                    name: "hello.txt".into(),
+                },
+            )
+            .unwrap();
+        assert!(
+            traversal
+                .resolve_known_file_updates(&source, &stale, &root, &hints, &[path], || {
+                    ControlFlow::Continue(())
+                })
+                .is_err()
+        );
     }
 
     #[cfg(target_os = "linux")]
