@@ -82,6 +82,8 @@ def main():
                 endpoint,
                 str(root),
             ]
+            if "--live" in sys.argv[2:]:
+                command.remove("--indexed")
             terminal = PtyProcess.spawn(
                 subprocess.list2cmdline(command),
                 dimensions=(35, 100),

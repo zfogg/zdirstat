@@ -1111,27 +1111,7 @@ fn dispatch(
                     appearance,
                 );
             }
-            // A live service may still be building its first committed view.
-            let existing = api_cli::existing_remote_directory(&client, &root, &canonical, false)
-                .ok()
-                .flatten();
-            if let Some(initial) = existing {
-                return tui::run_local_indexed_paged_appearance(
-                    client,
-                    initial,
-                    local_files,
-                    cleanup_root,
-                    cleanup_roots,
-                    map_options,
-                    TerminalMapSource::new(output_palette),
-                    config,
-                    config_cli::scope(options),
-                    output_palette,
-                    fps,
-                    appearance,
-                );
-            }
-            tui::run_indexed_appearance_with_cleanup_roots(
+            tui::run_remote_live(
                 client,
                 root,
                 canonical,

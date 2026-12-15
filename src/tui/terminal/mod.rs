@@ -2373,6 +2373,7 @@ pub fn run_remote_refresh(
 enum RemoteLoading {
     Refresh { direct: bool },
     Existing { canonical: PathBuf },
+    Live { canonical: PathBuf },
 }
 
 /// Open the terminal before resolving an existing remote indexed directory.
@@ -2396,6 +2397,40 @@ pub fn run_remote_existing(
         client,
         root,
         RemoteLoading::Existing { canonical },
+        local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_paths,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance,
+    )
+}
+
+/// Display loading immediately while resolving the live server's indexed root.
+#[expect(clippy::too_many_arguments, reason = "Remote map launch options")]
+pub fn run_remote_live(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_paths: Vec<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    run_remote_loading(
+        client,
+        root,
+        RemoteLoading::Live { canonical },
         local_file_root,
         local_cleanup_root,
         trusted_cleanup_paths,
@@ -2474,9 +2509,18 @@ fn run_remote_loading(
                 RemoteLoading::Refresh { direct: false } => {
                     LocalScanFeed::start_remote_refresh(client.clone(), root.clone())?
                 }
-                RemoteLoading::Existing { canonical } => {
-                    LocalScanFeed::start_remote_existing(client.clone(), root.clone(), canonical)?
-                }
+                RemoteLoading::Existing { canonical } => LocalScanFeed::start_remote_existing(
+                    client.clone(),
+                    root.clone(),
+                    canonical,
+                    false,
+                )?,
+                RemoteLoading::Live { canonical } => LocalScanFeed::start_remote_existing(
+                    client.clone(),
+                    root.clone(),
+                    canonical,
+                    true,
+                )?,
             };
             let workspace = Workspace {
                 client: Some(client),
@@ -5486,7 +5530,7 @@ where
             {
                 let request = crate::api::DirectoryRequest {
                     root: follow.root.clone(),
-                    directory: Some(follow.directory),
+                    directory: follow.directory,
                     after: None,
                     before: None,
                     limit: 256,
@@ -5494,6 +5538,14 @@ where
                 };
                 let revision = follow.revision;
                 workspace.initial_local_directory = follow.initial.clone();
+                if let Some(canonical) = &follow.live_canonical {
+                    workspace.feed = Some(LiveFeed::start_initial(
+                        client.clone(),
+                        follow.root.clone(),
+                        canonical.clone(),
+                        interval,
+                    )?);
+                }
                 if workspace.file_message.as_deref()
                     == Some(
                         "Direct MFT data is provisional; notifications can be delayed or missed",
@@ -5502,16 +5554,17 @@ where
                     workspace.file_message = None;
                 }
                 let waiting_for_pinned_page = revision.is_some();
+                let canonical = follow.live_canonical.unwrap_or(follow.root);
                 workspace.paged = Some(if let Some(revision) = revision {
                     PagedFeed::start_read_only_pinned(
                         client,
                         request,
-                        Some(follow.root),
+                        Some(canonical),
                         interval,
                         revision,
                     )?
                 } else {
-                    PagedFeed::start_read_only(client, request, Some(follow.root), interval)?
+                    PagedFeed::start_read_only(client, request, Some(canonical), interval)?
                 });
                 workspace.initial_preview_feed = true;
                 if !waiting_for_pinned_page && let Some(map) = app.as_mut() {

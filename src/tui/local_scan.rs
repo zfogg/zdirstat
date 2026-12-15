@@ -356,7 +356,8 @@ pub(super) struct LocalScanView {
 #[derive(Clone)]
 pub(super) struct RemoteFollow {
     pub root: PathBuf,
-    pub directory: EntryId,
+    pub directory: Option<EntryId>,
+    pub live_canonical: Option<PathBuf>,
     pub revision: Option<crate::index::Revision>,
     pub initial: Option<crate::api::LocalDirectory>,
 }
@@ -1213,7 +1214,7 @@ impl LocalScanFeed {
                             if let Some(scoped) = scoped.filter(|snapshot| !snapshot.entries().any(|entry| entry.stale)) {
                                 state.snapshot = Some(Arc::new(scoped));
                                 state.remote_revision = Some(watermark);
-                                state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory, revision: Some(watermark), initial: None });
+                                state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory: Some(directory), live_canonical: None, revision: Some(watermark), initial: None });
                                 state.problem = None;
                             } else {
                                 state.snapshot = Some(placeholder.clone());
@@ -1223,7 +1224,7 @@ impl LocalScanFeed {
                         (Ok(crate::api::ForcedRefreshResult::Paged { watermark, .. }), Ok(directory)) => {
                             state.snapshot = Some(placeholder.clone());
                             state.remote_revision = Some(watermark);
-                            state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory, revision: Some(watermark), initial: None });
+                            state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory: Some(directory), live_canonical: None, revision: Some(watermark), initial: None });
                             state.problem = None;
                         }
                         (Err(error), _) | (_, Err(error)) => {
@@ -1247,6 +1248,7 @@ impl LocalScanFeed {
         client: crate::api::Client,
         root: PathBuf,
         canonical: PathBuf,
+        live: bool,
     ) -> io::Result<Self> {
         let initial = LocalScanView {
             snapshot: Some(Self::placeholder(&root)?),
@@ -1271,7 +1273,7 @@ impl LocalScanFeed {
                 .map_err(|error| error.to_string())
                 .and_then(|runtime| runtime.block_on(async {
                     tokio::select! {
-                        result = client.existing_index_directory(&root, &canonical, true, true) => result.map_err(|error| error.to_string()),
+                        result = client.existing_index_directory(&root, &canonical, !live, !live) => result.map_err(|error| error.to_string()),
                         _ = async { while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; } } => Err("loading cancelled".to_owned()),
                     }
                 }));
@@ -1281,9 +1283,13 @@ impl LocalScanFeed {
                 match result {
                     Ok(Some(initial)) => {
                         state.remote_follow = Some(RemoteFollow {
-                            root: initial.source.path.clone(), directory: initial.directory.id,
-                            revision: None, initial: Some(initial),
+                            root: initial.source.path.clone(), directory: Some(initial.directory.id),
+                            live_canonical: None, revision: None, initial: Some(initial),
                         });
+                    }
+                    Ok(None) | Err(_) if live => {
+                        state.remote_follow = Some(RemoteFollow { root, directory: None,
+                            live_canonical: Some(canonical), revision: None, initial: None });
                     }
                     Ok(None) => state.problem = Some("no committed indexed directory is available".into()),
                     Err(error) => state.problem = Some(error),
@@ -3474,7 +3480,7 @@ mod tests {
                     assert_eq!(follow.revision, Some(revision));
                     let snapshot = state.snapshot.unwrap();
                     assert_eq!(snapshot.root().path, root.join("selected"));
-                    assert_eq!(snapshot.root().id, follow.directory);
+                    assert_eq!(Some(snapshot.root().id), follow.directory);
                     assert!(
                         !snapshot
                             .entries()

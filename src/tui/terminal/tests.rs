@@ -9329,6 +9329,7 @@ fn invalidated_paged_preview_is_cleared_before_replacement_renders() {
             revision: preview.revision(),
             preview: Some(preview.owner()),
             database_owner: None,
+            opened: None,
         };
     let mut state = initial;
     state.snapshot = None;
@@ -9482,6 +9483,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         revision: disk_preview.revision(),
         preview: Some(disk_preview.owner()),
         database_owner: None,
+        opened: None,
     });
     updates.send_replace(preview.clone());
     let state = wait(&|state| {
@@ -9519,6 +9521,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         revision,
         preview: None,
         database_owner: None,
+        opened: None,
     });
     updates.send_replace(preview);
     let state = wait(&|state| {
