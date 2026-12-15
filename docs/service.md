@@ -91,12 +91,16 @@ always takes precedence. Subsequent walk updates retain the ordinary rate and
 batching policy. The direct MFT backend uses the same estimate for its
 initial background traversal, without persisting a duplicate per-file index.
 After that traversal completes, later traversals in the same service process
-use the normal rate. Its live results remain provisional, and changes can
-require another traversal. The first observed change after the initial scan
-starts a traversal promptly; subsequent change-triggered traversals start at
-most once per ten minutes. During that wait the previous generation is invalid,
-and an explicit refresh can request a new one immediately. Direct-MFT change
-handling still rescans the root rather than only the changed paths.
+use the normal rate. Its live results remain provisional. After the initial
+traversal, a bounded batch of known single-link file changes can be re-read
+and streamed with updated directory totals. The service checks the observed
+watcher generation throughout the pass; this detects reported changes but
+does not prove that no notification was missed. Unknown identities, hard
+links, ambiguous or oversized events, watcher failure, and changes during
+the pass invalidate the generation and require another traversal. The first
+such change-triggered traversal starts promptly; later ones start at most once
+per ten minutes. During that wait the previous generation is invalid, and an
+explicit refresh can request a new one immediately.
 After a direct traversal finishes, the service also schedules a full
 reconciliation at the configured `reconcile_seconds`, even if no watcher
 event arrives. The timer starts after completion, so periodic work does not

@@ -109,12 +109,14 @@ impl PendingChanges {
         }
         use notify::event::DataChange;
         hints.file_updates_only &= event.paths.len() == 1
-            && matches!(
+            && (matches!(
                 event.kind,
-                EventKind::Modify(ModifyKind::Data(DataChange::Content | DataChange::Size))
-                    | EventKind::Modify(ModifyKind::Metadata(MetadataKind::WriteTime))
+                EventKind::Modify(ModifyKind::Data(
+                    DataChange::Any | DataChange::Content | DataChange::Size
+                )) | EventKind::Modify(ModifyKind::Metadata(MetadataKind::WriteTime))
+                    | EventKind::Access(AccessKind::Open(AccessMode::Write))
                     | EventKind::Access(AccessKind::Close(AccessMode::Write))
-            );
+            ) || (cfg!(windows) && matches!(event.kind, EventKind::Modify(ModifyKind::Any))));
         let root = dunce::simplified(&self.root);
         for path in &event.paths {
             let path = dunce::simplified(path);
@@ -183,6 +185,11 @@ pub(super) struct ContinuousHints {
 }
 
 impl ContinuousHints {
+    #[cfg(test)]
+    pub(super) fn inject_test_event(&self, event: Event) {
+        self.signal.0.record(Ok(event));
+    }
+
     pub(super) fn open(root: &Path) -> io::Result<Self> {
         let pending = Arc::new(PendingChanges::new(root));
         let watch =
@@ -419,8 +426,6 @@ mod tests {
             Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
                 .add_path(root.join("old"))
                 .add_path(root.join("new")),
-            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
-                .add_path(root.join("file")),
             Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Size)))
                 .add_path(root.join("a"))
                 .add_path(root.join("b")),
@@ -430,6 +435,13 @@ mod tests {
             pending.record(&event);
             assert!(!pending.take().unwrap().file_updates_only);
         }
+
+        let generic_data = PendingChanges::new(&root);
+        generic_data.record(
+            &Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Any)))
+                .add_path(root.join("file")),
+        );
+        assert!(generic_data.take().unwrap().file_updates_only);
 
         let first = PendingChanges::new(&root);
         let second = PendingChanges::new(&root);
@@ -446,6 +458,30 @@ mod tests {
         let unknown = PendingChanges::new(&root);
         unknown.record(&Event::new(EventKind::Any));
         assert!(unknown.take().is_none());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn existing_file_write_is_a_provisional_candidate() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let file = root.join("existing");
+        std::fs::write(&file, b"before").unwrap();
+        let watch = ContinuousHints::open(&root).unwrap();
+        let (signal, initial, _) = watch.begin_batch().unwrap();
+        std::fs::write(&file, b"after").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while signal.generation().unwrap() == initial && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            signal.generation().unwrap() > initial,
+            "watcher reported no write"
+        );
+        let (_, _, hints) = watch.begin_batch().unwrap();
+        let hints = hints.unwrap();
+        assert!(hints.file_updates_only);
+        assert!(hints.paths.contains(&file));
     }
 
     #[test]

@@ -1,15 +1,16 @@
 //! Bounded, generation-fenced service queries over live MFT records.
 //!
 //! This boundary does not manufacture a revision from an unfenced MFT scan.
-//! A production source must establish the identity of the volume and its
-//! journal and detect all changes, gaps and replacement before it can return
-//! a checkpoint. A source without that evidence must return an error.
+//! A fenced source must establish the identity of the volume and its journal
+//! and detect all changes, gaps and replacement. An observed source must
+//! identify its volume and remain explicitly provisional; notifications do
+//! not establish completeness or a durable revision.
 //! A matching USN journal head alone is not such a proof: repeated changes
 //! with an already recorded reason can occur without another USN record.
 //! See <https://learn.microsoft.com/en-us/windows/win32/fileio/change-journal-records>.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     io,
@@ -2027,7 +2028,19 @@ impl<S: FencedMft, R: std::ops::Deref<Target = S>> DirectFileRefresh<S, R> {
         directory: DirectoryNode,
         expected_directories: u64,
     ) -> io::Result<Self> {
-        if checkpoint.continuity != DirectContinuity::Fenced {
+        Self::new_checked(source, checkpoint, directory, expected_directories, false)
+    }
+
+    fn new_checked(
+        source: R,
+        checkpoint: Checkpoint,
+        directory: DirectoryNode,
+        expected_directories: u64,
+        allow_observed: bool,
+    ) -> io::Result<Self> {
+        if checkpoint.continuity != DirectContinuity::Fenced
+            && !(allow_observed && checkpoint.continuity == DirectContinuity::Observed)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "MFT directory refresh requires fenced continuity",
@@ -2403,11 +2416,22 @@ impl ProvisionalTotals {
         source: &impl FencedMft,
         replacements: &[(u64, DirectFileTotals)],
     ) -> io::Result<()> {
+        self.replace_direct_files_checked(source, replacements, false)
+    }
+
+    fn replace_direct_files_checked(
+        &mut self,
+        source: &impl FencedMft,
+        replacements: &[(u64, DirectFileTotals)],
+        allow_observed: bool,
+    ) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other("MFT aggregate must be restarted"));
         }
         let result = (|| {
-            if self.checkpoint.continuity != DirectContinuity::Fenced {
+            if self.checkpoint.continuity != DirectContinuity::Fenced
+                && !(allow_observed && self.checkpoint.continuity == DirectContinuity::Observed)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "MFT aggregate replacement requires fenced continuity",
@@ -3019,10 +3043,27 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
         root: &Path,
         hints: &super::direct_changes::ChangeHints,
         paths: &[PathBuf],
+        cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Vec<ObservedLink>> {
+        self.resolve_known_file_updates_checked(
+            source, identities, root, hints, paths, false, cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_known_file_updates_checked<S: MetadataSource<Position = P>>(
+        &self,
+        source: &S,
+        identities: &IdentityCache,
+        root: &Path,
+        hints: &super::direct_changes::ChangeHints,
+        paths: &[PathBuf],
+        allow_observed: bool,
         mut cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<Vec<ObservedLink>> {
         if self.failed
-            || self.checkpoint.continuity != DirectContinuity::Fenced
+            || (self.checkpoint.continuity != DirectContinuity::Fenced
+                && !(allow_observed && self.checkpoint.continuity == DirectContinuity::Observed))
             || source.checkpoint()? != self.checkpoint
             || !hints.file_updates_only
             || paths.is_empty()
@@ -3516,19 +3557,21 @@ pub struct QuerySession<S: MetadataSource, Q: DirectoryFrontier> {
     totals: ProvisionalTotals,
     cursors: CursorStore<S::Position>,
     refresh: Option<DirectFileRefresh<S, std::rc::Rc<S>>>,
-    file_batch: Option<FencedFileBatch>,
+    file_batch: Option<StagedFileBatch>,
     ready_file_updates: VecDeque<crate::index::IndexedEntry>,
-    ready_file_proof: Option<Box<dyn Fn() -> io::Result<()>>>,
+    ready_file_guard: Option<Box<dyn Fn() -> io::Result<()>>>,
     traversal_complete: bool,
     update_gate: crate::flow::TimedGate,
     storage_failure: Option<String>,
 }
 
-/// A trusted source must independently verify that the exact paths cover all
-/// changes since the prior view. Notifications or a journal head alone cannot
-/// supply this proof. No staged observation is published before completion.
-struct FencedFileBatch {
-    proof: Box<dyn Fn() -> io::Result<()>>,
+/// A fenced source must prove the interval independently. An observed source
+/// only checks for notifications during the pass and remains provisional;
+/// notifications cannot prove that every change was observed. Neither mode
+/// publishes staged observations before the directory pass completes.
+struct StagedFileBatch {
+    guard: Box<dyn Fn() -> io::Result<()>>,
+    allow_observed: bool,
     expected: HashMap<LinkIdentity, ObservedLink>,
     staged: Vec<ObservedLink>,
     directories: VecDeque<u64>,
@@ -3814,7 +3857,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 "MFT query generation must be restarted",
             ));
         }
-        if let Some(proof) = &self.ready_file_proof {
+        if let Some(proof) = &self.ready_file_guard {
             proof()?;
         }
         Ok(())
@@ -3868,7 +3911,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             refresh: None,
             file_batch: None,
             ready_file_updates: VecDeque::new(),
-            ready_file_proof: None,
+            ready_file_guard: None,
             traversal_complete: false,
             update_gate,
             storage_failure: None,
@@ -3971,6 +4014,10 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
     /// an independent proof covering the entire change interval.
     #[allow(dead_code)]
     fn begin_fenced_directory_refresh(&mut self, id: u64) -> io::Result<()> {
+        self.begin_directory_refresh_checked(id, false)
+    }
+
+    fn begin_directory_refresh_checked(&mut self, id: u64, allow_observed: bool) -> io::Result<()> {
         self.ensure_active()?;
         if !self.traversal_complete || self.refresh.is_some() {
             return Err(io::Error::new(
@@ -3995,17 +4042,18 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 )
             })?
             .direct_directories;
-        self.refresh = Some(DirectFileRefresh::new(
+        self.refresh = Some(DirectFileRefresh::new_checked(
             self.source.clone(),
             self.traversal.checkpoint.clone(),
             directory,
             expected,
+            allow_observed,
         )?);
         Ok(())
     }
 
-    /// A page must not be published until the last page and the independent
-    /// interval proof have both succeeded. A failed pass invalidates the view.
+    /// Pages remain staged until the last page and the caller's continuity
+    /// checks succeed. A failed pass invalidates the view.
     #[allow(dead_code)]
     fn step_fenced_directory_refresh(
         &mut self,
@@ -4046,8 +4094,18 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         hints: &super::direct_changes::ChangeHints,
         proof: Box<dyn Fn() -> io::Result<()>>,
     ) -> io::Result<()> {
+        self.begin_file_batch_checked(root, hints, proof, false)
+    }
+
+    fn begin_file_batch_checked(
+        &mut self,
+        root: &Path,
+        hints: &super::direct_changes::ChangeHints,
+        proof: Box<dyn Fn() -> io::Result<()>>,
+        allow_observed: bool,
+    ) -> io::Result<()> {
         self.ensure_consistent()?;
-        if let Some(previous) = &self.ready_file_proof {
+        if let Some(previous) = &self.ready_file_guard {
             previous()?;
         }
         if !self.traversal_complete || self.refresh.is_some() || !self.ready_file_updates.is_empty()
@@ -4059,12 +4117,13 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         }
         proof()?;
         let paths: Vec<_> = hints.paths.iter().cloned().collect();
-        let observations = self.traversal.resolve_known_file_updates(
+        let observations = self.traversal.resolve_known_file_updates_checked(
             &*self.source,
             &self.identities,
             root,
             hints,
             &paths,
+            allow_observed,
             || ControlFlow::Continue(()),
         )?;
         proof()?;
@@ -4082,8 +4141,9 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 ));
             }
         }
-        self.file_batch = Some(FencedFileBatch {
-            proof,
+        self.file_batch = Some(StagedFileBatch {
+            guard: proof,
+            allow_observed,
             expected,
             staged: Vec::new(),
             directories: directories.into_iter().collect(),
@@ -4095,8 +4155,9 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
 
     /// Advance one bounded directory page. Only the final call returns
     /// observations, after all directory totals have committed together.
+    /// Observed batches remain provisional even when their checks succeed.
     #[allow(dead_code)]
-    fn step_fenced_file_batch(
+    fn step_file_batch(
         &mut self,
         max_work: usize,
         max_children: usize,
@@ -4107,13 +4168,13 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             io::Error::new(io::ErrorKind::NotFound, "MFT file batch is not active")
         })?;
         let result = (|| {
-            (batch.proof)()?;
+            (batch.guard)()?;
             if batch.current.is_none() {
                 let id = batch
                     .directories
                     .pop_front()
                     .ok_or_else(|| io::Error::other("MFT file batch has no directory"))?;
-                self.begin_fenced_directory_refresh(id)?;
+                self.begin_directory_refresh_checked(id, batch.allow_observed)?;
                 batch.current = Some(id);
             }
             let page = self.step_fenced_directory_refresh(max_work, max_children, cancelled)?;
@@ -4138,7 +4199,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                     batch.staged.push(expected);
                 }
             }
-            (batch.proof)()?;
+            (batch.guard)()?;
             if let Some(totals) = page.totals {
                 batch
                     .replacements
@@ -4153,9 +4214,12 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                     "MFT changed file disappeared",
                 ));
             }
-            self.totals
-                .replace_direct_files_batch(&*self.source, &batch.replacements)?;
-            (batch.proof)()?;
+            self.totals.replace_direct_files_checked(
+                &*self.source,
+                &batch.replacements,
+                batch.allow_observed,
+            )?;
+            (batch.guard)()?;
             if self.source.checkpoint()? != self.traversal.checkpoint {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -4171,9 +4235,14 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                     .collect(),
             ))
         })();
+        if let Err(error) = &result
+            && error.kind() == io::ErrorKind::StorageFull
+        {
+            self.storage_failure = Some(error.to_string());
+        }
         match &result {
             Ok(None) => self.file_batch = Some(batch),
-            Ok(Some(_)) => self.ready_file_proof = Some(batch.proof),
+            Ok(Some(_)) => self.ready_file_guard = Some(batch.guard),
             Err(_) => {
                 self.refresh = None;
                 self.traversal.failed = true;
@@ -4232,7 +4301,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q>
     fn verify(&self) -> io::Result<()> {
         self.ensure_active()?;
         if let Some(batch) = &self.file_batch {
-            (batch.proof)()?;
+            (batch.guard)()?;
         }
         self.traversal
             .lookup_directory(&*self.source, 1)?
@@ -4289,7 +4358,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q>
         if self.file_batch.is_none() {
             return Ok(None);
         }
-        match self.step_fenced_file_batch(256, limit, cancelled)? {
+        match self.step_file_batch(256, limit, cancelled)? {
             Some(entries) => {
                 self.ready_file_updates.extend(entries);
                 Ok(Some(
@@ -4306,6 +4375,165 @@ impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q>
     }
     fn take_directory_updates(&mut self, limit: usize) -> io::Result<Vec<DirectoryProgress>> {
         QuerySession::take_directory_updates(self, limit)
+    }
+}
+
+/// Best-effort native watcher updates remain provisional. A changed or lost
+/// watcher during a pass, an ambiguous event, or an unknown identity forces
+/// the existing replacement traversal. Periodic reconciliation is still
+/// required because notifications do not establish journal continuity.
+struct ObservedFollow<S: MetadataSource, Q: DirectoryFrontier> {
+    query: QuerySession<S, Q>,
+    watch: std::sync::Arc<super::direct_changes::ContinuousHints>,
+    signal: super::direct_changes::ProvisionalChangeSignal,
+    baseline: std::rc::Rc<Cell<u64>>,
+    changed: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    root: PathBuf,
+}
+
+impl<S: MetadataSource, Q: DirectoryFrontier> ObservedFollow<S, Q> {
+    fn change_pending(&self) -> io::Result<bool> {
+        Ok(self.signal.generation()? != self.baseline.get())
+    }
+
+    fn admit_change(&mut self) -> io::Result<()> {
+        if !self.query.traversal_complete
+            || self.query.file_batch.is_some()
+            || !self.query.ready_file_updates.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT changed during an active view",
+            ));
+        }
+        let (signal, generation, hints) = self.watch.begin_batch()?;
+        if generation <= self.baseline.get() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT watcher generation did not advance",
+            ));
+        }
+        let hints = hints.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "MFT watcher batch was lost")
+        })?;
+        if !hints.file_updates_only || hints.paths.is_empty() || hints.paths.len() > MAX_CHILDREN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT watcher batch needs a full traversal",
+            ));
+        }
+        signal.ensure_unchanged(generation)?;
+        self.baseline.set(generation);
+        // The previous observed baseline is expected to have changed. The
+        // newly captured signal governs this still-provisional batch.
+        self.query.ready_file_guard = None;
+        self.query.begin_file_batch_checked(
+            &self.root,
+            &hints,
+            Box::new(move || signal.ensure_unchanged(generation)),
+            true,
+        )
+    }
+}
+
+impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for ObservedFollow<S, Q> {
+    fn verify(&self) -> io::Result<()> {
+        if let Some(message) = &self.query.storage_failure {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, message.clone()));
+        }
+        if self.query.traversal.failed || self.query.totals.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT observed batch must be restarted",
+            ));
+        }
+        let pending = match self.change_pending() {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.changed.store(2, std::sync::atomic::Ordering::Release);
+                return Err(error);
+            }
+        };
+        if pending {
+            if self.query.traversal_complete
+                && self.query.file_batch.is_none()
+                && self.query.ready_file_updates.is_empty()
+            {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            let _ = self.changed.compare_exchange(
+                0,
+                1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT changed during an active view",
+            ));
+        }
+        DirectQuery::verify(&self.query)
+    }
+    fn page(
+        &mut self,
+        id: u64,
+        cursor: Option<&str>,
+        work: usize,
+        limit: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<QueryPage> {
+        self.verify()?;
+        self.query.page(id, cursor, work, limit, cancelled)
+    }
+    fn scan_next(
+        &mut self,
+        work: usize,
+        limit: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        self.query.scan_next(work, limit, cancelled)
+    }
+    fn follow_next(
+        &mut self,
+        limit: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        let pending = match self.change_pending() {
+            Ok(pending) => pending,
+            Err(error) => {
+                self.changed.store(2, std::sync::atomic::Ordering::Release);
+                self.query.traversal.failed = true;
+                self.query.totals.failed = true;
+                return Err(error);
+            }
+        };
+        if pending && let Err(error) = self.admit_change() {
+            let _ = self.changed.compare_exchange(
+                0,
+                1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            );
+            self.query.traversal.failed = true;
+            self.query.totals.failed = true;
+            if error.kind() == io::ErrorKind::StorageFull {
+                self.query.storage_failure = Some(error.to_string());
+            }
+            return Err(if error.kind() == io::ErrorKind::WouldBlock {
+                io::Error::new(io::ErrorKind::InvalidData, error)
+            } else {
+                error
+            });
+        }
+        DirectQuery::follow_next(&mut self.query, limit, cancelled)
+    }
+    fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
+        self.verify()?;
+        self.query.lookup(id)
+    }
+    fn take_directory_updates(&mut self, limit: usize) -> io::Result<Vec<DirectoryProgress>> {
+        self.verify()?;
+        self.query.take_directory_updates(limit)
     }
 }
 
@@ -5180,13 +5408,13 @@ where
         .map_err(|_| io::Error::other("direct MFT retirement fence unavailable"))? =
         Some((signal.clone(), baseline_for_worker));
     let change_observed = requests.startup.change_observed.clone();
+    let active_baseline = std::rc::Rc::new(Cell::new(baseline_for_worker));
     let checked_checkpoint = || {
+        let baseline = active_baseline.get();
         checked_observed_checkpoint(
             &signal,
-            baseline_for_worker,
-            continuous
-                .as_ref()
-                .map(|(signal, baseline)| (signal, *baseline)),
+            baseline,
+            continuous.as_ref().map(|(signal, _)| (signal, baseline)),
             &change_observed,
             &checkpoint,
         )
@@ -5232,7 +5460,7 @@ where
         DirectoryNode {
             reference: root_reference,
             id: 1,
-            path: root_path,
+            path: root_path.clone(),
         },
         frontier,
         max_directories,
@@ -5254,8 +5482,26 @@ where
     }
     requests.mark_ready();
     let startup = requests.startup.clone();
-    serve_direct_requests(&mut query, requests);
-    retain_completed_directories(query, &startup);
+    if advertised == DirectContinuity::Observed {
+        if let Some(watch) = continuous_owner {
+            let mut observed = ObservedFollow {
+                query,
+                watch,
+                signal: signal.clone(),
+                baseline: active_baseline.clone(),
+                changed: change_observed.clone(),
+                root: root_path,
+            };
+            serve_direct_requests(&mut observed, requests);
+            retain_completed_directories(observed.query, &startup);
+        } else {
+            serve_direct_requests(&mut query, requests);
+            retain_completed_directories(query, &startup);
+        }
+    } else {
+        serve_direct_requests(&mut query, requests);
+        retain_completed_directories(query, &startup);
+    }
     Ok(())
 }
 
@@ -9368,14 +9614,14 @@ mod tests {
             .unwrap();
         assert!(
             session
-                .step_fenced_file_batch(3, 1, || ControlFlow::Continue(()))
+                .step_file_batch(3, 1, || ControlFlow::Continue(()))
                 .unwrap()
                 .is_none()
         );
         valid.set(false);
         assert!(
             session
-                .step_fenced_file_batch(3, 1, || ControlFlow::Continue(()))
+                .step_file_batch(3, 1, || ControlFlow::Continue(()))
                 .is_err()
         );
         assert!(DirectQuery::verify(&session).is_err());
@@ -9556,6 +9802,343 @@ mod tests {
         });
         assert_eq!(updated, vec![Bytes::Known(10), Bytes::Known(20)]);
         valid.store(false, Ordering::SeqCst);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event.as_ref(),
+            DirectLiveEvent::Invalidated { .. }
+        ));
+        sender.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn observed_watcher_updates_known_file_and_rejects_ambiguous_change() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+        use notify::{
+            Event, EventKind,
+            event::{ModifyKind, RenameMode},
+        };
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().to_path_buf();
+        #[cfg(windows)]
+        std::fs::write(root.join("file-1"), b"before").unwrap();
+        let watch = std::sync::Arc::new(
+            super::super::direct_changes::ContinuousHints::open(&root).unwrap(),
+        );
+        let (signal, initial, _) = watch.begin_batch().unwrap();
+        let baseline = std::rc::Rc::new(Cell::new(initial));
+        let source_signal = signal.clone();
+        let source_baseline = baseline.clone();
+        let guarded = Guarded::new(
+            source(),
+            move || {
+                source_signal.ensure_unchanged(source_baseline.get())?;
+                Ok(Checkpoint {
+                    instance: [1; 16],
+                    volume: [2; 16],
+                    journal: 0,
+                    generation: 0,
+                    continuity: DirectContinuity::Observed,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let changed = std::rc::Rc::new(Cell::new(false));
+        let read_changed = changed.clone();
+        let source = WithMetadata::new(
+            guarded,
+            move |parent: &Path, link: &LinkIdentity| {
+                let number = link.reference & 0xffff;
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: Some(ObjectId {
+                        volume: 1,
+                        file: number as u128,
+                    }),
+                    links: Some(1),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(if number == 1 && read_changed.get() {
+                            7
+                        } else {
+                            1
+                        }),
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let query = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        let mut observed = ObservedFollow {
+            query,
+            watch: watch.clone(),
+            signal,
+            baseline,
+            changed: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            root: root.clone(),
+        };
+        while observed
+            .scan_next(3, 1, &mut || ControlFlow::Continue(()))
+            .unwrap()
+            .is_some()
+        {}
+        changed.set(true);
+        #[cfg(windows)]
+        {
+            std::fs::write(root.join("file-1"), b"after").unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut last = initial;
+            let mut stable_since = std::time::Instant::now();
+            loop {
+                let generation = observed.signal.generation().unwrap();
+                if generation != last {
+                    last = generation;
+                    stable_since = std::time::Instant::now();
+                }
+                if generation > initial
+                    && stable_since.elapsed() >= std::time::Duration::from_millis(150)
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "watcher did not settle"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        #[cfg(not(windows))]
+        watch.inject_test_event(
+            Event::new(EventKind::Modify(ModifyKind::Data(
+                notify::event::DataChange::Content,
+            )))
+            .add_path(root.join("file-1")),
+        );
+        assert_eq!(
+            observed.verify().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let entries = loop {
+            match observed.follow_next(1, &mut || ControlFlow::Continue(())) {
+                Ok(Some(entries)) => break entries,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                _ => panic!("observed batch failed"),
+            }
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entry.observed_bytes.apparent, Bytes::Known(7));
+        assert_eq!(
+            entries[0].entry.coverage,
+            crate::snapshot::Coverage::Partial
+        );
+        assert_eq!(
+            observed
+                .query
+                .totals
+                .get(&*observed.query.source, 1)
+                .unwrap()
+                .unwrap()
+                .1
+                .apparent,
+            Bytes::Partial(8)
+        );
+        assert!(observed.verify().is_ok());
+        changed.set(false);
+        watch.inject_test_event(
+            Event::new(EventKind::Modify(ModifyKind::Data(
+                notify::event::DataChange::Content,
+            )))
+            .add_path(root.join("file-1")),
+        );
+        let second = loop {
+            match observed.follow_next(1, &mut || ControlFlow::Continue(())) {
+                Ok(Some(entries)) => break entries,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                _ => panic!("second observed batch failed"),
+            }
+        };
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].entry.observed_bytes.apparent, Bytes::Known(1));
+        assert_eq!(
+            observed
+                .query
+                .totals
+                .get(&*observed.query.source, 1)
+                .unwrap()
+                .unwrap()
+                .1
+                .apparent,
+            Bytes::Partial(2)
+        );
+        watch.inject_test_event(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path(root.join("file-1"))
+                .add_path(root.join("renamed")),
+        );
+        assert!(
+            observed
+                .follow_next(1, &mut || ControlFlow::Continue(()))
+                .is_err()
+        );
+        assert_eq!(
+            observed.verify().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            observed.changed.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_watcher_changes_flow_through_worker_to_live_hub() {
+        use crate::api::direct_live::{DirectLiveEvent, DirectLiveHub};
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().to_path_buf();
+        std::fs::write(root.join("file-1"), b"a").unwrap();
+        let changed = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_changed = changed.clone();
+        let worker_root = root.clone();
+        let (sender, worker) = spawn_direct_worker(4, move |requests| {
+            let watch = std::sync::Arc::new(super::super::direct_changes::ContinuousHints::open(
+                &worker_root,
+            )?);
+            let (signal, initial, _) = watch.begin_batch()?;
+            let baseline = std::rc::Rc::new(Cell::new(initial));
+            let source_signal = signal.clone();
+            let source_baseline = baseline.clone();
+            let guarded = Guarded::new(
+                source(),
+                move || {
+                    source_signal.ensure_unchanged(source_baseline.get())?;
+                    Ok(Checkpoint {
+                        instance: [1; 16],
+                        volume: [2; 16],
+                        journal: 0,
+                        generation: 0,
+                        continuity: DirectContinuity::Observed,
+                    })
+                },
+                |_, _: &Path| Ok(()),
+            );
+            let source = WithMetadata::new(
+                guarded,
+                move |parent: &Path, link: &LinkIdentity| {
+                    let number = link.reference & 0xffff;
+                    Ok(crate::scan::Observation {
+                        path: parent.join(&link.name),
+                        kind: EntryKind::File,
+                        object: Some(ObjectId {
+                            volume: 1,
+                            file: number as u128,
+                        }),
+                        links: Some(1),
+                        bytes: ByteSizes {
+                            apparent: Bytes::Known(
+                                if number == 1 && worker_changed.load(Ordering::SeqCst) {
+                                    7
+                                } else {
+                                    1
+                                },
+                            ),
+                            allocated: Bytes::Unknown,
+                        },
+                        observed_at: std::time::SystemTime::UNIX_EPOCH,
+                        modified_at: None,
+                        created_at: None,
+                    })
+                },
+                |_, _: &Path| Ok(()),
+            );
+            let query = QuerySession::new(
+                source,
+                DirectoryNode {
+                    reference: 1_u64 << 48,
+                    id: 1,
+                    path: worker_root.clone(),
+                },
+                MemoryFrontier::new(4)?,
+                4,
+            )?;
+            let mut observed = ObservedFollow {
+                query,
+                watch,
+                signal,
+                baseline,
+                changed: requests.startup.change_observed.clone(),
+                root: worker_root,
+            };
+            serve_direct_requests(&mut observed, requests);
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut events) = DirectLiveHub::start(sender.clone());
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(event.as_ref(), DirectLiveEvent::Finished { .. }) {
+                break;
+            }
+            assert!(!matches!(
+                event.as_ref(),
+                DirectLiveEvent::Invalidated { .. }
+            ));
+        }
+        changed.store(true, Ordering::SeqCst);
+        std::fs::write(root.join("file-1"), b"changed").unwrap();
+        let mut found = false;
+        let mut totals = false;
+        while !found || !totals {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event.as_ref() {
+                DirectLiveEvent::Batch {
+                    entries,
+                    directories,
+                    ..
+                } => {
+                    found |= entries.iter().any(|entry| {
+                        entry.entry.path == root.join("file-1")
+                            && entry.entry.observed_bytes.apparent == Bytes::Known(7)
+                            && entry.entry.coverage == crate::snapshot::Coverage::Partial
+                    });
+                    totals |= directories.iter().any(|directory| {
+                        directory.id.0 == 1 && directory.subtree_bytes.apparent == Bytes::Partial(8)
+                    });
+                }
+                DirectLiveEvent::Invalidated { .. } => {
+                    panic!("existing file write required a full scan")
+                }
+                _ => {}
+            }
+        }
+        std::fs::rename(root.join("file-1"), root.join("renamed")).unwrap();
         let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
             .await
             .unwrap()

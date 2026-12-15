@@ -272,8 +272,15 @@ async fn run(
                         "direct MFT follow batch exceeds its limit",
                     ));
                 }
-                let directories =
-                    request_when_ready(|| source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
+                let directories = match source.directory_updates(MAX_DIRECTORY_UPDATES).await {
+                    Ok(directories) => directories,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::WouldBlock && entries.is_empty() =>
+                    {
+                        return Ok(None);
+                    }
+                    Err(error) => return Err(error),
+                };
                 if directories.len() > MAX_DIRECTORY_UPDATES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
