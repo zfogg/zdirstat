@@ -2392,6 +2392,17 @@ impl ProvisionalTotals {
         id: u64,
         replacement: DirectFileTotals,
     ) -> io::Result<()> {
+        self.replace_direct_files_batch(source, &[(id, replacement)])
+    }
+
+    /// Apply all re-enumerated directory contributions as one transaction.
+    /// Callers must separately prove that the batch covers the change interval.
+    #[allow(dead_code)]
+    fn replace_direct_files_batch(
+        &mut self,
+        source: &impl FencedMft,
+        replacements: &[(u64, DirectFileTotals)],
+    ) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other("MFT aggregate must be restarted"));
         }
@@ -2405,78 +2416,103 @@ impl ProvisionalTotals {
             if source.checkpoint()? != self.checkpoint {
                 return Err(io::Error::other("MFT aggregate checkpoint changed"));
             }
-            let old = self
-                .store
-                .get(id)?
-                .ok_or_else(|| io::Error::other("MFT aggregate directory missing"))?
-                .direct_files;
-            for totals in [old, replacement] {
-                if totals.apparent_known > totals.files
-                    || totals.allocated_known > totals.files
-                    || (totals.apparent_known == 0 && totals.apparent != 0)
-                    || (totals.allocated_known == 0 && totals.allocated != 0)
-                {
-                    return Err(io::Error::other("invalid MFT direct-file totals"));
-                }
+            if replacements.is_empty() || replacements.len() > MAX_CHILDREN {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid MFT aggregate replacement batch",
+                ));
             }
-            let mut changes = Vec::new();
-            let mut seen = HashSet::new();
-            let mut current = Some(id);
-            while let Some(entry) = current {
-                if changes.len() >= 4096 || !seen.insert(entry) {
-                    return Err(io::Error::other("invalid MFT aggregate ancestry"));
+            let mut changes = HashMap::<u64, ProvisionalDirectory>::new();
+            let mut replaced = HashSet::new();
+            for &(id, replacement) in replacements {
+                if !replaced.insert(id) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "duplicate MFT aggregate replacement",
+                    ));
                 }
-                let mut directory = self
+                let old = self
                     .store
-                    .get(entry)?
-                    .ok_or_else(|| io::Error::other("MFT aggregate parent missing"))?;
-                directory.files = directory
-                    .files
-                    .checked_sub(old.files)
-                    .and_then(|v| v.checked_add(replacement.files))
-                    .ok_or_else(|| io::Error::other("invalid MFT file total"))?;
-                for (sum, known, old_sum, old_known, new_sum, new_known) in [
-                    (
-                        &mut directory.apparent,
-                        &mut directory.apparent_known,
-                        old.apparent,
-                        old.apparent_known,
-                        replacement.apparent,
-                        replacement.apparent_known,
-                    ),
-                    (
-                        &mut directory.allocated,
-                        &mut directory.allocated_known,
-                        old.allocated,
-                        old.allocated_known,
-                        replacement.allocated,
-                        replacement.allocated_known,
-                    ),
-                ] {
-                    if sum.is_some() != (*known != 0) {
-                        return Err(io::Error::other("invalid MFT size evidence"));
+                    .get(id)?
+                    .ok_or_else(|| io::Error::other("MFT aggregate directory missing"))?
+                    .direct_files;
+                for totals in [old, replacement] {
+                    if totals.apparent_known > totals.files
+                        || totals.allocated_known > totals.files
+                        || (totals.apparent_known == 0 && totals.apparent != 0)
+                        || (totals.allocated_known == 0 && totals.allocated != 0)
+                    {
+                        return Err(io::Error::other("invalid MFT direct-file totals"));
                     }
-                    let value = sum
-                        .unwrap_or(0)
-                        .checked_sub(old_sum)
-                        .and_then(|v| v.checked_add(new_sum))
-                        .ok_or_else(|| io::Error::other("invalid MFT byte total"))?;
-                    *known = known
-                        .checked_sub(old_known)
-                        .and_then(|v| v.checked_add(new_known))
-                        .ok_or_else(|| io::Error::other("invalid MFT size count"))?;
-                    if *known == 0 && value != 0 {
-                        return Err(io::Error::other("invalid MFT size evidence"));
+                }
+                let mut seen = HashSet::new();
+                let mut current = Some(id);
+                while let Some(entry) = current {
+                    if seen.len() >= 4096 || !seen.insert(entry) {
+                        return Err(io::Error::other("invalid MFT aggregate ancestry"));
                     }
-                    *sum = (*known != 0).then_some(value);
+                    if changes.len() >= MAX_RECORDS && !changes.contains_key(&entry) {
+                        return Err(io::Error::other(
+                            "MFT aggregate replacement exceeds its work budget",
+                        ));
+                    }
+                    let mut directory = match changes.get(&entry) {
+                        Some(directory) => *directory,
+                        None => self
+                            .store
+                            .get(entry)?
+                            .ok_or_else(|| io::Error::other("MFT aggregate parent missing"))?,
+                    };
+                    directory.files = directory
+                        .files
+                        .checked_sub(old.files)
+                        .and_then(|v| v.checked_add(replacement.files))
+                        .ok_or_else(|| io::Error::other("invalid MFT file total"))?;
+                    for (sum, known, old_sum, old_known, new_sum, new_known) in [
+                        (
+                            &mut directory.apparent,
+                            &mut directory.apparent_known,
+                            old.apparent,
+                            old.apparent_known,
+                            replacement.apparent,
+                            replacement.apparent_known,
+                        ),
+                        (
+                            &mut directory.allocated,
+                            &mut directory.allocated_known,
+                            old.allocated,
+                            old.allocated_known,
+                            replacement.allocated,
+                            replacement.allocated_known,
+                        ),
+                    ] {
+                        if sum.is_some() != (*known != 0) {
+                            return Err(io::Error::other("invalid MFT size evidence"));
+                        }
+                        let value = sum
+                            .unwrap_or(0)
+                            .checked_sub(old_sum)
+                            .and_then(|v| v.checked_add(new_sum))
+                            .ok_or_else(|| io::Error::other("invalid MFT byte total"))?;
+                        *known = known
+                            .checked_sub(old_known)
+                            .and_then(|v| v.checked_add(new_known))
+                            .ok_or_else(|| io::Error::other("invalid MFT size count"))?;
+                        if *known == 0 && value != 0 {
+                            return Err(io::Error::other("invalid MFT size evidence"));
+                        }
+                        *sum = (*known != 0).then_some(value);
+                    }
+                    current = directory.parent;
+                    if entry == id {
+                        directory.direct_files = replacement;
+                    }
+                    if old != replacement {
+                        changes.insert(entry, directory);
+                    }
                 }
-                current = directory.parent;
-                if entry == id {
-                    directory.direct_files = replacement;
-                }
-                changes.push((entry, directory));
             }
-            if old == replacement {
+            if changes.is_empty() {
                 return Ok(());
             }
             self.store.batch("BEGIN")?;
@@ -8502,6 +8538,82 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
         assert!(error.to_string().contains("directory limit (1)"));
         assert!(bounded.get(&source, 1).is_err());
+    }
+
+    #[test]
+    fn replacement_batch_updates_shared_ancestors_and_rejects_duplicates_atomically() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        let source = source();
+        for temporary in [false, true] {
+            let checkpoint = source.checkpoint().unwrap();
+            let mut totals = if temporary {
+                ProvisionalTotals::temporary(checkpoint).unwrap()
+            } else {
+                ProvisionalTotals::new(checkpoint, 8).unwrap()
+            };
+            let item = |id, parent, kind, size| ObservedLink {
+                id,
+                parent_id: parent,
+                link: LinkIdentity {
+                    parent,
+                    reference: id,
+                    name: format!("item-{id}").into(),
+                },
+                observation: crate::scan::Observation {
+                    path: std::env::temp_dir().join(format!("item-{id}")),
+                    kind,
+                    object: None,
+                    links: (kind == EntryKind::File).then_some(1),
+                    bytes: ByteSizes {
+                        apparent: size,
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                },
+            };
+            for (sequence, entry) in [
+                item(2, 1, EntryKind::Directory, Bytes::Unknown),
+                item(3, 2, EntryKind::Directory, Bytes::Unknown),
+                item(4, 2, EntryKind::File, Bytes::Known(7)),
+                item(5, 3, EntryKind::File, Bytes::Known(11)),
+            ]
+            .iter()
+            .enumerate()
+            {
+                totals.apply(sequence as u64 + 1, entry).unwrap();
+            }
+            let mut a = DirectFileTotals::default();
+            a.observe(&item(4, 2, EntryKind::File, Bytes::Known(4)).observation)
+                .unwrap();
+            let mut b = DirectFileTotals::default();
+            b.observe(&item(5, 3, EntryKind::File, Bytes::Known(30)).observation)
+                .unwrap();
+            totals
+                .replace_direct_files_batch(&source, &[(2, a), (3, b)])
+                .unwrap();
+            assert_eq!(
+                totals.get(&source, 1).unwrap().unwrap().1.apparent,
+                Bytes::Partial(34)
+            );
+            assert_eq!(
+                totals.get(&source, 2).unwrap().unwrap().1.apparent,
+                Bytes::Partial(34)
+            );
+            assert_eq!(
+                totals.get(&source, 3).unwrap().unwrap().1.apparent,
+                Bytes::Partial(30)
+            );
+            let before = totals.store.get(1).unwrap().unwrap().apparent;
+            assert!(
+                totals
+                    .replace_direct_files_batch(&source, &[(2, b), (2, a)])
+                    .is_err()
+            );
+            assert_eq!(totals.store.get(1).unwrap().unwrap().apparent, before);
+            assert!(totals.get(&source, 1).is_err());
+        }
     }
 
     #[test]
