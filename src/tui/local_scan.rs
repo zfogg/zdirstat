@@ -221,6 +221,26 @@ fn follow_walk_fallback(
             return;
         }
     };
+    follow_walk_updates(
+        client,
+        root,
+        scope,
+        placeholder,
+        updates,
+        cancelled,
+        &mut feed.view,
+    );
+}
+
+fn follow_walk_updates(
+    client: &crate::api::Client,
+    root: &std::path::Path,
+    scope: &std::path::Path,
+    placeholder: &Arc<Snapshot>,
+    updates: &watch::Sender<LocalScanView>,
+    cancelled: &AtomicBool,
+    feed: &mut watch::Receiver<super::live::LiveView>,
+) {
     updates.send_modify(|state| {
         state.snapshot = Some(placeholder.clone());
         state.remote_revision = None;
@@ -233,9 +253,44 @@ fn follow_walk_fallback(
         state.problem = None;
     });
     while !cancelled.load(Ordering::Acquire) {
-        match feed.view.has_changed() {
+        match feed.has_changed() {
             Ok(true) => {
-                let view = feed.view.borrow_and_update().clone();
+                let view = feed.borrow_and_update().clone();
+                if view.snapshot_limit {
+                    // A full live snapshot is bounded, but the indexed
+                    // directory can still be followed through paged reads.
+                    // Resolve the exact scope before handing control to the
+                    // terminal; an MFT entry ID is not an index entry ID.
+                    let result = resolve_walk_handoff(client, root, scope, cancelled);
+                    if cancelled.load(Ordering::Acquire) {
+                        return;
+                    }
+                    updates.send_modify(|state| {
+                        state.snapshot = Some(placeholder.clone());
+                        state.remote_revision = None;
+                        state.active = false;
+                        match result {
+                            Ok(ref initial) => {
+                                state.remote_follow = Some(RemoteFollow {
+                                    client: Some(client.clone()),
+                                    root: initial.source.path.clone(),
+                                    directory: Some(initial.directory.id),
+                                    live_canonical: None,
+                                    direct: None,
+                                    refresh_probe: None,
+                                    revision: None,
+                                    initial: Some(initial.clone()),
+                                });
+                                state.problem = None;
+                            }
+                            Err(ref error) => {
+                                state.problem =
+                                    Some(format!("Could not open the paged walk index: {error}"))
+                            }
+                        }
+                    });
+                    return;
+                }
                 let snapshot = view
                     .preview
                     .as_ref()
@@ -284,10 +339,7 @@ fn follow_walk_fallback(
                                     | crate::api::RefreshPhase::Committing
                             )
                         });
-                    state.problem = if view.snapshot_limit {
-                        state.active = false;
-                        Some("Indexed root exceeds the live snapshot limit".into())
-                    } else if snapshot.is_some() && scoped.is_none() && !state.active {
+                    state.problem = if snapshot.is_some() && scoped.is_none() && !state.active {
                         Some("Requested directory is absent from the indexed root".into())
                     } else {
                         view.refresh_problem.clone().or(view.problem.clone())
@@ -305,6 +357,35 @@ fn follow_walk_fallback(
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+fn resolve_walk_handoff(
+    client: &crate::api::Client,
+    root: &std::path::Path,
+    scope: &std::path::Path,
+    cancelled: &AtomicBool,
+) -> Result<crate::api::LocalDirectory, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?
+        .block_on(async {
+            let initial = tokio::select! {
+                result = client.existing_index_directory(scope, scope, true, true) => {
+                    result.map_err(|error| error.to_string())?
+                }
+                _ = async {
+                    while !cancelled.load(Ordering::Acquire) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                } => return Err("loading cancelled".to_owned()),
+            }
+            .ok_or_else(|| "The requested directory is absent from the walk index".to_owned())?;
+            if initial.source.path != root {
+                return Err("The indexed root changed during the walk handoff".to_owned());
+            }
+            Ok(initial)
+        })
 }
 
 impl From<String> for DirectFeedError {
@@ -355,6 +436,9 @@ pub(super) struct LocalScanView {
 
 #[derive(Clone)]
 pub(super) struct RemoteFollow {
+    // Direct-MFT views deliberately do not retain a workspace client. Supply
+    // one only when a verified walk-directory handoff is ready.
+    pub client: Option<crate::api::Client>,
     pub root: PathBuf,
     pub directory: Option<EntryId>,
     pub live_canonical: Option<PathBuf>,
@@ -1216,7 +1300,7 @@ impl LocalScanFeed {
                             if let Some(scoped) = scoped.filter(|snapshot| !snapshot.entries().any(|entry| entry.stale)) {
                                 state.snapshot = Some(Arc::new(scoped));
                                 state.remote_revision = Some(watermark);
-                                state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory: Some(directory), live_canonical: None, direct: None, refresh_probe: None, revision: Some(watermark), initial: None });
+                                state.remote_follow = Some(RemoteFollow { client: None, root: refresh_root.clone(), directory: Some(directory), live_canonical: None, direct: None, refresh_probe: None, revision: Some(watermark), initial: None });
                                 state.problem = None;
                             } else {
                                 state.snapshot = Some(placeholder.clone());
@@ -1226,7 +1310,7 @@ impl LocalScanFeed {
                         (Ok(crate::api::ForcedRefreshResult::Paged { watermark, .. }), Ok(directory)) => {
                             state.snapshot = Some(placeholder.clone());
                             state.remote_revision = Some(watermark);
-                            state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory: Some(directory), live_canonical: None, direct: None, refresh_probe: None, revision: Some(watermark), initial: None });
+                            state.remote_follow = Some(RemoteFollow { client: None, root: refresh_root.clone(), directory: Some(directory), live_canonical: None, direct: None, refresh_probe: None, revision: Some(watermark), initial: None });
                             state.problem = None;
                         }
                         (Err(error), _) | (_, Err(error)) => {
@@ -1294,17 +1378,17 @@ impl LocalScanFeed {
                 state.active = false;
                 match result {
                     Ok(Ok(Some(initial))) => {
-                        state.remote_follow = Some(RemoteFollow {
+                        state.remote_follow = Some(RemoteFollow { client: None,
                             root: initial.source.path.clone(), directory: Some(initial.directory.id),
                             live_canonical: None, direct: None, refresh_probe: None, revision: None, initial: Some(initial),
                         });
                     }
                     Ok(Err(path)) => {
-                        state.remote_follow = Some(RemoteFollow { root: path, directory: None,
+                        state.remote_follow = Some(RemoteFollow { client: None, root: path, directory: None,
                             live_canonical: None, direct: Some(live), refresh_probe: None, revision: None, initial: None });
                     }
                     Ok(Ok(None)) | Err(_) if live => {
-                        state.remote_follow = Some(RemoteFollow { root, directory: None,
+                        state.remote_follow = Some(RemoteFollow { client: None, root, directory: None,
                             live_canonical: Some(canonical), direct: None, refresh_probe: None, revision: None, initial: None });
                     }
                     Ok(Ok(None)) => state.problem = Some("no committed indexed directory is available".into()),
@@ -1353,7 +1437,7 @@ impl LocalScanFeed {
             updates.send_modify(|state| {
                 state.active = false;
                 match result {
-                    Ok(direct) => state.remote_follow = Some(RemoteFollow { root, directory: None,
+                    Ok(direct) => state.remote_follow = Some(RemoteFollow { client: None, root, directory: None,
                         live_canonical: None, direct: None, refresh_probe: Some(direct), revision: None, initial: None }),
                     Err(error) => state.problem = Some(error.to_string()),
                 }
@@ -2656,6 +2740,82 @@ mod tests {
             }),
         )
         .unwrap();
+        let walk_client = api::Client::in_process(api.clone());
+        let resolved = resolve_walk_handoff(&walk_client, &root, &scope, &AtomicBool::new(false))
+            .expect("the selected walk directory should resolve");
+        assert_eq!(resolved.source.path, root);
+        assert_eq!(resolved.directory.path, scope);
+        assert!(
+            resolve_walk_handoff(&walk_client, &scope, &scope, &AtomicBool::new(false)).is_err()
+        );
+        let placeholder = LocalScanFeed::placeholder(&scope).unwrap();
+        let (updates, observed) = watch::channel(LocalScanView {
+            snapshot: Some(placeholder.clone()),
+            paged_ready: None,
+            remote_revision: None,
+            remote_follow: None,
+            authority: None,
+            progress: LoadingProgress {
+                kind: LoadingKind::RemoteIndex,
+                completed: 0,
+                total: None,
+            },
+            active: true,
+            following: true,
+            problem: None,
+        });
+        let (live_updates, mut live_view) = watch::channel(super::super::live::LiveView::default());
+        live_updates.send_modify(|view| view.snapshot_limit = true);
+        follow_walk_updates(
+            &walk_client,
+            &root,
+            &scope,
+            &placeholder,
+            &updates,
+            &AtomicBool::new(false),
+            &mut live_view,
+        );
+        let state = observed.borrow().clone();
+        assert!(!state.active);
+        assert!(state.problem.is_none());
+        let follow = state
+            .remote_follow
+            .expect("oversized walk root should switch to pages");
+        assert!(follow.client.is_some());
+        assert_eq!(follow.root, root);
+        assert_eq!(follow.directory, Some(resolved.directory.id));
+        assert_eq!(follow.initial.unwrap().directory.path, scope);
+        let paged = super::super::paged_live::PagedFeed::start_read_only(
+            walk_client.clone(),
+            crate::api::DirectoryRequest {
+                root: root.clone(),
+                directory: follow.directory,
+                after: None,
+                before: None,
+                limit: 256,
+                watermark: None,
+            },
+            Some(root.clone()),
+            PREVIEW_INTERVAL,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(frame) = &paged.view.borrow().frame {
+                assert_eq!(frame.page.directory.entry.path, scope);
+                assert!(
+                    frame
+                        .page
+                        .children
+                        .iter()
+                        .any(|entry| entry.entry.path.ends_with("file"))
+                );
+                break;
+            }
+            assert!(Instant::now() < deadline, "paged walk handoff did not load");
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop(paged);
         let (direct, pending) = api::direct_mft::direct_request_channel(2).unwrap();
         let instance = api.attach_direct(root.clone(), direct).unwrap();
         let feed =

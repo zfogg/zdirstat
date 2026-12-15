@@ -5510,9 +5510,11 @@ where
             }) && let Some(follow) = local_scan_state
                 .as_ref()
                 .and_then(|state| state.remote_follow.clone())
-                && workspace.force_follow_root.take().is_some()
-                && let Some(client) = workspace.client.clone()
+                && (workspace.force_follow_root.is_some() || follow.client.is_some())
+                && let Some(client) = follow.client.clone().or_else(|| workspace.client.clone())
             {
+                workspace.force_follow_root.take();
+                workspace.client = Some(client.clone());
                 if let Some(direct) = follow.refresh_probe {
                     if direct
                         && (workspace.local_file_root.is_some()

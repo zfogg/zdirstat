@@ -420,4 +420,5 @@ holder supplies `restart_ticket` in the stream opening message; other subscriber
 that source's scan first. The reservation is single-use and expires if it is not claimed.
 An already-open live direct TUI switches to the walk index if its direct candidate is withdrawn.
 It clears the provisional MFT view first and retains the requested directory scope. The walk live
-snapshot limit still applies to that handoff.
+feed switches to paged indexed reads when the root exceeds the live snapshot limit, after resolving
+the requested directory against the walk index.
