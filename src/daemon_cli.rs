@@ -680,16 +680,26 @@ async fn retire_after_direct_traversal(
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
     let mut retry = Duration::from_millis(250);
+    let mut incomplete_instance = None::<String>;
     loop {
         if *stop.borrow() {
             return;
         }
-        if let Some(source) = api.bridge_direct_source(&direct_root) {
+        if let Some(source) = api.bridge_direct_source(&direct_root)
+            && incomplete_instance.as_deref() != Some(source.instance.as_str())
+        {
             let completed = tokio::select! {
                 _ = stop.changed() => return,
                 result = api.wait_for_background_direct(&direct_root, &source.instance) => result,
             };
             if completed.is_ok() {
+                if !source.sender.migration_metadata_complete() {
+                    eprintln!(
+                        "zdirstat: retaining legacy index because the completed direct MFT traversal has incomplete file metadata"
+                    );
+                    incomplete_instance = Some(source.instance);
+                    continue;
+                }
                 match retire_legacy_for_direct(
                     &walk,
                     legacy_root.clone(),
@@ -1845,10 +1855,14 @@ mod tests {
             time::Duration,
         };
         use zdirstat::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
-        struct Source(Arc<AtomicU8>);
+        struct Source {
+            state: Arc<AtomicU8>,
+            incomplete: zdirstat::index::IndexedEntry,
+            sent: bool,
+        }
         impl DirectQuery for Source {
             fn verify(&self) -> std::io::Result<()> {
-                if self.0.load(Ordering::Acquire) == 2 {
+                if self.state.load(Ordering::Acquire) == 2 {
                     Err(std::io::Error::other("changed"))
                 } else {
                     Ok(())
@@ -1870,9 +1884,14 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> std::io::Result<Option<Vec<zdirstat::index::IndexedEntry>>> {
-                match self.0.load(Ordering::Acquire) {
+                match self.state.load(Ordering::Acquire) {
                     0 => Err(std::io::ErrorKind::WouldBlock.into()),
                     1 => Ok(None),
+                    3 if !self.sent => {
+                        self.sent = true;
+                        Ok(Some(vec![self.incomplete.clone()]))
+                    }
+                    3 => Ok(None),
                     _ => Err(std::io::Error::other("changed")),
                 }
             }
@@ -1895,6 +1914,13 @@ mod tests {
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         index.commit(&[scan]).unwrap();
         let expected = index.read().unwrap().root_revision(&root).unwrap();
+        let mut incomplete = index
+            .read()
+            .unwrap()
+            .by_path(&root, &root.join("old"))
+            .unwrap()
+            .unwrap();
+        incomplete.entry.observed_bytes.apparent = zdirstat::snapshot::Bytes::Unknown;
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api =
             zdirstat::api::Api::new(index.clone(), Arc::new(super::ManagedRefresh(walk.clone())))
@@ -1916,11 +1942,20 @@ mod tests {
         let supervisor =
             zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
                 let states = states.clone();
+                let incomplete = incomplete.clone();
                 move || {
                     let state = Arc::new(AtomicU8::new(0));
                     states.lock().unwrap().push(state.clone());
+                    let incomplete = incomplete.clone();
                     direct_mft::spawn_direct_worker(2, move |requests| {
-                        direct_mft::serve_direct_requests(&mut Source(state), requests);
+                        direct_mft::serve_direct_requests(
+                            &mut Source {
+                                state,
+                                incomplete,
+                                sent: false,
+                            },
+                            requests,
+                        );
                         Ok(())
                     })
                 }
@@ -1942,7 +1977,7 @@ mod tests {
                 .await
             }
         });
-        let migration = tokio::spawn(super::retire_after_direct_traversal(
+        let mut migration = tokio::spawn(super::retire_after_direct_traversal(
             api.clone(),
             walk.clone(),
             root.clone(),
@@ -1978,13 +2013,13 @@ mod tests {
                 .is_some()
         );
         states.lock().unwrap()[0].store(2, Ordering::Release);
-        let second_state = tokio::time::timeout(Duration::from_secs(5), async {
+        let (second_id, second_state) = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(source) = api.bridge_direct_source(&root)
                     && source.instance != first_id
                     && let Some(state) = states.lock().unwrap().get(1).cloned()
                 {
-                    break state;
+                    break (source.instance, state);
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1999,7 +2034,48 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        second_state.store(1, Ordering::Release);
+        second_state.store(3, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match api.wait_for_background_direct(&root, &second_id).await {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                    Err(error) => panic!("second traversal failed: {error}"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1500), &mut migration)
+                .await
+                .is_err()
+        );
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("old"))
+                .unwrap()
+                .is_some()
+        );
+        second_state.store(2, Ordering::Release);
+        let third_state = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(source) = api.bridge_direct_source(&root)
+                    && source.instance != second_id
+                    && let Some(state) = states.lock().unwrap().get(2).cloned()
+                {
+                    break state;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        third_state.store(1, Ordering::Release);
         tokio::time::timeout(Duration::from_secs(5), migration)
             .await
             .unwrap()

@@ -20,6 +20,17 @@ const MAX_CHILDREN: usize = 64;
 const INTERVAL: Duration = Duration::from_millis(500);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+fn metadata_complete_for_migration(indexed: &IndexedEntry) -> bool {
+    use crate::snapshot::{Bytes, EntryKind};
+    let entry = &indexed.entry;
+    entry.kind != EntryKind::File
+        || (entry.object.is_some()
+            && indexed.links.is_some_and(|links| links > 0)
+            && entry.modified_at.is_some()
+            && matches!(entry.observed_bytes.apparent, Bytes::Known(_))
+            && matches!(entry.observed_bytes.allocated, Bytes::Known(_)))
+}
+
 /// These are provisional observations, not committed index revisions.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -317,6 +328,12 @@ async fn pump(
                         "direct MFT worker exceeded live batch limit",
                     ));
                 }
+                if entries
+                    .iter()
+                    .any(|entry| !metadata_complete_for_migration(entry))
+                {
+                    source.mark_migration_incomplete();
+                }
                 if entries.is_empty() {
                     if let Some(delay) = batch.delay(std::time::Instant::now()) {
                         tokio::time::sleep(delay).await;
@@ -392,6 +409,30 @@ mod tests {
             newest_file_mtime: None,
             earliest_file_birth: None,
         }
+    }
+
+    #[test]
+    fn migration_requires_known_file_identity_links_and_sizes() {
+        let mut file = entry(2);
+        assert!(!metadata_complete_for_migration(&file));
+        file.entry.object = Some(crate::snapshot::ObjectId { volume: 1, file: 2 });
+        file.links = Some(1);
+        file.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        file.entry.observed_bytes = ByteSizes {
+            apparent: Bytes::Known(2),
+            allocated: Bytes::Known(4),
+        };
+        assert!(metadata_complete_for_migration(&file));
+        file.entry.observed_bytes.allocated = Bytes::Unknown;
+        assert!(!metadata_complete_for_migration(&file));
+        file.entry.observed_bytes.allocated = Bytes::Known(4);
+        file.entry.modified_at = None;
+        assert!(!metadata_complete_for_migration(&file));
+        file.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        file.links = Some(0);
+        assert!(!metadata_complete_for_migration(&file));
+        file.entry.kind = EntryKind::Directory;
+        assert!(metadata_complete_for_migration(&file));
     }
 
     struct Stub {
@@ -800,6 +841,7 @@ mod tests {
             terminal.borrow().as_deref(),
             Some(DirectLiveEvent::Finished { sequence: 1 })
         ));
+        assert!(!source.migration_metadata_complete());
         assert!(!hub.is_terminal());
         valid.store(false, Ordering::SeqCst);
         tokio::time::timeout(Duration::from_secs(3), terminal.changed())

@@ -147,7 +147,10 @@ Slow probes remain pending rather than triggering a second indexer. Direct
 results use best-effort notifications, which can be delayed or missed. For an
 exact indexed root, the daemon retains its existing walk index while a direct
 traversal runs. After a direct generation completes and remains verified, the
-daemon retires that root's duplicate entries and removes its records from the replay journal. Other
+daemon retires that root's duplicate entries and removes its records from the replay journal. If
+the traversal has files with unknown identity, link count, modification time,
+apparent size, or allocated size, the old index is retained until a later complete generation.
+Other
 roots and their journal records are retained; live clients resnapshot across
 the transition. Ambiguous or overlapping indexed roots remain on walk.
 The direct traversal reserves its active directory continuation. If all
