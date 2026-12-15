@@ -3951,10 +3951,111 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+        let local_stage = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let visitor_client = api::Client::in_process(api.clone())
+            .with_direct_stage_directory(local_stage.path().to_owned());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = runtime
+            .block_on(visitor_client.resolve_direct_mft_directory(&root, 100))
+            .unwrap()
+            .unwrap();
+        let visitor = super::super::direct_totals::DirectReadTotals::new(&handle);
+        let tracker = LoadingTracker::new(LoadingKind::LocalMftDirectory);
+        runtime
+            .block_on(crate::api::direct_snapshot::visit_existing_observed(
+                &visitor_client,
+                &root,
+                &tracker,
+                &visitor,
+            ))
+            .unwrap();
+        let existing_page = existing.view.borrow().snapshot.clone().unwrap();
+        let (visited, _) = visitor.project(&existing_page).unwrap();
+        assert_eq!(visited.root().subtree_bytes.apparent, Bytes::Partial(3));
+        assert_eq!(
+            visited.entry(EntryId(2)).unwrap().subtree_bytes.apparent,
+            Bytes::Partial(3)
+        );
+        assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+        assert!(
+            std::fs::read_dir(local_stage.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        block.store(true, Ordering::Release);
+        entered.store(false, Ordering::Release);
+        runtime.block_on(async {
+            let mut read = Box::pin(crate::api::direct_snapshot::visit_existing_observed(
+                &visitor_client, &root, &tracker, &visitor,
+            ));
+            tokio::select! {
+                result = &mut read => panic!("visitor unexpectedly finished: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(5), async {
+                    while !entered.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(5)).await; }
+                }) => result.expect("visitor did not reach blocked page"),
+            }
+            drop(read);
+        });
+        let (cancelled, _) = visitor.project(&existing_page).unwrap();
+        assert_eq!(cancelled.root().subtree_bytes.apparent, Bytes::Unknown);
+        assert!(
+            std::fs::read_dir(local_stage.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        block.store(false, Ordering::Release);
+        runtime
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    visitor_client.verify_direct_mft_root(&root, &handle.instance),
+                )
+                .await
+            })
+            .unwrap()
+            .unwrap();
+        entered.store(false, Ordering::Release);
+        block.store(true, Ordering::Release);
+        runtime.block_on(async {
+            let mut read = Box::pin(crate::api::direct_snapshot::load_existing_observed(
+                &visitor_client, &root, &tracker, &visitor,
+            ));
+            tokio::select! {
+                result = &mut read => panic!("snapshot read unexpectedly finished: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(5), async {
+                    while !entered.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(5)).await; }
+                }) => result.expect("snapshot read did not reach blocked page"),
+            }
+            drop(read);
+        });
+        let (cancelled, _) = visitor.project(&existing_page).unwrap();
+        assert_eq!(cancelled.root().subtree_bytes.apparent, Bytes::Unknown);
+        assert!(
+            std::fs::read_dir(local_stage.path())
+                .unwrap()
+                .next()
+                .is_none()
+        );
+        block.store(false, Ordering::Release);
+        runtime
+            .block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    visitor_client.verify_direct_mft_root(&root, &handle.instance),
+                )
+                .await
+            })
+            .unwrap()
+            .unwrap();
+        entered.store(false, Ordering::Release);
         drop(existing);
         block.store(true, Ordering::Release);
         slow.store(true, Ordering::Release);
-        let local_stage = crate::index::preview::PreviewDirectory::create(None).unwrap();
         let local = LocalScanFeed::start_local_direct(
             api::Client::in_process(api.clone())
                 .with_direct_stage_directory(local_stage.path().to_owned()),

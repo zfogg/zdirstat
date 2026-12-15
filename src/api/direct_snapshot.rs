@@ -279,6 +279,19 @@ pub(crate) trait DirectReadObserver: Send + Sync {
     fn invalidate(&self);
 }
 
+struct ReadAttempt<'a> {
+    observer: &'a dyn DirectReadObserver,
+    complete: bool,
+}
+
+impl Drop for ReadAttempt<'_> {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.observer.invalidate();
+        }
+    }
+}
+
 pub(crate) async fn load_existing_observed(
     client: &Client,
     requested: &Path,
@@ -286,10 +299,17 @@ pub(crate) async fn load_existing_observed(
     observer: &dyn DirectReadObserver,
 ) -> Result<Snapshot, Error> {
     for number in 0..SNAPSHOT_ATTEMPTS {
+        let mut attempt = ReadAttempt {
+            observer,
+            complete: false,
+        };
         match load_mode(client, requested, progress, false, Some(observer)).await {
-            Ok(snapshot) => return Ok(snapshot),
+            Ok(snapshot) => {
+                attempt.complete = true;
+                return Ok(snapshot);
+            }
             Err(error) => {
-                observer.invalidate();
+                drop(attempt);
                 if !matches!(error, Error::DirectResnapshot) || number + 1 == SNAPSHOT_ATTEMPTS {
                     return Err(error);
                 }
@@ -303,6 +323,101 @@ pub(crate) async fn load_existing_observed(
         }
     }
     unreachable!("snapshot attempts is nonzero")
+}
+
+/// Visit a read-only MFT tree without retaining a full per-file snapshot.
+/// The consumer must settle hard-link attribution before claiming final byte
+/// totals; this function only supplies validated, parent-first pages.
+#[allow(
+    dead_code,
+    reason = "the bounded local totals consumer is being integrated"
+)]
+pub(crate) async fn visit_existing_observed(
+    client: &Client,
+    requested: &Path,
+    progress: &dyn LoadingReporter,
+    observer: &dyn DirectReadObserver,
+) -> Result<(), Error> {
+    for number in 0..SNAPSHOT_ATTEMPTS {
+        let mut attempt = ReadAttempt {
+            observer,
+            complete: false,
+        };
+        let result = visit_existing_attempt(client, requested, progress, observer).await;
+        match result {
+            Ok(()) => {
+                attempt.complete = true;
+                return Ok(());
+            }
+            Err(error) => {
+                drop(attempt);
+                if !matches!(error, Error::DirectResnapshot) || number + 1 == SNAPSHOT_ATTEMPTS {
+                    return Err(error);
+                }
+                progress.set_progress(LoadingProgress {
+                    kind: LoadingKind::RemoteMftDirectory,
+                    completed: 0,
+                    total: None,
+                });
+                tokio::time::sleep(SNAPSHOT_RETRY_DELAY.saturating_mul((number + 1) as u32)).await;
+            }
+        }
+    }
+    unreachable!("snapshot attempts is nonzero")
+}
+
+async fn visit_existing_attempt(
+    client: &Client,
+    requested: &Path,
+    progress: &dyn LoadingReporter,
+    observer: &dyn DirectReadObserver,
+) -> Result<(), Error> {
+    let handle = wait_for_directory(
+        || client.resolve_direct_mft_directory(requested, 1_000_000),
+        progress,
+    )
+    .await?;
+    observer.begin(&handle)?;
+    let directory = client
+        .direct_stage_directory()
+        .ok_or_else(|| Error::Protocol("local MFT staging directory is unavailable".into()))?;
+    let mut stage = super::direct_traversal_stage::DirectTraversalStage::new(
+        handle.id,
+        &handle.path,
+        directory,
+    )?;
+    let mut position = 1usize;
+    while let Some((parent, path, _)) = stage.next()? {
+        let mut pager = DirectDirectoryPager::new(
+            handle.root.clone(),
+            Some(parent),
+            Some(handle.instance.clone()),
+            256,
+        )?;
+        while let Some(page) = pager.next_page(client).await? {
+            if page.entries.iter().any(|item| {
+                item.entry.parent != Some(parent)
+                    || item.entry.path.parent() != Some(path.as_path())
+            }) {
+                return Err(Error::DirectResnapshot);
+            }
+            stage.append(parent, &page.entries, position)?;
+            observer.page(&page.entries)?;
+            for item in &page.entries {
+                if item.entry.kind == EntryKind::File {
+                    progress.advance(1);
+                }
+            }
+            position = position
+                .checked_add(page.entries.len())
+                .ok_or_else(|| Error::Protocol("direct MFT traversal position overflow".into()))?;
+        }
+    }
+    client
+        .verify_direct_mft_root(&handle.root, &handle.instance)
+        .await?;
+    progress.finish();
+    Ok(())
 }
 
 // A changed source generation invalidates an entire attempt. Retry from a
