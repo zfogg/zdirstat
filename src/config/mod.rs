@@ -316,16 +316,22 @@ impl Config {
         if let Some(scope @ Scope::File(_)) = selected {
             scopes.push(scope.clone());
         }
-        scopes
-            .into_iter()
-            .map(|scope| {
-                let path = self.path(&scope)?;
-                let file = ConfigFile::load(&path)?;
-                document::validate(&file.document)
-                    .map_err(|error| Error::at("validate config", &file.destination, error))?;
-                Ok((scope, file))
-            })
-            .collect()
+        let mut layers = Vec::with_capacity(scopes.len());
+        for scope in scopes {
+            let path = self.path(&scope)?;
+            // An absent implicit system config contributes no settings. Check
+            // the file before resolving its parent: a protected legacy state
+            // directory can be inaccessible even when this config is absent.
+            // Explicit selections and existing links still go through load.
+            if scope == Scope::System && selected != Some(&Scope::System) && !file_exists(&path)? {
+                continue;
+            }
+            let file = ConfigFile::load(&path)?;
+            document::validate(&file.document)
+                .map_err(|error| Error::at("validate config", &file.destination, error))?;
+            layers.push((scope, file));
+        }
+        Ok(layers)
     }
 
     fn path(&self, scope: &Scope) -> Result<PathBuf, Error> {
@@ -410,7 +416,8 @@ fn file_exists(path: &Path) -> Result<bool, Error> {
 
 #[cfg(test)]
 mod path_tests {
-    use super::select_user_config;
+    use super::{Config, Scope, select_user_config};
+    use crate::util::env::Environment;
     use std::fs;
 
     #[test]
@@ -433,5 +440,30 @@ mod path_tests {
             );
         }
         assert_eq!(fs::read_to_string(&candidates[2]).unwrap(), "value = 2\n");
+    }
+
+    #[test]
+    fn missing_implicit_system_config_does_not_hide_explicit_system_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let system = root.path().join("missing-system").join("config.toml");
+        let user = root.path().join("user").join("config.toml");
+        fs::create_dir_all(user.parent().unwrap()).unwrap();
+        fs::write(&user, "vimBindings = true\n").unwrap();
+        let config = Config::new(
+            root.path().to_owned(),
+            system.clone(),
+            Some(user),
+            Environment::default(),
+            None,
+            false,
+        );
+        assert!(config.vim_bindings().unwrap());
+        assert_eq!(config.open(Scope::System).unwrap().path(), system);
+        fs::create_dir_all(system.parent().unwrap()).unwrap();
+        fs::write(&system, "invalid = [\n").unwrap();
+        assert!(
+            config.vim_bindings().is_err(),
+            "an existing invalid system file must not be skipped"
+        );
     }
 }
