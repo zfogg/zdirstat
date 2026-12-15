@@ -24,6 +24,45 @@ fn zdirstat() -> Command {
     Command::new(env!("CARGO_BIN_EXE_zdirstat"))
 }
 
+#[cfg(windows)]
+#[test]
+fn local_cli_and_tui_write_pid_named_logs_to_user_temp() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"fixture").unwrap();
+    for (label, tui) in [("cli", false), ("tui", true)] {
+        let mut command = zdirstat();
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command.env("TEMP", temp.path()).env("TMP", temp.path());
+        command.args(["--indexed=false", "--scan-method=walk"]);
+        if tui {
+            command.arg("--tui");
+        }
+        let child = command.arg(&root).spawn().unwrap();
+        let pid = child.id();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), !tui);
+        let path = temp
+            .path()
+            .join("zdirstat")
+            .join(format!("{label}.{pid}.log"));
+        let log = fs::read_to_string(path).unwrap();
+        assert!(log.contains("started:"), "{log}");
+        assert!(
+            log.contains(if tui {
+                "completed: failure"
+            } else {
+                "completed: success"
+            }),
+            "{log}"
+        );
+    }
+}
+
 #[test]
 fn foreground_indexers_reject_an_invalid_rate_before_creating_state() {
     let temp = tempfile::tempdir().unwrap();
