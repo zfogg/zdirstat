@@ -253,15 +253,19 @@ async fn run(
         }
         terminal.send_replace(Some(event.clone()));
         let _ = events.send(event);
+        let mut delay = INTERVAL;
+        let mut next_publication = tokio::time::Instant::now() + INTERVAL;
         loop {
             if events.receiver_count() == 0 {
                 break;
             }
-            tokio::time::sleep(INTERVAL).await;
+            tokio::time::sleep(delay).await;
             let follow = tokio::time::timeout(Duration::from_secs(5), async {
-                let entries = request_when_ready(|| source.follow_next(MAX_FOLLOW_CHILDREN))
-                    .await?
-                    .unwrap_or_default();
+                let entries = match source.follow_next(MAX_FOLLOW_CHILDREN).await {
+                    Ok(entries) => entries.unwrap_or_default(),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                    Err(error) => return Err(error),
+                };
                 if entries.len() > MAX_FOLLOW_CHILDREN || validate_entry_bytes(&entries).is_err() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -277,13 +281,17 @@ async fn run(
                     ));
                 }
                 request_when_ready(|| source.verify()).await?;
-                Ok((entries, directories))
+                Ok(Some((entries, directories)))
             })
             .await;
             match follow {
-                Ok(Ok((entries, directories)))
+                Ok(Ok(Some((entries, directories))))
                     if !entries.is_empty() || !directories.is_empty() =>
                 {
+                    tokio::time::sleep_until(next_publication).await;
+                    if request_when_ready(|| source.verify()).await.is_err() {
+                        break;
+                    }
                     let Some(next) = sequence.checked_add(1) else {
                         break;
                     };
@@ -298,8 +306,11 @@ async fn run(
                     }
                     let _ = events.send(event);
                     terminal.send_replace(Some(Arc::new(DirectLiveEvent::Finished { sequence })));
+                    next_publication = tokio::time::Instant::now() + INTERVAL;
+                    delay = INTERVAL;
                 }
-                Ok(Ok(_)) => {}
+                Ok(Ok(None)) => delay = Duration::from_millis(10),
+                Ok(Ok(Some(_))) => delay = INTERVAL,
                 _ => break,
             }
         }
@@ -581,6 +592,7 @@ mod tests {
         struct Following {
             source: Stub,
             sent: bool,
+            pending: bool,
         }
         impl DirectQuery for Following {
             fn verify(&self) -> io::Result<()> {
@@ -609,6 +621,9 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                if !std::mem::replace(&mut self.pending, true) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
                 if std::mem::replace(&mut self.sent, true) {
                     Ok(None)
                 } else {
@@ -634,6 +649,7 @@ mod tests {
                         updates_sent: false,
                     },
                     sent: false,
+                    pending: false,
                 },
                 requests,
             );

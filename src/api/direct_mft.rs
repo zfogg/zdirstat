@@ -3516,9 +3516,24 @@ pub struct QuerySession<S: MetadataSource, Q: DirectoryFrontier> {
     totals: ProvisionalTotals,
     cursors: CursorStore<S::Position>,
     refresh: Option<DirectFileRefresh<S, std::rc::Rc<S>>>,
+    file_batch: Option<FencedFileBatch>,
+    ready_file_updates: VecDeque<crate::index::IndexedEntry>,
+    ready_file_proof: Option<Box<dyn Fn() -> io::Result<()>>>,
     traversal_complete: bool,
     update_gate: crate::flow::TimedGate,
     storage_failure: Option<String>,
+}
+
+/// A trusted source must independently verify that the exact paths cover all
+/// changes since the prior view. Notifications or a journal head alone cannot
+/// supply this proof. No staged observation is published before completion.
+struct FencedFileBatch {
+    proof: Box<dyn Fn() -> io::Result<()>>,
+    expected: HashMap<LinkIdentity, ObservedLink>,
+    staged: Vec<ObservedLink>,
+    directories: VecDeque<u64>,
+    current: Option<u64>,
+    replacements: Vec<(u64, DirectFileTotals)>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3799,6 +3814,20 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 "MFT query generation must be restarted",
             ));
         }
+        if let Some(proof) = &self.ready_file_proof {
+            proof()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_consistent(&self) -> io::Result<()> {
+        self.ensure_active()?;
+        if self.file_batch.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "MFT change batch is in progress",
+            ));
+        }
         Ok(())
     }
 
@@ -3837,6 +3866,9 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             totals: ProvisionalTotals::temporary(checkpoint.clone())?,
             cursors: CursorStore::new(checkpoint, 1024)?,
             refresh: None,
+            file_batch: None,
+            ready_file_updates: VecDeque::new(),
+            ready_file_proof: None,
             traversal_complete: false,
             update_gate,
             storage_failure: None,
@@ -3851,7 +3883,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         max_children: usize,
         cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
-        self.ensure_active()?;
+        self.ensure_consistent()?;
         let result = self.traversal.next_batch_with_totals(
             &*self.source,
             &mut self.identities,
@@ -3889,7 +3921,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         max_children: usize,
         cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<QueryPage> {
-        self.ensure_active()?;
+        self.ensure_consistent()?;
         let result = (|| {
             let cursor = continuation
                 .map(|token| self.cursors.resolve(&*self.source, token))
@@ -3929,7 +3961,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
     }
 
     pub fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
-        self.ensure_active()?;
+        self.ensure_consistent()?;
         self.traversal
             .lookup_entry(&*self.source, &self.identities, id)
     }
@@ -4004,6 +4036,153 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         result
     }
 
+    /// The proof must remain valid through every step and cover the entire
+    /// interval since this generation's previous published state. The native
+    /// observed watcher cannot provide it.
+    #[allow(dead_code)]
+    fn begin_fenced_file_batch(
+        &mut self,
+        root: &Path,
+        hints: &super::direct_changes::ChangeHints,
+        proof: Box<dyn Fn() -> io::Result<()>>,
+    ) -> io::Result<()> {
+        self.ensure_consistent()?;
+        if let Some(previous) = &self.ready_file_proof {
+            previous()?;
+        }
+        if !self.traversal_complete || self.refresh.is_some() || !self.ready_file_updates.is_empty()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "MFT file batch is not available",
+            ));
+        }
+        proof()?;
+        let paths: Vec<_> = hints.paths.iter().cloned().collect();
+        let observations = self.traversal.resolve_known_file_updates(
+            &*self.source,
+            &self.identities,
+            root,
+            hints,
+            &paths,
+            || ControlFlow::Continue(()),
+        )?;
+        proof()?;
+        let mut expected = HashMap::with_capacity(observations.len());
+        let mut directories = std::collections::BTreeSet::new();
+        for observation in observations {
+            directories.insert(observation.parent_id);
+            if expected
+                .insert(observation.link.clone(), observation)
+                .is_some()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate MFT file update",
+                ));
+            }
+        }
+        self.file_batch = Some(FencedFileBatch {
+            proof,
+            expected,
+            staged: Vec::new(),
+            directories: directories.into_iter().collect(),
+            current: None,
+            replacements: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Advance one bounded directory page. Only the final call returns
+    /// observations, after all directory totals have committed together.
+    #[allow(dead_code)]
+    fn step_fenced_file_batch(
+        &mut self,
+        max_work: usize,
+        max_children: usize,
+        cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        self.ensure_active()?;
+        let mut batch = self.file_batch.take().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "MFT file batch is not active")
+        })?;
+        let result = (|| {
+            (batch.proof)()?;
+            if batch.current.is_none() {
+                let id = batch
+                    .directories
+                    .pop_front()
+                    .ok_or_else(|| io::Error::other("MFT file batch has no directory"))?;
+                self.begin_fenced_directory_refresh(id)?;
+                batch.current = Some(id);
+            }
+            let page = self.step_fenced_directory_refresh(max_work, max_children, cancelled)?;
+            for item in page.observations {
+                if let Some(mut expected) = batch.expected.remove(&item.link) {
+                    let old = &expected.observation;
+                    let new = &item.observation;
+                    if old.path != new.path
+                        || old.kind != new.kind
+                        || old.object != new.object
+                        || old.links != new.links
+                        || old.bytes != new.bytes
+                        || old.modified_at != new.modified_at
+                        || old.created_at != new.created_at
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "MFT file changed during refresh",
+                        ));
+                    }
+                    expected.observation = item.observation;
+                    batch.staged.push(expected);
+                }
+            }
+            (batch.proof)()?;
+            if let Some(totals) = page.totals {
+                batch
+                    .replacements
+                    .push((batch.current.take().expect("active directory"), totals));
+            }
+            if batch.current.is_some() || !batch.directories.is_empty() {
+                return Ok(None);
+            }
+            if !batch.expected.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT changed file disappeared",
+                ));
+            }
+            self.totals
+                .replace_direct_files_batch(&*self.source, &batch.replacements)?;
+            (batch.proof)()?;
+            if self.source.checkpoint()? != self.traversal.checkpoint {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT changed during file batch",
+                ));
+            }
+            self.update_gate.changed();
+            Ok(Some(
+                batch
+                    .staged
+                    .drain(..)
+                    .map(ObservedLink::into_provisional_indexed)
+                    .collect(),
+            ))
+        })();
+        match &result {
+            Ok(None) => self.file_batch = Some(batch),
+            Ok(Some(_)) => self.ready_file_proof = Some(batch.proof),
+            Err(_) => {
+                self.refresh = None;
+                self.traversal.failed = true;
+                self.totals.failed = true;
+            }
+        }
+        result
+    }
+
     pub fn take_directory_updates(&mut self, limit: usize) -> io::Result<Vec<DirectoryProgress>> {
         self.take_directory_updates_at(limit, std::time::Instant::now())
     }
@@ -4013,7 +4192,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         limit: usize,
         now: std::time::Instant,
     ) -> io::Result<Vec<DirectoryProgress>> {
-        self.ensure_active()?;
+        self.ensure_consistent()?;
         if !(1..=MAX_CHILDREN).contains(&limit) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -4052,6 +4231,9 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
 impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q> {
     fn verify(&self) -> io::Result<()> {
         self.ensure_active()?;
+        if let Some(batch) = &self.file_batch {
+            (batch.proof)()?;
+        }
         self.traversal
             .lookup_directory(&*self.source, 1)?
             .ok_or_else(|| {
@@ -4083,6 +4265,41 @@ impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q>
         cancelled: &mut dyn FnMut() -> ControlFlow<()>,
     ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
         QuerySession::scan_next(self, max_work, max_children, cancelled)
+    }
+    fn follow_next(
+        &mut self,
+        limit: usize,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        if !(1..=MAX_CHILDREN).contains(&limit) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT follow limit",
+            ));
+        }
+        self.ensure_active()?;
+        if !self.ready_file_updates.is_empty() {
+            DirectQuery::verify(self)?;
+            return Ok(Some(
+                self.ready_file_updates
+                    .drain(..limit.min(self.ready_file_updates.len()))
+                    .collect(),
+            ));
+        }
+        if self.file_batch.is_none() {
+            return Ok(None);
+        }
+        match self.step_fenced_file_batch(256, limit, cancelled)? {
+            Some(entries) => {
+                self.ready_file_updates.extend(entries);
+                Ok(Some(
+                    self.ready_file_updates
+                        .drain(..limit.min(self.ready_file_updates.len()))
+                        .collect(),
+                ))
+            }
+            None => Err(io::ErrorKind::WouldBlock.into()),
+        }
     }
     fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
         QuerySession::lookup(self, id)
@@ -9022,6 +9239,143 @@ mod tests {
         assert!(
             session
                 .step_fenced_directory_refresh(3, 1, || ControlFlow::Break(()))
+                .is_err()
+        );
+        assert!(DirectQuery::verify(&session).is_err());
+    }
+
+    #[test]
+    fn fenced_file_batch_publishes_only_after_all_pages_and_totals() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+        let sizes = std::rc::Rc::new(Cell::new(false));
+        let read_sizes = sizes.clone();
+        let source = WithMetadata::new(
+            source(),
+            move |parent: &Path, link: &LinkIdentity| {
+                let number = link.reference & 0xffff;
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: Some(ObjectId {
+                        volume: 1,
+                        file: number as u128,
+                    }),
+                    links: Some(1),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(if read_sizes.get() { number * 10 } else { 1 }),
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let root = std::env::temp_dir();
+        let mut session = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        while session
+            .scan_next(3, 1, || ControlFlow::Continue(()))
+            .unwrap()
+            .is_some()
+        {}
+        sizes.set(true);
+        let hints = super::super::direct_changes::ChangeHints {
+            directories: HashSet::new(),
+            paths: [root.join("file-1"), root.join("file-2")]
+                .into_iter()
+                .collect(),
+            file_updates_only: true,
+        };
+        let valid = std::rc::Rc::new(Cell::new(true));
+        let proof = valid.clone();
+        session
+            .begin_fenced_file_batch(
+                &root,
+                &hints,
+                Box::new(move || {
+                    if proof.get() {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("interval lost"))
+                    }
+                }),
+            )
+            .unwrap();
+        assert!(DirectQuery::verify(&session).is_ok());
+        assert_eq!(
+            session
+                .page(1, None, 3, 1, || ControlFlow::Continue(()))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            DirectQuery::follow_next(&mut session, 1, &mut || ControlFlow::Continue(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut entries = loop {
+            match DirectQuery::follow_next(&mut session, 1, &mut || ControlFlow::Continue(())) {
+                Ok(Some(entries)) => break entries,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                _ => panic!("unexpected file batch result"),
+            }
+        };
+        assert_eq!(entries.len(), 1);
+        entries.extend(
+            DirectQuery::follow_next(&mut session, 1, &mut || ControlFlow::Continue(()))
+                .unwrap()
+                .unwrap(),
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            session
+                .totals
+                .get(&*session.source, 1)
+                .unwrap()
+                .unwrap()
+                .1
+                .apparent,
+            Bytes::Partial(30)
+        );
+        assert!(DirectQuery::verify(&session).is_ok());
+        let proof = valid.clone();
+        session
+            .begin_fenced_file_batch(
+                &root,
+                &hints,
+                Box::new(move || {
+                    if proof.get() {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("interval lost"))
+                    }
+                }),
+            )
+            .unwrap();
+        assert!(
+            session
+                .step_fenced_file_batch(3, 1, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_none()
+        );
+        valid.set(false);
+        assert!(
+            session
+                .step_fenced_file_batch(3, 1, || ControlFlow::Continue(()))
                 .is_err()
         );
         assert!(DirectQuery::verify(&session).is_err());
