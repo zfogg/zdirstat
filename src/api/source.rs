@@ -196,6 +196,10 @@ impl DirectMftPageSource {
         self.current.id
     }
 
+    pub(crate) fn directory_entry(&self) -> &crate::snapshot::Entry {
+        &self.current
+    }
+
     pub async fn verify(&self) -> Result<(), Error> {
         self.client
             .verify_direct_mft_root(&self.scope_root, &self.instance)

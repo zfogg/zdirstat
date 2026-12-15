@@ -485,6 +485,31 @@ impl PreviewRegistry {
 }
 
 impl PreviewHandle {
+    /// Resolve an identity at this pinned preview revision.
+    pub(crate) fn directory_for_path(
+        &self,
+        path: &Path,
+    ) -> Result<Option<IndexedEntry>, crate::index::Error> {
+        if !path.starts_with(&self.root) {
+            return Err(crate::index::Error::Invalid(
+                "preview path is outside the root",
+            ));
+        }
+        let read = self.read.lock().map_err(|_| {
+            crate::index::Error::Scan(io::Error::other("preview reader unavailable"))
+        })?;
+        let actual = read.watermark();
+        if actual != self.revision {
+            return Err(crate::index::Error::Conflict {
+                expected: self.revision,
+                actual,
+            });
+        }
+        Ok(read
+            .by_path(&self.root, path)?
+            .filter(|entry| entry.entry.kind == EntryKind::Directory))
+    }
+
     /// Read one directory from the pinned published preview revision.
     pub(crate) fn directory(
         &self,

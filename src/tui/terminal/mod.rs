@@ -7049,6 +7049,16 @@ where
                 .is_some_and(|previous| Arc::ptr_eq(previous, &snapshot))
             {
                 app.replace_snapshot(Arc::clone(&snapshot));
+                if let Some(directory) = workspace
+                    .as_ref()
+                    .and_then(|workspace| workspace.local_scan.as_ref())
+                    .and_then(|feed| feed.take_handoff_focus(&snapshot))
+                {
+                    app.state = super::MapState::new(&snapshot);
+                    if directory != app.state.root() && !app.state.promote(&snapshot, directory) {
+                        return Err("the selected direct MFT directory is unavailable".into());
+                    }
+                }
                 local_snapshot_applied = Some(snapshot);
             }
             if let Some(snapshot) = live_state.snapshot.clone() {
