@@ -388,6 +388,20 @@ fn resolve_walk_handoff(
         })
 }
 
+// Direct entry IDs are instance-scoped. Preserve only a displayed directory
+// path and resolve it again against the walk index after withdrawal.
+fn direct_browse_path(
+    snapshot: Option<&Snapshot>,
+    selected: Option<EntryId>,
+    root: &std::path::Path,
+) -> Option<PathBuf> {
+    let entry = snapshot?.entry(selected?)?;
+    if entry.kind != crate::snapshot::EntryKind::Directory {
+        return None;
+    }
+    crate::query::scope_in_root(&entry.path, root)
+}
+
 impl From<String> for DirectFeedError {
     fn from(message: String) -> Self {
         Self::Fatal(message)
@@ -736,6 +750,7 @@ impl LocalScanFeed {
                 Err(error) => { updates.send_modify(|state| { state.active = false; state.problem = Some(error.to_string()); }); return; }
             };
             let mut backoff = Duration::from_millis(250);
+            let mut last_browse_path = None::<PathBuf>;
             loop {
                 let result: Result<(), DirectFeedError> = runtime.block_on(async {
                     let tracker = LoadingTracker::new(LoadingKind::RemoteMftRoot);
@@ -816,6 +831,7 @@ impl LocalScanFeed {
                                         if desired()? != current { continue; }
                                         if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
                                         if desired()? != current { continue; }
+                                        last_browse_path = direct_browse_path(Some(&snapshot), Some(current), &root);
                                         let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
                                         updates.send_modify(|state| {
                                             state.snapshot = Some(Arc::new(snapshot));
@@ -898,6 +914,7 @@ impl LocalScanFeed {
                                 if let Some(snapshot) = page.snapshot {
                                     if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
                                     if desired()? != current { continue; }
+                                    last_browse_path = direct_browse_path(Some(&snapshot), Some(current), &root);
                                     let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
                                     updates.send_modify(|state| {
                                         state.snapshot = Some(Arc::new(snapshot));
@@ -917,7 +934,10 @@ impl LocalScanFeed {
                 match result {
                     Ok(()) => break,
                     Err(DirectFeedError::Walk { root: walk_root, scope }) => {
-                        follow_walk_fallback(&client, &walk_root, &scope, &placeholder, &updates, &cancelled);
+                        let selected_scope = last_browse_path.as_ref()
+                            .and_then(|path| crate::query::scope_in_root(path, &scope))
+                            .unwrap_or(scope);
+                        follow_walk_fallback(&client, &walk_root, &selected_scope, &placeholder, &updates, &cancelled);
                         break;
                     }
                     Err(DirectFeedError::Fatal(error)) => {
@@ -929,7 +949,13 @@ impl LocalScanFeed {
                             updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.active = false; state.following = false; state.problem = Some(error); });
                             break;
                         }
-                        if let Ok(mut selected) = requested.lock() { *selected = crate::api::PreviewBrowse::default(); }
+                        if let Ok(mut selected) = requested.lock() {
+                            let state = updates.borrow();
+                            if let Some(path) = direct_browse_path(state.snapshot.as_deref(), selected.directory, &root) {
+                                last_browse_path = Some(path);
+                            }
+                            *selected = crate::api::PreviewBrowse::default();
+                        }
                         updates.send_modify(|state| {
                             state.snapshot = Some(retained_stale_view(state.snapshot.as_ref(), &placeholder));
                             state.authority = None;
@@ -2906,10 +2932,17 @@ mod tests {
             direct_mft::{DirectQuery, DirectoryProgress, LinkIdentity, ObservedLink, QueryPage},
         };
         use std::sync::atomic::AtomicUsize;
-        struct NoRoots;
+        struct NoRoots {
+            root: PathBuf,
+            walk_enabled: Arc<AtomicBool>,
+        }
         impl api::Refresh for NoRoots {
             fn roots(&self) -> Vec<PathBuf> {
-                Vec::new()
+                if self.walk_enabled.load(Ordering::Acquire) {
+                    vec![self.root.clone()]
+                } else {
+                    Vec::new()
+                }
             }
             fn request(&self, _: &std::path::Path) -> api::RefreshReply {
                 unreachable!()
@@ -3032,8 +3065,21 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/leaf"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
-        let api = api::Api::new(index, Arc::new(NoRoots)).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap();
+        let walk_enabled = Arc::new(AtomicBool::new(false));
+        let api = api::Api::new(
+            index,
+            Arc::new(NoRoots {
+                root: root.clone(),
+                walk_enabled: walk_enabled.clone(),
+            }),
+        )
+        .unwrap();
         let block = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(AtomicBool::new(false));
         let root_calls = Arc::new(AtomicUsize::new(0));
@@ -3118,6 +3164,19 @@ mod tests {
             }
             assert!(Instant::now() < deadline, "direct child did not load");
             thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let state = feed.view.borrow();
+            let snapshot = state.snapshot.as_deref();
+            assert_eq!(
+                direct_browse_path(snapshot, Some(EntryId(2)), &root),
+                Some(root.join("sub"))
+            );
+            assert_eq!(direct_browse_path(snapshot, Some(EntryId(3)), &root), None);
+            assert_eq!(
+                direct_browse_path(snapshot, Some(EntryId(2)), &root.join("other")),
+                None
+            );
         }
         feed.browse_remote_directory(None);
         loop {
@@ -3207,6 +3266,25 @@ mod tests {
             assert!(
                 Instant::now() < invalidation_deadline,
                 "blocked page hid invalidation"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        walk_enabled.store(true, Ordering::Release);
+        let fallback_deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = feed.view.borrow().clone();
+            if state.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.root().path == root.join("sub")
+                    && snapshot
+                        .entries()
+                        .any(|entry| entry.path == root.join("sub/leaf"))
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < fallback_deadline,
+                "selected directory was not retained during fallback: {:?}",
+                state.problem
             );
             thread::sleep(Duration::from_millis(5));
         }

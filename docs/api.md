@@ -419,6 +419,7 @@ The ready ticket reserves the restarted source's first WebSocket receiver for 30
 holder supplies `restart_ticket` in the stream opening message; other subscribers cannot start
 that source's scan first. The reservation is single-use and expires if it is not claimed.
 An already-open live direct TUI switches to the walk index if its direct candidate is withdrawn.
-It clears the provisional MFT view first and retains the requested directory scope. The walk live
+It clears the provisional MFT view first and resolves the selected directory path in the walk
+index, without reusing an instance-scoped MFT ID. The walk live
 feed switches to paged indexed reads when the root exceeds the live snapshot limit, after resolving
 the requested directory against the walk index.
