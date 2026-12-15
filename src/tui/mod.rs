@@ -8,6 +8,7 @@ pub mod colors;
 mod config;
 #[cfg(windows)]
 mod console_modes;
+mod direct_totals;
 mod file_editor;
 mod file_target;
 pub mod input;

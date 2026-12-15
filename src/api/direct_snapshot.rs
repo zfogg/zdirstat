@@ -253,7 +253,7 @@ pub async fn load(
     progress: &dyn LoadingReporter,
 ) -> Result<Snapshot, Error> {
     retry_resnapshot(progress, SNAPSHOT_RETRY_DELAY, || {
-        load_mode(client, requested, progress, true)
+        load_mode(client, requested, progress, true, None)
     })
     .await
 }
@@ -265,9 +265,44 @@ pub async fn load_existing(
     progress: &dyn LoadingReporter,
 ) -> Result<Snapshot, Error> {
     retry_resnapshot(progress, SNAPSHOT_RETRY_DELAY, || {
-        load_mode(client, requested, progress, false)
+        load_mode(client, requested, progress, false, None)
     })
     .await
+}
+
+/// Receives validated, bounded pages from one read-only traversal attempt.
+/// An attempt can be restarted, so consumers must discard their previous
+/// provisional state on both `begin` and `invalidate`.
+pub(crate) trait DirectReadObserver: Send + Sync {
+    fn begin(&self, handle: &super::DirectDirectoryHandle) -> Result<(), Error>;
+    fn page(&self, entries: &[crate::index::IndexedEntry]) -> Result<(), Error>;
+    fn invalidate(&self);
+}
+
+pub(crate) async fn load_existing_observed(
+    client: &Client,
+    requested: &Path,
+    progress: &dyn LoadingReporter,
+    observer: &dyn DirectReadObserver,
+) -> Result<Snapshot, Error> {
+    for number in 0..SNAPSHOT_ATTEMPTS {
+        match load_mode(client, requested, progress, false, Some(observer)).await {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(error) => {
+                observer.invalidate();
+                if !matches!(error, Error::DirectResnapshot) || number + 1 == SNAPSHOT_ATTEMPTS {
+                    return Err(error);
+                }
+                progress.set_progress(LoadingProgress {
+                    kind: LoadingKind::RemoteMftDirectory,
+                    completed: 0,
+                    total: None,
+                });
+                tokio::time::sleep(SNAPSHOT_RETRY_DELAY.saturating_mul((number + 1) as u32)).await;
+            }
+        }
+    }
+    unreachable!("snapshot attempts is nonzero")
 }
 
 // A changed source generation invalidates an entire attempt. Retry from a
@@ -334,12 +369,16 @@ async fn load_mode(
     requested: &Path,
     progress: &dyn LoadingReporter,
     live: bool,
+    observer: Option<&dyn DirectReadObserver>,
 ) -> Result<Snapshot, Error> {
     let handle = wait_for_directory(
         || client.resolve_direct_mft_directory(requested, 1_000_000),
         progress,
     )
     .await?;
+    if let Some(observer) = observer {
+        observer.begin(&handle)?;
+    }
     let pending = Arc::new(Mutex::new(PendingUpdates::new(handle.path.clone())));
     let mut stream = if live {
         let subscription = client
@@ -411,8 +450,8 @@ async fn load_mode(
                 }
             };
             let Some(page) = page else { break };
-            for indexed in page.entries {
-                let entry = indexed.entry;
+            for (offset, indexed) in page.entries.iter().enumerate() {
+                let entry = &indexed.entry;
                 if entry.parent != Some(parent)
                     || entry.path.parent() != Some(directory.as_path())
                     || !ids.insert(entry.id)
@@ -428,11 +467,19 @@ async fn load_mode(
                     .ok_or_else(|| {
                         Error::Protocol("direct MFT snapshot path limit exceeded".into())
                     })?;
-                if entries.len() >= MAX_ENTRIES || path_bytes > MAX_PATH_BYTES {
+                if entries.len().saturating_add(offset) >= MAX_ENTRIES
+                    || path_bytes > MAX_PATH_BYTES
+                {
                     return Err(Error::Protocol(
                         "direct MFT snapshot exceeds its memory limits".into(),
                     ));
                 }
+            }
+            if let Some(observer) = observer {
+                observer.page(&page.entries)?;
+            }
+            for indexed in page.entries {
+                let entry = indexed.entry;
                 if entry.kind == EntryKind::Directory {
                     queue.push_back(entries.len());
                 }

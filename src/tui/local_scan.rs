@@ -989,18 +989,22 @@ impl LocalScanFeed {
                         }
                     };
                     let base = handle.id;
+                    let partial_totals = local.then(|| Arc::new(super::direct_totals::DirectReadTotals::new(&handle)));
                     let totals_progress = Arc::new(LoadingTracker::new(LoadingKind::LocalMftDirectory));
                     let mut totals_task = DirectTotalsTask(if local {
                         let reader = client.clone();
                         let scope = root.clone();
                         let progress = totals_progress.clone();
+                        let observer = partial_totals.as_ref().expect("local totals observer").clone();
                         Some(tokio::spawn(async move {
-                            crate::api::direct_snapshot::load_existing(&reader, &scope, progress.as_ref()).await
+                            crate::api::direct_snapshot::load_existing_observed(&reader, &scope, progress.as_ref(), observer.as_ref()).await
                         }))
                     } else { None });
                     let mut totals = None::<Snapshot>;
+                    let mut final_totals_pending = false;
                     let mut totals_problem = None::<String>;
                     let mut next_totals_progress = tokio::time::Instant::now() + PREVIEW_INTERVAL;
+                    let mut last_partial_version = 0;
                     let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(8);
                     let invalid = Arc::new(AtomicBool::new(false));
                     let _live_task = if live {
@@ -1037,16 +1041,7 @@ impl LocalScanFeed {
                                     // with a page whose original source has since been revoked.
                                     if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
                                     totals = Some(snapshot);
-                                    let current = source.directory_id();
-                                    let page = updates.borrow().snapshot.clone();
-                                    if desired()? == current && page_published_for == Some(current) && let Some(page) = page {
-                                        let enriched = attach_direct_totals((*page).clone(), &mut totals, &mut totals_problem);
-                                        updates.send_modify(|state| {
-                                            state.snapshot = Some(Arc::new(enriched));
-                                            state.active = !finished;
-                                            state.problem = totals_problem.clone();
-                                        });
-                                    }
+                                    final_totals_pending = true;
                                 }
                                 Ok(Err(error)) => totals_problem = Some(format!("MFT directory totals unavailable: {error}")),
                                 Err(error) => totals_problem = Some(format!("MFT directory totals worker failed: {error}")),
@@ -1055,7 +1050,36 @@ impl LocalScanFeed {
                                 updates.send_modify(|state| { state.active = !finished; state.problem = totals_problem.clone(); });
                             }
                         }
+                        if final_totals_pending && tokio::time::Instant::now() >= next_totals_progress {
+                            let current = source.directory_id();
+                            let page = updates.borrow().snapshot.clone();
+                            if desired()? == current && page_published_for == Some(current) && let Some(page) = page {
+                                let enriched = attach_direct_totals((*page).clone(), &mut totals, &mut totals_problem);
+                                if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
+                                if desired()? == current {
+                                    updates.send_modify(|state| {
+                                        state.snapshot = Some(Arc::new(enriched));
+                                        state.active = !finished;
+                                        state.problem = totals_problem.clone();
+                                    });
+                                    final_totals_pending = false;
+                                }
+                            }
+                        }
                         if totals_task.0.is_some() && tokio::time::Instant::now() >= next_totals_progress {
+                            if let Some(partial) = &partial_totals {
+                                let version = partial.version();
+                                let current = source.directory_id();
+                                let page = updates.borrow().snapshot.clone();
+                                if finished && version != last_partial_version && page_published_for == Some(current) && desired()? == current && let Some(page) = page {
+                                    let snapshot = partial.project(&page).map_err(direct_feed_error)?;
+                                    if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
+                                    if desired()? == current {
+                                        updates.send_modify(|state| state.snapshot = Some(Arc::new(snapshot)));
+                                        last_partial_version = version;
+                                    }
+                                }
+                            }
                             let mut progress = totals_progress.progress();
                             progress.kind = LoadingKind::LocalMftDirectory;
                             updates.send_if_modified(|state| {
@@ -1166,20 +1190,27 @@ impl LocalScanFeed {
                                 if let Some(snapshot) = page.snapshot {
                                     if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
                                     if desired()? != current { continue; }
-                                    let snapshot = attach_direct_totals(snapshot, &mut totals, &mut totals_problem);
+                                    let snapshot = if totals_task.0.is_some() {
+                                        match &partial_totals {
+                                            Some(partial) => partial.project(&snapshot).map_err(direct_feed_error)?,
+                                            None => snapshot,
+                                        }
+                                    } else { attach_direct_totals(snapshot, &mut totals, &mut totals_problem) };
+                                    if totals_task.0.is_none() { final_totals_pending = false; }
                                     page_published_for = Some(current);
+                                    if local { next_totals_progress = tokio::time::Instant::now() + PREVIEW_INTERVAL; }
                                     last_browse_path = direct_browse_path(Some(&snapshot), Some(current), &root);
                                     let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
                                     updates.send_modify(|state| {
                                         state.snapshot = Some(Arc::new(snapshot));
                                         if totals_task.0.is_none() { state.progress = LoadingProgress { kind: directory_kind, completed: count, total: (!page.has_more).then_some(count) }; }
-                                        state.active = page.has_more || totals_task.0.is_some();
+                                        state.active = page.has_more || totals_task.0.is_some() || final_totals_pending;
                                         state.problem = totals_problem.clone();
                                     });
                                 }
-                                if !page.has_more { finished = true; updates.send_modify(|state| { state.active = totals_task.0.is_some(); }); }
+                                if !page.has_more { finished = true; updates.send_modify(|state| { state.active = totals_task.0.is_some() || final_totals_pending; }); }
                             }
-                            Step::Page(Ok(None)) => { finished = true; updates.send_modify(|state| { state.active = totals_task.0.is_some(); }); }
+                            Step::Page(Ok(None)) => { finished = true; updates.send_modify(|state| { state.active = totals_task.0.is_some() || final_totals_pending; }); }
                             Step::Page(Err(error)) => return Err(direct_feed_error(error)),
                         }
                     }
@@ -3540,6 +3571,7 @@ mod tests {
         struct Fake {
             root: PathBuf,
             block: Arc<AtomicBool>,
+            slow: Arc<AtomicBool>,
             entered: Arc<AtomicBool>,
             root_calls: Arc<AtomicUsize>,
             scan_calls: Arc<AtomicUsize>,
@@ -3560,7 +3592,7 @@ mod tests {
             fn page(
                 &mut self,
                 id: u64,
-                _: Option<&str>,
+                cursor: Option<&str>,
                 _: usize,
                 _: usize,
                 cancelled: &mut dyn FnMut() -> ControlFlow<()>,
@@ -3576,6 +3608,51 @@ mod tests {
                 }
                 if id == 1 {
                     self.root_calls.fetch_add(1, Ordering::AcqRel);
+                }
+                if id == 2
+                    && self.slow.load(Ordering::Acquire)
+                    && let Some(cursor) = cursor
+                {
+                    let number = u32::from_str_radix(cursor, 16).unwrap();
+                    let entries = match number {
+                        16 | 32 => {
+                            let (id, size) = if number == 16 { (4, 5) } else { (5, 7) };
+                            let path = self.root.join("sub").join(format!("leaf{id}"));
+                            vec![
+                                ObservedLink {
+                                    id,
+                                    parent_id: 2,
+                                    link: LinkIdentity {
+                                        parent: 2,
+                                        reference: id,
+                                        name: path.file_name().unwrap().to_owned(),
+                                    },
+                                    observation: crate::scan::Observation {
+                                        path,
+                                        kind: EntryKind::File,
+                                        object: Some(crate::snapshot::ObjectId {
+                                            volume: 1,
+                                            file: id.into(),
+                                        }),
+                                        links: Some(1),
+                                        bytes: ByteSizes {
+                                            apparent: Bytes::Known(size),
+                                            allocated: Bytes::Known(size),
+                                        },
+                                        observed_at: SystemTime::UNIX_EPOCH,
+                                        modified_at: None,
+                                        created_at: None,
+                                    },
+                                }
+                                .into_provisional_indexed(),
+                            ]
+                        }
+                        _ => Vec::new(),
+                    };
+                    return Ok(QueryPage {
+                        entries,
+                        next: (number < 48).then(|| format!("{:048x}", number + 1)),
+                    });
                 }
                 let (child_id, path, kind) = if id == 1 {
                     (2, self.root.join("sub"), EntryKind::Directory)
@@ -3608,7 +3685,8 @@ mod tests {
                 .into_provisional_indexed();
                 Ok(QueryPage {
                     entries: vec![entry],
-                    next: None,
+                    next: (id == 2 && self.slow.load(Ordering::Acquire))
+                        .then(|| format!("{:048x}", 1)),
                 })
             }
             fn scan_next(
@@ -3673,12 +3751,14 @@ mod tests {
         )
         .unwrap();
         let block = Arc::new(AtomicBool::new(false));
+        let slow = Arc::new(AtomicBool::new(false));
         let entered = Arc::new(AtomicBool::new(false));
         let root_calls = Arc::new(AtomicUsize::new(0));
         let scan_calls = Arc::new(AtomicUsize::new(0));
         let valid = Arc::new(AtomicBool::new(true));
         let worker_root = root.clone();
         let worker_block = block.clone();
+        let worker_slow = slow.clone();
         let worker_entered = entered.clone();
         let worker_calls = root_calls.clone();
         let worker_scan_calls = scan_calls.clone();
@@ -3688,6 +3768,7 @@ mod tests {
                 &mut Fake {
                     root: worker_root,
                     block: worker_block,
+                    slow: worker_slow,
                     entered: worker_entered,
                     root_calls: worker_calls,
                     scan_calls: worker_scan_calls,
@@ -3724,6 +3805,7 @@ mod tests {
         assert_eq!(scan_calls.load(Ordering::Acquire), 0);
         drop(existing);
         block.store(true, Ordering::Release);
+        slow.store(true, Ordering::Release);
         let local =
             LocalScanFeed::start_local_direct(api::Client::in_process(api.clone()), root.clone())
                 .unwrap();
@@ -3748,7 +3830,7 @@ mod tests {
         loop {
             let state = local.view.borrow().clone();
             assert!(state.problem.is_none(), "{:?}", state.problem);
-            if !state.active
+            if state.active
                 && state.snapshot.as_ref().is_some_and(|snapshot| {
                     snapshot.root().subtree_bytes.apparent == Bytes::Partial(3)
                         && snapshot
@@ -3756,6 +3838,42 @@ mod tests {
                             .is_some_and(|entry| entry.subtree_bytes.apparent == Bytes::Partial(3))
                 })
             {
+                break;
+            }
+            assert!(
+                Instant::now() < local_deadline,
+                "partial MFT totals did not appear while loading"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut last_partial = (3, Instant::now());
+        let mut saw_later_partial = false;
+        loop {
+            let state = local.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if state.active
+                && let Some(Bytes::Partial(value)) = state
+                    .snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.root().subtree_bytes.apparent)
+                && value != last_partial.0
+            {
+                assert!(
+                    last_partial.1.elapsed() >= Duration::from_millis(250),
+                    "partial maps arrived too quickly"
+                );
+                saw_later_partial = true;
+                last_partial = (value, Instant::now());
+            }
+            if !state.active
+                && state.snapshot.as_ref().is_some_and(|snapshot| {
+                    snapshot.root().subtree_bytes.apparent == Bytes::Partial(15)
+                        && snapshot
+                            .entry(EntryId(2))
+                            .is_some_and(|entry| entry.subtree_bytes.apparent == Bytes::Partial(15))
+                })
+            {
+                assert!(saw_later_partial, "later partial totals were never shown");
                 let snapshot = state.snapshot.as_ref().unwrap();
                 let mut changed: Vec<_> = snapshot.entries().cloned().collect();
                 changed
@@ -3784,6 +3902,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+        let local_deadline = Instant::now() + Duration::from_secs(8);
         local.browse_remote_directory(Some(EntryId(2)));
         loop {
             let state = local.view.borrow().clone();
@@ -3795,7 +3914,7 @@ mod tests {
                         .is_some_and(|entry| entry.subtree_bytes.apparent == Bytes::Partial(3))
                         && snapshot
                             .entry(EntryId(2))
-                            .is_some_and(|entry| entry.subtree_bytes.apparent == Bytes::Partial(3))
+                            .is_some_and(|entry| entry.subtree_bytes.apparent == Bytes::Partial(15))
                 })
             {
                 let snapshot = state.snapshot.as_ref().unwrap();
@@ -3828,6 +3947,7 @@ mod tests {
         }
         assert_eq!(scan_calls.load(Ordering::Acquire), 0);
         drop(local);
+        slow.store(false, Ordering::Release);
         entered.store(false, Ordering::Release);
         let feed =
             LocalScanFeed::start_direct(api::Client::in_process(api.clone()), root.clone(), true)
