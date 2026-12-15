@@ -86,14 +86,14 @@ impl ScanCounts {
 fn animation_icon(frame: usize, unicode: bool) -> &'static str {
     let icons = if unicode {
         [
-            "ᗧ···",
-            "ᗣ ··",
-            "·ᗧ ·",
-            "··ᗣ ",
-            "···ᗤ",
-            "·· ᗣ",
-            "· ᗤ·",
-            " ᗣ··",
+            "►···",
+            "● ··",
+            "·► ·",
+            "··● ",
+            "···◄",
+            "·· ●",
+            "· ◄·",
+            " ●··",
         ]
     } else {
         [
@@ -550,11 +550,16 @@ mod tests {
 
     #[test]
     fn animation_moves_in_both_directions_and_loops() {
-        assert!(animation_icon(0, true).contains('ᗧ'));
-        assert!(animation_icon(4, true).contains('ᗤ'));
+        use unicode_width::UnicodeWidthStr;
+        assert!(animation_icon(0, true).contains('►'));
+        assert!(animation_icon(4, true).contains('◄'));
         assert!(animation_icon(0, false).contains('>'));
         assert!(animation_icon(4, false).contains('<'));
         assert_eq!(animation_icon(0, true), animation_icon(8, true));
         assert_eq!(animation_icon(0, false), animation_icon(8, false));
+        for frame in 0..8 {
+            assert_eq!(animation_icon(frame, true).width(), 4);
+            assert_eq!(animation_icon(frame, false).width(), 4);
+        }
     }
 }
