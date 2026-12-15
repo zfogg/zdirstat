@@ -236,7 +236,7 @@ impl InitialScan {
     pub fn next_directory_excluding(&self, excluded: &[PathBuf]) -> Result<Option<PathBuf>, Error> {
         let root = NativePath::new(&self.root);
         let connection = self.connection()?;
-        let mut statement = connection.prepare("SELECT path FROM initial_scan_directories WHERE root=?1 AND finished=0 AND deferred=0 ORDER BY path LIMIT ?2")?;
+        let mut statement = connection.prepare_cached("SELECT path FROM initial_scan_directories WHERE root=?1 AND finished=0 AND deferred=0 ORDER BY path LIMIT ?2")?;
         let rows = statement.query_map(params![&root.0, excluded.len() as i64 + 1], |row| {
             row.get::<_, Vec<u8>>(0)
         })?;
@@ -348,15 +348,17 @@ impl InitialScan {
         let parent = NativePath::new(&storage::normalized(directory)?);
         let mut connection = self.connection()?;
         let tx = connection.transaction()?;
-        for path in paths {
-            if path.parent() != Some(directory) {
-                return Err(Error::Invalid("initial scan child has invalid parent"));
-            }
-            let path = NativePath::new(path);
-            tx.execute(
+        {
+            let mut insert = tx.prepare_cached(
                 "INSERT OR IGNORE INTO initial_scan_seen(root,parent,path) VALUES(?1,?2,?3)",
-                params![&root.0, &parent.0, &path.0],
             )?;
+            for path in paths {
+                if path.parent() != Some(directory) {
+                    return Err(Error::Invalid("initial scan child has invalid parent"));
+                }
+                let path = NativePath::new(path);
+                insert.execute(params![&root.0, &parent.0, &path.0])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -373,7 +375,7 @@ impl InitialScan {
         let root = NativePath::new(&self.root);
         let directory = NativePath::new(&storage::normalized(directory)?);
         let connection = self.connection()?;
-        let mut statement = connection.prepare("SELECT e.id,e.path FROM entries e WHERE e.root=?1 AND e.parent=?2 AND e.id>?3 AND NOT EXISTS (SELECT 1 FROM initial_scan_seen s WHERE s.root=?1 AND s.parent=?4 AND s.path=e.path) ORDER BY e.id LIMIT ?5")?;
+        let mut statement = connection.prepare_cached("SELECT e.id,e.path FROM entries e WHERE e.root=?1 AND e.parent=?2 AND e.id>?3 AND NOT EXISTS (SELECT 1 FROM initial_scan_seen s WHERE s.root=?1 AND s.parent=?4 AND s.path=e.path) ORDER BY e.id LIMIT ?5")?;
         let rows = statement.query_map(
             params![&root.0, parent.0 as i64, after as i64, &directory.0, limit],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
@@ -410,9 +412,12 @@ impl InitialScan {
         if !pending {
             return Err(Error::Invalid("initial scan directory is not pending"));
         }
-        for child in children {
-            let child = NativePath::new(child);
-            tx.execute("INSERT OR IGNORE INTO initial_scan_directories(root,path,finished) VALUES(?1,?2,0)", params![&root.0, &child.0])?;
+        {
+            let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO initial_scan_directories(root,path,finished) VALUES(?1,?2,0)")?;
+            for child in children {
+                let child = NativePath::new(child);
+                insert.execute(params![&root.0, &child.0])?;
+            }
         }
         tx.commit()?;
         Ok(())
@@ -498,6 +503,37 @@ mod tests {
         scan.retry_deferred_directory(&root).unwrap();
         assert_eq!(scan.next_directory().unwrap(), Some(root.clone()));
         assert!(scan.retry_deferred_directory(&root).is_err());
+    }
+
+    #[test]
+    fn seen_batch_rolls_back_on_invalid_child_and_reuses_statement() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+        let scan = index.initial_scan(&root, object(1)).unwrap();
+        let first = root.join("first");
+        let invalid = temp.path().join("outside");
+        assert!(scan.record_seen(&root, &[first.clone(), invalid]).is_err());
+        let count: i64 = scan
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM initial_scan_seen", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 0);
+        scan.record_seen(&root, std::slice::from_ref(&first))
+            .unwrap();
+        scan.record_seen(&root, &[root.join("second")]).unwrap();
+        let count: i64 = scan
+            .connection()
+            .unwrap()
+            .query_row("SELECT count(*) FROM initial_scan_seen", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, 2);
     }
 
     #[test]
