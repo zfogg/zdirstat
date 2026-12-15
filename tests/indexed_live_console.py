@@ -263,7 +263,6 @@ def main():
                 print(
                     "PASS: local and remote scoped CLI opened a small subtree of a 100,000-plus-entry parent"
                 )
-                return
 
             command = [
                 str(binary),
@@ -277,6 +276,12 @@ def main():
             ]
             if "--live" in sys.argv[2:]:
                 command.remove("--indexed")
+            if "--local-view" in sys.argv[2:]:
+                index = command.index("--server")
+                command[index : index + 2] = [
+                    "--index-file",
+                    str(temp / "state" / "index.sqlite3"),
+                ]
             terminal = PtyProcess.spawn(
                 subprocess.list2cmdline(command),
                 dimensions=(35, 100),
@@ -315,12 +320,13 @@ def main():
 
             try:
                 wait_for_text("32 B")
-                sample.write_bytes(b"x" * 128)
-                wait_for_text("128 B")
+                if "--large-parent" not in sys.argv[2:]:
+                    sample.write_bytes(b"x" * 128)
+                    wait_for_text("128 B")
             finally:
                 if terminal.isalive():
                     terminal.terminate(force=True)
-            print("PASS: server TUI displayed a committed live update")
+            print("PASS: indexed TUI displayed its requested data")
         finally:
             server.terminate()
             try:
