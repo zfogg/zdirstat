@@ -36,6 +36,7 @@ use crate::{
     telemetry::{self, Context, KeyValue, Operation, Outcome},
 };
 
+mod hint_gate;
 mod initial;
 #[cfg(windows)]
 mod ntfs_journal;
@@ -291,11 +292,12 @@ impl RootState {
     }
 
     fn initial_hint_ready(&self, path: &Path, now: Instant) -> bool {
-        self.initial_hint_gate.is_none_or(|gate| gate <= now)
-            && !self
-                .initial_hint_backoff
-                .iter()
-                .any(|(failed, until)| path.starts_with(failed) && *until > now)
+        hint_gate::ready(
+            path,
+            now,
+            self.initial_hint_gate,
+            &self.initial_hint_backoff,
+        )
     }
 
     fn initial_retry_delay(&mut self, base: Duration) -> Duration {
@@ -2273,12 +2275,12 @@ fn take_job(
                 if state.managed_initial_pending && state.initial_retry_attempts > 0 {
                     // A root-level hint still requires a full retry, but it
                     // must not hide later exact paths while that retry waits.
-                    let ready: Vec<_> = state
-                        .initial_file_hints
-                        .keys()
-                        .filter(|path| state.initial_hint_ready(path, now))
-                        .cloned()
-                        .collect();
+                    let ready = hint_gate::ready_paths(
+                        &state.initial_file_hints,
+                        now,
+                        state.initial_hint_gate,
+                        &state.initial_hint_backoff,
+                    );
                     for path in ready {
                         state.initial_file_hints.remove(&path);
                         state.managed_batch.insert(path);
