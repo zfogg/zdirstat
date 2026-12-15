@@ -183,6 +183,7 @@ impl DirectTraversalStage {
              CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
              CREATE TABLE objects (identity BLOB PRIMARY KEY, singleton INTEGER NOT NULL, links BLOB) WITHOUT ROWID;\
              CREATE TABLE hardlinks (identity BLOB PRIMARY KEY, owner BLOB NOT NULL, parent BLOB NOT NULL, metadata BLOB NOT NULL, consistent INTEGER NOT NULL, settled INTEGER NOT NULL) WITHOUT ROWID;\
+             CREATE INDEX pending_hardlinks ON hardlinks(identity) WHERE settled = 0;\
              CREATE TABLE queue (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, position INTEGER NOT NULL);",
         ).map_err(storage)?;
         let mut stage = Self {
@@ -510,6 +511,67 @@ mod tests {
             },
         }
         .into_provisional_indexed()
+    }
+
+    #[test]
+    fn incomplete_hardlink_metadata_is_not_marked_consistent() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let mut stage = DirectTraversalStage::new(EntryId(1), root, protected.path()).unwrap();
+        let object = ObjectId {
+            volume: 1,
+            file: 42,
+        };
+        let mut first = entry(2, 1, root.join("a"), EntryKind::File);
+        first.entry.object = Some(object);
+        first.links = None;
+        let mut incomplete = entry(3, 1, root.join("b"), EntryKind::File);
+        incomplete.entry.object = Some(object);
+        incomplete.links = Some(2);
+        incomplete.entry.observed_bytes.apparent = Bytes::Unknown;
+        stage.append(EntryId(1), &[first, incomplete], 0).unwrap();
+
+        let charges = stage.pending_hardlinks(512).unwrap();
+        assert_eq!(charges.len(), 1);
+        assert!(!charges[0].consistent);
+        stage.mark_hardlinks_settled(&charges).unwrap();
+        let owner = stage.hardlink_owner(object).unwrap().unwrap();
+        assert_eq!(owner.path, root.join("a"));
+        assert!(!owner.consistent);
+    }
+
+    #[test]
+    fn hardlink_settlement_drains_multiple_bounded_batches() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let mut stage = DirectTraversalStage::new(EntryId(1), root, protected.path()).unwrap();
+        let entries: Vec<_> = (0..17)
+            .rev()
+            .map(|n| {
+                let mut item = entry(n + 2, 1, root.join(format!("file-{n}")), EntryKind::File);
+                item.entry.object = Some(ObjectId {
+                    volume: 1,
+                    file: u128::from(n + 100),
+                });
+                item.links = Some(2);
+                item
+            })
+            .collect();
+        stage.append(EntryId(1), &entries, 0).unwrap();
+        let mut seen = Vec::new();
+        loop {
+            let charges = stage.pending_hardlinks(3).unwrap();
+            if charges.is_empty() {
+                break;
+            }
+            assert!(charges.len() <= 3);
+            seen.extend(charges.iter().map(|charge| charge.identity));
+            stage.mark_hardlinks_settled(&charges).unwrap();
+        }
+        assert_eq!(seen.len(), entries.len());
+        assert!(seen.windows(2).all(|pair| pair[0] < pair[1]));
     }
 
     #[test]
