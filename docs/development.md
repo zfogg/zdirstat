@@ -84,6 +84,11 @@ The Make runners use nightly libtest for `--shuffle`, request pretty output, and
 
 The [M1 performance baseline](m1-performance.md) has workloads for the production scanner, first map and interactive terminal transport.
 
+On Windows, `uv run tests/windows_local_loading_console.py target/debug/zdirstat.exe`
+checks that an in-process walk opens the TUI immediately and displays a partial
+map with file counts before scanning finishes. It uses a temporary 1,201-file
+fixture and does not connect to the managed service.
+
 ## Compiler cache
 
 Install sccache on PATH. [Cargo's repository config](../.cargo/config.toml) enables incremental compilation and uses sccache as the rustc wrapper, with `SCCACHE_ALLOW_INCREMENTAL=cache` so eligible incremental crates can also use the shared cache. Reuse the same target directory for subsequent builds. An sccache hit does not populate the incremental directory, so the first rebuild after an edit may be slower. CI sets `RUSTC_WRAPPER` to an empty value to use rustc directly. For a local one-off without sccache, use `RUSTC_WRAPPER= cargo build --locked` in POSIX shells or `$env:RUSTC_WRAPPER = ''; cargo build --locked` in PowerShell 7.5 or later.
