@@ -5578,6 +5578,7 @@ where
                         workspace.file_message = None;
                     }
                     let waiting_for_pinned_page = revision.is_some();
+                    let request_live = follow.live_canonical.is_some();
                     let canonical = follow.live_canonical.unwrap_or(follow.root);
                     workspace.paged = Some(if let Some(revision) = revision {
                         PagedFeed::start_read_only_pinned(
@@ -5587,6 +5588,8 @@ where
                             interval,
                             revision,
                         )?
+                    } else if request_live {
+                        PagedFeed::start_live(client, request, Some(canonical), interval)?
                     } else {
                         PagedFeed::start_read_only(client, request, Some(canonical), interval)?
                     });

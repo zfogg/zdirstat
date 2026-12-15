@@ -25,6 +25,7 @@ def main():
         path = "utf16le:" + str(root).encode("utf-16-le").hex()
         release = threading.Event()
         requested = threading.Event()
+        refresh_requested = threading.Event()
         posts = []
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -83,6 +84,29 @@ def main():
                     pass  # The TUI may cancel the intentionally blocked lookup.
 
             def do_POST(self):
+                if "--on-demand" in sys.argv[2:]:
+                    self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                    if self.path == "/v1/directory":
+                        status, body = (
+                            503,
+                            {"code": "first_scan", "message": "first scan pending"},
+                        )
+                    elif self.path == "/v1/snapshot":
+                        status, body = 200, {"watermark": 0, "snapshot": None}
+                    elif self.path == "/v1/refresh":
+                        posts.append(self.path)
+                        refresh_requested.set()
+                        status, body = 200, "queued"
+                    else:
+                        self.send_error(404)
+                        return
+                    data = json.dumps(body).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 posts.append(self.path)
                 self.send_error(500)
 
@@ -173,6 +197,15 @@ def main():
                     raise RuntimeError("TUI exited while the lookup was blocked")
                 stream.feed(text)
             cancelling = "--cancel" in sys.argv[2:]
+            if "--on-demand" in sys.argv[2:]:
+                if "--live" not in sys.argv[2:]:
+                    raise RuntimeError("--on-demand requires --live")
+                release.set()
+                if not refresh_requested.wait(5):
+                    raise TimeoutError(
+                        "live TUI did not request an on-demand first scan"
+                    )
+                cancelling = True
             if "--direct" in sys.argv[2:]:
                 release.set()
                 deadline = time.monotonic() + 5
@@ -209,7 +242,7 @@ def main():
                 )
             if not cancelling and terminal.exitstatus == 0:
                 raise RuntimeError("unready index did not exit with an error")
-            if posts:
+            if posts and "--on-demand" not in sys.argv[2:]:
                 raise RuntimeError(f"existing-only TUI issued write requests: {posts}")
             print(
                 "PASS: TUI renders loading before the remote lookup completes"

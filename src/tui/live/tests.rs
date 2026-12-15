@@ -776,9 +776,13 @@ async fn paged_feed_requests_first_scan_when_no_index_exists() {
         limit: 256,
         watermark: None,
     };
-    let mut feed =
-        crate::tui::paged_live::PagedFeed::start(client, request, Duration::from_millis(16))
-            .unwrap();
+    let mut feed = crate::tui::paged_live::PagedFeed::start_live(
+        client,
+        request,
+        Some(root.clone()),
+        Duration::from_millis(16),
+    )
+    .unwrap();
     let page = tokio::time::timeout(WAIT, async {
         loop {
             if let Some(frame) = feed.view.borrow_and_update().frame.clone() {

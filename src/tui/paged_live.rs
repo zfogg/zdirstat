@@ -1340,6 +1340,16 @@ impl PagedFeed {
         Self::start_mode(client, request, canonical, interval, false, None)
     }
 
+    /// Admit a first scan when a live server root has no committed page.
+    pub fn start_live(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, request, canonical, interval, true, None)
+    }
+
     pub fn start_read_only_pinned(
         client: Client,
         request: DirectoryRequest,
