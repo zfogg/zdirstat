@@ -102,7 +102,7 @@ def main():
             threading.Thread(target=read_terminal, daemon=True).start()
             screen = pyte.Screen(100, 35)
             stream = pyte.Stream(screen)
-            deadline = time.monotonic() + 20
+            deadline = time.monotonic() + 30
             preview_seen = False
             changed_during_scan = False
             update_seen_during_scan = False
@@ -112,7 +112,9 @@ def main():
             committed = False
             mutations = "--mutations" in sys.argv[2:]
             while time.monotonic() < deadline and not (
-                recreated_seen if mutations else update_seen_during_scan and committed
+                recreated_seen and committed
+                if mutations
+                else update_seen_during_scan and committed
             ):
                 try:
                     chunk = events.get(timeout=0.1)
@@ -162,12 +164,19 @@ def main():
                     sample.write_bytes(b"x" * 64)
                 elif removal_seen and "scanning" in phases and "64 B" in text:
                     recreated_seen = True
-                if "complete" in phases and revision > 0 and "128 B" in text:
+                if (
+                    "complete" in phases
+                    and revision > 0
+                    and ("64 B" if mutations else "128 B") in text
+                ):
                     committed = True
             if (
                 not preview_seen
                 or not update_seen_during_scan
-                or (mutations and (not removal_seen or not recreated_seen))
+                or (
+                    mutations
+                    and (not removal_seen or not recreated_seen or not committed)
+                )
                 or (not mutations and not committed)
             ):
                 raise TimeoutError(
@@ -176,7 +185,7 @@ def main():
                 )
             if mutations:
                 print(
-                    "PASS: writes, deletion, and recreation rendered during the first scan"
+                    "PASS: mutations rendered during the first scan, which then completed"
                 )
                 return
             sample.write_bytes(b"x" * 256)

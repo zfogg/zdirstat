@@ -11,6 +11,10 @@ refreshed before the root scan finishes when their indexed ancestors can be
 verified. Ambiguous changes, directory changes, hard-link cases, and hints
 beyond the bounded fast-path queue remain queued for reconciliation. A live
 view can lag those changes during a long scan.
+If a directory changes while it is being enumerated, the initial walk marks it
+unobserved and can retry it once after other pending directories, with at most
+64 such retries in one pass. Repeated changes or unreadable directories remain
+incomplete and follow the normal retry policy.
 Before the first complete scan report exists, snapshots describe committed
 stale directories as unverified without guessing the original error. Consult
 service status for the detailed error; a successful retry clears that gap.

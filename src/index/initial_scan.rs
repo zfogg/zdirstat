@@ -264,6 +264,20 @@ impl InitialScan {
         Ok(())
     }
 
+    /// Retry a transiently changed directory after other pending work has run.
+    pub fn retry_deferred_directory(&self, directory: &Path) -> Result<(), Error> {
+        let root = NativePath::new(&self.root);
+        let directory = NativePath::new(&storage::normalized(directory)?);
+        let changed = self.connection()?.execute(
+            "UPDATE initial_scan_directories SET deferred=0 WHERE root=?1 AND path=?2 AND finished=0 AND deferred=1",
+            params![&root.0, &directory.0],
+        )?;
+        if changed != 1 {
+            return Err(Error::Invalid("initial scan directory is not deferred"));
+        }
+        Ok(())
+    }
+
     pub fn has_pending(&self) -> Result<bool, Error> {
         let root = NativePath::new(&self.root);
         Ok(self.connection()?.query_row(
@@ -469,6 +483,21 @@ mod tests {
             )
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn retrying_a_deferred_directory_requires_a_pending_deferred_entry() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+        let scan = index.initial_scan(&root, object(1)).unwrap();
+        assert!(scan.retry_deferred_directory(&root).is_err());
+        scan.defer_directory(&root).unwrap();
+        assert_eq!(scan.next_directory().unwrap(), None);
+        scan.retry_deferred_directory(&root).unwrap();
+        assert_eq!(scan.next_directory().unwrap(), Some(root.clone()));
+        assert!(scan.retry_deferred_directory(&root).is_err());
     }
 
     #[test]

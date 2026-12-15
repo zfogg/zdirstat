@@ -6,6 +6,7 @@ use crate::{
     snapshot::{Coverage, EntryKind, ObjectId},
 };
 use std::{
+    collections::{BTreeSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -19,6 +20,7 @@ const BATCH: usize = 64;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_ISSUE_EXAMPLES: usize = 3;
 const MAX_ISSUE_PATH_CHARS: usize = 192;
+const MAX_CHANGED_DIRECTORY_RETRIES: usize = 64;
 
 #[derive(Default)]
 struct IssueExamples(Vec<String>);
@@ -563,6 +565,8 @@ fn run_with_observer(
     });
     let mut completed_changes = Vec::new();
     let mut completed_paths: Vec<PathBuf> = Vec::new();
+    let mut changed_directories = BTreeSet::new();
+    let mut retry_changed = VecDeque::<PathBuf>::new();
     let mut examples = IssueExamples::default();
     loop {
         if !completed_changes.is_empty() && last_flush.elapsed() >= FLUSH_INTERVAL {
@@ -585,6 +589,10 @@ fn run_with_observer(
                 commit(sender, root, &mut completed_changes, shared)?;
                 checkpoint.finish_directories(&completed_paths)?;
                 completed_paths.clear();
+                continue;
+            }
+            if let Some(directory) = retry_changed.pop_front() {
+                checkpoint.retry_deferred_directory(&directory)?;
                 continue;
             }
             if checkpoint.has_pending()? {
@@ -910,10 +918,19 @@ fn run_with_observer(
                 coverage: Coverage::Unobserved,
             });
             live.publish_if_due();
-            status.issues += 1;
-            examples.observe(&directory, "changed during scan", status, report);
             mark_stale(index, sender, root, &directory, shared)?;
             checkpoint.defer_directory(&directory)?;
+            let retryable = errors.is_empty()
+                && after.object.is_some()
+                && after.object == observation.object
+                && changed_directories.len() < MAX_CHANGED_DIRECTORY_RETRIES
+                && changed_directories.insert(directory.clone());
+            if retryable {
+                retry_changed.push_back(directory);
+            } else {
+                status.issues += 1;
+                examples.observe(&directory, "changed during scan", status, report);
+            }
             continue;
         }
         live.accept(ScanEvent::DirectoryFinished {
