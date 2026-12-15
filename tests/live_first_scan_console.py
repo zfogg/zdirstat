@@ -1,9 +1,10 @@
 # /// script
 # requires-python = ">=3.10,<3.16"
-# dependencies = ["pywinpty>=3.0", "pyte>=0.8.2"]
+# dependencies = ["pywinpty>=3.0; sys_platform == 'win32'", "pyte>=0.8.2"]
 # ///
 """Exercise TUI previews during a real service's first, paced scan."""
 
+import codecs
 import contextlib
 import json
 import os
@@ -22,7 +23,64 @@ import time
 import urllib.request
 
 import pyte
-from winpty import Backend, PtyProcess
+
+if os.name == "nt":
+    from winpty import Backend, PtyProcess
+else:
+    import fcntl
+    import pty
+    import struct
+    import termios
+
+
+def spawn_terminal(args):
+    if os.name == "nt":
+        return PtyProcess.spawn(
+            subprocess.list2cmdline(args), dimensions=(35, 100), backend=Backend.ConPTY
+        )
+    return UnixTerminal(args)
+
+
+class UnixTerminal:
+    def __init__(self, args):
+        self.master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 100, 0, 0))
+
+        environment = os.environ.copy()
+        environment["TERM"] = "xterm-256color"
+        launcher = (
+            "import fcntl,os,sys,termios; "
+            "fcntl.ioctl(0,termios.TIOCSCTTY,0); "
+            "os.execvpe(sys.argv[1],sys.argv[1:],os.environ)"
+        )
+        try:
+            self.process = subprocess.Popen(
+                [sys.executable, "-c", launcher, *args],
+                stdin=slave,
+                stdout=slave,
+                stderr=slave,
+                start_new_session=True,
+                env=environment,
+            )
+        finally:
+            os.close(slave)
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def read(self, size):
+        while True:
+            data = os.read(self.master, size)
+            text = self.decoder.decode(data, final=not data)
+            if text or not data:
+                return text
+
+    def isalive(self):
+        return self.process.poll() is None
+
+    def terminate(self, force=False):
+        if self.isalive():
+            self.process.kill() if force else self.process.terminate()
+        self.process.wait(timeout=10)
+        os.close(self.master)
 
 
 def main():
@@ -204,20 +262,16 @@ def main():
             proxy = ProxyServer(("127.0.0.1", 0), Proxy)
             threading.Thread(target=proxy.serve_forever, daemon=True).start()
             client_endpoint = f"http://127.0.0.1:{proxy.server_address[1]}"
-            terminal = PtyProcess.spawn(
-                subprocess.list2cmdline(
-                    [
-                        str(binary),
-                        "--tui",
-                        "--server",
-                        client_endpoint,
-                        "--glyphs",
-                        "utf8",
-                        str(selected),
-                    ]
-                ),
-                dimensions=(35, 100),
-                backend=Backend.ConPTY,
+            terminal = spawn_terminal(
+                [
+                    str(binary),
+                    "--tui",
+                    "--server",
+                    client_endpoint,
+                    "--glyphs",
+                    "utf8",
+                    str(selected),
+                ],
             )
             events = queue.Queue()
 

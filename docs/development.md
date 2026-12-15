@@ -96,8 +96,8 @@ counts; it is not a performance benchmark.
 `uv run tests/windows_live_subdirectory.py target/debug/zdirstat.exe` uses a
 temporary server and observes its loopback traffic to check that live TUI
 subdirectories request refresh while `--indexed` remains read-only.
-`uv run tests/windows_live_first_scan.py target/debug/zdirstat.exe` checks that
-a paced first service scan displays progress and a partial TUI map before
+`uv run tests/live_first_scan_console.py target/debug/zdirstat.exe` (use
+`target/debug/zdirstat` on Unix) checks that a paced first service scan displays progress and a partial TUI map before
 commit, then follows a file created after the handoff. Pass `--subdirectory`
 to exercise the scoped preview and verify that it does not force another scan;
 add `--separate` to run the indexer and server as independent processes,
