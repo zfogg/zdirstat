@@ -314,6 +314,91 @@ fn mark_stale(
     Ok(())
 }
 
+// Reobserve a bounded number of exact, already indexed files while the root
+// traversal is active. Keep every watcher hint queued for the normal follow-up
+// reconciliation: directory changes, deletion, replacement, and ambiguous
+// hard-link state still require that broader pass.
+fn refresh_pending_files<F: Fn(Preview)>(
+    runtime: (&Index, &Path, &SyncSender<CommitRequest>, &Shared, &Pacer),
+    cursor: &mut Option<PathBuf>,
+    live: &mut InitialPreview<'_, F>,
+    observe: &impl Fn(&Path) -> io::Result<(Observation, Vec<io::Error>)>,
+) -> Result<(), Error> {
+    let (index, root, sender, shared, pacer) = runtime;
+    let candidates = {
+        let states = shared.roots.lock().unwrap();
+        let Some(state) = states.get(root) else {
+            return Ok(());
+        };
+        let mut paths: Vec<_> = state
+            .pending
+            .iter()
+            .filter(|path| {
+                path.as_path() != root && cursor.as_ref().is_none_or(|last| *path > last)
+            })
+            .take(8)
+            .cloned()
+            .collect();
+        if paths.is_empty() {
+            *cursor = None;
+            paths = state
+                .pending
+                .iter()
+                .filter(|path| path.as_path() != root)
+                .take(8)
+                .cloned()
+                .collect();
+        }
+        paths
+    };
+    for path in candidates {
+        *cursor = Some(path.clone());
+        let Some(previous) = index.read()?.by_path(root, &path)? else {
+            continue;
+        };
+        if previous.entry.kind != EntryKind::File
+            || previous.entry.stale
+            || previous.links != Some(1)
+        {
+            continue;
+        }
+        if pacer.wait(shared).is_break() {
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
+            );
+        }
+        let Ok((current, issues)) = observe(&path) else {
+            continue;
+        };
+        if !issues.is_empty()
+            || current.kind != EntryKind::File
+            || current.links != Some(1)
+            || previous.entry.object.is_none()
+            || previous.entry.object != current.object
+            || previous
+                .entry
+                .created_at
+                .zip(current.created_at)
+                .is_some_and(|(old, new)| old != new)
+            || unchanged_child(&previous, &current)
+        {
+            continue;
+        }
+        live.accept(ScanEvent::Observed(&current));
+        live.publish_if_due();
+        commit(
+            sender,
+            root,
+            &mut vec![Change::Put {
+                observation: current,
+                coverage: Coverage::Complete,
+            }],
+            shared,
+        )?;
+    }
+    Ok(())
+}
+
 /// Returns false when the root already has a completed initial traversal.
 pub(super) fn run(
     scan: (&Index, &Path, Option<ObjectId>),
@@ -417,9 +502,10 @@ fn run_with_observer(
         }
         std::ops::ControlFlow::Continue(())
     };
-    let _ = regular_pacer;
     let mut last_report = Instant::now();
     let mut last_flush = Instant::now();
+    let mut last_pending_check = Instant::now();
+    let mut pending_cursor = None;
     let mut found = 0_u64;
     let mut sized = 0_u64;
     status.loading = Some(crate::loading::LoadingProgress {
@@ -436,6 +522,15 @@ fn run_with_observer(
             checkpoint.finish_directories(&completed_paths)?;
             completed_paths.clear();
             last_flush = Instant::now();
+        }
+        if completed_changes.is_empty() && last_pending_check.elapsed() >= FLUSH_INTERVAL {
+            refresh_pending_files(
+                (index, root, sender, shared, regular_pacer),
+                &mut pending_cursor,
+                &mut live,
+                observe,
+            )?;
+            last_pending_check = Instant::now();
         }
         let Some(directory) = checkpoint.next_directory_excluding(&completed_paths)? else {
             if !completed_changes.is_empty() {
@@ -702,6 +797,20 @@ fn run_with_observer(
                 checkpoint.record_seen(&directory, &seen)?;
                 children.clear();
                 seen.clear();
+                if last_pending_check.elapsed() >= FLUSH_INTERVAL {
+                    if !completed_changes.is_empty() {
+                        commit(sender, root, &mut completed_changes, shared)?;
+                        checkpoint.finish_directories(&completed_paths)?;
+                        completed_paths.clear();
+                    }
+                    refresh_pending_files(
+                        (index, root, sender, shared, regular_pacer),
+                        &mut pending_cursor,
+                        &mut live,
+                        observe,
+                    )?;
+                    last_pending_check = Instant::now();
+                }
                 last_flush = Instant::now();
                 read = index.read()?;
             }

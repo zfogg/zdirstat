@@ -26,7 +26,7 @@ def main():
         temp = pathlib.Path(temp)
         root = temp / "root"
         root.mkdir()
-        sample = root / "sample.txt"
+        sample = root / "000-sample.txt"
         sample.write_bytes(b"x" * 32)
         for number in range(16):
             (root / f"empty-{number:02}").touch()
@@ -104,8 +104,12 @@ def main():
             stream = pyte.Stream(screen)
             deadline = time.monotonic() + 20
             preview_seen = False
+            changed_during_scan = False
+            update_seen_during_scan = False
             committed = False
-            while time.monotonic() < deadline and not (preview_seen and committed):
+            while time.monotonic() < deadline and not (
+                update_seen_during_scan and committed
+            ):
                 try:
                     chunk = events.get(timeout=0.1)
                     if chunk is None:
@@ -125,18 +129,26 @@ def main():
                 )
                 text = "\n".join(screen.display)
                 phases = {item["phase"] for item in status["progress"]}
-                if "scanning" in phases and "sample.txt" in text:
+                if (
+                    "scanning" in phases
+                    and "sample.txt" in text
+                    and not changed_during_scan
+                ):
                     preview_seen = True
-                if "complete" in phases and revision > 0 and "32 B" in text:
+                    sample.write_bytes(b"x" * 128)
+                    changed_during_scan = True
+                elif changed_during_scan and "scanning" in phases and "128 B" in text:
+                    update_seen_during_scan = True
+                if "complete" in phases and revision > 0 and "128 B" in text:
                     committed = True
-            if not preview_seen or not committed:
+            if not preview_seen or not update_seen_during_scan or not committed:
                 raise TimeoutError(
-                    f"first scan preview={preview_seen} committed={committed}:\n"
+                    f"first scan preview={preview_seen} live_update={update_seen_during_scan} committed={committed}:\n"
                     + "\n".join(screen.display)
                 )
-            sample.write_bytes(b"x" * 128)
+            sample.write_bytes(b"x" * 256)
             deadline = time.monotonic() + 12
-            while "128 B" not in "\n".join(screen.display):
+            while "256 B" not in "\n".join(screen.display):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
@@ -149,9 +161,7 @@ def main():
                 if chunk is None:
                     raise RuntimeError("TUI exited before the update")
                 stream.feed(chunk)
-            print(
-                "PASS: partial first scan, completed view, and later live update rendered"
-            )
+            print("PASS: changes rendered during the first scan and after completion")
         finally:
             if terminal and terminal.isalive():
                 terminal.terminate(force=True)

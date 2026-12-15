@@ -3243,6 +3243,126 @@ mod tests {
     }
 
     #[test]
+    fn managed_walk_updates_an_already_seen_file_before_initial_scan_finishes() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        for number in 0..60 {
+            std::fs::write(root.join(format!("{number:03}.txt")), b"old").unwrap();
+        }
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let (paused_tx, paused_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+        let resume_rx = Mutex::new(resume_rx);
+        let paused = AtomicBool::new(false);
+        let done = Arc::new(AtomicBool::new(false));
+        let progress_done = done.clone();
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                ntfs_mft: false,
+                resumable_initial_walk: true,
+                observations_per_second: NonZeroU32::new(20).unwrap(),
+                ..Settings::default()
+            },
+            handle.clone(),
+            |_| Ok(()),
+            move |progress| {
+                if progress.active && progress.observed >= 8 && !paused.swap(true, Ordering::AcqRel)
+                {
+                    let _ = paused_tx.send(());
+                    let _ = resume_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(8));
+                }
+                if !progress.active {
+                    progress_done.store(true, Ordering::Release);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        paused_rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        let read = index.read().unwrap();
+        let target = (0..60)
+            .map(|number| root.join(format!("{number:03}.txt")))
+            .find(|path| {
+                read.by_path(&root, path)
+                    .unwrap()
+                    .is_some_and(|entry| entry.links == Some(1) && entry.entry.object.is_some())
+            })
+            .expect("initial scan did not commit a file");
+        drop(read);
+        std::fs::write(&target, b"a much longer updated file").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            if handle
+                .0
+                .roots
+                .lock()
+                .unwrap()
+                .get(&root)
+                .unwrap()
+                .pending
+                .contains(&target)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "watcher did not report the changed file"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        resume_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let entry = index
+                .read()
+                .unwrap()
+                .by_path(&root, &target)
+                .unwrap()
+                .unwrap();
+            if entry.entry.observed_bytes.apparent == crate::snapshot::Bytes::Known(26) {
+                break;
+            }
+            assert!(
+                !done.load(Ordering::Acquire),
+                "initial scan finished before the file was updated"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "changed file remained stale during the initial scan"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!done.load(Ordering::Acquire));
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !done.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "initial scan did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &target)
+                .unwrap()
+                .unwrap()
+                .entry
+                .observed_bytes
+                .apparent,
+            crate::snapshot::Bytes::Known(26),
+            "an older traversal observation overwrote the live change"
+        );
+        drop(runtime);
+    }
+
+    #[test]
     fn unavailable_managed_walk_root_retains_stale_entries() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();

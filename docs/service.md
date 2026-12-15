@@ -6,9 +6,10 @@ be no committed snapshot yet. Status reports progress and the last committed
 revision while a scan runs. Initial-scan status includes the issue count and
 up to three affected paths and error kinds as they are encountered; if the scan
 cannot finish, its final status reports the examples and retry state.
-Changes detected during a managed initial walk can remain queued until that
-root's initial scan finishes; a live view may therefore lag changes to paths
-already visited by a long scan.
+During a managed initial walk, exact changes to already indexed single-link
+files can be refreshed before the root scan finishes. Ambiguous changes,
+including removals, directory changes, and hard-link cases, remain queued for
+reconciliation and a live view can lag those changes during a long scan.
 Before the first complete scan report exists, snapshots describe committed
 stale directories as unverified without guessing the original error. Consult
 service status for the detailed error; a successful retry clears that gap.
