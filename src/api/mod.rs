@@ -271,6 +271,17 @@ pub struct ScopedSnapshotRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ScopedSnapshotAtRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    #[serde(with = "codec::path")]
+    pub scope: PathBuf,
+    /// Reject a snapshot from a different committed index revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<Revision>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotResponse {
     pub watermark: Revision,
     pub snapshot: Option<SnapshotData>,

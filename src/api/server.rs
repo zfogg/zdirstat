@@ -1583,10 +1583,16 @@ async fn snapshot(
 
 async fn scoped_snapshot(
     State(api): State<Api>,
-    request: Result<Json<super::ScopedSnapshotRequest>, JsonRejection>,
+    request: Result<Json<super::ScopedSnapshotAtRequest>, JsonRejection>,
 ) -> Result<Response, Failure> {
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
     api.read(move |read| {
+        if request
+            .watermark
+            .is_some_and(|expected| expected != read.watermark())
+        {
+            return Err(Failure::Changed);
+        }
         let root = indexed_root(&read, &request.root)?;
         let scope = report::scope_in_root(&request.scope, &root).ok_or(Failure::BadRequest)?;
         let snapshot = read

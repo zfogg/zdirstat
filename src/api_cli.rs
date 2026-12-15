@@ -704,21 +704,6 @@ fn server_endpoint(server: &str) -> String {
     format!("{}://{}", if local { "http" } else { "https" }, authority)
 }
 
-/// Select a nested directory from committed pages without requesting a refresh.
-pub(super) fn existing_remote_directory(
-    client: &Client,
-    requested: &Path,
-    canonical: &Path,
-    require_existing: bool,
-) -> Result<Option<api::LocalDirectory>, FrameError> {
-    Ok(runtime()?.block_on(client.existing_index_directory(
-        requested,
-        canonical,
-        require_existing,
-        false,
-    ))?)
-}
-
 /// Fetch only the committed snapshot; never request scan admission or catch-up.
 pub(super) fn open_existing(
     config: &Config,
@@ -748,36 +733,51 @@ pub(super) fn open_existing(
             ))
             .map_err(|error| connect_error(&client, error).into());
     }
-    let initial = existing_remote_directory(&client, &root, &canonical, true)?;
-    if let Some(initial) = &initial {
-        match runtime()?
-            .block_on(client.scoped_snapshot(&initial.source.path, &initial.directory.path))
-        {
-            Ok(response) => {
-                let snapshot = response
-                    .snapshot
-                    .ok_or("requested indexed directory is unavailable")?
-                    .into_snapshot()?;
-                if snapshot.root().id != initial.directory.id
-                    || snapshot.root().path != initial.directory.path
-                {
-                    return Err("requested indexed directory changed while loading; retry".into());
-                }
-                tracker.update(
-                    zdirstat::loading::LoadingKind::RemoteIndex,
-                    snapshot
-                        .entries()
-                        .filter(|entry| entry.kind == zdirstat::snapshot::EntryKind::File)
-                        .count() as u64,
-                    None,
-                );
-                tracker.finish();
-                return Ok(snapshot);
-            }
-            Err(api::Error::Response { status: 404, .. }) => {} // Older servers lack scoped snapshots.
+    let runtime = runtime()?;
+    let resolve =
+        || runtime.block_on(client.existing_index_directory(&root, &canonical, true, true));
+    let mut initial = match resolve() {
+        Ok(initial) => initial,
+        // Legacy servers without directory paging can still serve a root snapshot.
+        Err(api::Error::Response { status: 404, .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    for attempt in 0..3 {
+        let Some(selected) = &initial else { break };
+        tracker.update(
+            zdirstat::loading::LoadingKind::RemoteIndex,
+            0,
+            Some(selected.directory.descendants.files),
+        );
+        let response = runtime.block_on(client.scoped_snapshot_at(
+            &selected.source.path,
+            &selected.directory.path,
+            Some(selected.revision),
+        ));
+        match response {
+            Ok(response) if response.watermark != selected.revision => {}
+            Ok(response) => return finish_scoped_snapshot(response, selected, &tracker),
+            Err(error) if error.watermark_changed() => {}
+            Err(api::Error::Response { status: 404, .. }) => break, // Older servers lack scoped snapshots.
             Err(error) => return Err(format!("indexed API {}: {error}", client.endpoint()).into()),
         }
+        if attempt == 2 {
+            // Keep existing reads available on a busy service. The count
+            // from the older revision is no longer reliable.
+            tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
+            match runtime
+                .block_on(client.scoped_snapshot(&selected.source.path, &selected.directory.path))
+            {
+                Ok(response) => return finish_scoped_snapshot(response, selected, &tracker),
+                Err(api::Error::Response { status: 404, .. }) => break,
+                Err(error) => {
+                    return Err(format!("indexed API {}: {error}", client.endpoint()).into());
+                }
+            }
+        }
+        initial = resolve()?;
     }
+    tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
     let (source_root, source_canonical) = initial.as_ref().map_or_else(
         || (root.clone(), canonical.clone()),
         |initial| (initial.source.path.clone(), initial.source.path.clone()),
@@ -801,6 +801,32 @@ pub(super) fn open_existing(
     } else {
         Ok(snapshot)
     }
+}
+
+fn finish_scoped_snapshot(
+    response: api::SnapshotResponse,
+    selected: &api::LocalDirectory,
+    tracker: &zdirstat::loading::LoadingTracker,
+) -> Result<Snapshot, FrameError> {
+    let snapshot = response
+        .snapshot
+        .ok_or("requested indexed directory is unavailable")?
+        .into_snapshot()?;
+    if snapshot.root().id != selected.directory.id
+        || snapshot.root().path != selected.directory.path
+    {
+        return Err("requested indexed directory changed while loading; retry".into());
+    }
+    tracker.update(
+        zdirstat::loading::LoadingKind::RemoteIndex,
+        snapshot
+            .entries()
+            .filter(|entry| entry.kind == zdirstat::snapshot::EntryKind::File)
+            .count() as u64,
+        None,
+    );
+    tracker.finish();
+    Ok(snapshot)
 }
 
 pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {

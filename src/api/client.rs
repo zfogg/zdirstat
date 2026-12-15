@@ -718,11 +718,22 @@ impl Client {
         root: &Path,
         scope: &Path,
     ) -> Result<SnapshotResponse, Error> {
+        self.scoped_snapshot_at(root, scope, None).await
+    }
+
+    /// Fetch a scope at an expected committed revision, if supplied.
+    pub async fn scoped_snapshot_at(
+        &self,
+        root: &Path,
+        scope: &Path,
+        watermark: Option<Revision>,
+    ) -> Result<SnapshotResponse, Error> {
         self.post(
             "/v1/scoped-snapshot",
-            &super::ScopedSnapshotRequest {
+            &super::ScopedSnapshotAtRequest {
                 root: root.into(),
                 scope: scope.into(),
+                watermark,
             },
             false,
         )

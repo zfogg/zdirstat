@@ -28,7 +28,17 @@ def main():
         temp = pathlib.Path(temporary)
         root = temp / "root"
         root.mkdir()
-        (root / "sample.txt").write_bytes(b"x" * 32)
+        sample = root / "sample.txt"
+        sample.write_bytes(b"x" * 32)
+        busy = "--busy-race" in sys.argv[2:]
+        no_directory = "--legacy-no-directory" in sys.argv[2:]
+        race = (
+            busy or "--revision-race" in sys.argv[2:] or "--legacy-race" in sys.argv[2:]
+        )
+        expected_size = "66 B" if busy else "64 B" if race else "32 B"
+        race_enabled = threading.Event()
+        race_done = threading.Event()
+        scoped_statuses = []
         server = subprocess.Popen(
             [
                 str(binary),
@@ -83,13 +93,78 @@ def main():
             else:
                 raise TimeoutError("fixture index did not finish")
 
+            stale = urllib.request.Request(
+                endpoint + "/v1/scoped-snapshot",
+                data=json.dumps(
+                    {
+                        "root": "utf16le:" + str(root).encode("utf-16-le").hex(),
+                        "scope": "utf16le:" + str(root).encode("utf-16-le").hex(),
+                        "watermark": status["watermark"] + 1,
+                    }
+                ).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(stale, timeout=5).close()
+            except urllib.error.HTTPError as error:
+                if (
+                    error.code != 409
+                    or json.load(error).get("code") != "watermark_changed"
+                ):
+                    raise
+            else:
+                raise RuntimeError("scoped snapshot accepted a mismatched revision")
+
             class SlowProxy(http.server.BaseHTTPRequestHandler):
                 def log_message(self, *_args):
                     pass
 
                 def forward(self):
                     body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                    time.sleep(0.4)
+                    time.sleep(1.1 if self.path == "/v1/scoped-snapshot" else 0.4)
+                    if (
+                        no_directory
+                        and race_enabled.is_set()
+                        and self.path == "/v1/directory"
+                    ):
+                        data = b'{"code":"not_found","message":"unsupported"}'
+                        self.send_response(404)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                    if (
+                        race
+                        and self.path == "/v1/scoped-snapshot"
+                        and race_enabled.is_set()
+                    ):
+                        if (busy and len(scoped_statuses) < 3) or (
+                            not busy and not race_done.is_set()
+                        ):
+                            with urllib.request.urlopen(
+                                endpoint + "/v1/status", timeout=2
+                            ) as response:
+                                before = json.load(response)["watermark"]
+                            sample.write_bytes(
+                                b"y" * (64 + len(scoped_statuses) if busy else 64)
+                            )
+                            deadline = time.monotonic() + 10
+                            while time.monotonic() < deadline:
+                                with urllib.request.urlopen(
+                                    endpoint + "/v1/status", timeout=2
+                                ) as response:
+                                    if json.load(response)["watermark"] > before:
+                                        break
+                                time.sleep(0.1)
+                            else:
+                                raise TimeoutError("fixture update did not commit")
+                            race_done.set()
+                        if "--legacy-race" in sys.argv[2:]:
+                            request_body = json.loads(body)
+                            request_body.pop("watermark", None)
+                            body = json.dumps(request_body).encode()
                     request = urllib.request.Request(
                         endpoint + self.path,
                         data=body if self.command == "POST" else None,
@@ -106,6 +181,8 @@ def main():
                         response = error
                     with response:
                         data = response.read()
+                        if self.path == "/v1/scoped-snapshot" and race_enabled.is_set():
+                            scoped_statuses.append(response.status)
                         self.send_response(response.status)
                         self.send_header(
                             "Content-Type",
@@ -181,6 +258,8 @@ def main():
                     f"remote loading frames={frames}:\n" + "\n".join(screen.display)
                 )
             terminal.terminate(force=True)
+            if race or no_directory:
+                race_enabled.set()
             terminal = PtyProcess.spawn(
                 subprocess.list2cmdline(
                     [
@@ -219,12 +298,28 @@ def main():
                 terminal.isalive()
                 or terminal.exitstatus != 0
                 or len(frames) < 2
-                or "32 B" not in output
+                or expected_size not in output
+                or (
+                    not no_directory
+                    and not re.search(r"Loading index from server\s+0/1", output)
+                )
             ):
                 raise RuntimeError(
                     f"remote CLI loading failed: exit={terminal.exitstatus}, frames={frames}, output={output!r}"
                 )
             print("PASS: remote CLI loading animates before its indexed output")
+            if race and (
+                len(scoped_statuses) < 2
+                or ("--revision-race" in sys.argv[2:] and 409 not in scoped_statuses)
+                or (busy and scoped_statuses[:4] != [409, 409, 409, 200])
+            ):
+                raise RuntimeError(
+                    f"client did not retry the changed revision: {scoped_statuses}"
+                )
+            if race:
+                print(
+                    "PASS: a changed revision is retried before presenting indexed output"
+                )
 
             # Hold an exclusive rollback-journal lock briefly to make a real
             # local index read slow enough to observe without a large fixture.
@@ -291,7 +386,7 @@ def main():
                     deadline = time.monotonic() + 15
                     while time.monotonic() < deadline:
                         display = "\n".join(screen.display) if tui else output
-                        if "32 B" in display:
+                        if expected_size in display:
                             break
                         try:
                             text = events.get(timeout=0.1)

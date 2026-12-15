@@ -38,9 +38,11 @@ For a directory beneath an indexed root, the local reader and server can return
 a scoped snapshot without materializing the rest of the root. A scoped snapshot is
 limited to 100,000 entries and 64 MiB of encoded entry data. Older servers
 fall back to a full root snapshot, which has its own entry limit.
-When the CLI reads a local index, its loading total is the scoped count of
-indexed file paths, including hard-link aliases. It does not imply that a
-partial index contains every file on the filesystem.
+When the CLI reads a local or compatible remote index, its loading total is the
+scoped count of indexed file paths, including hard-link aliases. Remote reads
+check the index revision and retry if it changes; after repeated changes they
+fall back to an unpinned read with an unknown loading total. The count does not
+imply that a partial index contains every file on the filesystem.
 
 ## Install and configure
 
