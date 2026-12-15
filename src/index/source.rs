@@ -15,12 +15,36 @@ impl SnapshotSource for LocalIndexSource {
         progress: &dyn LoadingReporter,
         _publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
     ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        self.load_cancellable(progress, &|| false)
+    }
+}
+
+impl LocalIndexSource {
+    /// Stop reading a pinned index snapshot when its consumer closes.
+    pub(crate) fn load_cancellable(
+        &mut self,
+        progress: &dyn LoadingReporter,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), super::Error> {
+            if cancelled() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "local index loading cancelled",
+                )
+                .into())
+            } else {
+                Ok(())
+            }
+        }
+        check_cancelled(cancelled)?;
         let requested = std::path::absolute(&self.requested)?;
         let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
         let read = super::Index::read_existing(&self.database).map_err(|error| format!("cannot read local index {:?}: {error}. Start the indexer or use --server HOST --indexed to connect to the service.", self.database))?;
         let mut roots = read.roots()?;
         roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
         for root in roots {
+            check_cancelled(cancelled)?;
             let entry = match read.by_path(&root, &requested)? {
                 Some(entry) => Some(entry),
                 None if canonical != requested => read.by_path(&root, &canonical)?,
@@ -37,12 +61,14 @@ impl SnapshotSource for LocalIndexSource {
                 progress.set_total(entry.entry.descendants.files);
                 let snapshot = read
                     .snapshot_scope_with(&root, &entry.entry.path, |entry| {
+                        check_cancelled(cancelled)?;
                         if entry.entry.kind == EntryKind::File {
                             progress.advance(1);
                         }
                         Ok(())
                     })?
                     .ok_or("the index has no committed snapshot yet")?;
+                check_cancelled(cancelled)?;
                 progress.finish();
                 return Ok(snapshot);
             }
@@ -52,5 +78,53 @@ impl SnapshotSource for LocalIndexSource {
             self.database
         )
         .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn cancelled_local_index_load_stops_without_finishing_or_mutating_the_index() {
+        struct CancelAfterFirst {
+            cancelled: AtomicBool,
+            finished: AtomicBool,
+        }
+        impl LoadingReporter for CancelAfterFirst {
+            fn advance(&self, _: u64) {
+                self.cancelled.store(true, Ordering::Release);
+            }
+            fn finish(&self) {
+                self.finished.store(true, Ordering::Release);
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("one"), b"one").unwrap();
+        std::fs::write(root.join("two"), b"two").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite3");
+        let index = super::super::Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let reporter = CancelAfterFirst {
+            cancelled: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+        };
+        let mut source = LocalIndexSource {
+            database,
+            requested: root,
+        };
+        let error = source
+            .load_cancellable(&reporter, &|| reporter.cancelled.load(Ordering::Acquire))
+            .unwrap_err();
+        assert!(
+            matches!(error.downcast_ref::<super::super::Error>(), Some(super::super::Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+        assert!(!reporter.finished.load(Ordering::Acquire));
+        assert_eq!(index.read().unwrap().watermark(), revision);
     }
 }

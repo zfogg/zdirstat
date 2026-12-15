@@ -2494,7 +2494,6 @@ impl LocalScanFeed {
 
     /// Load and follow a locally readable committed index without the API.
     pub fn start_index(root: PathBuf, database: PathBuf) -> io::Result<Self> {
-        use crate::loading::SnapshotSource;
         let tracker = Arc::new(LoadingTracker::new(LoadingKind::LocalIndex));
         let initial = LocalScanView {
             snapshot: None,
@@ -2545,8 +2544,12 @@ impl LocalScanFeed {
                                 database: database.clone(),
                                 requested: root.clone(),
                             };
-                            let result =
-                                source.load(tracker.as_ref(), &mut |_| ControlFlow::Continue(()));
+                            let result = source.load_cancellable(tracker.as_ref(), &|| {
+                                cancelled.load(Ordering::Acquire)
+                            });
+                            if cancelled.load(Ordering::Acquire) {
+                                break;
+                            }
                             updates.send_modify(|state| {
                                 state.active = false;
                                 state.progress = tracker.progress();
