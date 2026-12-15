@@ -294,6 +294,26 @@ fn windows_compatibility_entry_point_forwards_arguments_and_exit_status() {
 
 #[cfg(windows)]
 #[test]
+fn windows_system_registration_update_is_fenced() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let output = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-File"])
+        .arg(root.join("tests/windows_service_registration.ps1"))
+        .env(
+            "ZDIRSTAT_WINDOWS_SCRIPT",
+            root.join("service/windows/service.ps1"),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_named_instances_use_distinct_program_directories() {
     let script =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");

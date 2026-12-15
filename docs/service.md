@@ -34,8 +34,10 @@ Stop and uninstall preserve configuration and index data.
 If the installed executable is missing, `service stop` and `service uninstall`
 use the invoking executable to verify the writer lease before completing. Start
 and restart require the installed executable.
-On Unix, reinstalling can restore a missing executable after stopping the
-registered instance and checking its writer lease; existing config and data are retained.
+Reinstalling can restore a missing executable after stopping the registered
+instance and checking its writer lease; existing config and data are retained.
+On Windows, changing an existing system instance's installation directory
+requires uninstalling that registration first.
 Use `--name NAME` on each lifecycle command to manage a separate named instance;
 the default name is `zdirstat`.
 

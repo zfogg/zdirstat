@@ -166,6 +166,10 @@ function Get-ControlExecutable {
         $fallback = Absolute-Path $options['ControlBinary']
         if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
     }
+    if ($action -eq 'Install' -and $options.ContainsKey('Binary')) {
+        $fallback = Absolute-Path $options['Binary']
+        if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
+    }
     throw "The installed executable is missing at '$executable'; provide a zdirstat executable to check the writer lease."
 }
 
@@ -225,6 +229,16 @@ function Assert-Installed([switch] $RequireExecutable) {
             throw "No matching Scheduled Task registration for $backendName."
         }
     }
+}
+
+function Update-SystemRegistration([object] $Existing, [string] $Desired) {
+    if ($Existing.PathName -ceq $Desired) { return }
+    $current = Find-Service
+    if (!$current -or $current.PathName -cne $Existing.PathName -or $current.StartName -notmatch '^(LocalSystem|\.\\LocalSystem)$') {
+        throw 'The SCM registration changed during reinstall; retry after inspecting it.'
+    }
+    $result = Invoke-CimMethod -InputObject $current -MethodName Change -Arguments @{ PathName = $Desired }
+    if ($result.ReturnValue -ne 0) { throw "SCM registration update failed with code $($result.ReturnValue)." }
 }
 
 function Start-Instance {
@@ -366,6 +380,10 @@ try {
         if ($values['--service-manager'] -ne 'windows' -or $values['--service-scope'] -ne $scope -or $values['--service-name'] -ne $backendName) { throw "Existing registration does not match $backendName." }
         $executable = Absolute-Path $parts[0]
         $program = Split-Path -Parent $executable
+        if ($action -eq 'Install' -and $options.ContainsKey('InstallDir') -and
+            !( [StringComparer]::OrdinalIgnoreCase.Equals((Absolute-Path $options['InstallDir']).TrimEnd('\'), $program.TrimEnd('\')) )) {
+            throw 'The existing service uses a different installation directory. Uninstall it before selecting a new directory.'
+        }
         $config = Absolute-Path $values['--config']
         $configDirectory = Split-Path -Parent $config
         $data = Absolute-Path $values['--data-dir']
@@ -398,7 +416,7 @@ try {
             }
             $source = Absolute-Path $options['Binary']
             if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Executable unavailable at '$source'." }
-            if ($registration -or $task) { throw 'Uninstall the existing registration before reinstalling.' }
+            if ($registration -or $task) { Assert-Installed }
             if ($scope -eq 'system' -and !$stage -and
                 (Get-CimInstance -ClassName Win32_Service -Filter "Name='$name-system'")) {
                 throw "The legacy $name-system service is still registered. Stop and remove it before installing $name; preserve its configuration and index."
@@ -417,7 +435,7 @@ try {
                 Ensure-Directory $data
                 Assert-AdminOnlyInstallPath $data
                 $profileCandidate = if ($name -eq 'zdirstat') { $profileData } else { '' }
-                Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $config $legacyData (Join-Path $legacyConfigDirectory 'config.toml')
+                if (!$registration) { Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $config $legacyData (Join-Path $legacyConfigDirectory 'config.toml') }
             } elseif (!$stage -and (Test-Path -LiteralPath $legacyData -PathType Container) -and !(Test-Path -LiteralPath $data)) {
                 if (($scope -eq 'system' -and (Find-Service)) -or ($scope -eq 'user' -and (Find-Task))) {
                     throw 'Uninstall the existing service before migrating its state to the new locations.'
@@ -468,6 +486,7 @@ try {
                     [IO.File]::WriteAllText($config, "[daemon]`nroots = []`n`n[api]`nport = 8118`n")
                 }
             }
+            if ($registration -or $task) { Stop-Instance }
             if ($scope -eq 'system') {
                 $hash = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $config))).Replace('-', '')
                 $approvedHash = $hash
@@ -514,6 +533,8 @@ try {
                         StartName = $identity; StartPassword = ''; DesktopInteract = $false
                     }
                     if ($result.ReturnValue -ne 0) { throw "SCM registration failed with code $($result.ReturnValue)." }
+                } else {
+                    Update-SystemRegistration $registration $commandLine
                 }
             } elseif (!(Find-Task)) {
                 $taskAction = New-ScheduledTaskAction -Execute $executable -Argument $daemonArguments -WorkingDirectory $data
@@ -521,6 +542,8 @@ try {
                 $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
                 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
                 Register-ScheduledTask -TaskName $backendName -Action $taskAction -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+            } else {
+                Enable-ScheduledTask -TaskName $backendName | Out-Null
             }
             Assert-Installed -RequireExecutable
             Write-Host 'State installed'
