@@ -1955,8 +1955,16 @@ struct DirectFileRefresh<P> {
 /// after the final page and must discard all pages if a later step fails.
 #[allow(dead_code)]
 struct DirectFilePage {
-    observations: Vec<crate::scan::Observation>,
+    observations: Vec<DirectFileObservation>,
     totals: Option<DirectFileTotals>,
+}
+
+/// Preserve the exact parent, sequence-bearing file reference and native name
+/// for each page item; a filesystem object can have more than one hard link.
+#[allow(dead_code)]
+struct DirectFileObservation {
+    link: LinkIdentity,
+    observation: crate::scan::Observation,
 }
 
 #[allow(dead_code)]
@@ -2100,7 +2108,10 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
                 } else if item.kind == crate::snapshot::EntryKind::File {
                     self.files.observe(&item)?;
                 }
-                observations.push(item);
+                observations.push(DirectFileObservation {
+                    link,
+                    observation: item,
+                });
             }
             self.names
                 .execute_batch("COMMIT")
@@ -5373,7 +5384,7 @@ mod tests {
             )
             .unwrap();
         let reference = sample.expect("sample directory missing");
-        let mut expected_files = std::collections::HashSet::new();
+        let mut expected_files = std::collections::HashMap::new();
         let mut expected_directories = std::collections::HashMap::new();
         index
             .visit_children(
@@ -5385,7 +5396,7 @@ mod tests {
                         if child.directory {
                             expected_directories.insert(name, child.reference);
                         } else {
-                            expected_files.insert(name);
+                            expected_files.insert(name, child.reference);
                         }
                     }
                     ControlFlow::Continue(())
@@ -5446,12 +5457,15 @@ mod tests {
             expected_directories.len() as u64,
         )
         .unwrap();
-        let mut emitted_files = std::collections::HashSet::new();
+        let mut emitted_files = std::collections::HashMap::new();
         let totals = loop {
             let page = refresh
                 .step_page(&source, &frontier, 128, 32, || ControlFlow::Continue(()))
                 .unwrap();
-            for observation in page.observations {
+            for item in page.observations {
+                assert_eq!(item.link.parent, reference);
+                assert_eq!(item.observation.path, root.join(&item.link.name));
+                let observation = item.observation;
                 if observation.kind == crate::snapshot::EntryKind::File {
                     if observation
                         .path
@@ -5468,6 +5482,7 @@ mod tests {
                             .to_str()
                             .unwrap()
                             .to_owned(),
+                        item.link.reference,
                     );
                 }
             }
@@ -7500,7 +7515,9 @@ mod tests {
         assert!(
             observations
                 .iter()
-                .all(|item| item.bytes.apparent == Bytes::Known(7))
+                .all(|item| item.observation.bytes.apparent == Bytes::Known(7)
+                    && item.link.parent == (1_u64 << 48)
+                    && item.observation.path.file_name() == Some(item.link.name.as_os_str()))
         );
         assert_eq!(
             (result.files, result.apparent, result.apparent_known),
