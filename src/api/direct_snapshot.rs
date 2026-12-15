@@ -2,7 +2,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
@@ -156,6 +159,52 @@ struct StreamTask(tokio::task::JoinHandle<Result<(), Error>>);
 impl Drop for StreamTask {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+struct CancelJob(Arc<AtomicBool>);
+impl Drop for CancelJob {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+/// Keep receiving invalidations while the CPU-bound snapshot is built. A
+/// failed stream cancels and joins the worker before another attempt starts.
+async fn run_snapshot_job<T, F>(stream: &mut Option<StreamTask>, job: F) -> Result<T, Error>
+where
+    T: Send + 'static,
+    F: FnOnce(Arc<AtomicBool>) -> Result<T, Error> + Send + 'static,
+{
+    let cancel = CancelJob(Arc::new(AtomicBool::new(false)));
+    let worker_cancel = cancel.0.clone();
+    let mut worker = tokio::task::spawn_blocking(move || job(worker_cancel));
+    loop {
+        tokio::select! {
+            result = &mut worker => {
+                return result.map_err(|error| Error::Protocol(format!("direct snapshot worker failed: {error}")))?;
+            }
+            result = async { match stream.as_mut() { Some(task) => Some((&mut task.0).await), None => std::future::pending().await } } => {
+                let Some(result) = result else { unreachable!() };
+                let result = result.map_err(|error| Error::Protocol(format!("direct MFT stream task failed: {error}"))).and_then(|value| value);
+                match result {
+                    Ok(()) => *stream = None,
+                    Err(error) => {
+                        cancel.0.store(true, Ordering::Release);
+                        let _ = (&mut worker).await;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), Error> {
+    if cancel.load(Ordering::Acquire) {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
     }
 }
 
@@ -414,7 +463,12 @@ async fn load_mode(
     }
     let updates = pending.lock().map_err(|_| Error::DirectResnapshot)?.take();
     apply_pending_updates(&mut entries, updates)?;
-    let snapshot = materialize(handle.id, entries, parents, started, handle.continuity)?;
+    let root_id = handle.id;
+    let continuity = handle.continuity;
+    let snapshot = run_snapshot_job(&mut stream, move |cancel| {
+        materialize(root_id, entries, parents, started, continuity, &cancel)
+    })
+    .await?;
     // Materializing a large tree can take time, too. Do not publish a view
     // whose generation was revoked while calculating its aggregates.
     client
@@ -441,13 +495,18 @@ fn materialize(
     parents: Vec<usize>,
     started: SystemTime,
     continuity: super::direct_mft::DirectContinuity,
+    cancel: &AtomicBool,
 ) -> Result<Snapshot, Error> {
+    check_cancelled(cancel)?;
     if parents.len() != entries.len() {
         return Err(Error::DirectResnapshot);
     }
-    attribute_provisional_files(&mut entries)?;
+    attribute_provisional_files(&mut entries, cancel)?;
     let mut totals = vec![(None::<u64>, None::<u64>); entries.len()];
     for (index, entry) in entries.iter_mut().enumerate() {
+        if index % 1024 == 0 {
+            check_cancelled(cancel)?;
+        }
         if entry.kind != EntryKind::Directory {
             totals[index] = (
                 partial(entry.subtree_bytes.apparent)?,
@@ -458,6 +517,9 @@ fn materialize(
         }
     }
     for index in (0..entries.len()).rev() {
+        if index % 1024 == 0 {
+            check_cancelled(cancel)?;
+        }
         let parent_index = parents[index];
         if parent_index == usize::MAX
             && entries[index].id == root
@@ -498,7 +560,10 @@ fn materialize(
         }
     }
     drop(parents);
-    for (entry, (apparent, allocated)) in entries.iter_mut().zip(totals) {
+    for (index, (entry, (apparent, allocated))) in entries.iter_mut().zip(totals).enumerate() {
+        if index % 1024 == 0 {
+            check_cancelled(cancel)?;
+        }
         if entry.kind == EntryKind::Directory {
             entry.coverage = Coverage::Partial;
             entry.subtree_bytes = ByteSizes {
@@ -518,7 +583,8 @@ fn materialize(
                 .into(),
         }]
     };
-    Snapshot::new(
+    check_cancelled(cancel)?;
+    let snapshot = Snapshot::new(
         root,
         entries,
         SnapshotTimes {
@@ -529,13 +595,16 @@ fn materialize(
         ByteAttribution::OncePerObject,
         issues,
     )
-    .map_err(|error| Error::Protocol(format!("invalid direct MFT snapshot: {error}")))
+    .map_err(|error| Error::Protocol(format!("invalid direct MFT snapshot: {error}")))?;
+    check_cancelled(cancel)?;
+    Ok(snapshot)
 }
 
 // Once the complete requested tree has been read, its verified object IDs
 // let us choose the same lexical hard-link owner as the local scanner. This
 // does not prove that the live volume was stable; every amount stays partial.
-fn attribute_provisional_files(entries: &mut [Entry]) -> Result<(), Error> {
+fn attribute_provisional_files(entries: &mut [Entry], cancel: &AtomicBool) -> Result<(), Error> {
+    check_cancelled(cancel)?;
     // Sort entry indices instead of retaining a map containing a full object
     // record for every file. The temporary storage is one usize per file and
     // is released before the snapshot's aggregate maps are built.
@@ -550,10 +619,12 @@ fn attribute_provisional_files(entries: &mut [Entry]) -> Result<(), Error> {
         let id = entries[index].object.expect("selected object identity");
         (id.volume, id.file)
     });
+    check_cancelled(cancel)?;
     let same_object = |left: &usize, right: &usize| entries[*left].object == entries[*right].object;
     // Validate every group before changing any entries. A conflicting later
     // group must not leave a partially attributed snapshot behind.
     for group in order.chunk_by(same_object) {
+        check_cancelled(cancel)?;
         let first = &entries[group[0]];
         let known = |value| match value {
             Bytes::Known(value) | Bytes::Partial(value) => Some(value),
@@ -563,7 +634,10 @@ fn attribute_provisional_files(entries: &mut [Entry]) -> Result<(), Error> {
         let mut allocated = known(first.observed_bytes.allocated);
         let mut modified = first.modified_at;
         let mut created = first.created_at;
-        for &index in &group[1..] {
+        for (offset, &index) in group[1..].iter().enumerate() {
+            if offset % 1024 == 0 {
+                check_cancelled(cancel)?;
+            }
             let entry = &entries[index];
             let next_apparent = known(entry.observed_bytes.apparent);
             let next_allocated = known(entry.observed_bytes.allocated);
@@ -590,6 +664,7 @@ fn attribute_provisional_files(entries: &mut [Entry]) -> Result<(), Error> {
     };
     let mut start = 0;
     while start < order.len() {
+        check_cancelled(cancel)?;
         let first = order[start];
         let identity = entries[first].object;
         let bytes = entries[first].observed_bytes;
@@ -597,6 +672,9 @@ fn attribute_provisional_files(entries: &mut [Entry]) -> Result<(), Error> {
         let mut consistent = true;
         let mut end = start;
         while end < order.len() && entries[order[end]].object == identity {
+            if end % 1024 == 0 {
+                check_cancelled(cancel)?;
+            }
             let index = order[end];
             consistent &= entries[index].observed_bytes == bytes;
             if entries[index].path < entries[owner].path {
@@ -604,7 +682,10 @@ fn attribute_provisional_files(entries: &mut [Entry]) -> Result<(), Error> {
             }
             end += 1;
         }
-        for &index in &order[start..end] {
+        for (offset, &index) in order[start..end].iter().enumerate() {
+            if offset % 1024 == 0 {
+                check_cancelled(cancel)?;
+            }
             entries[index].subtree_bytes = unknown;
         }
         if consistent {
@@ -630,6 +711,81 @@ fn partial(value: Bytes) -> Result<Option<u64>, Error> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn snapshot_job_receives_invalidation_and_joins_cancelled_worker() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (exited, done) = tokio::sync::oneshot::channel();
+        let mut stream = Some(StreamTask(tokio::spawn(async move {
+            ready.await.unwrap();
+            Err(Error::DirectResnapshot)
+        })));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_snapshot_job(&mut stream, move |cancel| {
+                started.send(()).unwrap();
+                while !cancel.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                exited.send(()).unwrap();
+                Err::<(), _>(Error::Cancelled)
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(Error::DirectResnapshot)));
+        done.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_snapshot_job_cancels_blocking_worker() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (exited, done) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            run_snapshot_job(&mut None, move |cancel| {
+                started.send(()).unwrap();
+                while !cancel.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                exited.send(()).unwrap();
+                Err::<(), _>(Error::Cancelled)
+            })
+            .await
+        });
+        ready.await.unwrap();
+        task.abort();
+        tokio::time::timeout(Duration::from_secs(2), done)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn finished_legacy_stream_does_not_cancel_snapshot_job() {
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let released = Arc::new(AtomicBool::new(false));
+        let stream_released = released.clone();
+        let mut stream = Some(StreamTask(tokio::spawn(async move {
+            ready.await.unwrap();
+            stream_released.store(true, Ordering::Release);
+            Ok(())
+        })));
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_snapshot_job(&mut stream, move |cancel| {
+                started.send(()).unwrap();
+                while !released.load(Ordering::Acquire) {
+                    check_cancelled(&cancel)?;
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                Ok(7)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result, 7);
+    }
+
     #[test]
     fn hard_link_attribution_rejects_conflicting_later_timestamps() {
         let temporary = tempfile::tempdir().unwrap();
@@ -643,7 +799,7 @@ mod tests {
         third.path = temporary.path().join("third");
         third.modified_at = Some(SystemTime::UNIX_EPOCH + Duration::from_secs(2));
         assert!(matches!(
-            attribute_provisional_files(&mut [first, second, third]),
+            attribute_provisional_files(&mut [first, second, third], &AtomicBool::new(false)),
             Err(Error::DirectResnapshot)
         ));
     }
@@ -664,7 +820,7 @@ mod tests {
         let mut entries = [first, second, third];
         let before = entries.clone();
         assert!(matches!(
-            attribute_provisional_files(&mut entries),
+            attribute_provisional_files(&mut entries, &AtomicBool::new(false)),
             Err(Error::DirectResnapshot)
         ));
         assert_eq!(entries, before);
@@ -689,7 +845,7 @@ mod tests {
             });
             entries.push(entry);
         }
-        attribute_provisional_files(&mut entries).unwrap();
+        attribute_provisional_files(&mut entries, &AtomicBool::new(false)).unwrap();
         assert_eq!(entries[0].subtree_bytes.apparent, Bytes::Unknown);
         assert_eq!(entries[1].subtree_bytes.apparent, Bytes::Partial(20));
         assert_eq!(entries[2].subtree_bytes.apparent, Bytes::Partial(10));
@@ -950,6 +1106,7 @@ mod tests {
             vec![usize::MAX, 0],
             SystemTime::now(),
             super::super::direct_mft::DirectContinuity::Observed,
+            &AtomicBool::new(false),
         )
         .unwrap();
         assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(7));
@@ -1087,6 +1244,7 @@ mod tests {
             vec![usize::MAX, 0, 1, 1],
             SystemTime::now(),
             super::super::direct_mft::DirectContinuity::Observed,
+            &AtomicBool::new(false),
         )
         .unwrap();
         assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(7));
@@ -1129,6 +1287,7 @@ mod tests {
                 vec![usize::MAX, 2, 0],
                 SystemTime::now(),
                 super::super::direct_mft::DirectContinuity::Fenced,
+                &AtomicBool::new(false),
             )
             .is_err()
         );
@@ -1148,6 +1307,7 @@ mod tests {
                 vec![usize::MAX, 0],
                 SystemTime::now(),
                 super::super::direct_mft::DirectContinuity::Fenced,
+                &AtomicBool::new(false),
             )
             .is_err()
         );
@@ -1189,6 +1349,7 @@ mod tests {
                     parents,
                     SystemTime::now(),
                     super::super::direct_mft::DirectContinuity::Observed,
+                    &AtomicBool::new(false),
                 ),
                 Err(Error::DirectResnapshot)
             ));

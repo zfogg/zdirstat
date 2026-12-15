@@ -415,6 +415,8 @@ loading; conflicting identities, excessive buffered updates, or a newer update d
 materialization require a fresh snapshot. The client retries an invalidated snapshot at most twice,
 discarding the earlier attempt and resetting its loading progress. Its current limits are one million entries and 256 MiB
 of native paths. Stream delivery and filesystem notifications do not prove atomic live continuity.
+Aggregation runs separately from the stream reader, so invalidation can cancel an in-progress build.
+Cancellation is cooperative; sorting and final snapshot construction finish their current operation first.
 After the requested tree has been read, its text snapshot attributes each verified filesystem
 object to one lexical hard-link path. Conflicting observations invalidate the attempt; all
 resulting totals remain provisional.
