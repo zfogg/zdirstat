@@ -816,6 +816,17 @@ impl LocalScanFeed {
     /// service instance on navigation.
     pub fn start_direct(client: crate::api::Client, root: PathBuf, live: bool) -> io::Result<Self> {
         use crate::api::source::{DirectMftPageSource, IncrementalDirectorySource};
+        let local = client.is_in_process();
+        let root_kind = if local {
+            LoadingKind::LocalMftRoot
+        } else {
+            LoadingKind::RemoteMftRoot
+        };
+        let directory_kind = if local {
+            LoadingKind::LocalMftDirectory
+        } else {
+            LoadingKind::RemoteMftDirectory
+        };
         let placeholder = Self::placeholder(&root)?;
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
@@ -824,7 +835,7 @@ impl LocalScanFeed {
             remote_follow: None,
             authority: None,
             progress: LoadingProgress {
-                kind: LoadingKind::RemoteMftRoot,
+                kind: root_kind,
                 completed: 0,
                 total: None,
             },
@@ -846,7 +857,7 @@ impl LocalScanFeed {
             let mut last_browse_path = None::<PathBuf>;
             loop {
                 let result: Result<(), DirectFeedError> = runtime.block_on(async {
-                    let tracker = LoadingTracker::new(LoadingKind::RemoteMftRoot);
+                    let tracker = LoadingTracker::new(root_kind);
                     let opening = client.wait_for_direct_mft_directory(&root, 1_000_000, &tracker, || cancelled.load(Ordering::Acquire));
                     tokio::pin!(opening);
                     let handle = loop {
@@ -874,7 +885,10 @@ impl LocalScanFeed {
                                 }
                             },
                             _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                                let progress = tracker.progress();
+                                let mut progress = tracker.progress();
+                                if local && progress.kind == LoadingKind::RemoteMftRoot {
+                                    progress.kind = LoadingKind::LocalMftRoot;
+                                }
                                 updates.send_if_modified(|state| { if state.progress == progress { false } else { state.progress = progress; true } });
                             }
                         }
@@ -896,7 +910,7 @@ impl LocalScanFeed {
                     };
                     let mut source = DirectMftPageSource::new(client.clone(), handle, 256).map_err(direct_feed_error)?;
                     updates.send_modify(|state| {
-                        state.progress = LoadingProgress { kind: LoadingKind::RemoteMftDirectory, completed: 0, total: None };
+                        state.progress = LoadingProgress { kind: directory_kind, completed: 0, total: None };
                     });
                     let desired = || requested.lock().map(|value| value.directory.unwrap_or(base)).map_err(|_| "direct MFT navigation state is unavailable".to_owned());
                     let mut finished = false;
@@ -928,7 +942,7 @@ impl LocalScanFeed {
                                         let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
                                         updates.send_modify(|state| {
                                             state.snapshot = Some(Arc::new(snapshot));
-                                            state.progress = LoadingProgress { kind: LoadingKind::RemoteMftDirectory, completed: count, total: finished.then_some(count) };
+                                            state.progress = LoadingProgress { kind: directory_kind, completed: count, total: finished.then_some(count) };
                                             state.problem = None;
                                         });
                                     }
@@ -1010,7 +1024,7 @@ impl LocalScanFeed {
                                     let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
                                     updates.send_modify(|state| {
                                         state.snapshot = Some(Arc::new(snapshot));
-                                        state.progress = LoadingProgress { kind: LoadingKind::RemoteMftDirectory, completed: count, total: (!page.has_more).then_some(count) };
+                                        state.progress = LoadingProgress { kind: directory_kind, completed: count, total: (!page.has_more).then_some(count) };
                                         state.active = page.has_more;
                                         state.problem = None;
                                     });
@@ -1055,7 +1069,7 @@ impl LocalScanFeed {
                             state.remote_follow = None;
                             state.paged_ready = None;
                             state.active = true; state.following = true;
-                            state.progress = LoadingProgress { kind: LoadingKind::RemoteMftRoot, completed: 0, total: None };
+                            state.progress = LoadingProgress { kind: root_kind, completed: 0, total: None };
                             state.problem = Some(format!("Stale view; reconnecting: {error}"));
                         });
                         let deadline = Instant::now() + backoff;

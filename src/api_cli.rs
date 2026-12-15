@@ -856,6 +856,39 @@ pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
     Ok(crate::index_cli::default_data_dir()?.join("index.sqlite3"))
 }
 
+/// A named index is authoritative. Otherwise prefer an existing indexed
+/// scope, and use a local MFT reader only when MFT mode was selected and the
+/// default database has no matching scope. Database errors remain errors.
+pub(super) fn use_local_mft(args: &ArgMatches, requested: &Path) -> Result<bool, FrameError> {
+    if args.get_one::<PathBuf>("index-file").is_some()
+        || !args
+            .get_one::<String>("scan-method")
+            .is_some_and(|method| method == "mft")
+    {
+        return Ok(false);
+    }
+    let database = local_database(args)?;
+    match fs::symlink_metadata(&database) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => {
+            return Err(format!("cannot inspect local index {database:?}: {error}").into());
+        }
+        Ok(_) => {}
+    }
+    let read = Index::read_existing(&database)
+        .map_err(|error| format!("cannot read local index {database:?}: {error}"))?;
+    let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
+    let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    for source in read.roots()? {
+        if read.by_path(&source, &root)?.is_some()
+            || (canonical != root && read.by_path(&source, &canonical)?.is_some())
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn require_refreshed_entries(snapshot: Snapshot) -> Result<Snapshot, FrameError> {
     if snapshot.entries().any(|entry| entry.stale) {
         return Err("refresh retained stale entries; a refreshed-only view is unavailable".into());
@@ -997,7 +1030,20 @@ pub(super) fn open_local_existing(
     use zdirstat::loading::{LoadingKind, SnapshotSource};
     let database = local_database(args)?;
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
-    let (tracker, _animation) = loading(args, LoadingKind::LocalIndex);
+    let use_mft = use_local_mft(args, &root)?;
+    let (tracker, _animation) = loading(
+        args,
+        if use_mft {
+            LoadingKind::LocalMftRoot
+        } else {
+            LoadingKind::LocalIndex
+        },
+    );
+    if use_mft {
+        return api::LocalDirectMftSource { root }.load(tracker.as_ref(), &mut |_| {
+            std::ops::ControlFlow::Continue(())
+        });
+    }
     let mut source = zdirstat::index::source::LocalIndexSource {
         database,
         requested: root,

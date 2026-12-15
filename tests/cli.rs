@@ -1047,6 +1047,83 @@ fn explicit_local_index_uses_existing_data_until_refresh_is_requested() {
     assert!(String::from_utf8_lossy(&refreshed.stdout).contains("Apparent: 11 B"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn local_indexed_mft_uses_matching_database_or_reports_unavailable_without_walking() {
+    use std::ops::ControlFlow;
+    use zdirstat::index::Index;
+
+    // The test redirects the user-scope database and needs a non-NTFS root.
+    // SAFETY: geteuid has no arguments or side effects.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let filesystem = Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    let filesystem = String::from_utf8_lossy(&filesystem.stdout).to_lowercase();
+    if filesystem.contains("fuse") || filesystem.contains("ntfs") {
+        return;
+    }
+    let root = temp.path().join("root");
+    let other = temp.path().join("other");
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(root.join("file"), b"old").unwrap();
+    let database = state.join("zdirstat/zdirstat/index.sqlite3");
+    let run = |scope: &Path, explicit: Option<&Path>| {
+        let mut command = zdirstat();
+        command
+            .args(["--indexed", "--scan-method", "mft", "--metric", "apparent"])
+            .arg(scope)
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", &state)
+            .current_dir(temp.path());
+        if let Some(path) = explicit {
+            command.arg("--index-file").arg(path);
+        }
+        command.output().unwrap()
+    };
+
+    let unavailable = run(&root, None);
+    assert!(!unavailable.status.success());
+    let error = String::from_utf8_lossy(&unavailable.stderr);
+    assert!(
+        error.contains("cannot read local MFT") && error.contains("--server"),
+        "{error}"
+    );
+    assert!(!database.exists());
+
+    let explicit = run(&root, Some(&temp.path().join("missing.sqlite3")));
+    assert!(!explicit.status.success());
+    let error = String::from_utf8_lossy(&explicit.stderr);
+    assert!(
+        error.contains("cannot read local index") && !error.contains("cannot read local MFT"),
+        "{error}"
+    );
+
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let index = Index::open(&database).unwrap();
+    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    let revision = index.commit(&[update]).unwrap().unwrap().revision;
+    fs::write(root.join("file"), b"new contents").unwrap();
+    let existing = run(&root, None);
+    assert_success(&existing);
+    assert!(String::from_utf8_lossy(&existing.stdout).contains("Apparent: 3 B"));
+
+    let unmatched = run(&other, None);
+    assert!(!unmatched.status.success());
+    assert!(String::from_utf8_lossy(&unmatched.stderr).contains("cannot read local MFT"));
+    assert_eq!(index.read().unwrap().watermark(), revision);
+}
+
 #[test]
 fn read_only_requires_interactive_mode() {
     let output = zdirstat().arg("--read-only").output().unwrap();

@@ -54,6 +54,11 @@ pub enum LoadingKind {
     IndexMigration,
     RemoteIndex,
     RemoteIndexBytes,
+    /// Client-side labels for a socket-free MFT reader.
+    #[serde(skip)]
+    LocalMftRoot,
+    #[serde(skip)]
+    LocalMftDirectory,
     RemoteMftRoot,
     RemoteMftDirectory,
 }
@@ -67,6 +72,8 @@ impl LoadingKind {
             Self::IndexMigration => "Copying index",
             Self::RemoteIndex => "Loading index from server",
             Self::RemoteIndexBytes => "Downloading index bytes",
+            Self::LocalMftRoot => "Checking local MFT root entries",
+            Self::LocalMftDirectory => "Loading local MFT directory entries",
             Self::RemoteMftRoot => "Checking server MFT root entries",
             Self::RemoteMftDirectory => "Loading server MFT directory entries",
         }
@@ -201,7 +208,10 @@ pub fn progress_line_for_width(
         LoadingKind::LocalIndex | LoadingKind::RemoteIndex => "Loading",
         LoadingKind::RemoteIndexBytes => "Downloading bytes",
         LoadingKind::IndexMigration => "Copying",
-        LoadingKind::RemoteMftRoot | LoadingKind::RemoteMftDirectory => "MFT loading",
+        LoadingKind::LocalMftRoot
+        | LoadingKind::LocalMftDirectory
+        | LoadingKind::RemoteMftRoot
+        | LoadingKind::RemoteMftDirectory => "MFT loading",
     };
     let total = progress
         .total

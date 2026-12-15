@@ -924,6 +924,29 @@ fn dispatch(
             let config = config_cli::startup(options)?;
             let database = api_cli::local_database(options)?;
             let requested = std::path::absolute(local_input::expand_home(root)?)?;
+            if api_cli::use_local_mft(options, &requested)? {
+                if options.get_flag("local-file-actions")
+                    || options.get_flag("trust-local-cleanup-index")
+                    || options
+                        .get_many::<PathBuf>("trust-local-cleanup-root")
+                        .is_some()
+                {
+                    return Err("local direct MFT views do not support file or cleanup actions; use a committed index".into());
+                }
+                let direct = zdirstat::api::LocalDirectMft::open(&requested)?;
+                return tui::run_direct_appearance(
+                    direct.client(),
+                    direct.root().to_owned(),
+                    false,
+                    map_options,
+                    TerminalMapSource::new(output_palette),
+                    config,
+                    config_cli::scope(options),
+                    output_palette,
+                    fps,
+                    appearance,
+                );
+            }
             let cleanup_roots = options
                 .get_many::<PathBuf>("trust-local-cleanup-root")
                 .into_iter()

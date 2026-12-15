@@ -14,6 +14,7 @@ mod forced_refresh;
 mod foreground;
 mod freshness_session;
 mod listener;
+mod local_direct;
 mod local_index;
 mod local_refresh;
 mod scoped_search;
@@ -56,6 +57,7 @@ pub use forced_refresh::{
 pub(crate) use forced_refresh::{stream_forced_refresh_browsing, stream_initial_scan_browsing};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
+pub use local_direct::{LocalDirectMft, LocalDirectMftSource};
 pub use local_index::{LocalDirectory, LocalIndex};
 pub use server::{Api, BridgeDirectReservation, PublishError};
 

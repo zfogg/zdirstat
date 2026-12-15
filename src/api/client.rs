@@ -708,6 +708,11 @@ impl Client {
         format!("{scheme}://{}", self.authority)
     }
 
+    /// Whether requests use an in-process transport instead of a network socket.
+    pub fn is_in_process(&self) -> bool {
+        self.in_process.is_some()
+    }
+
     pub async fn snapshot(&self, root: &Path) -> Result<SnapshotResponse, Error> {
         self.post("/v1/snapshot", &RootRequest { root: root.into() }, false)
             .await
