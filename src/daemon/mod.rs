@@ -47,6 +47,7 @@ const WATCH_CHECK: Duration = Duration::from_secs(2);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRTY_BRANCHES: usize = 64;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
+const MANAGED_CHANGE_BATCH_INTERVAL: Duration = Duration::from_millis(500);
 const PREVIEW_ENTRY_LIMIT: usize = 20_000;
 static PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(1);
 static QUEUE_DEPTH: Level = Level::new("zdirstat.daemon.queue.depth", "{job}");
@@ -267,10 +268,10 @@ impl RootState {
             self.managed_change_gate = Some(if first {
                 now
             } else {
-                now + Duration::from_secs(600)
+                now + MANAGED_CHANGE_BATCH_INTERVAL
             });
         } else if !self.managed_initial_pending && self.managed_batch.is_empty() {
-            self.managed_change_gate = Some(now + Duration::from_secs(600));
+            self.managed_change_gate = Some(now + MANAGED_CHANGE_BATCH_INTERVAL);
         }
     }
 
@@ -2872,6 +2873,31 @@ mod tests {
     }
 
     #[test]
+    fn managed_watcher_resumes_promptly_after_a_full_refresh() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_path_buf()]).unwrap();
+        let root = handle.roots()[0].clone();
+        let now = Instant::now();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.finish_managed(true, now);
+            state.enqueue(&root, root.join("changed"), now);
+        }
+        assert!(take_job(&handle.0, None, now, ScanClass::Changed, None).is_none());
+        let (job, _, _) = take_job(
+            &handle.0,
+            None,
+            now + MANAGED_CHANGE_BATCH_INTERVAL,
+            ScanClass::Changed,
+            None,
+        )
+        .unwrap();
+        assert_eq!(job.path, root.join("changed"));
+    }
+
+    #[test]
     fn managed_batch_excludes_events_arriving_while_it_runs() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
@@ -2908,7 +2934,7 @@ mod tests {
             take_job(
                 &handle.0,
                 None,
-                now + Duration::from_secs(599),
+                now + MANAGED_CHANGE_BATCH_INTERVAL - Duration::from_millis(1),
                 ScanClass::Changed,
                 None
             )
@@ -2917,7 +2943,7 @@ mod tests {
         let (next, _, _) = take_job(
             &handle.0,
             None,
-            now + Duration::from_secs(600),
+            now + MANAGED_CHANGE_BATCH_INTERVAL,
             ScanClass::Changed,
             None,
         )
