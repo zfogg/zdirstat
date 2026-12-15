@@ -119,6 +119,7 @@ struct ExistingDirectPreviewState {
     epoch: u64,
     handle: Option<crate::api::DirectDirectoryHandle>,
     preview: Option<crate::api::direct_preview::DirectPreview>,
+    pinned: Option<Arc<crate::index::preview::PreviewHandle>>,
 }
 
 impl ExistingDirectPreview {
@@ -147,6 +148,9 @@ impl ExistingDirectPreview {
             return Ok(None);
         };
         let epoch = state.epoch;
+        if let Some(pinned) = &state.pinned {
+            return Ok(Some((epoch, handle, (**pinned).clone())));
+        }
         let preview = state
             .preview
             .as_mut()
@@ -157,6 +161,7 @@ impl ExistingDirectPreview {
         else {
             return Ok(None);
         };
+        state.pinned = Some(Arc::new(pinned.clone()));
         Ok(Some((epoch, handle, pinned)))
     }
 
@@ -173,6 +178,8 @@ impl ExistingDirectPreview {
             .ok_or(crate::api::Error::DirectResnapshot)?
             .path
             .clone();
+        // Release the cached read transaction before staging writes.
+        state.pinned = None;
         let preview = state
             .preview
             .as_mut()
@@ -229,6 +236,7 @@ impl crate::api::direct_snapshot::DirectReadObserver for ExistingDirectPreview {
             .map_err(|_| crate::api::Error::DirectResnapshot)?;
         state.epoch = state.epoch.saturating_add(1);
         state.handle = Some(handle.clone());
+        state.pinned = None;
         state.preview = Some(preview);
         self.invalid.store(false, Ordering::Release);
         Ok(())
@@ -240,6 +248,9 @@ impl crate::api::direct_snapshot::DirectReadObserver for ExistingDirectPreview {
             .state
             .lock()
             .map_err(|_| crate::api::Error::DirectResnapshot)?;
+        if !entries.is_empty() {
+            state.pinned = None;
+        }
         let preview = state
             .preview
             .as_mut()
@@ -274,6 +285,7 @@ impl crate::api::direct_snapshot::DirectReadObserver for ExistingDirectPreview {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.epoch = state.epoch.saturating_add(1);
         state.handle = None;
+        state.pinned = None;
         state.preview = None;
     }
 }
@@ -3257,9 +3269,17 @@ mod tests {
             .unwrap();
         observer.page(&[entry(0)]).unwrap();
         let (_, _, before) = observer.publish().unwrap().unwrap();
+        let cached = observer.state.lock().unwrap().pinned.clone().unwrap();
+        observer.publish().unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            &cached,
+            observer.state.lock().unwrap().pinned.as_ref().unwrap()
+        ));
+        drop(cached);
         pending.push(vec![entry(1)], Vec::new()).unwrap();
         pending.push(vec![entry(2)], Vec::new()).unwrap();
         assert!(observer.follow(&mut pending).unwrap());
+        assert!(observer.state.lock().unwrap().pinned.is_none());
         let (_, _, after) = observer.publish().unwrap().unwrap();
         assert_eq!(
             before
