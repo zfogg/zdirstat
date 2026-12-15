@@ -300,13 +300,6 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     crate::api_cli::runtime()?.block_on(async {
         let (previews, receiver) = zdirstat::api::bridge::PreviewPublisher::channel();
         let progress_receiver = direct_api.subscribe_progress();
-        let bridge = zdirstat::api::bridge::endpoint::listen_with_progress(
-            &database,
-            lease,
-            Arc::new(control),
-            receiver,
-            Some(progress_receiver),
-        )?;
         let commit_api = direct_api.clone();
         let progress_api = direct_api.clone();
         let indexer = Runtime::start_revisions_with_preview(
@@ -320,6 +313,14 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
             move |preview| {
                 previews.publish(preview);
             },
+        )?;
+        indexer.wait_for_initial_watch_setup().await?;
+        let bridge = zdirstat::api::bridge::endpoint::listen_with_progress(
+            &database,
+            lease,
+            Arc::new(control),
+            receiver,
+            Some(progress_receiver),
         )?;
         let (classification_stop, stopped) = tokio::sync::watch::channel(false);
         let mut classifications = Vec::new();

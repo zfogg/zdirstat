@@ -777,6 +777,7 @@ impl RefreshHandle {
 pub struct Runtime {
     handle: RefreshHandle,
     worker: Option<JoinHandle<()>>,
+    watch_ready: tokio::sync::watch::Receiver<bool>,
 }
 
 impl Runtime {
@@ -880,6 +881,7 @@ impl Runtime {
         }
         drop(read);
         let shared = Arc::clone(&handle.0);
+        let (watch_ready_tx, watch_ready) = tokio::sync::watch::channel(false);
         let worker = thread::Builder::new()
             .name("zdirstat-refresh".into())
             .spawn(move || {
@@ -891,6 +893,7 @@ impl Runtime {
                     progress,
                     preview,
                     preview_enabled,
+                    watch_ready_tx,
                 )
             })?;
         *registration = Some(worker.thread().clone());
@@ -898,7 +901,20 @@ impl Runtime {
         Ok(Self {
             handle,
             worker: Some(worker),
+            watch_ready,
         })
+    }
+
+    /// Wait until the first watcher setup pass has completed before advertising roots.
+    pub async fn wait_for_initial_watch_setup(&self) -> io::Result<()> {
+        let mut ready = self.watch_ready.clone();
+        while !*ready.borrow_and_update() {
+            ready
+                .changed()
+                .await
+                .map_err(|_| io::Error::other("index watcher stopped during startup"))?;
+        }
+        Ok(())
     }
 }
 
@@ -1401,6 +1417,10 @@ impl RuntimeWriter {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Worker state, publication and startup signal"
+)]
 fn work(
     index: &Index,
     settings: &Settings,
@@ -1409,6 +1429,7 @@ fn work(
     progress: impl Fn(Progress) + Sync,
     preview: impl Fn(Preview) + Sync,
     preview_enabled: bool,
+    watch_ready: tokio::sync::watch::Sender<bool>,
 ) {
     let checkpoint_directory = if settings.resumable_initial_walk && !settings.ntfs_mft {
         crate::index::initial_scan::lease_directory(index.database_path())
@@ -1522,6 +1543,14 @@ fn work(
                 }
                 sample_state(shared, now);
                 watch_at = now + WATCH_CHECK;
+                watch_ready.send_if_modified(|ready| {
+                    if *ready {
+                        false
+                    } else {
+                        *ready = true;
+                        true
+                    }
+                });
             }
             #[cfg(windows)]
             for (id, watch) in watches.iter_mut().enumerate() {
@@ -2513,6 +2542,60 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn initial_watch_setup_catches_an_immediate_change() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            reconcile_interval: Duration::from_secs(3600),
+            observations_per_second: NonZeroU32::new(100_000).unwrap(),
+            ..Settings::default()
+        };
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            settings,
+            handle,
+            |_| Ok(()),
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            runtime.wait_for_initial_watch_setup(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let path = root.join("immediate.txt");
+        std::fs::write(&path, b"watcher").unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if index
+                    .read()
+                    .unwrap()
+                    .by_path(&root, &path)
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("change after watcher setup must be indexed");
+        drop(runtime);
+    }
+
     #[cfg(unix)]
     #[test]
     fn live_change_is_indexed_while_another_initial_branch_is_unreadable() {
