@@ -3,7 +3,6 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::SystemTime,
 };
 
 use crate::{
@@ -14,17 +13,6 @@ use crate::{
 
 const MAX_DIRECTORIES: usize = 1_000_000;
 const MAX_DEPTH: usize = 4096;
-const MAX_HARDLINK_GROUPS: usize = 250_000;
-const MAX_HARDLINK_PATH_BYTES: usize = 64 * 1024 * 1024;
-
-struct Hardlink {
-    owner: PathBuf,
-    parent: EntryId,
-    bytes: ByteSizes,
-    modified: Option<SystemTime>,
-    created: Option<SystemTime>,
-    consistent: bool,
-}
 
 #[derive(Clone, Copy)]
 struct Directory {
@@ -53,10 +41,7 @@ struct State {
     epoch: u64,
     valid: bool,
     directories: HashMap<EntryId, Directory>,
-    hardlinks: HashMap<ObjectId, Hardlink>,
-    hardlink_path_bytes: usize,
-    settlement: Option<Vec<ObjectId>>,
-    settled: usize,
+    settling: bool,
     complete: bool,
     stage: Option<Arc<Mutex<crate::api::direct_traversal_stage::DirectTraversalStage>>>,
 }
@@ -124,15 +109,18 @@ impl DirectReadTotals {
             .state
             .lock()
             .map_err(|_| api::Error::DirectResnapshot)?;
-        if self.settle_hardlinks && state.valid && state.complete {
-            state
+        let stage = if self.settle_hardlinks && state.valid && state.complete {
+            let stage = state
                 .stage
                 .as_ref()
                 .ok_or(api::Error::DirectResnapshot)?
                 .lock()
-                .map_err(|_| api::Error::DirectResnapshot)?
-                .verify_entries_cancellable(page, cancelled)?;
-        }
+                .map_err(|_| api::Error::DirectResnapshot)?;
+            stage.verify_entries_cancellable(page, cancelled)?;
+            Some(stage)
+        } else {
+            None
+        };
         let mut entries = Vec::new();
         for (index, item) in page.entries().enumerate() {
             if index % 256 == 0 && cancelled() {
@@ -160,23 +148,15 @@ impl DirectReadTotals {
                         allocated: Bytes::Unknown,
                     };
                 }
-            } else if self.settle_hardlinks
-                && state.valid
-                && state.complete
-                && item.kind == EntryKind::File
-                && let Some(group) = item.object.and_then(|object| state.hardlinks.get(&object))
+            } else if item.kind == EntryKind::File
+                && let (Some(stage), Some(object)) = (&stage, item.object)
+                && let Some(group) = stage.hardlink_owner(object)?
             {
-                if (group.consistent && item.observed_bytes != group.bytes)
-                    || matches!((group.modified, item.modified_at), (Some(a), Some(b)) if a != b)
-                    || matches!((group.created, item.created_at), (Some(a), Some(b)) if a != b)
-                {
-                    return Err(api::Error::DirectResnapshot);
-                }
                 let partial = |value| match value {
                     Bytes::Known(n) | Bytes::Partial(n) => Bytes::Partial(n),
                     Bytes::Unknown => Bytes::Unknown,
                 };
-                entry.subtree_bytes = if group.consistent && item.path == group.owner {
+                entry.subtree_bytes = if group.consistent && item.path == group.path {
                     ByteSizes {
                         apparent: partial(group.bytes.apparent),
                         allocated: partial(group.bytes.allocated),
@@ -191,6 +171,7 @@ impl DirectReadTotals {
             entries.push(entry);
         }
         let epoch = state.epoch;
+        drop(stage);
         drop(state);
         if cancelled() {
             return Err(api::Error::Cancelled);
@@ -207,73 +188,6 @@ impl DirectReadTotals {
     }
 }
 
-fn observe_hardlink(
-    state: &mut State,
-    indexed: &IndexedEntry,
-    parent: EntryId,
-) -> Result<(), api::Error> {
-    let entry = &indexed.entry;
-    let Some(object) = entry.object else {
-        return Ok(());
-    };
-    let path_bytes = entry.path.as_os_str().len().saturating_mul(4);
-    if let Some(previous) = state.hardlinks.get(&object) {
-        let known = |value| match value {
-            Bytes::Known(n) | Bytes::Partial(n) => Some(n),
-            Bytes::Unknown => None,
-        };
-        if matches!((known(previous.bytes.apparent), known(entry.observed_bytes.apparent)), (Some(a), Some(b)) if a != b)
-            || matches!((known(previous.bytes.allocated), known(entry.observed_bytes.allocated)), (Some(a), Some(b)) if a != b)
-            || matches!((previous.modified, entry.modified_at), (Some(a), Some(b)) if a != b)
-            || matches!((previous.created, entry.created_at), (Some(a), Some(b)) if a != b)
-        {
-            return Err(api::Error::DirectResnapshot);
-        }
-        let replace = entry.path < previous.owner;
-        if replace {
-            let old = previous.owner.as_os_str().len().saturating_mul(4);
-            let next = state
-                .hardlink_path_bytes
-                .checked_sub(old)
-                .and_then(|value| value.checked_add(path_bytes))
-                .filter(|value| *value <= MAX_HARDLINK_PATH_BYTES)
-                .ok_or_else(|| api::Error::Protocol("MFT hard-link path limit exceeded".into()))?;
-            state.hardlink_path_bytes = next;
-        }
-        let group = state.hardlinks.get_mut(&object).expect("group was checked");
-        group.consistent &= group.bytes == entry.observed_bytes;
-        group.modified = group.modified.or(entry.modified_at);
-        group.created = group.created.or(entry.created_at);
-        if replace {
-            group.owner = entry.path.clone();
-            group.parent = parent;
-        }
-    } else {
-        if state.hardlinks.len() >= MAX_HARDLINK_GROUPS {
-            return Err(api::Error::Protocol(
-                "MFT hard-link group limit exceeded".into(),
-            ));
-        }
-        state.hardlink_path_bytes = state
-            .hardlink_path_bytes
-            .checked_add(path_bytes)
-            .filter(|value| *value <= MAX_HARDLINK_PATH_BYTES)
-            .ok_or_else(|| api::Error::Protocol("MFT hard-link path limit exceeded".into()))?;
-        state.hardlinks.insert(
-            object,
-            Hardlink {
-                owner: entry.path.clone(),
-                parent,
-                bytes: entry.observed_bytes,
-                modified: entry.modified_at,
-                created: entry.created_at,
-                consistent: true,
-            },
-        );
-    }
-    Ok(())
-}
-
 impl DirectReadObserver for DirectReadTotals {
     fn begin(&self, handle: &api::DirectDirectoryHandle) -> Result<(), api::Error> {
         if handle.instance != self.instance || handle.id != self.root || handle.path != self.path {
@@ -284,10 +198,7 @@ impl DirectReadObserver for DirectReadTotals {
             .lock()
             .map_err(|_| api::Error::DirectResnapshot)?;
         state.directories.clear();
-        state.hardlinks.clear();
-        state.hardlink_path_bytes = 0;
-        state.settlement = None;
-        state.settled = 0;
+        state.settling = false;
         state.complete = false;
         state.stage = None;
         state
@@ -308,7 +219,7 @@ impl DirectReadObserver for DirectReadTotals {
             .lock()
             .map_err(|_| api::Error::DirectResnapshot)?;
         let apply = (|| {
-            if !state.valid || state.settlement.is_some() || state.complete {
+            if !state.valid || state.settling || state.complete {
                 return Err(api::Error::DirectResnapshot);
             }
             for indexed in entries {
@@ -316,9 +227,6 @@ impl DirectReadObserver for DirectReadTotals {
                 let parent = entry.parent.ok_or(api::Error::DirectResnapshot)?;
                 let directory = entry.kind == EntryKind::Directory;
                 let file = entry.kind == EntryKind::File;
-                if self.settle_hardlinks && file && indexed.links != Some(1) {
-                    observe_hardlink(&mut state, indexed, parent)?;
-                }
                 if directory
                     && (state.directories.len() >= MAX_DIRECTORIES
                         || state.directories.contains_key(&entry.id))
@@ -386,8 +294,6 @@ impl DirectReadObserver for DirectReadTotals {
         if apply.is_err() {
             state.valid = false;
             state.directories.clear();
-            state.hardlinks.clear();
-            state.hardlink_path_bytes = 0;
             state.stage = None;
             state.epoch = state.epoch.saturating_add(1);
         }
@@ -432,26 +338,21 @@ impl DirectReadObserver for DirectReadTotals {
             if state.complete {
                 return Ok(true);
             }
-            if state.settlement.is_none() {
-                state.settlement = Some(state.hardlinks.keys().copied().collect());
-            }
-            let end = state
-                .settled
-                .saturating_add(limit)
-                .min(state.settlement.as_ref().expect("settlement exists").len());
-            while state.settled < end {
-                let object = state.settlement.as_ref().expect("settlement exists")[state.settled];
-                let group = state
-                    .hardlinks
-                    .get(&object)
-                    .ok_or(api::Error::DirectResnapshot)?;
-                let (parent, bytes, consistent) = (group.parent, group.bytes, group.consistent);
-                if consistent {
+            state.settling = true;
+            let stage = state
+                .stage
+                .as_ref()
+                .ok_or(api::Error::DirectResnapshot)?
+                .clone();
+            let mut stage = stage.lock().map_err(|_| api::Error::DirectResnapshot)?;
+            let charges = stage.pending_hardlinks(limit)?;
+            for group in &charges {
+                if group.consistent {
                     let known = |value| match value {
                         Bytes::Known(n) | Bytes::Partial(n) => Some(n),
                         Bytes::Unknown => None,
                     };
-                    let mut next = Some(parent);
+                    let mut next = Some(group.parent);
                     let mut depth = 0;
                     while let Some(id) = next {
                         depth += 1;
@@ -465,8 +366,8 @@ impl DirectReadObserver for DirectReadTotals {
                             .get_mut(&id)
                             .ok_or(api::Error::DirectResnapshot)?;
                         for (total, value) in [
-                            (&mut directory.apparent, known(bytes.apparent)),
-                            (&mut directory.allocated, known(bytes.allocated)),
+                            (&mut directory.apparent, known(group.bytes.apparent)),
+                            (&mut directory.allocated, known(group.bytes.allocated)),
                         ] {
                             if let Some(value) = value {
                                 *total = Some(
@@ -480,18 +381,15 @@ impl DirectReadObserver for DirectReadTotals {
                         next = directory.parent;
                     }
                 }
-                state.settled += 1;
             }
-            state.complete =
-                state.settled == state.settlement.as_ref().expect("settlement exists").len();
+            stage.mark_hardlinks_settled(&charges)?;
+            state.complete = charges.len() < limit;
             Ok(state.complete)
         })();
         if result.is_err() {
             state.valid = false;
             state.directories.clear();
-            state.hardlinks.clear();
-            state.hardlink_path_bytes = 0;
-            state.settlement = None;
+            state.settling = false;
             state.stage = None;
             state.epoch = state.epoch.saturating_add(1);
         }
@@ -503,10 +401,7 @@ impl DirectReadObserver for DirectReadTotals {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.valid = false;
         state.directories.clear();
-        state.hardlinks.clear();
-        state.hardlink_path_bytes = 0;
-        state.settlement = None;
-        state.settled = 0;
+        state.settling = false;
         state.complete = false;
         state.stage = None;
         state.version = state.version.saturating_add(1);
@@ -728,6 +623,7 @@ mod tests {
             None
         );
         assert!(!totals.finish_batch(1).unwrap());
+        assert!(!totals.finish_batch(1).unwrap());
         assert!(totals.finish_batch(1).unwrap());
         let state = totals.state.lock().unwrap();
         assert_eq!(state.directories[&EntryId(1)].apparent, Some(12));
@@ -774,10 +670,18 @@ mod tests {
         });
         let mut second = item(3, 1, EntryKind::File, Some(2), 8);
         second.entry.object = first.entry.object;
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let mut stage = crate::api::direct_traversal_stage::DirectTraversalStage::new(
+            handle.id,
+            &handle.root,
+            protected.path(),
+        )
+        .unwrap();
         assert!(matches!(
-            totals.page(&[first, second]),
+            stage.append(handle.id, &[first, second], 0),
             Err(api::Error::DirectResnapshot)
         ));
+        totals.invalidate();
         assert!(!totals.state.lock().unwrap().valid);
     }
 

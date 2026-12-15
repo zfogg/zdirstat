@@ -1,18 +1,20 @@
 //! Disposable uniqueness and directory queue for a direct-MFT read.
 //!
-//! This stage stores identities and observation digests, never raw file sizes
-//! or timestamps. It lives in a protected directory and is removed on drop.
+//! This stage stores identities, observation digests and temporary metadata
+//! for unresolved hard-link groups. It is protected and removed on drop.
 use std::{
     io,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
     index::{IndexedEntry, NativePath, preview::require_preview_space},
-    snapshot::{Entry, EntryId, EntryKind, Snapshot},
+    snapshot::{ByteSizes, Bytes, Entry, EntryId, EntryKind, ObjectId, Snapshot},
 };
 
 use super::Error;
@@ -24,6 +26,39 @@ struct StoredIdentity {
     name: Vec<u8>,
     kind: i64,
     digest: Option<Vec<u8>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LinkMetadata {
+    bytes: ByteSizes,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+}
+
+struct StoredLink {
+    owner: Vec<u8>,
+    parent: Vec<u8>,
+    metadata: Vec<u8>,
+    consistent: bool,
+}
+
+struct StoredOwner {
+    owner: Vec<u8>,
+    metadata: Vec<u8>,
+    consistent: bool,
+}
+
+pub(crate) struct LinkCharge {
+    pub identity: [u8; 24],
+    pub parent: EntryId,
+    pub bytes: ByteSizes,
+    pub consistent: bool,
+}
+
+pub(crate) struct LinkOwner {
+    pub path: PathBuf,
+    pub bytes: ByteSizes,
+    pub consistent: bool,
 }
 
 pub(crate) struct DirectTraversalStage {
@@ -51,6 +86,83 @@ fn check_space(directory: &Path) -> Result<(), Error> {
     require_preview_space(available, 0).map_err(contextual)
 }
 
+fn object_key(object: ObjectId) -> [u8; 24] {
+    let mut identity = [0_u8; 24];
+    identity[..8].copy_from_slice(&object.volume.to_be_bytes());
+    identity[8..].copy_from_slice(&object.file.to_be_bytes());
+    identity
+}
+
+fn record_hardlink(
+    transaction: &rusqlite::Transaction<'_>,
+    identity: &[u8],
+    entry: &Entry,
+    parent: EntryId,
+) -> Result<(), Error> {
+    let existing: Option<StoredLink> = transaction
+        .prepare_cached(
+            "SELECT owner, parent, metadata, consistent FROM hardlinks WHERE identity = ?1",
+        )
+        .map_err(storage)?
+        .query_row(params![identity], |row| {
+            Ok(StoredLink {
+                owner: row.get(0)?,
+                parent: row.get(1)?,
+                metadata: row.get(2)?,
+                consistent: row.get(3)?,
+            })
+        })
+        .optional()
+        .map_err(storage)?;
+    let current = LinkMetadata {
+        bytes: entry.observed_bytes,
+        modified: entry.modified_at,
+        created: entry.created_at,
+    };
+    let (owner, owner_parent, metadata, consistent) = if let Some(existing) = existing {
+        let mut previous: LinkMetadata =
+            bincode::deserialize(&existing.metadata).map_err(storage)?;
+        let known = |value| match value {
+            Bytes::Known(n) | Bytes::Partial(n) => Some(n),
+            Bytes::Unknown => None,
+        };
+        if matches!((known(previous.bytes.apparent), known(current.bytes.apparent)), (Some(a), Some(b)) if a != b)
+            || matches!((known(previous.bytes.allocated), known(current.bytes.allocated)), (Some(a), Some(b)) if a != b)
+            || matches!((previous.modified, current.modified), (Some(a), Some(b)) if a != b)
+            || matches!((previous.created, current.created), (Some(a), Some(b)) if a != b)
+        {
+            return Err(Error::DirectResnapshot);
+        }
+        let consistent = existing.consistent && previous.bytes == current.bytes;
+        previous.modified = previous.modified.or(current.modified);
+        previous.created = previous.created.or(current.created);
+        let previous_path = NativePath(existing.owner.clone())
+            .decode()
+            .map_err(storage)?;
+        let (owner, owner_parent) = if entry.path < previous_path {
+            (
+                NativePath::new(&entry.path).0,
+                parent.0.to_be_bytes().to_vec(),
+            )
+        } else {
+            (existing.owner, existing.parent)
+        };
+        (owner, owner_parent, previous, consistent)
+    } else {
+        (
+            NativePath::new(&entry.path).0,
+            parent.0.to_be_bytes().to_vec(),
+            current,
+            true,
+        )
+    };
+    let metadata = bincode::serialize(&metadata).map_err(storage)?;
+    transaction.prepare_cached(
+        "INSERT INTO hardlinks(identity, owner, parent, metadata, consistent, settled) VALUES (?1, ?2, ?3, ?4, ?5, 0) ON CONFLICT(identity) DO UPDATE SET owner=excluded.owner, parent=excluded.parent, metadata=excluded.metadata, consistent=excluded.consistent"
+    ).map_err(storage)?.execute(params![identity, owner, owner_parent, metadata, consistent]).map_err(storage)?;
+    Ok(())
+}
+
 impl DirectTraversalStage {
     pub fn new(root: EntryId, path: &Path, directory: &Path) -> Result<Self, Error> {
         if !crate::scan::internal_paths::contains(directory) {
@@ -70,6 +182,7 @@ impl DirectTraversalStage {
             "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
              CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
              CREATE TABLE objects (identity BLOB PRIMARY KEY, singleton INTEGER NOT NULL, links BLOB) WITHOUT ROWID;\
+             CREATE TABLE hardlinks (identity BLOB PRIMARY KEY, owner BLOB NOT NULL, parent BLOB NOT NULL, metadata BLOB NOT NULL, consistent INTEGER NOT NULL, settled INTEGER NOT NULL) WITHOUT ROWID;\
              CREATE TABLE queue (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, position INTEGER NOT NULL);",
         ).map_err(storage)?;
         let mut stage = Self {
@@ -155,9 +268,7 @@ impl DirectTraversalStage {
                 if entry.kind == EntryKind::File
                     && let Some(object) = entry.object
                 {
-                    let mut identity = [0_u8; 24];
-                    identity[..8].copy_from_slice(&object.volume.to_be_bytes());
-                    identity[8..].copy_from_slice(&object.file.to_be_bytes());
+                    let identity = object_key(object);
                     let singleton = indexed.links == Some(1);
                     let links = indexed.links.map(u64::to_be_bytes);
                     if insert_object
@@ -170,6 +281,9 @@ impl DirectTraversalStage {
                         != 1
                     {
                         return Err(Error::DirectResnapshot);
+                    }
+                    if !singleton {
+                        record_hardlink(&transaction, &identity, entry, parent)?;
                     }
                 }
                 if entry.kind == EntryKind::Directory {
@@ -249,6 +363,74 @@ impl DirectTraversalStage {
             }
         }
         Ok(())
+    }
+
+    pub fn pending_hardlinks(&self, limit: usize) -> Result<Vec<LinkCharge>, Error> {
+        if !(1..=512).contains(&limit) {
+            return Err(Error::Protocol("invalid MFT hard-link batch size".into()));
+        }
+        let mut query = self.connection.prepare_cached(
+            "SELECT identity, parent, metadata, consistent FROM hardlinks WHERE settled = 0 ORDER BY identity LIMIT ?1"
+        ).map_err(storage)?;
+        let mut rows = query.query([limit as i64]).map_err(storage)?;
+        let mut result = Vec::with_capacity(limit);
+        while let Some(row) = rows.next().map_err(storage)? {
+            let identity: Vec<u8> = row.get(0).map_err(storage)?;
+            let parent: Vec<u8> = row.get(1).map_err(storage)?;
+            let metadata: Vec<u8> = row.get(2).map_err(storage)?;
+            let metadata: LinkMetadata = bincode::deserialize(&metadata).map_err(storage)?;
+            let identity = identity
+                .try_into()
+                .map_err(|_| Error::Protocol("invalid MFT object identity".into()))?;
+            let parent: [u8; 8] = parent
+                .try_into()
+                .map_err(|_| Error::Protocol("invalid MFT parent identity".into()))?;
+            result.push(LinkCharge {
+                identity,
+                parent: EntryId(u64::from_be_bytes(parent)),
+                bytes: metadata.bytes,
+                consistent: row.get(3).map_err(storage)?,
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn mark_hardlinks_settled(&mut self, charges: &[LinkCharge]) -> Result<(), Error> {
+        let transaction = self.connection.transaction().map_err(storage)?;
+        {
+            let mut update = transaction
+                .prepare_cached(
+                    "UPDATE hardlinks SET settled = 1 WHERE identity = ?1 AND settled = 0",
+                )
+                .map_err(storage)?;
+            for charge in charges {
+                if update
+                    .execute(params![charge.identity.as_slice()])
+                    .map_err(storage)?
+                    != 1
+                {
+                    return Err(Error::DirectResnapshot);
+                }
+            }
+        }
+        transaction.commit().map_err(storage)?;
+        Ok(())
+    }
+
+    pub fn hardlink_owner(&self, object: ObjectId) -> Result<Option<LinkOwner>, Error> {
+        let identity = object_key(object);
+        let row: Option<StoredOwner> = self.connection.prepare_cached(
+            "SELECT owner, metadata, consistent FROM hardlinks WHERE identity = ?1 AND settled = 1"
+        ).map_err(storage)?.query_row(params![identity.as_slice()], |row| Ok(StoredOwner { owner: row.get(0)?, metadata: row.get(1)?, consistent: row.get(2)? })).optional().map_err(storage)?;
+        row.map(|stored| {
+            let metadata: LinkMetadata = bincode::deserialize(&stored.metadata).map_err(storage)?;
+            Ok(LinkOwner {
+                path: NativePath(stored.owner).decode().map_err(storage)?,
+                bytes: metadata.bytes,
+                consistent: stored.consistent,
+            })
+        })
+        .transpose()
     }
 
     pub fn next(&mut self) -> Result<Option<(EntryId, PathBuf, usize)>, Error> {
@@ -456,6 +638,38 @@ mod tests {
             stage.append(EntryId(1), &[changed_links], 6),
             Err(Error::DirectResnapshot)
         ));
+        let object = ObjectId {
+            volume: 1,
+            file: 70,
+        };
+        assert!(stage.hardlink_owner(object).unwrap().is_none());
+        let charges = stage.pending_hardlinks(1).unwrap();
+        assert_eq!(charges.len(), 1);
+        assert_eq!(charges[0].parent, EntryId(1));
+        assert!(charges[0].consistent);
+        stage.mark_hardlinks_settled(&charges).unwrap();
+        assert_eq!(
+            stage.hardlink_owner(object).unwrap().unwrap().path,
+            root.join("multi-a")
+        );
+        assert!(stage.pending_hardlinks(1).unwrap().is_empty());
+        assert!(stage.mark_hardlinks_settled(&charges).is_err());
+        assert!(stage.pending_hardlinks(0).is_err());
+        let mut first = entry(11, 1, root.join("conflict-a"), EntryKind::File);
+        first.entry.object = Some(ObjectId {
+            volume: 1,
+            file: 80,
+        });
+        first.links = Some(2);
+        let mut second = entry(12, 1, root.join("conflict-b"), EntryKind::File);
+        second.entry.object = first.entry.object;
+        second.links = Some(2);
+        second.entry.observed_bytes.apparent = Bytes::Known(999);
+        assert!(matches!(
+            stage.append(EntryId(1), &[first.clone(), second], 6),
+            Err(Error::DirectResnapshot)
+        ));
+        stage.append(EntryId(1), &[first], 6).unwrap();
         let later = entry(10, 1, root.join("later"), EntryKind::Directory);
         stage.append(EntryId(1), &[later], 1_000_001).unwrap();
         assert_eq!(
