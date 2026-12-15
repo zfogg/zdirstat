@@ -226,6 +226,9 @@ fn binary(cwd: &Path) -> Command {
     command
         .current_dir(cwd)
         .env("XDG_CONFIG_HOME", cwd.join("xdg"))
+        .env("XDG_STATE_HOME", cwd.join("state-home"))
+        .env("HOME", cwd)
+        .env("USERPROFILE", cwd)
         .env_remove("ZDIRSTAT_ENDPOINT")
         .env_remove("ZDIRSTAT_API_TOKEN_FILE")
         .env_remove("ZDIRSTAT_API_CA_FILE");
