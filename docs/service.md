@@ -17,7 +17,8 @@ The fast-path queue releases processed hints; notifications that arrive while a
 hint is being checked remain eligible for another pass.
 After an incomplete initial scan, exact hints can also be processed while a
 root-level retry is pending. The root retry remains necessary to reconcile
-ambiguous changes and unreadable directories.
+ambiguous changes and unreadable directories. A failed branch is backed off
+independently so it does not delay hints for unrelated readable paths.
 On Linux, if recursive watcher setup fails, the service keeps nonrecursive
 watches on up to 1,024 reachable directories, inspecting at most 16,384
 entries, and retries full watcher setup every five minutes. New or unwatched

@@ -229,6 +229,8 @@ struct RootState {
     initial_file_hints: BTreeMap<PathBuf, u64>,
     initial_hint_sequence: u64,
     initial_hint_overflow: bool,
+    initial_hint_gate: Option<Instant>,
+    initial_hint_backoff: BTreeMap<PathBuf, Instant>,
     retries: BTreeMap<PathBuf, Instant>,
     ready_at: Instant,
     reconcile_at: Instant,
@@ -288,6 +290,14 @@ impl RootState {
         }
     }
 
+    fn initial_hint_ready(&self, path: &Path, now: Instant) -> bool {
+        self.initial_hint_gate.is_none_or(|gate| gate <= now)
+            && !self
+                .initial_hint_backoff
+                .iter()
+                .any(|(failed, until)| path.starts_with(failed) && *until > now)
+    }
+
     fn initial_retry_delay(&mut self, base: Duration) -> Duration {
         let limit = Duration::from_secs(600);
         let mut delay = base.min(limit);
@@ -308,6 +318,8 @@ impl RootState {
             self.initial_file_hints.clear();
             self.initial_hint_sequence = 0;
             self.initial_hint_overflow = false;
+            self.initial_hint_gate = None;
+            self.initial_hint_backoff.clear();
             self.managed_change_gate = Some(if first {
                 now
             } else {
@@ -451,6 +463,8 @@ impl RefreshHandle {
                     initial_file_hints: BTreeMap::new(),
                     initial_hint_sequence: 0,
                     initial_hint_overflow: false,
+                    initial_hint_gate: None,
+                    initial_hint_backoff: BTreeMap::new(),
                     retries: BTreeMap::new(),
                     ready_at: now,
                     reconcile_at: if on_demand {
@@ -668,6 +682,8 @@ impl RefreshHandle {
                 initial_file_hints: BTreeMap::new(),
                 initial_hint_sequence: 0,
                 initial_hint_overflow: false,
+                initial_hint_gate: None,
+                initial_hint_backoff: BTreeMap::new(),
                 retries: BTreeMap::new(),
                 ready_at: now,
                 reconcile_at: if on_demand {
@@ -2045,17 +2061,58 @@ fn finish_scan(
         if state.managed_initial_pending
             && state.initial_retry_attempts > 0
             && status.path != status.root
-            && state.managed_batch.is_empty()
         {
-            state.managed_change_gate = Some(
-                now + if status.error.is_some() {
-                    Duration::from_secs(600)
-                } else {
-                    MANAGED_CHANGE_BATCH_INTERVAL
-                },
-            );
+            state.initial_hint_gate = Some(now + MANAGED_CHANGE_BATCH_INTERVAL);
         }
         let retry_at = now + retry_delay;
+        if state.managed_initial_pending && status.path != status.root {
+            state.initial_hint_backoff.retain(|_, until| *until > now);
+            if status.error.is_some()
+                && (state.initial_hint_backoff.len() < MAX_DIRTY_BRANCHES
+                    || state.initial_hint_backoff.contains_key(&status.path))
+            {
+                state
+                    .initial_hint_backoff
+                    .insert(status.path.clone(), retry_at);
+            }
+            for path in &retries {
+                if path != &status.root
+                    && (state.initial_hint_backoff.len() < MAX_DIRTY_BRANCHES
+                        || state.initial_hint_backoff.contains_key(path))
+                {
+                    state.initial_hint_backoff.insert(path.clone(), retry_at);
+                }
+            }
+            if status.error.is_none() && retries.is_empty() {
+                state
+                    .initial_hint_backoff
+                    .retain(|path, _| !path.starts_with(&status.path));
+            }
+            let deferred: Vec<_> = state
+                .managed_batch
+                .iter()
+                .filter(|path| {
+                    state
+                        .initial_hint_backoff
+                        .iter()
+                        .any(|(failed, until)| path.starts_with(failed) && *until > now)
+                })
+                .cloned()
+                .collect();
+            for path in deferred {
+                state.managed_batch.remove(&path);
+                state.note_initial_hint(&status.root, &path);
+            }
+            if state.initial_retry_attempts > 0 && state.managed_batch.is_empty() {
+                state.managed_change_gate = Some(
+                    now + if status.error.is_some() {
+                        Duration::from_secs(600)
+                    } else {
+                        MANAGED_CHANGE_BATCH_INTERVAL
+                    },
+                );
+            }
+        }
         for path in retries {
             if state.managed_initial_pending
                 && path != status.root
@@ -2136,11 +2193,14 @@ fn take_job(
                                 .is_some_and(|deadline| *deadline <= now);
                             let branch_ready = state.initial_retry_attempts > 0
                                 && (!state.managed_batch.is_empty()
+                                    || state
+                                        .initial_file_hints
+                                        .keys()
+                                        .any(|path| state.initial_hint_ready(path, now))
                                     || (state.managed_change_gate.is_none_or(|gate| gate <= now)
                                         && ((!state.pending.is_empty()
                                             && !state.pending.contains(root)
                                             && state.ready_at <= now)
-                                            || !state.initial_file_hints.is_empty()
                                             || state.retries.iter().any(|(path, deadline)| {
                                                 path != root && *deadline <= now
                                             }))));
@@ -2213,12 +2273,19 @@ fn take_job(
                 if state.managed_initial_pending && state.initial_retry_attempts > 0 {
                     // A root-level hint still requires a full retry, but it
                     // must not hide later exact paths while that retry waits.
-                    // New notifications get a fresh entry while this batch runs.
-                    state
-                        .managed_batch
-                        .extend(std::mem::take(&mut state.initial_file_hints).into_keys());
+                    let ready: Vec<_> = state
+                        .initial_file_hints
+                        .keys()
+                        .filter(|path| state.initial_hint_ready(path, now))
+                        .cloned()
+                        .collect();
+                    for path in ready {
+                        state.initial_file_hints.remove(&path);
+                        state.managed_batch.insert(path);
+                    }
                 }
-                if state.ready_at <= now
+                if state.managed_change_gate.is_none_or(|gate| gate <= now)
+                    && state.ready_at <= now
                     && (!state.managed_initial_pending || !state.pending.contains(&root))
                 {
                     state.managed_batch.append(&mut state.pending);
@@ -2227,13 +2294,32 @@ fn take_job(
                     .retries
                     .iter()
                     .filter_map(|(path, deadline)| {
-                        (*deadline <= now && (!state.managed_initial_pending || path != &root))
+                        (*deadline <= now
+                            && state.managed_change_gate.is_none_or(|gate| gate <= now)
+                            && (!state.managed_initial_pending || path != &root))
                             .then_some(path.clone())
                     })
                     .collect();
                 for path in due {
                     state.retries.remove(&path);
                     state.managed_batch.insert(path);
+                }
+            }
+            if state.managed_initial_pending {
+                let deferred: Vec<_> = state
+                    .managed_batch
+                    .iter()
+                    .filter(|path| {
+                        state
+                            .initial_hint_backoff
+                            .iter()
+                            .any(|(failed, until)| path.starts_with(failed) && *until > now)
+                    })
+                    .cloned()
+                    .collect();
+                for path in deferred {
+                    state.managed_batch.remove(&path);
+                    state.note_initial_hint(&root, &path);
                 }
             }
             let path = state.managed_batch.pop_first()?;
@@ -3019,16 +3105,22 @@ mod tests {
             state.managed_change_gate.unwrap()
         };
         assert!(gate >= now + Duration::from_secs(600));
-        assert!(
-            take_job(
-                &handle.0,
-                None,
-                now + Duration::from_secs(1),
-                ScanClass::Changed,
-                None
-            )
-            .is_none()
-        );
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.note_initial_hint(&root, &root.join("a"));
+            state.note_initial_hint(&root, &root.join("healthy"));
+        }
+        let later = now + Duration::from_secs(1);
+        let (healthy, _, _) = take_job(&handle.0, None, later, ScanClass::Changed, None).unwrap();
+        assert_eq!(healthy.path, root.join("healthy"));
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.active = false;
+            assert!(state.initial_file_hints.contains_key(&root.join("a")));
+        }
+        assert!(take_job(&handle.0, None, later, ScanClass::Changed, None).is_none());
         let (retry, _, _) = take_job(
             &handle.0,
             None,
