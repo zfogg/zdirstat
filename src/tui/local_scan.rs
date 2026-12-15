@@ -540,12 +540,26 @@ fn finish_local_refresh(
     database: &std::path::Path,
     root: &std::path::Path,
     snapshot_limit: u32,
+    cancelled: &AtomicBool,
 ) -> Result<FinishedLocalRefresh, Box<dyn std::error::Error + Send + Sync>> {
+    let check_cancelled = || {
+        if cancelled.load(Ordering::Acquire) {
+            Err(crate::index::Error::Scan(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "local index handoff cancelled",
+            )))
+        } else {
+            Ok(())
+        }
+    };
+    check_cancelled()?;
     let read = index.read()?;
     let mut after = None;
     let mut count = 0_u64;
     loop {
+        check_cancelled()?;
         let page = read.entries_after(root, after, 512)?;
+        check_cancelled()?;
         if page.is_empty() {
             break;
         }
@@ -562,7 +576,7 @@ fn finish_local_refresh(
     }
     if count <= u64::from(snapshot_limit) {
         return Ok(FinishedLocalRefresh::Snapshot(
-            read.snapshot(root)?
+            read.snapshot_with(root, |_| check_cancelled())?
                 .ok_or("refresh produced no committed snapshot")?,
         ));
     }
@@ -2101,7 +2115,7 @@ impl LocalScanFeed {
                     }
                     index.commit_revision_cancellable(&[update], Arc::clone(&cancelled))?;
                     let snapshot_limit = if state.paged_ready.is_some() { 0 } else { crate::index::MAX_SNAPSHOT_ENTRIES };
-                    let finished = finish_local_refresh(&index, &database, &root, snapshot_limit)?;
+                    let finished = finish_local_refresh(&index, &database, &root, snapshot_limit, &cancelled)?;
                     if matches!(finished, FinishedLocalRefresh::Incomplete) {
                         builder.flush()?;
                     }
@@ -3916,8 +3930,17 @@ mod tests {
             .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
             .unwrap();
         let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let cancelled = AtomicBool::new(true);
+        let error = match finish_local_refresh(&index, &database, &root, 1, &cancelled) {
+            Ok(_) => panic!("cancelled handoff should fail"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error.downcast_ref::<crate::index::Error>(),
+            Some(crate::index::Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted
+        ));
         let FinishedLocalRefresh::Paged(ready) =
-            finish_local_refresh(&index, &database, &root, 1).unwrap()
+            finish_local_refresh(&index, &database, &root, 1, &AtomicBool::new(false)).unwrap()
         else {
             panic!("the bounded handoff should use pages");
         };
@@ -3932,7 +3955,7 @@ mod tests {
         );
         index.commit_revision(&[update]).unwrap();
         assert!(matches!(
-            finish_local_refresh(&index, &database, &root, 1).unwrap(),
+            finish_local_refresh(&index, &database, &root, 1, &AtomicBool::new(false)).unwrap(),
             FinishedLocalRefresh::Incomplete
         ));
     }
