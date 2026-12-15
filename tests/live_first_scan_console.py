@@ -94,11 +94,12 @@ def main():
         if selected != root:
             (root / "outside-only.bin").write_bytes(b"x" * (2 * 1024 * 1024))
         (selected / "a-leader.bin").write_bytes(b"x" * (1024 * 1024))
-        for number in range(250):
+        small = "--small" in sys.argv[2:]
+        for number in range(96 if small else 250):
             size = 64 * 1024 if number < 16 else 1
             (selected / f"file-{number:04}.txt").write_bytes(b"x" * size)
         environment = os.environ.copy()
-        environment["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "30"
+        environment["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "12" if small else "30"
         separate = "--separate" in sys.argv[2:]
         restart_indexer = "--restart-indexer" in sys.argv[2:]
         if restart_indexer and not separate:
@@ -400,8 +401,16 @@ def main():
                     if restarted:
                         print("PASS: first-scan view recovered after indexer restart")
                     return
+            try:
+                with urllib.request.urlopen(
+                    endpoint + "/v1/status", timeout=2
+                ) as response:
+                    final_status = json.load(response)
+            except (OSError, ValueError) as error:
+                final_status = str(error)
             raise TimeoutError(
-                f"progress={saw_progress}, partial={saw_partial}, handoff={handed_off}:\n"
+                f"progress={saw_progress}, partial={saw_partial}, handoff={handed_off}, "
+                f"indexer_exit={indexer.poll() if indexer else None}, status={final_status}:\n"
                 + "\n".join(screen.display)
             )
         finally:
