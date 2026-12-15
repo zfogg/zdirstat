@@ -9381,6 +9381,193 @@ mod tests {
         assert!(DirectQuery::verify(&session).is_err());
     }
 
+    #[tokio::test]
+    async fn fenced_session_updates_reach_live_clients_and_loss_invalidates() {
+        use crate::api::direct_live::{DirectLiveEvent, DirectLiveHub};
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Scheduled<S: MetadataSource, Q: DirectoryFrontier> {
+            inner: QuerySession<S, Q>,
+            sizes: std::rc::Rc<Cell<bool>>,
+            valid: std::sync::Arc<AtomicBool>,
+            root: PathBuf,
+            started: bool,
+        }
+        impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for Scheduled<S, Q> {
+            fn verify(&self) -> io::Result<()> {
+                DirectQuery::verify(&self.inner)
+            }
+            fn page(
+                &mut self,
+                id: u64,
+                cursor: Option<&str>,
+                work: usize,
+                limit: usize,
+                cancel: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                self.inner.page(id, cursor, work, limit, cancel)
+            }
+            fn scan_next(
+                &mut self,
+                work: usize,
+                limit: usize,
+                cancel: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                self.inner.scan_next(work, limit, cancel)
+            }
+            fn follow_next(
+                &mut self,
+                _: usize,
+                cancel: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                if !self.started {
+                    self.started = true;
+                    self.sizes.set(true);
+                    let hints = super::super::direct_changes::ChangeHints {
+                        directories: HashSet::new(),
+                        paths: [self.root.join("file-1"), self.root.join("file-2")]
+                            .into_iter()
+                            .collect(),
+                        file_updates_only: true,
+                    };
+                    let proof = self.valid.clone();
+                    self.inner.begin_fenced_file_batch(
+                        &self.root,
+                        &hints,
+                        Box::new(move || {
+                            if proof.load(Ordering::SeqCst) {
+                                Ok(())
+                            } else {
+                                Err(io::Error::other("interval lost"))
+                            }
+                        }),
+                    )?;
+                }
+                DirectQuery::follow_next(&mut self.inner, 1, cancel)
+            }
+            fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
+                self.inner.lookup(id)
+            }
+            fn take_directory_updates(
+                &mut self,
+                limit: usize,
+            ) -> io::Result<Vec<DirectoryProgress>> {
+                self.inner.take_directory_updates(limit)
+            }
+        }
+
+        let valid = std::sync::Arc::new(AtomicBool::new(true));
+        let worker_valid = valid.clone();
+        let (sender, worker) = spawn_direct_worker(4, move |requests| {
+            let sizes = std::rc::Rc::new(Cell::new(false));
+            let read_sizes = sizes.clone();
+            let metadata = WithMetadata::new(
+                source(),
+                move |parent: &Path, link: &LinkIdentity| {
+                    let number = link.reference & 0xffff;
+                    Ok(crate::scan::Observation {
+                        path: parent.join(&link.name),
+                        kind: EntryKind::File,
+                        object: Some(ObjectId {
+                            volume: 1,
+                            file: number as u128,
+                        }),
+                        links: Some(1),
+                        bytes: ByteSizes {
+                            apparent: Bytes::Known(if read_sizes.get() { number * 10 } else { 1 }),
+                            allocated: Bytes::Unknown,
+                        },
+                        observed_at: std::time::SystemTime::UNIX_EPOCH,
+                        modified_at: None,
+                        created_at: None,
+                    })
+                },
+                |_, _: &Path| Ok(()),
+            );
+            let root = std::env::temp_dir();
+            let inner = QuerySession::new(
+                metadata,
+                DirectoryNode {
+                    reference: 1_u64 << 48,
+                    id: 1,
+                    path: root.clone(),
+                },
+                MemoryFrontier::new(4)?,
+                4,
+            )?;
+            serve_direct_requests(
+                &mut Scheduled {
+                    inner,
+                    sizes,
+                    valid: worker_valid,
+                    root,
+                    started: false,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut events) = DirectLiveHub::start(sender.clone());
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(event.as_ref(), DirectLiveEvent::Finished { .. }) {
+                break;
+            }
+            assert!(!matches!(
+                event.as_ref(),
+                DirectLiveEvent::Invalidated { .. }
+            ));
+        }
+        let mut updated = Vec::new();
+        let mut saw_totals = false;
+        while updated.len() < 2 || !saw_totals {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event.as_ref() {
+                DirectLiveEvent::Batch {
+                    entries,
+                    directories,
+                    ..
+                } => {
+                    updated.extend(
+                        entries
+                            .iter()
+                            .map(|entry| entry.entry.observed_bytes.apparent),
+                    );
+                    saw_totals |= directories.iter().any(|directory| {
+                        directory.id.0 == 1
+                            && directory.subtree_bytes.apparent == Bytes::Partial(30)
+                    });
+                }
+                DirectLiveEvent::Invalidated { .. } => panic!("live batch invalidated"),
+                _ => {}
+            }
+        }
+        updated.sort_by_key(|size| match size {
+            Bytes::Known(n) => *n,
+            _ => 0,
+        });
+        assert_eq!(updated, vec![Bytes::Known(10), Bytes::Known(20)]);
+        valid.store(false, Ordering::SeqCst);
+        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            event.as_ref(),
+            DirectLiveEvent::Invalidated { .. }
+        ));
+        sender.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
     #[test]
     fn direct_worker_queue_enforces_capacity_and_request_bounds() {
         let (sender, receiver) = direct_request_channel(1).unwrap();
