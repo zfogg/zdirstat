@@ -95,12 +95,16 @@ impl DirectPreview {
         let owner = preview.owner();
         let identities = Connection::open(owner.path().join("direct-identities.sqlite"))
             .map_err(io::Error::other)?;
-        identities.execute_batch("CREATE TABLE identities (id BLOB PRIMARY KEY, path BLOB NOT NULL UNIQUE, directory INTEGER NOT NULL) WITHOUT ROWID;")
+        identities.execute_batch("CREATE TABLE identities (id BLOB PRIMARY KEY, path BLOB NOT NULL UNIQUE, directory INTEGER NOT NULL, kind TEXT NOT NULL, object BLOB) WITHOUT ROWID;")
             .map_err(io::Error::other)?;
         identities
             .execute(
-                "INSERT INTO identities VALUES (?1, ?2, 1)",
-                params![1_u64.to_be_bytes().as_slice(), NativePath::new(&root).0],
+                "INSERT INTO identities VALUES (?1, ?2, 1, ?3, NULL)",
+                params![
+                    1_u64.to_be_bytes().as_slice(),
+                    NativePath::new(&root).0,
+                    serde_json::to_string(&EntryKind::Directory).map_err(io::Error::other)?
+                ],
             )
             .map_err(io::Error::other)?;
         // The root is a scope placeholder, not a complete metadata claim.
@@ -159,6 +163,8 @@ impl DirectPreview {
         }
         let transaction = self.identities.transaction().map_err(io::Error::other)?;
         let mut observations = Vec::with_capacity(entries.len());
+        let mut batch_ids = std::collections::HashSet::with_capacity(entries.len());
+        let mut batch_paths = std::collections::HashSet::with_capacity(entries.len());
         for indexed in entries {
             let entry = &indexed.entry;
             let parent = entry
@@ -175,6 +181,8 @@ impl DirectPreview {
                 || entry.stale
                 || entry.coverage == Coverage::Complete
                 || indexed.direct_coverage == Coverage::Complete
+                || !batch_ids.insert(entry.id)
+                || !batch_paths.insert(path)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -200,36 +208,71 @@ impl DirectPreview {
                     "direct preview parent identity mismatch",
                 ));
             }
-            transaction
-                .execute(
-                    "INSERT INTO identities VALUES (?1, ?2, ?3)",
-                    params![
-                        entry.id.0.to_be_bytes().as_slice(),
-                        NativePath::new(path).0,
-                        entry.kind == EntryKind::Directory
-                    ],
+            let native_path = NativePath::new(path).0;
+            let kind = serde_json::to_string(&entry.kind).map_err(io::Error::other)?;
+            let object = entry
+                .object
+                .map(|object| serde_json::to_vec(&object))
+                .transpose()
+                .map_err(io::Error::other)?;
+            let prior: Option<(Vec<u8>, String, Option<Vec<u8>>)> = transaction
+                .query_row(
+                    "SELECT path, kind, object FROM identities WHERE id = ?1",
+                    [entry.id.0.to_be_bytes().as_slice()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
-                .map_err(|error| {
-                    io::Error::new(
+                .optional()
+                .map_err(io::Error::other)?;
+            let is_new = if let Some((old_path, old_kind, old_object)) = prior {
+                if old_path != native_path
+                    || old_kind != kind
+                    || object.is_none()
+                    || old_object != object
+                {
+                    return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("duplicate direct preview identity: {error}"),
+                        "direct preview identity changed or cannot be verified",
+                    ));
+                }
+                false
+            } else {
+                transaction
+                    .execute(
+                        "INSERT INTO identities VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            entry.id.0.to_be_bytes().as_slice(),
+                            native_path,
+                            entry.kind == EntryKind::Directory,
+                            kind,
+                            object
+                        ],
                     )
-                })?;
-            observations.push(Observation {
-                path: path.clone(),
-                kind: entry.kind,
-                object: entry.object,
-                links: indexed.links,
-                bytes: entry.observed_bytes,
-                observed_at: entry.observed_at.ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "direct observation lacks a timestamp",
-                    )
-                })?,
-                modified_at: entry.modified_at,
-                created_at: entry.created_at,
-            });
+                    .map_err(|error| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("duplicate direct preview identity: {error}"),
+                        )
+                    })?;
+                true
+            };
+            observations.push((
+                Observation {
+                    path: path.clone(),
+                    kind: entry.kind,
+                    object: entry.object,
+                    links: indexed.links,
+                    bytes: entry.observed_bytes,
+                    observed_at: entry.observed_at.ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "direct observation lacks a timestamp",
+                        )
+                    })?,
+                    modified_at: entry.modified_at,
+                    created_at: entry.created_at,
+                },
+                is_new,
+            ));
         }
         for directory in directories {
             let valid: Option<bool> = transaction
@@ -248,8 +291,8 @@ impl DirectPreview {
             }
         }
         transaction.commit().map_err(io::Error::other)?;
-        for observation in observations {
-            if observation.kind == EntryKind::File {
+        for (observation, is_new) in observations {
+            if is_new && observation.kind == EntryKind::File {
                 self.files = self.files.saturating_add(1);
             }
             self.preview.accept_provisional(&observation)?;
@@ -389,6 +432,44 @@ mod tests {
             },
         }
         .into_provisional_indexed()
+    }
+
+    #[test]
+    fn preview_applies_verified_updates_and_rejects_identity_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let path = root.join("file");
+        let object = crate::snapshot::ObjectId {
+            volume: 1,
+            file: 42,
+        };
+        let mut first = entry(2, 1, path.clone(), EntryKind::File);
+        first.entry.object = Some(object);
+        let mut preview = DirectPreview::new(root.clone(), root.clone()).unwrap();
+        preview.ingest(&[first.clone()], &[]).unwrap();
+        preview.publish().unwrap();
+
+        let mut updated = first.clone();
+        updated.entry.observed_bytes.apparent = Bytes::Known(25);
+        preview.ingest(&[updated.clone()], &[]).unwrap();
+        preview.publish().unwrap();
+        assert_eq!(preview.files(), 1);
+        let read = crate::index::Index::read_existing(preview.database()).unwrap();
+        let result = read.by_path(&root, &path).unwrap().unwrap();
+        assert_eq!(result.entry.observed_bytes.apparent, Bytes::Known(25));
+        drop(read);
+
+        updated.entry.object = Some(crate::snapshot::ObjectId {
+            volume: 1,
+            file: 43,
+        });
+        assert!(preview.ingest(&[updated], &[]).is_err());
+        assert!(preview.publish().is_err());
+
+        let mut unknown = DirectPreview::new(root.clone(), root.clone()).unwrap();
+        first.entry.object = None;
+        unknown.ingest(&[first.clone()], &[]).unwrap();
+        assert!(unknown.ingest(&[first], &[]).is_err());
     }
 
     #[test]
