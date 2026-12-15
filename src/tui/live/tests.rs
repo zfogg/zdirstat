@@ -803,6 +803,36 @@ async fn paged_feed_requests_first_scan_when_no_index_exists() {
 }
 
 #[test]
+fn paged_projection_reports_stale_directory_and_clears_after_recovery() {
+    let (_temp, root, index, snapshot) = indexed_tree();
+    let read = index.read().unwrap();
+    let root_entry = read.by_path(&root, &root).unwrap().unwrap();
+    let mut branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
+    branch.entry.stale = true;
+    branch.entry.coverage = crate::snapshot::Coverage::Unobserved;
+    let mut page = crate::api::DirectoryPage {
+        watermark: Revision(1),
+        reference_at: snapshot.times().reference_at,
+        directory: root_entry.clone(),
+        children: vec![branch],
+        next: None,
+        previous: None,
+    };
+    let projection = crate::tui::paged_live::projection(&page, vec![root_entry.clone()]).unwrap();
+    assert!(
+        projection
+            .issues()
+            .iter()
+            .any(|issue| issue.path == root.join("branch")
+                && issue.message.contains("detailed scan error is unavailable"))
+    );
+    page.children[0].entry.stale = false;
+    page.children[0].entry.coverage = crate::snapshot::Coverage::Complete;
+    let projection = crate::tui::paged_live::projection(&page, vec![root_entry]).unwrap();
+    assert!(projection.issues().is_empty());
+}
+
+#[test]
 fn initial_gap_issue_tracks_stale_directory_across_materializations() {
     let (_temp, root, _index, snapshot) = indexed_tree();
     let mut data = SnapshotData::from_snapshot(snapshot, None, Vec::new());
@@ -834,7 +864,7 @@ fn initial_gap_issue_tracks_stale_directory_across_materializations() {
             .issues()
             .iter()
             .any(|issue| issue.path == root.join("branch")
-                && issue.message.contains("original scan error is unavailable"))
+                && issue.message.contains("detailed scan error is unavailable"))
     );
     let branch = replica.entries.get_mut(&id).unwrap();
     branch.stale = false;

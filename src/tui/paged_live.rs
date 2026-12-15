@@ -2455,6 +2455,11 @@ pub(super) fn projection(
         })
         .collect();
     let reference = page.reference_at;
+    let mut issues = Vec::new();
+    crate::index::describe_unreported_gaps(
+        entries.values().map(|indexed| &indexed.entry),
+        &mut issues,
+    );
     Ok(Snapshot::new(
         root,
         entries.into_values().map(|entry| entry.entry),
@@ -2464,7 +2469,7 @@ pub(super) fn projection(
             reference_at: reference,
         },
         ByteAttribution::OncePerObject,
-        Vec::new(),
+        issues,
     )?
     .with_indexed_ages(ages))
 }

@@ -104,7 +104,7 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-partial-probe-") as tmp:
                 ]
                 if (
                     len(matching) != 1
-                    or "original scan error is unavailable"
+                    or "detailed scan error is unavailable"
                     not in matching[0]["message"]
                 ):
                     raise AssertionError(

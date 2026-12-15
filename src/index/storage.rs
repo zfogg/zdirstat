@@ -24,10 +24,10 @@ const MAX_ANCESTORS: u32 = 4096;
 const MAX_PAGE_ROWS: u32 = 4096;
 pub(super) const MAX_PAYLOAD_BYTES: u32 = 32 * 1024 * 1024;
 
-// During the first managed traversal, an unobserved directory can be committed as
-// stale before there is a completed scan report. Describe that committed
-// state without guessing the underlying OS error, which remains in status.
-pub(crate) fn describe_unreported_initial_gaps<'a>(
+// A stale directory can be committed before a scan report exists, or shown
+// on a page that does not include that report. Describe the committed state
+// without guessing the underlying OS error.
+pub(crate) fn describe_unreported_gaps<'a>(
     entries: impl Iterator<Item = &'a Entry>,
     issues: &mut Vec<ScanIssue>,
 ) {
@@ -41,7 +41,7 @@ pub(crate) fn describe_unreported_initial_gaps<'a>(
     }).take(capacity).map(|entry| ScanIssue {
         path: entry.path.clone(),
         kind: std::io::ErrorKind::Other,
-        message: "directory has stale or incomplete observations; the original scan error is unavailable in this index".into(),
+        message: "directory has stale or incomplete observations; detailed scan error is unavailable in this view".into(),
     }).collect();
     drop(reported);
     issues.extend(added);
@@ -1195,7 +1195,7 @@ impl Read {
             Ok(ControlFlow::Continue(()))
         })?;
         if initial_without_report {
-            describe_unreported_initial_gaps(entries.iter(), &mut issues);
+            describe_unreported_gaps(entries.iter(), &mut issues);
         }
         Snapshot::new(
             indexed_root_id,
@@ -1281,7 +1281,7 @@ impl Read {
                 Ok(indexed.entry)
             })?;
         if initial_without_report {
-            describe_unreported_initial_gaps(entries.iter(), &mut issues);
+            describe_unreported_gaps(entries.iter(), &mut issues);
         }
         Snapshot::new(
             entry.id,
