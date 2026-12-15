@@ -451,7 +451,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
                     _ => "-Remove",
                 })
                 .arg("-Scope")
-                .arg(scope);
+                .arg(scope)
+                .arg("-ControlBinary")
+                .arg(std::env::current_exe()?);
         }
         child
     };

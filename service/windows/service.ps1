@@ -9,7 +9,7 @@ function Show-Help {
     @'
 Usage: service.ps1 -Install system|user [-Binary PATH] [-Config PATH]
        service.ps1 -Install=system|user [-Stage DIR] [install options]
-       service.ps1 -Start|-Stop|-Restart|-Status|-Remove [-Scope system|user]
+       service.ps1 -Start|-Stop|-Restart|-Status|-Remove [-Scope system|user] [-ControlBinary PATH]
 
 User scope is the default. User installations use an interactive logon task
 with limited privileges. System installations use the Windows Service Control
@@ -17,6 +17,7 @@ Manager with LocalSystem and require an elevated PowerShell.
 Use -Name NAME for a separate instance (default: zdirstat).
 -Stage generates an inspectable definition without registration or elevation.
 -Remove unregisters the service and preserves its config and index.
+-ControlBinary supplies zdirstat for a writer-lease check if the installed executable is missing.
 '@
 }
 
@@ -159,11 +160,20 @@ function Test-TaskRunning {
     $scheduler.GetFolder('\').GetTask($backendName).GetInstances(0).Count -gt 0
 }
 
+function Get-ControlExecutable {
+    if (Test-Path -LiteralPath $executable -PathType Leaf) { return $executable }
+    if ($options.ContainsKey('ControlBinary')) {
+        $fallback = Absolute-Path $options['ControlBinary']
+        if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
+    }
+    throw "The installed executable is missing at '$executable'; provide a zdirstat executable to check the writer lease."
+}
+
 function Run-Control([string] $Verb, [switch] $Quiet) {
     $arguments = @('daemon', $Verb, '--data-dir', $data)
     if ($Verb -eq 'probe') { $arguments += @('--config', $config) }
     $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = $executable
+    $info.FileName = Get-ControlExecutable
     $info.Arguments = ($arguments | ForEach-Object { Quote-Argument $_ }) -join ' '
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -200,8 +210,8 @@ function Get-AccountSid([string] $Account) {
     ([Security.Principal.NTAccount]::new($Account)).Translate([Security.Principal.SecurityIdentifier]).Value
 }
 
-function Assert-Installed {
-    if (!(Test-Path -LiteralPath $executable -PathType Leaf)) { throw "No $scope installation for $name." }
+function Assert-Installed([switch] $RequireExecutable) {
+    if ($RequireExecutable -and !(Test-Path -LiteralPath $executable -PathType Leaf)) { throw "Installed executable is missing at '$executable'." }
     if ($scope -eq 'system') {
         $service = Find-Service
         if (!$service -or $service.PathName -cne $commandLine -or $service.StartName -notmatch '^(LocalSystem|\.\\LocalSystem)$') {
@@ -251,12 +261,12 @@ try {
     $options = @{}
     for ($index = 0; $index -lt $args.Count; $index++) {
         $argument = [string] $args[$index]
-        if ($argument -notmatch '^-(Help|Install|Start|Stop|Restart|Status|Remove|Scope|Name|Binary|Config|Stage|InstallDir|ValidateConfig|CheckRoot|CheckMethod)(?:=(.*))?$') {
+        if ($argument -notmatch '^-(Help|Install|Start|Stop|Restart|Status|Remove|Scope|Name|Binary|ControlBinary|Config|Stage|InstallDir|ValidateConfig|CheckRoot|CheckMethod)(?:=(.*))?$') {
             throw "Unknown option '$argument'. See -Help."
         }
         $key = $Matches[1]
         if ($options.ContainsKey($key)) { throw "Option '-$key' was given twice." }
-        if ($key -in @('Install', 'Scope', 'Name', 'Binary', 'Config', 'Stage', 'InstallDir')) {
+        if ($key -in @('Install', 'Scope', 'Name', 'Binary', 'ControlBinary', 'Config', 'Stage', 'InstallDir')) {
             if ($Matches.ContainsKey(2)) {
                 $value = $Matches[2]
             } else {
@@ -512,12 +522,12 @@ try {
                 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
                 Register-ScheduledTask -TaskName $backendName -Action $taskAction -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
             }
-            Assert-Installed
+            Assert-Installed -RequireExecutable
             Write-Host 'State installed'
         }
-        Start { Assert-Installed; Start-Instance }
+        Start { Assert-Installed -RequireExecutable; Start-Instance }
         Stop { Assert-Installed; Stop-Instance; Write-Host 'State stopped' }
-        Restart { Assert-Installed; Stop-Instance; Start-Instance }
+        Restart { Assert-Installed -RequireExecutable; Stop-Instance; Start-Instance }
         Status {
             Assert-Installed
             if ($scope -eq 'system') {
