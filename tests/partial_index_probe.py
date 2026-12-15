@@ -1,6 +1,8 @@
 """Check a partial first index scan on a non-root Unix account.
 
 Run with `python tests/partial_index_probe.py path/to/zdirstat`.
+On Linux, add `--automatic` to exercise watcher-driven recovery without a
+forced refresh.
 """
 
 import json
@@ -142,14 +144,15 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-partial-probe-") as tmp:
                 blocked.chmod(0o700)
                 recovered = blocked / "recovered.txt"
                 recovered.write_bytes(b"recovered")
-                refresh = urllib.request.Request(
-                    endpoint + "/v1/refresh/force",
-                    data=json.dumps({"root": scope}).encode(),
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with urllib.request.urlopen(refresh, timeout=5):
-                    pass
+                if "--automatic" not in sys.argv[2:]:
+                    refresh = urllib.request.Request(
+                        endpoint + "/v1/refresh/force",
+                        data=json.dumps({"root": scope}).encode(),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(refresh, timeout=5):
+                        pass
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
                     with urllib.request.urlopen(request, timeout=2) as response:
@@ -169,9 +172,40 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-partial-probe-") as tmp:
                                 raise AssertionError(
                                     "recovered directory retained its initial gap issue"
                                 )
-                            print(
-                                "PASS: a forced refresh clears the stale directory after access returns"
+                            mode = (
+                                "automatic recovery"
+                                if "--automatic" in sys.argv[2:]
+                                else "a forced refresh"
                             )
+                            print(
+                                f"PASS: {mode} clears the stale directory after access returns"
+                            )
+                            if "--automatic" in sys.argv[2:]:
+                                recovered.write_bytes(b"changed after access returns")
+                                deadline = time.monotonic() + 8
+                                while time.monotonic() < deadline:
+                                    with urllib.request.urlopen(
+                                        request, timeout=2
+                                    ) as response:
+                                        latest = (
+                                            json.load(response).get("snapshot") or {}
+                                        )
+                                    entries = {
+                                        entry["path"]: entry
+                                        for entry in latest.get("entries", [])
+                                    }
+                                    if entries.get(recovered_key, {}).get(
+                                        "observed_bytes", {}
+                                    ).get("apparent") == {"Known": 28}:
+                                        print(
+                                            "PASS: later changes in the recovered directory stay live"
+                                        )
+                                        break
+                                    time.sleep(0.1)
+                                else:
+                                    raise TimeoutError(
+                                        "later recovered-directory change was not indexed"
+                                    )
                             break
                     time.sleep(0.1)
                 else:
