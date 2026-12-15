@@ -1817,17 +1817,22 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bridged_direct_stream_invalidates_after_discovery() {
-        bridged_direct_stream_invalidates(false, false).await;
+        bridged_direct_stream_invalidates(false, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bridged_direct_stream_invalidates_when_indexer_disconnects() {
-        bridged_direct_stream_invalidates(true, false).await;
+        bridged_direct_stream_invalidates(true, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_bridged_direct_stream_invalidates_after_discovery() {
-        bridged_direct_stream_invalidates(false, true).await;
+        bridged_direct_stream_invalidates(false, true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bridged_direct_stream_invalidates_if_final_verification_fails() {
+        bridged_direct_stream_invalidates(false, false, true).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2351,7 +2356,7 @@ mod tests {
         supervisor.shutdown().await;
     }
 
-    async fn bridged_direct_stream_invalidates(disconnect: bool, shared: bool) {
+    async fn bridged_direct_stream_invalidates(disconnect: bool, shared: bool, fail_at_end: bool) {
         use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
@@ -2360,6 +2365,7 @@ mod tests {
         struct Source {
             valid: Arc<AtomicBool>,
             verifies: Arc<AtomicUsize>,
+            fail_at_end: bool,
         }
         impl DirectQuery for Source {
             fn verify(&self) -> io::Result<()> {
@@ -2386,6 +2392,9 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                if self.fail_at_end {
+                    self.valid.store(false, Ordering::SeqCst);
+                }
                 Ok(None)
             }
             fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
@@ -2447,6 +2456,7 @@ mod tests {
                 &mut Source {
                     valid: source_valid,
                     verifies: source_verifies,
+                    fail_at_end,
                 },
                 requests,
             );
@@ -2520,6 +2530,22 @@ mod tests {
         let server = tokio::spawn(listener.serve(std::future::pending()));
         let client = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
         let mut subscription = client.subscribe_direct_mft(&root, &instance).await.unwrap();
+        if fail_at_end {
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+                    .await
+                    .unwrap(),
+                Err(crate::api::Error::DirectResnapshot)
+            ));
+            drop(subscription);
+            api.stop();
+            server.abort();
+            monitor.abort();
+            actor.abort();
+            sender.shutdown();
+            worker.join().unwrap().unwrap();
+            return;
+        }
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(5), subscription.recv())
                 .await
