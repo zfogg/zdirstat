@@ -1817,6 +1817,7 @@ mod tests {
             sent: bool,
             finish: bool,
             invalid: Arc<AtomicBool>,
+            follow: Arc<AtomicBool>,
         }
         impl DirectQuery for FreshSource {
             fn verify(&self) -> io::Result<()> {
@@ -1869,7 +1870,10 @@ mod tests {
                         observation: crate::scan::Observation {
                             path: self.root.join(name),
                             kind: EntryKind::File,
-                            object: None,
+                            object: Some(crate::snapshot::ObjectId {
+                                volume: 1,
+                                file: 42,
+                            }),
                             links: Some(1),
                             bytes: ByteSizes {
                                 apparent: Bytes::Known(3),
@@ -1885,6 +1889,43 @@ mod tests {
             }
             fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
                 unreachable!()
+            }
+            fn follow_next(
+                &mut self,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                if !self.follow.swap(false, Ordering::AcqRel) {
+                    return Ok(None);
+                }
+                Ok(Some(vec![
+                    ObservedLink {
+                        id: 2,
+                        parent_id: 1,
+                        link: LinkIdentity {
+                            parent: 1,
+                            reference: 2,
+                            name: "fresh".into(),
+                        },
+                        observation: crate::scan::Observation {
+                            path: self.root.join("fresh"),
+                            kind: EntryKind::File,
+                            object: Some(crate::snapshot::ObjectId {
+                                volume: 1,
+                                file: 42,
+                            }),
+                            links: Some(1),
+                            bytes: ByteSizes {
+                                apparent: Bytes::Known(25),
+                                allocated: Bytes::Known(28),
+                            },
+                            observed_at: SystemTime::now(),
+                            modified_at: None,
+                            created_at: None,
+                        },
+                    }
+                    .into_provisional_indexed(),
+                ]))
             }
             fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
                 Ok(Vec::new())
@@ -1902,14 +1943,17 @@ mod tests {
         let api = api::Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
         let generations = Arc::new(AtomicUsize::new(0));
         let invalid = Arc::new(AtomicBool::new(false));
+        let follow = Arc::new(AtomicBool::new(false));
         let supervisor = DirectSupervisor::start(api.clone(), root.clone(), {
             let root = root.clone();
             let generations = generations.clone();
             let invalid = invalid.clone();
+            let follow = follow.clone();
             move || {
                 let generation = generations.fetch_add(1, Ordering::AcqRel);
                 let root = root.clone();
                 let invalid = invalid.clone();
+                let follow = follow.clone();
                 let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
                     api::direct_mft::serve_direct_requests(
                         &mut FreshSource {
@@ -1918,6 +1962,7 @@ mod tests {
                             sent: false,
                             finish: false,
                             invalid,
+                            follow,
                         },
                         requests,
                     );
@@ -2010,9 +2055,11 @@ mod tests {
         let supervisor = DirectSupervisor::start(api.clone(), root.clone(), {
             let root = root.clone();
             let invalid = invalid.clone();
+            let follow = follow.clone();
             move || {
                 let root = root.clone();
                 let invalid = invalid.clone();
+                let follow = follow.clone();
                 let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
                     api::direct_mft::serve_direct_requests(
                         &mut FreshSource {
@@ -2021,6 +2068,7 @@ mod tests {
                             sent: false,
                             finish: true,
                             invalid,
+                            follow,
                         },
                         requests,
                     );
@@ -2088,6 +2136,29 @@ mod tests {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        follow.store(true, Ordering::Release);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = finished_feed.view.borrow().clone();
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                if let Some(ready) = state.paged_ready {
+                    let read = crate::index::Index::read_existing(&ready.database).unwrap();
+                    if read
+                        .by_path(&root, &root.join("fresh"))
+                        .unwrap()
+                        .is_some_and(|entry| {
+                            entry.entry.observed_bytes.apparent == Bytes::Known(25)
+                        })
+                    {
+                        assert_eq!(state.progress.completed, 1);
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
