@@ -5528,47 +5528,67 @@ where
                 && workspace.force_follow_root.take().is_some()
                 && let Some(client) = workspace.client.clone()
             {
-                let request = crate::api::DirectoryRequest {
-                    root: follow.root.clone(),
-                    directory: follow.directory,
-                    after: None,
-                    before: None,
-                    limit: 256,
-                    watermark: None,
-                };
-                let revision = follow.revision;
-                workspace.initial_local_directory = follow.initial.clone();
-                if let Some(canonical) = &follow.live_canonical {
-                    workspace.feed = Some(LiveFeed::start_initial(
-                        client.clone(),
-                        follow.root.clone(),
-                        canonical.clone(),
-                        interval,
-                    )?);
-                }
-                if workspace.file_message.as_deref()
-                    == Some(
-                        "Direct MFT data is provisional; notifications can be delayed or missed",
-                    )
-                {
-                    workspace.file_message = None;
-                }
-                let waiting_for_pinned_page = revision.is_some();
-                let canonical = follow.live_canonical.unwrap_or(follow.root);
-                workspace.paged = Some(if let Some(revision) = revision {
-                    PagedFeed::start_read_only_pinned(
-                        client,
-                        request,
-                        Some(canonical),
-                        interval,
-                        revision,
-                    )?
+                if let Some(live) = follow.direct {
+                    if workspace.local_file_root.is_some()
+                        || !workspace.trusted_cleanup_roots.is_empty()
+                    {
+                        return Err(
+                            "direct MFT views do not grant local file actions or cleanup authority"
+                                .into(),
+                        );
+                    }
+                    let feed = LocalScanFeed::start_direct(client, follow.root, live)?;
+                    local_scan_state = Some(feed.view.borrow().clone());
+                    workspace.local_scan = Some(feed);
+                    workspace.client = None;
+                    workspace.file_message = Some(
+                        "Direct MFT data is provisional; notifications can be delayed or missed"
+                            .into(),
+                    );
+                    dirty = true;
                 } else {
-                    PagedFeed::start_read_only(client, request, Some(canonical), interval)?
-                });
-                workspace.initial_preview_feed = true;
-                if !waiting_for_pinned_page && let Some(map) = app.as_mut() {
-                    map.input.set_workspace_available(true, true);
+                    let request = crate::api::DirectoryRequest {
+                        root: follow.root.clone(),
+                        directory: follow.directory,
+                        after: None,
+                        before: None,
+                        limit: 256,
+                        watermark: None,
+                    };
+                    let revision = follow.revision;
+                    workspace.initial_local_directory = follow.initial.clone();
+                    if let Some(canonical) = &follow.live_canonical {
+                        workspace.feed = Some(LiveFeed::start_initial(
+                            client.clone(),
+                            follow.root.clone(),
+                            canonical.clone(),
+                            interval,
+                        )?);
+                    }
+                    if workspace.file_message.as_deref()
+                        == Some(
+                            "Direct MFT data is provisional; notifications can be delayed or missed",
+                        )
+                    {
+                        workspace.file_message = None;
+                    }
+                    let waiting_for_pinned_page = revision.is_some();
+                    let canonical = follow.live_canonical.unwrap_or(follow.root);
+                    workspace.paged = Some(if let Some(revision) = revision {
+                        PagedFeed::start_read_only_pinned(
+                            client,
+                            request,
+                            Some(canonical),
+                            interval,
+                            revision,
+                        )?
+                    } else {
+                        PagedFeed::start_read_only(client, request, Some(canonical), interval)?
+                    });
+                    workspace.initial_preview_feed = true;
+                    if !waiting_for_pinned_page && let Some(map) = app.as_mut() {
+                        map.input.set_workspace_available(true, true);
+                    }
                 }
             }
         }

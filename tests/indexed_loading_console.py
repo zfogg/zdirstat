@@ -33,7 +33,25 @@ def main():
 
             def do_GET(self):
                 if self.path == "/v2/mft/roots":
-                    body = []
+                    if "--block-probe" in sys.argv[2:] or "--direct" in sys.argv[2:]:
+                        requested.set()
+                        if not release.wait(10):
+                            return
+                    body = (
+                        [
+                            {
+                                "root": path,
+                                "instance": "a" * 32,
+                                "provisional": True,
+                                "startup": {
+                                    "phase": "starting",
+                                    "entries_inspected": 0,
+                                },
+                            }
+                        ]
+                        if "--direct" in sys.argv[2:]
+                        else []
+                    )
                 elif self.path == "/v1/status":
                     requested.set()
                     if not release.wait(10):
@@ -153,6 +171,27 @@ def main():
                     raise RuntimeError("TUI exited while the lookup was blocked")
                 stream.feed(text)
             cancelling = "--cancel" in sys.argv[2:]
+            if "--direct" in sys.argv[2:]:
+                release.set()
+                deadline = time.monotonic() + 5
+                while "Checking server MFT root entries" not in "\n".join(
+                    screen.display
+                ):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("direct MFT loading view did not appear")
+                    try:
+                        text = events.get(timeout=remaining)
+                    except queue.Empty as error:
+                        raise TimeoutError(
+                            "direct view missing:\n" + "\n".join(screen.display)
+                        ) from error
+                    if text is None:
+                        raise RuntimeError(
+                            "TUI exited before the direct MFT loading view"
+                        )
+                    stream.feed(text)
+                cancelling = True
             if cancelling:
                 terminal.write("q")
             else:

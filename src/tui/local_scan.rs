@@ -358,6 +358,7 @@ pub(super) struct RemoteFollow {
     pub root: PathBuf,
     pub directory: Option<EntryId>,
     pub live_canonical: Option<PathBuf>,
+    pub direct: Option<bool>,
     pub revision: Option<crate::index::Revision>,
     pub initial: Option<crate::api::LocalDirectory>,
 }
@@ -1214,7 +1215,7 @@ impl LocalScanFeed {
                             if let Some(scoped) = scoped.filter(|snapshot| !snapshot.entries().any(|entry| entry.stale)) {
                                 state.snapshot = Some(Arc::new(scoped));
                                 state.remote_revision = Some(watermark);
-                                state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory: Some(directory), live_canonical: None, revision: Some(watermark), initial: None });
+                                state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory: Some(directory), live_canonical: None, direct: None, revision: Some(watermark), initial: None });
                                 state.problem = None;
                             } else {
                                 state.snapshot = Some(placeholder.clone());
@@ -1224,7 +1225,7 @@ impl LocalScanFeed {
                         (Ok(crate::api::ForcedRefreshResult::Paged { watermark, .. }), Ok(directory)) => {
                             state.snapshot = Some(placeholder.clone());
                             state.remote_revision = Some(watermark);
-                            state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory: Some(directory), live_canonical: None, revision: Some(watermark), initial: None });
+                            state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory: Some(directory), live_canonical: None, direct: None, revision: Some(watermark), initial: None });
                             state.problem = None;
                         }
                         (Err(error), _) | (_, Err(error)) => {
@@ -1273,7 +1274,17 @@ impl LocalScanFeed {
                 .map_err(|error| error.to_string())
                 .and_then(|runtime| runtime.block_on(async {
                     tokio::select! {
-                        result = client.existing_index_directory(&root, &canonical, !live, !live) => result.map_err(|error| error.to_string()),
+                        result = async {
+                            let supports = |path: PathBuf| {
+                                let client = client.clone();
+                                async move { matches!(tokio::time::timeout(Duration::from_millis(750), client.has_direct_mft_scope(&path)).await, Ok(Ok(true))) }
+                            };
+                            let direct = if supports(root.clone()).await { Some(root.clone()) }
+                                else if canonical != root && supports(canonical.clone()).await { Some(canonical.clone()) }
+                                else { None };
+                            if let Some(path) = direct { Ok(Err(path)) }
+                            else { client.existing_index_directory(&root, &canonical, !live, !live).await.map(Ok) }
+                        } => result.map_err(|error| error.to_string()),
                         _ = async { while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; } } => Err("loading cancelled".to_owned()),
                     }
                 }));
@@ -1281,17 +1292,21 @@ impl LocalScanFeed {
             updates.send_modify(|state| {
                 state.active = false;
                 match result {
-                    Ok(Some(initial)) => {
+                    Ok(Ok(Some(initial))) => {
                         state.remote_follow = Some(RemoteFollow {
                             root: initial.source.path.clone(), directory: Some(initial.directory.id),
-                            live_canonical: None, revision: None, initial: Some(initial),
+                            live_canonical: None, direct: None, revision: None, initial: Some(initial),
                         });
                     }
-                    Ok(None) | Err(_) if live => {
-                        state.remote_follow = Some(RemoteFollow { root, directory: None,
-                            live_canonical: Some(canonical), revision: None, initial: None });
+                    Ok(Err(path)) => {
+                        state.remote_follow = Some(RemoteFollow { root: path, directory: None,
+                            live_canonical: None, direct: Some(live), revision: None, initial: None });
                     }
-                    Ok(None) => state.problem = Some("no committed indexed directory is available".into()),
+                    Ok(Ok(None)) | Err(_) if live => {
+                        state.remote_follow = Some(RemoteFollow { root, directory: None,
+                            live_canonical: Some(canonical), direct: None, revision: None, initial: None });
+                    }
+                    Ok(Ok(None)) => state.problem = Some("no committed indexed directory is available".into()),
                     Err(error) => state.problem = Some(error),
                 }
             });

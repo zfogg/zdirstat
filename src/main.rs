@@ -882,57 +882,6 @@ fn dispatch(
         );
     }
     let indexed = mode == ScanMode::ServerLive;
-    if options.get_flag("tui") && mode == ScanMode::ServerExisting {
-        let direct = (|| -> Result<_, zdirstat::tui::FrameError> {
-            let config = config_cli::startup(options)?;
-            let client = api_cli::client(&config, options)?;
-            let requested = std::path::absolute(local_input::expand_home(root)?)?;
-            let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
-            let path = if api_cli::direct_service_supports(&client, &requested) {
-                Some(requested)
-            } else if canonical != requested
-                && api_cli::direct_service_supports(&client, &canonical)
-            {
-                Some(canonical)
-            } else {
-                None
-            };
-            Ok(path.map(|path| (config, client, path)))
-        })();
-        match direct {
-            Err(error) => return finish(Err(error), appearance),
-            Ok(Some((config, client, path))) => {
-                if options.get_flag("local-file-actions")
-                    || options.get_flag("trust-local-cleanup-index")
-                    || options.contains_id("trust-local-cleanup-root")
-                {
-                    return finish(
-                        Err(
-                            "direct MFT views do not grant local file actions or cleanup authority"
-                                .into(),
-                        ),
-                        appearance,
-                    );
-                }
-                return finish(
-                    tui::run_direct_appearance(
-                        client,
-                        path,
-                        false,
-                        map_options,
-                        TerminalMapSource::new(output_palette),
-                        config,
-                        config_cli::scope(options),
-                        output_palette,
-                        fps,
-                        appearance,
-                    ),
-                    appearance,
-                );
-            }
-            Ok(None) => {}
-        }
-    }
     if options.get_flag("tui") && mode == ScanMode::ServerRefresh {
         let result = (|| {
             let config = config_cli::startup(options)?;
@@ -1045,41 +994,6 @@ fn dispatch(
             let client = api_cli::client(&config, options)?;
             let root = std::path::absolute(local_input::expand_home(root)?)?;
             let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
-            // Existing direct views were handled above with refresh disabled.
-            // Do not probe again: a changing service response must not turn an
-            // existing-only request into a refresh-enabled direct view.
-            let direct_root = if !indexed {
-                None
-            } else if api_cli::direct_service_supports(&client, &root) {
-                Some(root.clone())
-            } else if canonical != root && api_cli::direct_service_supports(&client, &canonical) {
-                Some(canonical.clone())
-            } else {
-                None
-            };
-            if let Some(direct_root) = direct_root {
-                if options.get_flag("local-file-actions")
-                    || options.get_flag("trust-local-cleanup-index")
-                    || options.contains_id("trust-local-cleanup-root")
-                {
-                    return Err(
-                        "direct MFT views do not grant local file actions or cleanup authority"
-                            .into(),
-                    );
-                }
-                return tui::run_direct_appearance(
-                    client,
-                    direct_root,
-                    true,
-                    map_options,
-                    TerminalMapSource::new(output_palette),
-                    config,
-                    config_cli::scope(options),
-                    output_palette,
-                    fps,
-                    appearance,
-                );
-            }
             let local_files = options
                 .get_flag("local-file-actions")
                 .then(|| local_input::resolve_directory(&root))
