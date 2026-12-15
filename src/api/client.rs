@@ -1856,6 +1856,7 @@ fn validate_direct_live_event(
                 || (entries.is_empty() && directories.is_empty())
                 || entries.len() > super::direct_live::MAX_BATCH_ITEMS
                 || directories.len() > super::direct_live::MAX_DIRECTORY_UPDATES
+                || super::direct_live::validate_entry_bytes(entries).is_err()
                 || last.is_some_and(|last| last.checked_add(1) != Some(*sequence))
             {
                 return Err(Error::DirectResnapshot);
@@ -2289,6 +2290,22 @@ mod direct_page_validation_tests {
                 &DirectLiveEvent::Batch {
                     sequence: 2,
                     entries: oversized,
+                    directories: Vec::new(),
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(sequence, Some(1));
+
+        let mut long_entry = fixture(&root);
+        long_entry.entry.path = root.join("x".repeat(4 * 1024 * 1024));
+        assert!(
+            validate_direct_live_event(
+                &root,
+                &mut sequence,
+                &DirectLiveEvent::Batch {
+                    sequence: 2,
+                    entries: vec![long_entry],
                     directories: Vec::new(),
                 }
             )

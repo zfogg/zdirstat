@@ -150,6 +150,7 @@ impl DirectPreview {
     ) -> io::Result<()> {
         if entries.len() > super::direct_live::MAX_BATCH_ITEMS
             || directories.len() > super::direct_live::MAX_DIRECTORY_UPDATES
+            || super::direct_live::validate_entry_bytes(entries).is_err()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -452,6 +453,16 @@ mod tests {
         drop(read);
         let oversized = vec![entries[0].clone(); super::super::direct_live::MAX_BATCH_ITEMS + 1];
         assert!(preview.ingest(&oversized, &[]).is_err());
+
+        let mut byte_bounded = DirectPreview::new(root.clone(), root.clone()).unwrap();
+        let large = entry(
+            2,
+            1,
+            root.join("x".repeat(4 * 1024 * 1024)),
+            EntryKind::File,
+        );
+        assert!(byte_bounded.ingest(&[large], &[]).is_err());
+        assert!(byte_bounded.publish().is_err());
     }
 
     #[test]

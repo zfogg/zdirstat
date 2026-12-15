@@ -20,6 +20,34 @@ const MAX_CHILDREN: usize = 64;
 const INTERVAL: Duration = Duration::from_millis(500);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Match the producer's encoded-entry budget without building another encoded
+/// batch. The extra byte per entry matches the comma
+/// allowance used by the producer.
+pub(super) fn validate_entry_bytes(entries: &[IndexedEntry]) -> io::Result<()> {
+    struct Budget(usize);
+    impl io::Write for Budget {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.0 = self.0.checked_sub(data.len()).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "direct MFT batch byte limit exceeded",
+                )
+            })?;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut budget = Budget(MAX_BATCH_BYTES);
+    for entry in entries {
+        serde_json::to_writer(&mut budget, entry).map_err(io::Error::other)?;
+        io::Write::write_all(&mut budget, b",")?;
+    }
+    Ok(())
+}
+
 fn metadata_complete_for_migration(indexed: &IndexedEntry) -> bool {
     use crate::snapshot::{Bytes, EntryKind};
     let entry = &indexed.entry;
