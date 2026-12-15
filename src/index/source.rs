@@ -33,7 +33,7 @@ impl SnapshotSource for LocalIndexSource {
                     );
                 }
                 let snapshot = read
-                    .snapshot_with(&root, |entry| {
+                    .snapshot_scope_with(&root, &entry.entry.path, |entry| {
                         if entry.entry.kind == EntryKind::File {
                             progress.advance(1);
                         }
@@ -41,12 +41,7 @@ impl SnapshotSource for LocalIndexSource {
                     })?
                     .ok_or("the index has no committed snapshot yet")?;
                 progress.finish();
-                if entry.entry.id == snapshot.root().id {
-                    return Ok(snapshot);
-                }
-                return snapshot
-                    .subtree(entry.entry.id)
-                    .ok_or_else(|| "indexed subtree disappeared from its snapshot".into());
+                return Ok(snapshot);
             }
         }
         Err(format!(

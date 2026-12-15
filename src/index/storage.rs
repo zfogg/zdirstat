@@ -1093,6 +1093,15 @@ impl Read {
 
     /// Materialize only a scoped subtree, keeping the source root's scan evidence.
     pub fn snapshot_scope(&self, root: &Path, scope: &Path) -> Result<Option<Snapshot>, Error> {
+        self.snapshot_scope_with(root, scope, |_| Ok(()))
+    }
+
+    pub(crate) fn snapshot_scope_with(
+        &self,
+        root: &Path,
+        scope: &Path,
+        mut inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
+    ) -> Result<Option<Snapshot>, Error> {
         let root = normalized(root)?;
         let scope = normalized(scope)?;
         if !scope.starts_with(&root) {
@@ -1153,6 +1162,7 @@ impl Read {
                     "bytes",
                 ));
             }
+            inspect(&indexed)?;
             let mut entry = indexed.entry;
             if entry.id == indexed_root_id {
                 entry.parent = None;

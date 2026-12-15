@@ -224,6 +224,29 @@ def main():
                     "indexed CLI included an entry outside the requested directory"
                 )
             if "--large-parent" in sys.argv[2:]:
+                local_cli = subprocess.run(
+                    [
+                        str(binary),
+                        "--indexed",
+                        "--index-file",
+                        str(temp / "state" / "index.sqlite3"),
+                        "--metric",
+                        "apparent",
+                        str(requested),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=20,
+                )
+                if (
+                    local_cli.returncode
+                    or "32 B" not in local_cli.stdout
+                    or "outside-sibling.txt" in local_cli.stdout
+                ):
+                    raise RuntimeError(
+                        f"local scoped read failed: {local_cli.stdout}\n{local_cli.stderr}"
+                    )
                 root_cli = subprocess.run(
                     [str(binary), "--indexed", "--server", endpoint, str(root)],
                     capture_output=True,
@@ -238,7 +261,7 @@ def main():
                         f"full-root failure was not a limit: {root_cli.stderr}"
                     )
                 print(
-                    "PASS: scoped CLI opened a small subtree of a 100,000-plus-entry parent"
+                    "PASS: local and remote scoped CLI opened a small subtree of a 100,000-plus-entry parent"
                 )
                 return
 
