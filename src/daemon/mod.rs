@@ -988,6 +988,10 @@ struct RootWatch {
     initialized: bool,
     #[cfg(target_os = "linux")]
     partial_retry_at: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    partial_paths: Option<BTreeSet<PathBuf>>,
+    #[cfg(target_os = "linux")]
+    partial_exclusions: (Option<PathBuf>, Option<PathBuf>),
 }
 
 enum WatchBackend {
@@ -1004,15 +1008,22 @@ enum WatchBackend {
 #[cfg(target_os = "linux")]
 fn partial_watch(
     watcher: &mut RecommendedWatcher,
-    root: &Path,
+    directory: &Path,
     state_directory: Option<&Path>,
     index_file: Option<&Path>,
+    watched: &mut BTreeSet<PathBuf>,
+    max_entries: usize,
 ) -> notify::Result<()> {
     const MAX_DIRECTORIES: usize = 1024;
-    const MAX_ENTRIES: usize = 16_384;
-    watcher.watch(root, RecursiveMode::NonRecursive)?;
-    let mut directories = VecDeque::from([root.to_owned()]);
-    let mut watched = 1;
+    if watched.contains(directory) || watched.len() >= MAX_DIRECTORIES {
+        return Ok(());
+    }
+    if !std::fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+        return Ok(());
+    }
+    watcher.watch(directory, RecursiveMode::NonRecursive)?;
+    watched.insert(directory.to_owned());
+    let mut directories = VecDeque::from([directory.to_owned()]);
     let mut inspected = 0;
     while let Some(directory) = directories.pop_front() {
         let Ok(entries) = std::fs::read_dir(directory) else {
@@ -1020,7 +1031,7 @@ fn partial_watch(
         };
         for entry in entries {
             inspected += 1;
-            if inspected > MAX_ENTRIES {
+            if inspected > max_entries {
                 return Ok(());
             }
             let Ok(entry) = entry else { continue };
@@ -1030,11 +1041,12 @@ fn partial_watch(
             {
                 continue;
             }
-            if watched == MAX_DIRECTORIES {
+            if watched.len() >= MAX_DIRECTORIES {
                 return Ok(());
             }
-            if watcher.watch(&path, RecursiveMode::NonRecursive).is_ok() {
-                watched += 1;
+            if !watched.contains(&path) && watcher.watch(&path, RecursiveMode::NonRecursive).is_ok()
+            {
+                watched.insert(path.clone());
                 directories.push_back(path);
             }
         }
@@ -1053,6 +1065,10 @@ impl RootWatch {
             initialized: false,
             #[cfg(target_os = "linux")]
             partial_retry_at: None,
+            #[cfg(target_os = "linux")]
+            partial_paths: None,
+            #[cfg(target_os = "linux")]
+            partial_exclusions: (None, None),
         }
     }
 
@@ -1086,6 +1102,7 @@ impl RootWatch {
         #[cfg(target_os = "linux")]
         {
             self.partial_retry_at = None;
+            self.partial_paths = None;
         }
         self.overflow.store(false, Ordering::Release);
         let dropped = self.dropped.swap(0, Ordering::Relaxed);
@@ -1160,7 +1177,13 @@ impl RootWatch {
                                 // installed watches before reaching the error.
                                 // Remove them before building a bounded set.
                                 let _ = watcher.unwatch(&self.path);
-                                partial_watch(&mut watcher, &self.path, partial_exclusions.0.as_deref(), partial_exclusions.1.as_deref())?;
+                                let mut paths = BTreeSet::new();
+                                partial_watch(&mut watcher, &self.path, partial_exclusions.0.as_deref(), partial_exclusions.1.as_deref(), &mut paths, 16_384)?;
+                                if paths.is_empty() {
+                                    return Err(notify::Error::generic("partial watcher root is unavailable"));
+                                }
+                                self.partial_paths = Some(paths);
+                                self.partial_exclusions = partial_exclusions;
                                 eprintln!("cannot watch {:?} recursively; using bounded partial watches and reconciliation: {error}", self.path);
                                 self.partial_retry_at = Some(Instant::now() + PARTIAL_WATCH_RETRY);
                         }
@@ -1244,7 +1267,49 @@ impl RootWatch {
             .enqueue(&self.path, branch, now);
     }
 
-    fn record(&self, event: Event, shared: &Shared, read: Option<&Read>) {
+    fn record(&mut self, event: Event, shared: &Shared, read: Option<&Read>) {
+        #[cfg(target_os = "linux")]
+        if let (Some(paths), Some((_, WatchBackend::Notify { _watcher }))) =
+            (&mut self.partial_paths, &mut self.current)
+        {
+            let state_directory = self.partial_exclusions.0.as_deref();
+            let index_file = self.partial_exclusions.1.as_deref();
+            if matches!(
+                event.kind,
+                EventKind::Create(_)
+                    | EventKind::Remove(_)
+                    | EventKind::Modify(ModifyKind::Name(_))
+            ) {
+                // A path can be deleted and recreated before the event is
+                // handled. Rebind its watches even if a directory is already
+                // present at the same name.
+                let obsolete: Vec<_> = paths
+                    .iter()
+                    .filter(|watched| event.paths.iter().any(|path| watched.starts_with(path)))
+                    .cloned()
+                    .collect();
+                for path in obsolete {
+                    let _ = _watcher.unwatch(&path);
+                    paths.remove(&path);
+                }
+            }
+            if matches!(
+                event.kind,
+                EventKind::Create(_)
+                    | EventKind::Modify(ModifyKind::Name(_) | ModifyKind::Metadata(_))
+            ) {
+                for path in &event.paths {
+                    if path.starts_with(&self.path)
+                        && !is_internal_path(path, state_directory, index_file)
+                    {
+                        // The original event still goes through reconciliation;
+                        // registration can race with file creation.
+                        let _ =
+                            partial_watch(_watcher, path, state_directory, index_file, paths, 1024);
+                    }
+                }
+            }
+        }
         let now = Instant::now();
         {
             let mut states = shared.roots.lock().unwrap();
@@ -1691,7 +1756,7 @@ fn work(
                     settings.index_file.as_deref(),
                 );
             }
-            apply_events(index, &events, &watches, shared);
+            apply_events(index, &events, &mut watches, shared);
             for (slot, class) in [ScanClass::Reconcile, ScanClass::Changed]
                 .into_iter()
                 .enumerate()
@@ -2028,7 +2093,7 @@ fn finish_scan(
 fn apply_events(
     index: &Index,
     events: &Receiver<(usize, Event)>,
-    watches: &[RootWatch],
+    watches: &mut [RootWatch],
     shared: &Shared,
 ) {
     // Keep making progress toward a scan during a sustained event burst.
@@ -3353,7 +3418,7 @@ mod tests {
             .get_mut(&root)
             .unwrap()
             .managed_initial_pending = true;
-        let watch = RootWatch::new(root.clone());
+        let mut watch = RootWatch::new(root.clone());
         watch.record(
             Event::new(EventKind::Any).add_path(root.clone()),
             &handle.0,
@@ -4729,7 +4794,7 @@ mod tests {
             .entry
             .object
             .unwrap();
-        let watch = RootWatch::new(root.clone());
+        let mut watch = RootWatch::new(root.clone());
         let event = Event::new(EventKind::Modify(ModifyKind::Name(
             notify::event::RenameMode::Any,
         )))

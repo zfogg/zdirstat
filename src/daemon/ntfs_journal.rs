@@ -446,7 +446,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(object_hint(&event), Some((object, 2)));
-        let watch = super::super::RootWatch::new(root.clone());
+        let mut watch = super::super::RootWatch::new(root.clone());
         let handle = super::super::RefreshHandle::new(vec![root.clone()]).unwrap();
         watch.record(event, &handle.0, Some(&read));
         let states = handle.0.roots.lock().unwrap();

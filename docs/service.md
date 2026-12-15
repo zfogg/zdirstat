@@ -21,8 +21,10 @@ ambiguous changes and unreadable directories.
 On Linux, if recursive watcher setup fails, the service keeps nonrecursive
 watches on up to 1,024 reachable directories, inspecting at most 16,384
 entries, and retries full watcher setup every five minutes. New or unwatched
-directories can still lag until reconciliation; the partial watcher is not
-evidence of complete change coverage.
+directories discovered through an existing watch are added to the bounded set;
+each new subtree inspection is limited to 1,024 entries. Registration can race
+with changes, and directories beyond its limits can still lag until
+reconciliation. The partial watcher is not evidence of complete change coverage.
 If a directory changes while it is being enumerated, the initial walk marks it
 unobserved and can retry it once after other pending directories, with at most
 64 such retries in one pass. Repeated changes or unreadable directories remain

@@ -96,24 +96,42 @@ def main():
             target.write_bytes(b"updated data")
             wire = lambda path: "unix:" + os.fsencode(path).hex()
             body = {"root": wire(root), "scope": wire(root)}
-            deadline = time.monotonic() + 8
-            while time.monotonic() < deadline:
-                snapshot = request("/v1/scoped-snapshot", body).get("snapshot") or {}
-                if any(
-                    entry["path"] == wire(target)
-                    and entry["observed_bytes"]["apparent"] == {"Known": 12}
-                    for entry in snapshot.get("entries", [])
-                ):
-                    print(
-                        "PASS: exact file update while incomplete root retry is pending"
+
+            def wait_for_size(path, size):
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    snapshot = (
+                        request("/v1/scoped-snapshot", body).get("snapshot") or {}
                     )
-                    return
-                time.sleep(0.1)
-            log.flush()
-            log.seek(0)
-            raise TimeoutError(
-                f"file update remained hidden behind the root retry; status={request('/v1/status')}; log={log.read()}"
-            )
+                    if any(
+                        entry["path"] == wire(path)
+                        and entry["observed_bytes"]["apparent"] == {"Known": size}
+                        for entry in snapshot.get("entries", [])
+                    ):
+                        return
+                    time.sleep(0.1)
+                log.flush()
+                log.seek(0)
+                raise TimeoutError(
+                    f"{path} did not reach size {size}; status={request('/v1/status')}; log={log.read()}"
+                )
+
+            wait_for_size(target, 12)
+            new_dir = healthy / "new"
+            new_dir.mkdir()
+            new_file = new_dir / "file"
+            new_file.write_bytes(b"first")
+            wait_for_size(new_file, 5)
+            new_file.write_bytes(b"second update")
+            wait_for_size(new_file, 13)
+            new_file.unlink()
+            new_dir.rmdir()
+            new_dir.mkdir()
+            new_file.write_bytes(b"recreated")
+            wait_for_size(new_file, 9)
+            new_file.write_bytes(b"updated again")
+            wait_for_size(new_file, 13)
+            print("PASS: partial watcher follows new and recreated directories")
         finally:
             server.terminate()
             try:
