@@ -1328,6 +1328,44 @@ impl LocalScanFeed {
                 }
             });
             if let Some(result) = result {
+                if initial_scan {
+                    let initial = match result {
+                        Ok(crate::api::ForcedRefreshResult::Paged { root: finished_root, .. }) if finished_root == refresh_root => {
+                            runtime.block_on(async {
+                                tokio::select! {
+                                    result = async {
+                                        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                                        loop {
+                                            match client.existing_index_directory(&selected_scope, &selected_scope, true, true).await {
+                                                Err(error) if error.watermark_changed() && tokio::time::Instant::now() < deadline => {
+                                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                                }
+                                                result => break result,
+                                            }
+                                        }
+                                    } => result,
+                                    _ = async { while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; } } => Err(crate::api::Error::Cancelled),
+                                }
+                            }).map_err(|error| error.to_string()).and_then(|value| value.ok_or_else(|| "requested indexed directory is unavailable".to_owned()))
+                        }
+                        Ok(_) => Err("initial scan returned a different root".to_owned()),
+                        Err(error) => Err(error),
+                    };
+                    updates.send_modify(|state| {
+                        state.active = false;
+                        match initial {
+                            Ok(initial) if dunce::simplified(&initial.source.path) == dunce::simplified(&refresh_root) => {
+                                state.snapshot = Some(placeholder.clone());
+                                state.remote_revision = None;
+                                state.remote_follow = Some(RemoteFollow { client: None, root: refresh_root.clone(), directory: Some(initial.directory.id), live_canonical: None, direct: None, refresh_probe: None, revision: None, initial: Some(initial) });
+                                state.problem = None;
+                            }
+                            Ok(_) => state.problem = Some("requested directory moved to a different indexed root".into()),
+                            Err(error) => state.problem = Some(error),
+                        }
+                    });
+                    return;
+                }
                 let resolved = match &result {
                     Ok(crate::api::ForcedRefreshResult::Paged { root: finished_root, watermark }) if finished_root == &refresh_root => {
                         runtime.block_on(async {

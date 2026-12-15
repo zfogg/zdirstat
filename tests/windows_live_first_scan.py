@@ -128,6 +128,9 @@ def main():
             if not endpoint:
                 raise TimeoutError("server did not announce an endpoint")
             requests = queue.Queue()
+            inject_conflict = "--inject-conflict" in sys.argv[2:]
+            injected = threading.Event()
+            injection_lock = threading.Lock()
             port = int(endpoint.rsplit(":", 1)[1])
 
             class Proxy(socketserver.BaseRequestHandler):
@@ -138,7 +141,25 @@ def main():
                         ) as upstream:
                             upstream.settimeout(None)
                             first = self.request.recv(65536)
-                            requests.put(first.split(b"\r\n", 1)[0])
+                            line = first.split(b"\r\n", 1)[0]
+                            requests.put(line)
+                            with injection_lock:
+                                should_inject = (
+                                    inject_conflict
+                                    and not injected.is_set()
+                                    and line.startswith(b"POST /v1/directory ")
+                                )
+                                if should_inject:
+                                    injected.set()
+                            if should_inject:
+                                body = b'{"code":"watermark_changed","message":"fixture revision changed"}'
+                                self.request.sendall(
+                                    b"HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: "
+                                    + str(len(body)).encode()
+                                    + b"\r\n\r\n"
+                                    + body
+                                )
+                                return
                             upstream.sendall(first)
                             peers = (self.request, upstream)
                             while True:
@@ -239,6 +260,10 @@ def main():
                             )
                             deadline = time.monotonic() + 15
                 if handed_off and "new-after-commit" in text:
+                    if inject_conflict and not injected.is_set():
+                        raise AssertionError(
+                            "no directory request received the fixture conflict"
+                        )
                     observed = []
                     while not requests.empty():
                         observed.append(requests.get_nowait())
