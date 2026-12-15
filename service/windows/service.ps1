@@ -139,13 +139,14 @@ namespace Zdirstat {
 }
 
 function Assert-WritableDirectory([string] $Path) {
-    Ensure-Directory $Path
-    $probe = Join-Path $Path ([IO.Path]::GetRandomFileName())
+    $probe = $null
     try {
+        Ensure-Directory $Path
+        $probe = Join-Path $Path ([IO.Path]::GetRandomFileName())
         $handle = [IO.File]::Open($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         $handle.Dispose()
     } catch { throw "Cannot install to '$Path': $($_.Exception.Message). Check elevation and filesystem permissions." }
-    finally { if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force } }
+    finally { if ($probe -and (Test-Path -LiteralPath $probe)) { Remove-Item -LiteralPath $probe -Force } }
 }
 
 function Find-Task {

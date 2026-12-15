@@ -485,6 +485,30 @@ fn embedded_windows_manager_is_self_contained() {
 
 #[cfg(windows)]
 #[test]
+fn windows_install_reports_directory_creation_failure() {
+    let temporary = tempfile::tempdir().unwrap();
+    let binary = temporary.path().join("fixture.exe");
+    fs::write(&binary, b"executable fixture").unwrap();
+    let obstruction = temporary.path().join("not-a-directory");
+    fs::write(&obstruction, b"preserve this file").unwrap();
+    let result = script()
+        .args(["-Install=user", "-Stage"])
+        .arg(obstruction.join("stage"))
+        .arg("-Binary")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{error}");
+    assert!(
+        error.contains("Cannot install to") && error.contains("filesystem permissions"),
+        "{error}"
+    );
+    assert_eq!(fs::read(&obstruction).unwrap(), b"preserve this file");
+}
+
+#[cfg(windows)]
+#[test]
 fn system_service_rejects_user_writable_executable_directory() {
     let temporary = tempfile::tempdir().unwrap();
     let binary = temporary.path().join("fixture.exe");
