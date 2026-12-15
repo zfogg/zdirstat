@@ -219,19 +219,18 @@ pub(super) fn server(
             .get_one::<String>("scan-method")
             .is_some_and(|v| v == "mft")
         && cfg!(any(windows, target_os = "linux", target_os = "macos"));
-    let internal_paths = if wants_direct {
-        match zdirstat::daemon::ServiceInternalPaths::register(
-            &data_dir,
-            &crate::process_log::directory(),
-            &database,
-            &roots,
-        ) {
-            Ok(paths) => paths,
-            Err(error) => {
-                eprintln!("direct MFT unavailable: cannot protect server paths: {error}");
-                None
-            }
-        }
+    let internal_paths = if runs_indexer {
+        Some(
+            zdirstat::daemon::ServiceInternalPaths::register(
+                &data_dir,
+                &crate::process_log::directory(),
+                &database,
+                &roots,
+            )?
+            .ok_or(
+                "index state or log directory contains a scan root; choose a separate --data-dir",
+            )?,
+        )
     } else {
         None
     };

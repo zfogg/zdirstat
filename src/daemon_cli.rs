@@ -1017,22 +1017,14 @@ async fn serve(
     let index = Index::open(&database)?;
     let mut control = Control::create(data_dir)?;
     let configured = RefreshHandle::new(settings.roots.clone())?.roots();
-    let internal_paths = if settings.ntfs_mft {
-        match zdirstat::daemon::ServiceInternalPaths::register(
+    let internal_paths = Some(
+        zdirstat::daemon::ServiceInternalPaths::register(
             data_dir,
             log_dir,
             &database,
             &configured,
-        ) {
-            Ok(paths) => paths,
-            Err(error) => {
-                eprintln!("direct MFT unavailable: cannot protect service paths: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+        )?.ok_or("index state or log directory contains a scan root; choose separate service state and log directories")?
+    );
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     let classify = settings.ntfs_mft && internal_paths.is_some();
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]

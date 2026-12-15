@@ -87,9 +87,9 @@ pub struct Settings {
     pub index_file: Option<PathBuf>,
 }
 
-/// Registers only service-owned storage and log paths as internal while a
-/// direct source is active. Returns `None` if a configured root is itself
-/// inside one of those directories; such a root must use the walk backend.
+/// Registers service-owned storage and log paths as internal for scanning.
+/// Returns `None` if a configured root is itself inside one of those
+/// directories, where excluding the directory would hide the requested root.
 pub struct ServiceInternalPaths {
     _paths: Vec<crate::scan::internal_paths::InternalDirectory>,
 }

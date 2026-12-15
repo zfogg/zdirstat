@@ -53,6 +53,8 @@ def main():
         )
         root = temp / "root"
         root.mkdir()
+        if "--database-under-root" in sys.argv[2:]:
+            database = root / "index.sqlite3"
         requested = root if "--root-view" in sys.argv[2:] else root / "nested"
         requested.mkdir(exist_ok=True)
         view_path = (
@@ -78,7 +80,10 @@ def main():
             "--root",
             str(root),
         ]
-        if "--database-parent" in sys.argv[2:]:
+        if (
+            "--database-parent" in sys.argv[2:]
+            or "--database-under-root" in sys.argv[2:]
+        ):
             server_command.extend(["--index-file", str(database)])
         else:
             server_command.extend(["--data-dir", str(temp / "state")])
@@ -380,6 +385,29 @@ def main():
                     wait_for_text("32 B")
                     if "--refresh" in sys.argv[2:]:
                         wait_for_text("Live - revision")
+                    if "--database-under-root" in sys.argv[2:]:
+                        root_request = urllib.request.Request(
+                            endpoint + "/v1/scoped-snapshot",
+                            data=json.dumps(
+                                {"root": wire_path(root), "scope": wire_path(root)}
+                            ).encode(),
+                            headers={"Content-Type": "application/json"},
+                            method="POST",
+                        )
+                        with urllib.request.urlopen(
+                            root_request, timeout=5
+                        ) as response:
+                            paths = {
+                                entry["path"]
+                                for entry in json.load(response)["snapshot"]["entries"]
+                            }
+                        if (
+                            wire_path(database) in paths
+                            or wire_path(root / ".zdirstat-state") in paths
+                        ):
+                            raise RuntimeError(
+                                "indexed its own database or state directory"
+                            )
                 if (
                     "--outside" not in sys.argv[2:]
                     and "--large-parent" not in sys.argv[2:]

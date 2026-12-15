@@ -194,7 +194,7 @@ pub fn default_data_dir() -> Result<PathBuf, FrameError> {
     Ok(base)
 }
 
-/// Use the explicit database's parent for process state unless overridden.
+/// Keep state beside an explicit database without excluding its whole parent.
 pub fn data_dir_for_index(
     data: Option<PathBuf>,
     database: Option<&std::path::Path>,
@@ -207,7 +207,7 @@ pub fn data_dir_for_index(
             .parent()
             .filter(|path| !path.as_os_str().is_empty())
             .unwrap_or_else(|| std::path::Path::new("."))
-            .to_owned());
+            .join(".zdirstat-state"));
     }
     default_data_dir()
 }
@@ -239,22 +239,15 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         .get_one::<String>("scan-method")
         .is_some_and(|value| value == "mft");
     let configured = RefreshHandle::new(roots.clone())?.roots();
-    let internal_paths = if requested_mft {
-        match zdirstat::daemon::ServiceInternalPaths::register(
+    let internal_paths = Some(
+        zdirstat::daemon::ServiceInternalPaths::register(
             &data,
             &crate::process_log::directory(),
             &database,
             &configured,
-        ) {
-            Ok(paths) => paths,
-            Err(error) => {
-                eprintln!("direct MFT unavailable: cannot protect indexer paths: {error}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+        )?
+        .ok_or("index state or log directory contains a scan root; choose a separate --data-dir")?,
+    );
     let classify = requested_mft
         && internal_paths.is_some()
         && cfg!(any(windows, target_os = "linux", target_os = "macos"));
@@ -373,11 +366,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explicit_data_directory_overrides_database_parent() {
+    fn explicit_data_directory_overrides_database_sidecar() {
         let database = PathBuf::from("custom").join("index.sqlite3");
         assert_eq!(
             data_dir_for_index(None, Some(&database)).unwrap(),
-            PathBuf::from("custom")
+            PathBuf::from("custom").join(".zdirstat-state")
         );
         assert_eq!(
             data_dir_for_index(Some(PathBuf::from("state")), Some(&database)).unwrap(),
@@ -385,7 +378,7 @@ mod tests {
         );
         assert_eq!(
             data_dir_for_index(None, Some(std::path::Path::new("index.sqlite3"))).unwrap(),
-            PathBuf::from(".")
+            PathBuf::from(".").join(".zdirstat-state")
         );
     }
 

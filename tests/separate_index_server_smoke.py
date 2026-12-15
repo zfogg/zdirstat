@@ -52,7 +52,7 @@ def post(endpoint, route, body):
         return json.load(response)
 
 
-async def watch_forced_preview(endpoint, after, root, old_path, sample):
+async def watch_forced_preview(endpoint, after, root, old_path, sample, database):
     url = (
         endpoint.replace("http://", "ws://", 1)
         + f"/v1/stream?after={after}&preview=true"
@@ -124,6 +124,12 @@ async def watch_forced_preview(endpoint, after, root, old_path, sample):
                 for entry in page["children"]
             ):
                 raise RuntimeError("refresh preview included stale or removed data")
+            if database.parent == root and any(
+                entry["entry"]["path"]
+                in {wire(database), wire(root / ".zdirstat-state")}
+                for entry in page["children"]
+            ):
+                raise RuntimeError("refresh preview included its own database or state")
             if not any(
                 entry["entry"]["path"] == wire(sample)
                 and entry["entry"]["observed_bytes"]["apparent"] == {"Known": 256}
@@ -181,7 +187,9 @@ def main():
         sample.write_bytes(b"x" * 32)
         old_path = root / "removed-before-refresh.txt"
         old_path.touch()
-        database = temp / "custom" / "index.sqlite3"
+        database = (
+            root if "--database-under-root" in sys.argv[2:] else temp / "custom"
+        ) / "index.sqlite3"
         indexer_command = [
             str(binary),
             "index",
@@ -192,7 +200,10 @@ def main():
             "--index-file",
             str(database),
         ]
-        if "--database-parent" not in sys.argv[2:]:
+        if (
+            "--database-parent" not in sys.argv[2:]
+            and "--database-under-root" not in sys.argv[2:]
+        ):
             indexer_command.extend(["--data-dir", str(temp / "state")])
         indexer = subprocess.Popen(
             indexer_command,
@@ -305,7 +316,9 @@ def main():
                 ) as response:
                     base = json.load(response)["watermark"]
                 asyncio.run(
-                    watch_forced_preview(endpoint, base, root, old_path, sample)
+                    watch_forced_preview(
+                        endpoint, base, root, old_path, sample, database
+                    )
                 )
                 print(
                     "PASS: forced refresh streams a fresh paged preview across processes"
