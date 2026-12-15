@@ -40,6 +40,10 @@ struct RefreshedEntry {
 }
 
 impl Refresh {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the scan target and cancellation guard are independent inputs"
+    )]
     pub fn prepare_staged(
         staged: crate::scan::StagedScan,
         read: &Read,
@@ -48,7 +52,19 @@ impl Refresh {
         subtree: Option<EntryId>,
         parent: Option<EntryId>,
         staging_directory: &Path,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<Self, Error> {
+        let check_cancelled = || {
+            if cancelled() {
+                Err(Error::Scan(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "index scan cancelled during reconciliation",
+                )))
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
         let crate::scan::StagedScan {
             stage,
             issues,
@@ -70,6 +86,7 @@ impl Refresh {
         let mut output = BufWriter::new(entries.as_file_mut());
         let mut entry_count = 0;
         stage.visit_nodes_by_path::<Error>(|node| {
+            check_cancelled()?;
             let entry = &node.entry;
             let key = NativePath::new(&entry.path);
             let previous = by_path(&read.connection, &root_key, &key)?;
@@ -106,7 +123,7 @@ impl Refresh {
             Ok(())
         })?;
 
-        visit_prior_records(read, &root_key, path, |record| {
+        visit_prior_records(read, &root_key, path, &check_cancelled, |record| {
             let native_path = record.path.decode()?;
             if stage.find(&native_path)?.is_none()
                 && retain_staged_prior(
@@ -150,7 +167,7 @@ impl Refresh {
             Ok(())
         })?;
         let mut removed_count = 0;
-        visit_prior_records(read, &root_key, path, |record| {
+        visit_prior_records(read, &root_key, path, &check_cancelled, |record| {
             let native_path = record.path.decode()?;
             if stage.find(&native_path)?.is_none()
                 && !retain_staged_prior(
@@ -169,6 +186,7 @@ impl Refresh {
             Ok(())
         })?;
         output.flush()?;
+        check_cancelled()?;
         drop(output);
         Ok(Self {
             path: path.to_path_buf(),
@@ -186,10 +204,12 @@ fn visit_prior_records(
     read: &Read,
     root: &NativePath,
     scope: &Path,
+    check_cancelled: &impl Fn() -> Result<(), Error>,
     mut visit: impl FnMut(Record) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut after = 0_i64;
     loop {
+        check_cancelled()?;
         let page = PageEntries::builder()
             .root(&root.0)
             .after(after)
@@ -200,6 +220,7 @@ fn visit_prior_records(
             return Ok(());
         }
         for row in page {
+            check_cancelled()?;
             after = row.id;
             let item = record(row.id, row.path, row.parent, &row.data)?;
             if item.path.decode()?.starts_with(scope) {

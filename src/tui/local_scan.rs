@@ -1979,7 +1979,7 @@ impl LocalScanFeed {
                     let mut denied = None;
                     let mut preview_failure = None;
                     let mut next = Instant::now();
-                    let update = index.scan_with_method(&root, ntfs_mft, |event| {
+                    let update = index.scan_with_method_cancellable(&root, ntfs_mft, || cancelled.load(Ordering::Acquire), |event| {
                         if cancelled.load(Ordering::Acquire) {
                             return ControlFlow::Break(());
                         }

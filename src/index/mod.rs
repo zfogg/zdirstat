@@ -566,6 +566,17 @@ impl Index {
         self.prepare_scan_mode(root, None, usize::MAX, ntfs_mft, progress)
     }
 
+    /// Like `scan_with_method`, but also stop while reconciling staged data.
+    pub(crate) fn scan_with_method_cancellable(
+        &self,
+        root: &Path,
+        ntfs_mft: bool,
+        cancelled: impl Fn() -> bool,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        self.prepare_scan_mode_cancellable(root, None, usize::MAX, ntfs_mft, cancelled, progress)
+    }
+
     /// Scan an indexed directory within an existing root and prepare a scoped
     /// update. The revision captured before scanning protects the scoped merge.
     pub fn scan_subtree(
@@ -593,6 +604,25 @@ impl Index {
         subtree: Option<EntryId>,
         worker_limit: usize,
         ntfs_mft: bool,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        self.prepare_scan_mode_cancellable(
+            root,
+            subtree,
+            worker_limit,
+            ntfs_mft,
+            || false,
+            progress,
+        )
+    }
+
+    fn prepare_scan_mode_cancellable(
+        &self,
+        root: &Path,
+        subtree: Option<EntryId>,
+        worker_limit: usize,
+        ntfs_mft: bool,
+        cancelled: impl Fn() -> bool,
         mut progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
         let root = storage::normalized(root)?;
@@ -648,8 +678,9 @@ impl Index {
         }
         let staged = staged?;
         let read = self.read()?;
-        let refresh =
-            writer::Refresh::prepare_staged(staged, &read, &root, &path, subtree, parent, staging)?;
+        let refresh = writer::Refresh::prepare_staged(
+            staged, &read, &root, &path, subtree, parent, staging, &cancelled,
+        )?;
         Ok(Update {
             root,
             expected,
@@ -1095,6 +1126,37 @@ mod staged_scan_tests {
     }
 
     #[test]
+    fn staged_reconciliation_stops_when_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let staged = NativeSnapshotProvider
+            .scan_walk_staged(&root, &[], 1, temp.path(), |_| ControlFlow::Continue(()))
+            .unwrap();
+        let read = index.read().unwrap();
+        let checks = AtomicUsize::new(0);
+        let result = writer::Refresh::prepare_staged(
+            staged,
+            &read,
+            &root,
+            &root,
+            None,
+            None,
+            temp.path(),
+            &|| checks.fetch_add(1, Ordering::Relaxed) >= 1,
+        );
+        assert!(
+            matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        assert!(read.snapshot(&root).unwrap().is_none());
+    }
+
+    #[test]
     fn staged_partial_directory_retains_old_child_but_replacement_does_not() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -1135,6 +1197,7 @@ mod staged_scan_tests {
                 None,
                 None,
                 temp.path(),
+                &|| false,
             )
             .unwrap();
             drop(read);
