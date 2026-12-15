@@ -11,10 +11,10 @@ use crate::{
     snapshot::{ByteSizes, Bytes, Counts, EntryId, EntryKind, ObjectId, Snapshot},
 };
 
-const MAX_DIRECTORIES: usize = 1_000_000;
+const MAX_CACHED_DIRECTORIES: usize = 8192;
 const MAX_DEPTH: usize = 4096;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Directory {
     parent: Option<EntryId>,
     object: Option<ObjectId>,
@@ -44,6 +44,51 @@ struct State {
     settling: bool,
     complete: bool,
     stage: Option<Arc<Mutex<crate::api::direct_traversal_stage::DirectTraversalStage>>>,
+}
+
+impl State {
+    fn directory(&self, id: EntryId) -> Result<Option<Directory>, api::Error> {
+        if let Some(directory) = self.directories.get(&id) {
+            return Ok(Some(*directory));
+        }
+        let Some(stage) = &self.stage else {
+            return Ok(None);
+        };
+        let stage = stage.lock().map_err(|_| api::Error::DirectResnapshot)?;
+        stage
+            .directory_total(id)?
+            .map(|value| {
+                bincode::deserialize(&value).map_err(|error| {
+                    api::Error::Protocol(format!("invalid staged MFT directory total: {error}"))
+                })
+            })
+            .transpose()
+    }
+
+    fn put_directory(&mut self, id: EntryId, directory: Directory) -> Result<(), api::Error> {
+        if !self.directories.contains_key(&id) && self.directories.len() >= MAX_CACHED_DIRECTORIES {
+            let Some(stage) = &self.stage else {
+                return Err(api::Error::Protocol(
+                    "partial MFT directory cache exhausted without staging".into(),
+                ));
+            };
+            let (&old_id, old) = self
+                .directories
+                .iter()
+                .next()
+                .ok_or(api::Error::DirectResnapshot)?;
+            let value = bincode::serialize(old).map_err(|error| {
+                api::Error::Protocol(format!("cannot encode MFT directory total: {error}"))
+            })?;
+            stage
+                .lock()
+                .map_err(|_| api::Error::DirectResnapshot)?
+                .store_directory_total(old_id, &value)?;
+            self.directories.remove(&old_id);
+        }
+        self.directories.insert(id, directory);
+        Ok(())
+    }
 }
 
 /// The source instance is fixed for the lifetime of this view. Resnapshot
@@ -114,9 +159,11 @@ impl DirectReadTotals {
                 .stage
                 .as_ref()
                 .ok_or(api::Error::DirectResnapshot)?
+                .clone();
+            stage
                 .lock()
-                .map_err(|_| api::Error::DirectResnapshot)?;
-            stage.verify_entries_cancellable(page, cancelled)?;
+                .map_err(|_| api::Error::DirectResnapshot)?
+                .verify_entries_cancellable(page, cancelled)?;
             Some(stage)
         } else {
             None
@@ -128,10 +175,11 @@ impl DirectReadTotals {
             }
             let mut entry = item.clone();
             if item.kind == EntryKind::Directory {
-                let directory = state
-                    .valid
-                    .then(|| state.directories.get(&item.id))
-                    .flatten();
+                let directory = if state.valid {
+                    state.directory(item.id)?
+                } else {
+                    None
+                };
                 if let Some(directory) = directory {
                     if directory.parent != item.parent || directory.object != item.object {
                         return Err(api::Error::DirectResnapshot);
@@ -150,7 +198,10 @@ impl DirectReadTotals {
                 }
             } else if item.kind == EntryKind::File
                 && let (Some(stage), Some(object)) = (&stage, item.object)
-                && let Some(group) = stage.hardlink_owner(object)?
+                && let Some(group) = stage
+                    .lock()
+                    .map_err(|_| api::Error::DirectResnapshot)?
+                    .hardlink_owner(object)?
             {
                 let partial = |value| match value {
                     Bytes::Known(n) | Bytes::Partial(n) => Bytes::Partial(n),
@@ -227,12 +278,9 @@ impl DirectReadObserver for DirectReadTotals {
                 let parent = entry.parent.ok_or(api::Error::DirectResnapshot)?;
                 let directory = entry.kind == EntryKind::Directory;
                 let file = entry.kind == EntryKind::File;
-                if directory
-                    && (state.directories.len() >= MAX_DIRECTORIES
-                        || state.directories.contains_key(&entry.id))
-                {
+                if directory && state.directory(entry.id)?.is_some() {
                     return Err(api::Error::Protocol(
-                        "partial MFT directory limit or duplicate ID".into(),
+                        "duplicate partial MFT directory ID".into(),
                     ));
                 }
                 let contribution = |value| match value {
@@ -254,10 +302,7 @@ impl DirectReadObserver for DirectReadTotals {
                             "partial MFT ancestry limit exceeded".into(),
                         ));
                     }
-                    let node = state
-                        .directories
-                        .get_mut(&id)
-                        .ok_or(api::Error::DirectResnapshot)?;
+                    let mut node = state.directory(id)?.ok_or(api::Error::DirectResnapshot)?;
                     node.counts.files = node
                         .counts
                         .files
@@ -282,11 +327,10 @@ impl DirectReadObserver for DirectReadTotals {
                         }
                     }
                     next = node.parent;
+                    state.put_directory(id, node)?;
                 }
                 if directory {
-                    state
-                        .directories
-                        .insert(entry.id, Directory::new(Some(parent), entry.object));
+                    state.put_directory(entry.id, Directory::new(Some(parent), entry.object))?;
                 }
             }
             Ok(())
@@ -344,8 +388,10 @@ impl DirectReadObserver for DirectReadTotals {
                 .as_ref()
                 .ok_or(api::Error::DirectResnapshot)?
                 .clone();
-            let mut stage = stage.lock().map_err(|_| api::Error::DirectResnapshot)?;
-            let charges = stage.pending_hardlinks(limit)?;
+            let charges = stage
+                .lock()
+                .map_err(|_| api::Error::DirectResnapshot)?
+                .pending_hardlinks(limit)?;
             for group in &charges {
                 if group.consistent {
                     let known = |value| match value {
@@ -361,10 +407,8 @@ impl DirectReadObserver for DirectReadTotals {
                                 "MFT settlement ancestry limit exceeded".into(),
                             ));
                         }
-                        let directory = state
-                            .directories
-                            .get_mut(&id)
-                            .ok_or(api::Error::DirectResnapshot)?;
+                        let mut directory =
+                            state.directory(id)?.ok_or(api::Error::DirectResnapshot)?;
                         for (total, value) in [
                             (&mut directory.apparent, known(group.bytes.apparent)),
                             (&mut directory.allocated, known(group.bytes.allocated)),
@@ -379,10 +423,14 @@ impl DirectReadObserver for DirectReadTotals {
                             }
                         }
                         next = directory.parent;
+                        state.put_directory(id, directory)?;
                     }
                 }
             }
-            stage.mark_hardlinks_settled(&charges)?;
+            stage
+                .lock()
+                .map_err(|_| api::Error::DirectResnapshot)?
+                .mark_hardlinks_settled(&charges)?;
             state.complete = charges.len() < limit;
             Ok(state.complete)
         })();
@@ -440,6 +488,141 @@ mod tests {
             },
         }
         .into_provisional_indexed()
+    }
+
+    #[test]
+    fn directory_totals_survive_cache_eviction_and_updates() {
+        let root = std::env::temp_dir();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let stage = crate::api::direct_traversal_stage::DirectTraversalStage::new(
+            EntryId(1),
+            &root,
+            protected.path(),
+        )
+        .unwrap();
+        let mut state = State {
+            stage: Some(Arc::new(Mutex::new(stage))),
+            ..State::default()
+        };
+        for id in 0..(MAX_CACHED_DIRECTORIES as u64 + 20) {
+            let mut directory = Directory::new(
+                None,
+                Some(ObjectId {
+                    volume: 4,
+                    file: u128::from(id),
+                }),
+            );
+            directory.apparent = Some(id);
+            state.put_directory(EntryId(id), directory).unwrap();
+        }
+        assert_eq!(state.directories.len(), MAX_CACHED_DIRECTORIES);
+        for id in 0..(MAX_CACHED_DIRECTORIES as u64 + 20) {
+            assert_eq!(
+                state.directory(EntryId(id)).unwrap().unwrap().apparent,
+                Some(id)
+            );
+            assert_eq!(
+                state.directory(EntryId(id)).unwrap().unwrap().object,
+                Some(ObjectId {
+                    volume: 4,
+                    file: u128::from(id)
+                })
+            );
+        }
+        let evicted = (0..(MAX_CACHED_DIRECTORIES as u64 + 20))
+            .find(|id| !state.directories.contains_key(&EntryId(*id)))
+            .unwrap();
+        let mut directory = state.directory(EntryId(evicted)).unwrap().unwrap();
+        directory.apparent = Some(123456);
+        state.put_directory(EntryId(evicted), directory).unwrap();
+        assert_eq!(
+            state.directory(EntryId(evicted)).unwrap().unwrap().apparent,
+            Some(123456)
+        );
+    }
+
+    #[test]
+    fn traversal_updates_an_evicted_directory_and_projects_its_total() {
+        let root = std::env::temp_dir();
+        let handle = api::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root.clone(),
+            instance: "generation-a".into(),
+            id: EntryId(1),
+            continuity: DirectContinuity::Observed,
+        };
+        let totals = DirectReadTotals::with_hardlink_settlement(&handle);
+        totals.begin(&handle).unwrap();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let stage = Arc::new(Mutex::new(
+            crate::api::direct_traversal_stage::DirectTraversalStage::new(
+                handle.id,
+                &root,
+                protected.path(),
+            )
+            .unwrap(),
+        ));
+        totals.attach_stage(stage.clone()).unwrap();
+        let directories: Vec<_> = (2..MAX_CACHED_DIRECTORIES as u64 + 12)
+            .map(|id| item(id, 1, EntryKind::Directory, Some(1), 0))
+            .collect();
+        for (index, page) in directories.chunks(256).enumerate() {
+            stage
+                .lock()
+                .unwrap()
+                .append(handle.id, page, index * 256)
+                .unwrap();
+            totals.page(page).unwrap();
+        }
+        let evicted = {
+            let state = totals.state.lock().unwrap();
+            directories
+                .iter()
+                .find(|directory| !state.directories.contains_key(&directory.entry.id))
+                .unwrap()
+                .clone()
+        };
+        let mut file = item(
+            MAX_CACHED_DIRECTORIES as u64 + 100,
+            evicted.entry.id.0,
+            EntryKind::File,
+            Some(1),
+            9,
+        );
+        file.entry.path = evicted.entry.path.join("child");
+        stage
+            .lock()
+            .unwrap()
+            .append(evicted.entry.id, &[file.clone()], 0)
+            .unwrap();
+        totals.page(&[file.clone()]).unwrap();
+        assert!(totals.finish_batch(256).unwrap());
+        let mut root_entry = item(1, 1, EntryKind::Directory, None, 0).entry;
+        root_entry.parent = None;
+        root_entry.path = root;
+        let page = Snapshot::new(
+            EntryId(1),
+            [root_entry, evicted.entry, file.entry],
+            crate::snapshot::SnapshotTimes {
+                started_at: SystemTime::UNIX_EPOCH,
+                finished_at: SystemTime::UNIX_EPOCH,
+                reference_at: SystemTime::UNIX_EPOCH,
+            },
+            crate::snapshot::ByteAttribution::OncePerObject,
+            Vec::new(),
+        )
+        .unwrap();
+        let (projected, _) = totals.project(&page).unwrap();
+        assert_eq!(projected.root().subtree_bytes.apparent, Bytes::Partial(9));
+        assert_eq!(
+            projected
+                .entries()
+                .find(|entry| entry.parent == Some(EntryId(1)))
+                .unwrap()
+                .subtree_bytes
+                .apparent,
+            Bytes::Partial(9)
+        );
     }
 
     #[test]

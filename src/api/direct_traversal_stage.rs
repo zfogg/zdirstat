@@ -184,6 +184,7 @@ impl DirectTraversalStage {
              CREATE TABLE objects (identity BLOB PRIMARY KEY, singleton INTEGER NOT NULL, links BLOB) WITHOUT ROWID;\
              CREATE TABLE hardlinks (identity BLOB PRIMARY KEY, owner BLOB NOT NULL, parent BLOB NOT NULL, metadata BLOB NOT NULL, consistent INTEGER NOT NULL, settled INTEGER NOT NULL) WITHOUT ROWID;\
              CREATE INDEX pending_hardlinks ON hardlinks(identity) WHERE settled = 0;\
+             CREATE TABLE directory_totals (id BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;\
              CREATE TABLE queue (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id BLOB NOT NULL UNIQUE, path BLOB NOT NULL, position INTEGER NOT NULL);",
         ).map_err(storage)?;
         let mut stage = Self {
@@ -363,6 +364,26 @@ impl DirectTraversalStage {
                 return Err(Error::DirectResnapshot);
             }
         }
+        Ok(())
+    }
+
+    pub fn directory_total(&self, id: EntryId) -> Result<Option<Vec<u8>>, Error> {
+        self.connection
+            .prepare_cached("SELECT value FROM directory_totals WHERE id = ?1")
+            .map_err(storage)?
+            .query_row(params![id.0.to_be_bytes().as_slice()], |row| row.get(0))
+            .optional()
+            .map_err(storage)
+    }
+
+    pub fn store_directory_total(&mut self, id: EntryId, value: &[u8]) -> Result<(), Error> {
+        if self.since_space_check >= 256 {
+            check_space(&self.directory)?;
+            self.since_space_check = 0;
+        }
+        self.connection.prepare_cached("INSERT INTO directory_totals(id, value) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value")
+            .map_err(storage)?.execute(params![id.0.to_be_bytes().as_slice(), value]).map_err(storage)?;
+        self.since_space_check = self.since_space_check.saturating_add(1);
         Ok(())
     }
 
