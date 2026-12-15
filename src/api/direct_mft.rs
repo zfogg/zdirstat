@@ -277,9 +277,10 @@ where
     }
 }
 
-/// Bounded process-local IDs for API consumers that still use u64 entry IDs.
-/// Eviction and a new checkpoint explicitly expire old IDs; IDs are never
-/// recycled in this table, so an expired selection cannot name another file.
+/// Process-local IDs for API consumers that use u64 entry IDs. The bounded
+/// memory variant expires evicted IDs; production query sessions instead use
+/// a private temporary store so IDs remain stable for the whole generation.
+/// Neither variant recycles IDs after eviction or a checkpoint change.
 pub struct IdentityCache {
     checkpoint: Checkpoint,
     next: u64,
@@ -290,6 +291,15 @@ pub struct IdentityCache {
     by_id: HashMap<u64, LinkIdentity>,
     by_parent_name: HashMap<(u64, OsString), u64>,
     order: VecDeque<u64>,
+    temporary: Option<TemporaryIdentities>,
+}
+
+/// Session-local link identities, without file metadata or durable index state.
+struct TemporaryIdentities {
+    connection: rusqlite::Connection,
+    directory: crate::index::preview::PreviewDirectory,
+    writes_since_space_check: usize,
+    failed: bool,
 }
 
 impl IdentityCache {
@@ -317,7 +327,27 @@ impl IdentityCache {
             by_id: HashMap::new(),
             by_parent_name: HashMap::new(),
             order: VecDeque::new(),
+            temporary: None,
         })
+    }
+
+    fn temporary(checkpoint: Checkpoint) -> io::Result<Self> {
+        let directory = crate::index::preview::PreviewDirectory::create(None)?;
+        require_temporary_space(directory.path())?;
+        let connection = rusqlite::Connection::open(directory.path().join("identities.sqlite"))
+            .map_err(temporary_sqlite_error)?;
+        connection.execute_batch(
+            "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
+             CREATE TABLE links (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, reference BLOB NOT NULL, UNIQUE(parent, name)) WITHOUT ROWID;"
+        ).map_err(temporary_sqlite_error)?;
+        let mut cache = Self::new(checkpoint, MAX_IDENTITIES, MAX_IDENTITY_NAME_BYTES)?;
+        cache.temporary = Some(TemporaryIdentities {
+            connection,
+            directory,
+            writes_since_space_check: 0,
+            failed: false,
+        });
+        Ok(cache)
     }
 
     /// Invalidates all old identities when the source revision changes.
@@ -329,6 +359,11 @@ impl IdentityCache {
             self.by_parent_name.clear();
             self.order.clear();
             self.name_bytes = 0;
+            if let Some(store) = &mut self.temporary
+                && store.connection.execute("DELETE FROM links", []).is_err()
+            {
+                store.failed = true;
+            }
         }
     }
 
@@ -346,6 +381,45 @@ impl IdentityCache {
                 io::ErrorKind::InvalidInput,
                 "MFT identity exceeds cache bounds",
             ));
+        }
+        if let Some(store) = &mut self.temporary {
+            if store.failed {
+                return Err(io::Error::other("temporary MFT identities are unavailable"));
+            }
+            if let Some((id, existing)) = store.known_link(link.parent, &link.name)? {
+                return if existing == link {
+                    Ok(id)
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "MFT name resolved to a different file reference",
+                    ))
+                };
+            }
+            if store.writes_since_space_check >= 256 {
+                require_temporary_space(store.directory.path())?;
+                store.writes_since_space_check = 0;
+            }
+            let id = self.next;
+            self.next = id
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("MFT identity space exhausted"))?;
+            let name = crate::index::NativePath::new(Path::new(&link.name)).0;
+            store
+                .connection
+                .prepare_cached(
+                    "INSERT INTO links(id, parent, name, reference) VALUES (?1, ?2, ?3, ?4)",
+                )
+                .map_err(temporary_sqlite_error)?
+                .execute(rusqlite::params![
+                    id.to_be_bytes().as_slice(),
+                    link.parent.to_be_bytes().as_slice(),
+                    name,
+                    link.reference.to_be_bytes().as_slice()
+                ])
+                .map_err(temporary_sqlite_error)?;
+            store.writes_since_space_check += 1;
+            return Ok(id);
         }
         if let Some(id) = self.by_link.get(&link) {
             return Ok(*id);
@@ -402,6 +476,45 @@ impl IdentityCache {
         })
     }
 
+    fn resolve_owned(&self, checkpoint: &Checkpoint, id: u64) -> io::Result<LinkIdentity> {
+        if checkpoint != &self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT identity generation is stale",
+            ));
+        }
+        if let Some(store) = &self.temporary {
+            return store.resolve(id);
+        }
+        self.resolve(checkpoint, id).cloned()
+    }
+
+    fn known_link_owned(
+        &self,
+        checkpoint: &Checkpoint,
+        parent: u64,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<Option<(u64, LinkIdentity)>> {
+        if checkpoint != &self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT identity generation is stale",
+            ));
+        }
+        if !valid_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT link name",
+            ));
+        }
+        if let Some(store) = &self.temporary {
+            return store.known_link(parent, name);
+        }
+        Ok(self
+            .known_link(checkpoint, parent, name)?
+            .map(|(id, link)| (id, link.clone())))
+    }
+
     /// Look up an already observed exact link. Absence (including eviction)
     /// requires a fresh traversal; a returned identity still needs scope and
     /// full-reference verification before use.
@@ -434,6 +547,85 @@ impl IdentityCache {
             return Err(io::Error::other("MFT identity cache is inconsistent"));
         }
         Ok(Some((id, link)))
+    }
+}
+
+impl TemporaryIdentities {
+    fn word(bytes: Vec<u8>) -> io::Result<u64> {
+        let bytes: [u8; 8] = bytes.try_into().map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid temporary MFT identity")
+        })?;
+        Ok(u64::from_be_bytes(bytes))
+    }
+
+    fn known_link(
+        &self,
+        parent: u64,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<Option<(u64, LinkIdentity)>> {
+        use rusqlite::OptionalExtension;
+        if self.failed {
+            return Err(io::Error::other("temporary MFT identities are unavailable"));
+        }
+        let encoded = crate::index::NativePath::new(Path::new(name)).0;
+        let row: Option<(Vec<u8>, Vec<u8>)> = self
+            .connection
+            .prepare_cached("SELECT id, reference FROM links WHERE parent=?1 AND name=?2")
+            .map_err(temporary_sqlite_error)?
+            .query_row(
+                rusqlite::params![parent.to_be_bytes().as_slice(), encoded],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(temporary_sqlite_error)?;
+        row.map(|(id, reference)| {
+            Ok((
+                Self::word(id)?,
+                LinkIdentity {
+                    parent,
+                    reference: Self::word(reference)?,
+                    name: name.to_owned(),
+                },
+            ))
+        })
+        .transpose()
+    }
+
+    fn resolve(&self, id: u64) -> io::Result<LinkIdentity> {
+        use rusqlite::OptionalExtension;
+        if self.failed {
+            return Err(io::Error::other("temporary MFT identities are unavailable"));
+        }
+        let row: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = self
+            .connection
+            .prepare_cached("SELECT parent, name, reference FROM links WHERE id=?1")
+            .map_err(temporary_sqlite_error)?
+            .query_row([id.to_be_bytes().as_slice()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .optional()
+            .map_err(temporary_sqlite_error)?;
+        let (parent, name, reference) = row.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "MFT identity expired; reload the directory",
+            )
+        })?;
+        let name = crate::index::NativePath(name)
+            .decode()
+            .map_err(io::Error::other)?
+            .into_os_string();
+        if !valid_name(&name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid temporary MFT link name",
+            ));
+        }
+        Ok(LinkIdentity {
+            parent: Self::word(parent)?,
+            reference: Self::word(reference)?,
+            name,
+        })
     }
 }
 
@@ -3152,11 +3344,11 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                 io::Error::new(io::ErrorKind::InvalidInput, "MFT update has no name")
             })?;
             let (id, link) = identities
-                .known_link(&self.checkpoint, parent.reference, name)?
+                .known_link_owned(&self.checkpoint, parent.reference, name)?
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "MFT update identity expired")
                 })?;
-            let item = observation(source, &self.checkpoint, &parent.path, link)?;
+            let item = observation(source, &self.checkpoint, &parent.path, &link)?;
             if item.kind != crate::snapshot::EntryKind::File
                 || item.object.is_none()
                 || item.links != Some(1)
@@ -3169,7 +3361,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
             updates.push(ObservedLink {
                 id,
                 parent_id: parent.id,
-                link: link.clone(),
+                link,
                 observation: item,
             });
         }
@@ -3196,14 +3388,14 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                 "MFT traversal is stale",
             ));
         }
-        let link = identities.resolve(&self.checkpoint, id)?;
+        let link = identities.resolve_owned(&self.checkpoint, id)?;
         let parent = self
             .frontier
             .lookup_reference(link.parent)?
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "MFT parent identity expired")
             })?;
-        observation(source, &self.checkpoint, &parent.path, link)
+        observation(source, &self.checkpoint, &parent.path, &link)
     }
 
     /// Page a previously discovered directory by its traversal ID. The
@@ -3965,11 +4157,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         update_gate.changed();
         Ok(Self {
             traversal: Traversal::new(checkpoint.clone(), root, frontier)?,
-            identities: IdentityCache::new(
-                checkpoint.clone(),
-                MAX_IDENTITIES,
-                MAX_IDENTITY_NAME_BYTES,
-            )?,
+            identities: IdentityCache::temporary(checkpoint.clone())?,
             totals: ProvisionalTotals::temporary(checkpoint.clone())?,
             cursors: CursorStore::new(checkpoint, 1024)?,
             refresh: None,
@@ -6272,6 +6460,96 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
+    fn temporary_query_identities_round_trip_real_mft_links() {
+        use crate::scan::ntfs_index::DirectoryIndex;
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let mut index = DirectoryIndex::new(std::fs::File::open(&image).unwrap()).unwrap();
+        let volume_root = index.root_reference().unwrap();
+        let mut sample = None;
+        index
+            .visit_children(
+                volume_root,
+                || false,
+                |child| {
+                    if child.directory
+                        && String::from_utf16(&child.name).ok().as_deref() == Some("sample")
+                    {
+                        sample = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let reference = sample.expect("sample directory missing");
+        let root = PathBuf::from("/sample");
+        let metadata = VerifiedObservation::new(&mft, index, 0, || Ok(())).unwrap();
+        // The image is unmounted and unchanged. This synthetic checkpoint does
+        // not claim continuity on a live volume.
+        let checkpoint = Checkpoint {
+            instance: [1; 16],
+            volume: [2; 16],
+            journal: 1,
+            generation: 1,
+            continuity: DirectContinuity::Fenced,
+        };
+        let guarded = Guarded::new(
+            Raw(&mft),
+            || Ok(checkpoint.clone()),
+            |id, path: &Path| {
+                if id == reference && path == root {
+                    Ok(())
+                } else {
+                    Err(io::ErrorKind::PermissionDenied.into())
+                }
+            },
+        );
+        let source = WithMetadata::new(
+            guarded,
+            |parent: &Path, link: &LinkIdentity| metadata.read(parent, link),
+            |_, _: &Path| Ok(()),
+        );
+        let mut query = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(128).unwrap(),
+            128,
+        )
+        .unwrap();
+        query.identities.max_entries = 1;
+        let page = query
+            .page(1, None, 65536, 128, || ControlFlow::Continue(()))
+            .unwrap();
+        assert!(page.entries.len() > 1);
+        for entry in &page.entries {
+            let reread = query.lookup(entry.entry.id.0).unwrap();
+            assert_eq!(reread.path, entry.entry.path);
+            assert_eq!(reread.object, entry.entry.object);
+        }
+        let repeated = query
+            .page(1, None, 65536, 128, || ControlFlow::Continue(()))
+            .unwrap();
+        assert_eq!(
+            page.entries
+                .iter()
+                .map(|entry| (entry.entry.path.clone(), entry.entry.id))
+                .collect::<Vec<_>>(),
+            repeated
+                .entries
+                .iter()
+                .map(|entry| (entry.entry.path.clone(), entry.entry.id))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
     fn direct_file_refresh_reads_ntfs_image() {
         use crate::scan::ntfs_index::{DirectoryIndex, Namespace};
         let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
@@ -7365,11 +7643,20 @@ mod tests {
             4,
         )
         .unwrap();
+        query.identities.max_entries = 1;
         let entries = query
             .scan_next(3, 2, || ControlFlow::Continue(()))
             .unwrap()
             .unwrap();
         assert_eq!(entries.len(), 2);
+        assert_eq!(
+            query.lookup(entries[0].entry.id.0).unwrap().path,
+            entries[0].entry.path
+        );
+        assert_eq!(
+            query.lookup(entries[1].entry.id.0).unwrap().path,
+            entries[1].entry.path
+        );
         assert!(entries.iter().all(|entry| entry.entry.coverage
             == crate::snapshot::Coverage::Partial
             && entry.direct_coverage == crate::snapshot::Coverage::Partial));
@@ -7621,6 +7908,129 @@ mod tests {
             .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn temporary_link_identities_survive_cache_sized_scans_and_expire_by_generation() {
+        let checkpoint = source().checkpoint().unwrap();
+        let mut cache = IdentityCache::temporary(checkpoint.clone()).unwrap();
+        // The temporary store must preserve identities even past the in-memory
+        // cache's configured capacity, while retaining no file metadata.
+        cache.max_entries = 2;
+        let first = LinkIdentity {
+            parent: 10,
+            reference: 20,
+            name: "first".into(),
+        };
+        let first_id = cache.intern(&checkpoint, first.clone()).unwrap();
+        let alias = LinkIdentity {
+            parent: 10,
+            reference: 20,
+            name: "alias".into(),
+        };
+        let alias_id = cache.intern(&checkpoint, alias.clone()).unwrap();
+        assert_ne!(first_id, alias_id);
+        #[cfg(unix)]
+        let native_name = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![b'f', 0xff])
+        };
+        #[cfg(windows)]
+        let native_name = {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[u16::from(b'f'), 0xd800])
+        };
+        #[cfg(any(unix, windows))]
+        {
+            let native = LinkIdentity {
+                parent: 10,
+                reference: 21,
+                name: native_name,
+            };
+            let id = cache.intern(&checkpoint, native.clone()).unwrap();
+            assert_eq!(cache.resolve_owned(&checkpoint, id).unwrap(), native);
+            assert_eq!(
+                cache
+                    .known_link_owned(&checkpoint, 10, &native.name)
+                    .unwrap(),
+                Some((id, native))
+            );
+        }
+        for number in 0..300 {
+            cache
+                .intern(
+                    &checkpoint,
+                    LinkIdentity {
+                        parent: 10,
+                        reference: 100 + number,
+                        name: format!("file-{number}").into(),
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(cache.resolve_owned(&checkpoint, first_id).unwrap(), first);
+        assert_eq!(
+            cache
+                .known_link_owned(&checkpoint, 10, std::ffi::OsStr::new("alias"))
+                .unwrap(),
+            Some((alias_id, alias))
+        );
+        assert_eq!(cache.intern(&checkpoint, first.clone()).unwrap(), first_id);
+        let mut replacement = first.clone();
+        replacement.reference += 1 << 48;
+        assert_eq!(
+            cache.intern(&checkpoint, replacement).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        cache.temporary.as_ref().unwrap().connection.execute_batch(
+            "CREATE TRIGGER reject_link BEFORE INSERT ON links BEGIN SELECT RAISE(FAIL, 'injected failure'); END;"
+        ).unwrap();
+        assert!(
+            cache
+                .intern(
+                    &checkpoint,
+                    LinkIdentity {
+                        parent: 10,
+                        reference: 30,
+                        name: "failed".into()
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(cache.resolve_owned(&checkpoint, first_id).unwrap(), first);
+        cache
+            .temporary
+            .as_ref()
+            .unwrap()
+            .connection
+            .execute_batch("DROP TRIGGER reject_link")
+            .unwrap();
+        let directory = cache
+            .temporary
+            .as_ref()
+            .unwrap()
+            .directory
+            .path()
+            .to_owned();
+        let mut next = checkpoint.clone();
+        next.instance[0] ^= 1;
+        cache.advance(next.clone());
+        assert!(cache.resolve_owned(&checkpoint, first_id).is_err());
+        assert_eq!(
+            cache.resolve_owned(&next, first_id).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert!(cache.intern(&next, first.clone()).unwrap() > alias_id);
+        cache.temporary.as_ref().unwrap().connection.execute_batch(
+            "CREATE TRIGGER reject_reset BEFORE DELETE ON links BEGIN SELECT RAISE(FAIL, 'injected reset failure'); END;"
+        ).unwrap();
+        let mut failed_generation = next.clone();
+        failed_generation.instance[0] ^= 2;
+        cache.advance(failed_generation.clone());
+        assert!(cache.intern(&failed_generation, first).is_err());
+        assert!(cache.resolve_owned(&failed_generation, first_id).is_err());
+        drop(cache);
+        assert!(!directory.exists());
     }
 
     #[test]

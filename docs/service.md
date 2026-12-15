@@ -261,9 +261,10 @@ When a direct view is invalidated, the TUI retains its last displayed page as
 stale while reconnecting to that source, until a replacement page or walk
 fallback takes over. The retained entries cannot provide cleanup
 authority; existing marks are quarantined until they are verified again.
-The direct-MFT traversal frontier and provisional directory aggregates use
-protected temporary disk storage. They do not retain a persistent copy of
-per-file MFT metadata. Storage or scan failures invalidate the provisional
+The direct-MFT traversal frontier, session link identities, and provisional
+directory aggregates use protected temporary disk storage. Link identities keep
+names and file references stable for the current query generation without
+retaining file sizes or other per-file MFT metadata. Storage or scan failures invalidate the provisional
 view and are recorded in the service log. Temporary writes check for at least
 256 MiB of reserve plus 16 MiB of write headroom; concurrent disk use can still
 cause a write to fail between checks.
