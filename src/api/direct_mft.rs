@@ -1974,6 +1974,12 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
         directory: DirectoryNode,
         expected_directories: u64,
     ) -> io::Result<Self> {
+        if checkpoint.continuity != DirectContinuity::Fenced {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "MFT directory refresh requires fenced continuity",
+            ));
+        }
         let temp = crate::index::preview::PreviewDirectory::create(None)?;
         require_temporary_space(temp.path())?;
         let names = rusqlite::Connection::open(temp.path().join("refresh.sqlite"))
@@ -2317,6 +2323,12 @@ impl ProvisionalTotals {
             return Err(io::Error::other("MFT aggregate must be restarted"));
         }
         let result = (|| {
+            if self.checkpoint.continuity != DirectContinuity::Fenced {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "MFT aggregate replacement requires fenced continuity",
+                ));
+            }
             if source.checkpoint()? != self.checkpoint {
                 return Err(io::Error::other("MFT aggregate checkpoint changed"));
             }
@@ -7462,6 +7474,27 @@ mod tests {
             .err()
             .expect("duplicate must fail");
         assert!(error.to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn direct_file_refresh_rejects_unfenced_continuity() {
+        for continuity in [DirectContinuity::Unknown, DirectContinuity::Observed] {
+            let source = source();
+            source.evidence.set(continuity);
+            let checkpoint = source.checkpoint().unwrap();
+            let node = DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir().join("unfenced-refresh"),
+            };
+            let result = DirectFileRefresh::<Cursor>::new(checkpoint.clone(), node, 0);
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
+
+            let mut totals = ProvisionalTotals::new(checkpoint, 4).unwrap();
+            let result = totals.replace_direct_files(&source, 1, DirectFileTotals::default());
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Unsupported));
+            assert!(totals.failed);
+        }
     }
 
     #[test]
