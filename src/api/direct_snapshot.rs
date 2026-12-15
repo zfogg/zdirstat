@@ -529,68 +529,84 @@ fn materialize(
 // let us choose the same lexical hard-link owner as the local scanner. This
 // does not prove that the live volume was stable; every amount stays partial.
 fn attribute_provisional_files(entries: &mut [Entry]) -> Result<(), Error> {
-    use crate::snapshot::ObjectId;
-    struct Object {
-        owner: usize,
-        bytes: ByteSizes,
-        modified: Option<SystemTime>,
-        created: Option<SystemTime>,
-        consistent: bool,
-    }
-    let mut objects: HashMap<ObjectId, Object> = HashMap::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let (EntryKind::File, Some(id)) = (entry.kind, entry.object) else {
-            continue;
+    // Sort entry indices instead of retaining a map containing a full object
+    // record for every file. The temporary storage is one usize per file and
+    // is released before the snapshot's aggregate maps are built.
+    let mut order: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| {
+            (entry.kind == EntryKind::File && entry.object.is_some()).then_some(index)
+        })
+        .collect();
+    order.sort_unstable_by_key(|&index| {
+        let id = entries[index].object.expect("selected object identity");
+        (id.volume, id.file)
+    });
+    let same_object = |left: &usize, right: &usize| entries[*left].object == entries[*right].object;
+    // Validate every group before changing any entries. A conflicting later
+    // group must not leave a partially attributed snapshot behind.
+    for group in order.chunk_by(same_object) {
+        let first = &entries[group[0]];
+        let known = |value| match value {
+            Bytes::Known(value) | Bytes::Partial(value) => Some(value),
+            Bytes::Unknown => None,
         };
-        match objects.entry(id) {
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(Object {
-                    owner: index,
-                    bytes: entry.observed_bytes,
-                    modified: entry.modified_at,
-                    created: entry.created_at,
-                    consistent: true,
-                });
+        let mut apparent = known(first.observed_bytes.apparent);
+        let mut allocated = known(first.observed_bytes.allocated);
+        let mut modified = first.modified_at;
+        let mut created = first.created_at;
+        for &index in &group[1..] {
+            let entry = &entries[index];
+            let next_apparent = known(entry.observed_bytes.apparent);
+            let next_allocated = known(entry.observed_bytes.allocated);
+            if matches!((apparent, next_apparent), (Some(a), Some(b)) if a != b)
+                || matches!((allocated, next_allocated), (Some(a), Some(b)) if a != b)
+                || matches!((modified, entry.modified_at), (Some(a), Some(b)) if a != b)
+                || matches!((created, entry.created_at), (Some(a), Some(b)) if a != b)
+            {
+                return Err(Error::DirectResnapshot);
             }
-            std::collections::hash_map::Entry::Occupied(mut slot) => {
-                let object = slot.get_mut();
-                let contradicts = |left, right| matches!((left, right), (Bytes::Known(a) | Bytes::Partial(a), Bytes::Known(b) | Bytes::Partial(b)) if a != b);
-                if contradicts(object.bytes.apparent, entry.observed_bytes.apparent)
-                    || contradicts(object.bytes.allocated, entry.observed_bytes.allocated)
-                    || matches!((object.modified, entry.modified_at), (Some(a), Some(b)) if a != b)
-                    || matches!((object.created, entry.created_at), (Some(a), Some(b)) if a != b)
-                {
-                    return Err(Error::DirectResnapshot);
-                }
-                object.consistent &= object.bytes == entry.observed_bytes;
-                object.modified = object.modified.or(entry.modified_at);
-                object.created = object.created.or(entry.created_at);
-                if entry.path < entries[object.owner].path {
-                    object.owner = index;
-                }
-            }
+            apparent = apparent.or(next_apparent);
+            allocated = allocated.or(next_allocated);
+            modified = modified.or(entry.modified_at);
+            created = created.or(entry.created_at);
         }
     }
     let unknown = ByteSizes {
         apparent: Bytes::Unknown,
         allocated: Bytes::Unknown,
     };
-    for entry in entries.iter_mut() {
-        if entry.kind == EntryKind::File && entry.object.is_some() {
-            entry.subtree_bytes = unknown;
-        }
-    }
     let partial = |value| match value {
         Bytes::Known(value) | Bytes::Partial(value) => Bytes::Partial(value),
         Bytes::Unknown => Bytes::Unknown,
     };
-    for object in objects.values() {
-        if object.consistent {
-            entries[object.owner].subtree_bytes = ByteSizes {
-                apparent: partial(object.bytes.apparent),
-                allocated: partial(object.bytes.allocated),
+    let mut start = 0;
+    while start < order.len() {
+        let first = order[start];
+        let identity = entries[first].object;
+        let bytes = entries[first].observed_bytes;
+        let mut owner = first;
+        let mut consistent = true;
+        let mut end = start;
+        while end < order.len() && entries[order[end]].object == identity {
+            let index = order[end];
+            consistent &= entries[index].observed_bytes == bytes;
+            if entries[index].path < entries[owner].path {
+                owner = index;
+            }
+            end += 1;
+        }
+        for &index in &order[start..end] {
+            entries[index].subtree_bytes = unknown;
+        }
+        if consistent {
+            entries[owner].subtree_bytes = ByteSizes {
+                apparent: partial(bytes.apparent),
+                allocated: partial(bytes.allocated),
             };
         }
+        start = end;
     }
     Ok(())
 }
@@ -623,6 +639,54 @@ mod tests {
             attribute_provisional_files(&mut [first, second, third]),
             Err(Error::DirectResnapshot)
         ));
+    }
+
+    #[test]
+    fn hard_link_attribution_detects_conflicts_after_an_unknown_size() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut first = live_file(temporary.path(), 1, 1).entry;
+        first.observed_bytes.apparent = Bytes::Unknown;
+        let mut second = first.clone();
+        second.id = EntryId(3);
+        second.path = temporary.path().join("second");
+        second.observed_bytes.apparent = Bytes::Known(1);
+        let mut third = second.clone();
+        third.id = EntryId(4);
+        third.path = temporary.path().join("third");
+        third.observed_bytes.apparent = Bytes::Known(2);
+        let mut entries = [first, second, third];
+        let before = entries.clone();
+        assert!(matches!(
+            attribute_provisional_files(&mut entries),
+            Err(Error::DirectResnapshot)
+        ));
+        assert_eq!(entries, before);
+    }
+
+    #[test]
+    fn hard_link_attribution_groups_interleaved_objects_by_volume_and_id() {
+        let temporary = tempfile::tempdir().unwrap();
+        let mut entries = Vec::new();
+        for (id, volume, object, name, size) in [
+            (2, 1, 7, "z", 10),
+            (3, 2, 7, "b", 20),
+            (4, 1, 7, "a", 10),
+            (5, 2, 7, "c", 20),
+        ] {
+            let mut entry = live_file(temporary.path(), size, 1).entry;
+            entry.id = EntryId(id);
+            entry.path = temporary.path().join(name);
+            entry.object = Some(crate::snapshot::ObjectId {
+                volume,
+                file: object,
+            });
+            entries.push(entry);
+        }
+        attribute_provisional_files(&mut entries).unwrap();
+        assert_eq!(entries[0].subtree_bytes.apparent, Bytes::Unknown);
+        assert_eq!(entries[1].subtree_bytes.apparent, Bytes::Partial(20));
+        assert_eq!(entries[2].subtree_bytes.apparent, Bytes::Partial(10));
+        assert_eq!(entries[3].subtree_bytes.apparent, Bytes::Unknown);
     }
 
     #[tokio::test]
