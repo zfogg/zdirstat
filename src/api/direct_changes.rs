@@ -230,6 +230,9 @@ impl ContinuousHints {
 struct State {
     generation: AtomicU64,
     failed: AtomicBool,
+    // Keep a generation check from passing while a callback is recording
+    // hints for an event that has already reached this process.
+    updating: Mutex<()>,
     // 0: no relevant change, 1: observed change, 2: watcher failure.
     changed: Option<Arc<AtomicU8>>,
     pending: Option<Arc<PendingChanges>>,
@@ -237,6 +240,13 @@ struct State {
 
 impl State {
     fn record(&self, event: notify::Result<Event>) {
+        let Ok(_updating) = self.updating.lock() else {
+            self.failed.store(true, Ordering::Release);
+            if let Some(changed) = &self.changed {
+                changed.store(2, Ordering::Release);
+            }
+            return;
+        };
         let event = match event {
             Ok(event) if !event.need_rescan() => event,
             _ => {
@@ -305,6 +315,10 @@ impl State {
         }
     }
     fn generation(&self) -> io::Result<u64> {
+        let _updating = self
+            .updating
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT change watcher state is poisoned"))?;
         if self.failed.load(Ordering::Acquire) {
             return Err(io::Error::other(
                 "direct MFT change watcher lost continuity",
@@ -699,9 +713,7 @@ mod tests {
         assert!(state.generation().is_err());
         let overflow = State {
             generation: AtomicU64::new(u64::MAX),
-            failed: AtomicBool::new(false),
-            changed: None,
-            pending: None,
+            ..State::default()
         };
         overflow.record(Ok(Event::new(EventKind::Create(CreateKind::File))));
         assert!(overflow.generation().is_err());
@@ -746,6 +758,58 @@ mod tests {
         )))));
         assert_eq!(state.generation().unwrap(), 1);
         assert!(pending.take().is_none());
+    }
+
+    #[test]
+    fn generation_waits_until_event_hints_are_recorded() {
+        let root = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(root.path()).unwrap();
+        let pending = Arc::new(PendingChanges::new(&root));
+        let changed = Arc::new(AtomicU8::new(0));
+        let state = Arc::new(State {
+            pending: Some(pending.clone()),
+            changed: Some(changed.clone()),
+            ..State::default()
+        });
+        // Hold the hint lock until the callback has announced the event.
+        let hint_lock = pending.state.lock().unwrap();
+        let callback_state = state.clone();
+        let callback = std::thread::spawn(move || {
+            callback_state.record(Ok(
+                Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("file"))
+            ));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while changed.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(changed.load(Ordering::Acquire), 1);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (started_sender, started_receiver) = std::sync::mpsc::channel();
+        let reader_state = state.clone();
+        let reader = std::thread::spawn(move || {
+            started_sender.send(()).unwrap();
+            sender.send(reader_state.generation()).unwrap();
+        });
+        started_receiver
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        assert!(
+            receiver
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err()
+        );
+        drop(hint_lock);
+        assert_eq!(
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap()
+                .unwrap(),
+            1
+        );
+        callback.join().unwrap();
+        reader.join().unwrap();
+        assert!(!pending.take().unwrap().paths.is_empty());
     }
 
     #[test]
