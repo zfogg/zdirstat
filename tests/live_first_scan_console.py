@@ -95,7 +95,8 @@ def main():
             (root / "outside-only.bin").write_bytes(b"x" * (2 * 1024 * 1024))
         (selected / "a-leader.bin").write_bytes(b"x" * (1024 * 1024))
         for number in range(250):
-            (selected / f"file-{number:04}.txt").write_bytes(b"x")
+            size = 64 * 1024 if number < 16 else 1
+            (selected / f"file-{number:04}.txt").write_bytes(b"x" * size)
         environment = os.environ.copy()
         environment["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "30"
         separate = "--separate" in sys.argv[2:]
@@ -301,7 +302,7 @@ def main():
                 stream.feed(chunk)
                 text = "\n".join(screen.display)
                 saw_progress |= bool(re.search(r"Scanning files\s+\d+/\d+", text))
-                if "a-leader" in text:
+                if "a-leader" in text or re.search(r"file-\d{4}", text):
                     with urllib.request.urlopen(
                         endpoint + "/v1/status", timeout=2
                     ) as response:
