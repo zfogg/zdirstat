@@ -28,9 +28,9 @@ def main():
         root.mkdir()
         sample = root / "000-sample.txt"
         sample.write_bytes(b"x" * 32)
-        for number in range(16):
+        for number in range(32):
             (root / f"empty-{number:02}").touch()
-        env = dict(os.environ, ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND="2")
+        env = dict(os.environ, ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND="4")
         server = subprocess.Popen(
             [
                 str(binary),
@@ -106,9 +106,13 @@ def main():
             preview_seen = False
             changed_during_scan = False
             update_seen_during_scan = False
+            removed = False
+            removal_seen = False
+            recreated_seen = False
             committed = False
+            mutations = "--mutations" in sys.argv[2:]
             while time.monotonic() < deadline and not (
-                update_seen_during_scan and committed
+                recreated_seen if mutations else update_seen_during_scan and committed
             ):
                 try:
                     chunk = events.get(timeout=0.1)
@@ -137,15 +141,44 @@ def main():
                     preview_seen = True
                     sample.write_bytes(b"x" * 128)
                     changed_during_scan = True
-                elif changed_during_scan and "scanning" in phases and "128 B" in text:
+                elif (
+                    changed_during_scan
+                    and not removed
+                    and "scanning" in phases
+                    and "128 B" in text
+                ):
                     update_seen_during_scan = True
+                    if mutations:
+                        sample.unlink()
+                        removed = True
+                elif (
+                    removed
+                    and not removal_seen
+                    and "scanning" in phases
+                    and "sample.txt" not in text
+                    and "128 B" not in text
+                ):
+                    removal_seen = True
+                    sample.write_bytes(b"x" * 64)
+                elif removal_seen and "scanning" in phases and "64 B" in text:
+                    recreated_seen = True
                 if "complete" in phases and revision > 0 and "128 B" in text:
                     committed = True
-            if not preview_seen or not update_seen_during_scan or not committed:
+            if (
+                not preview_seen
+                or not update_seen_during_scan
+                or (mutations and (not removal_seen or not recreated_seen))
+                or (not mutations and not committed)
+            ):
                 raise TimeoutError(
-                    f"first scan preview={preview_seen} live_update={update_seen_during_scan} committed={committed}:\n"
+                    f"first scan preview={preview_seen} live_update={update_seen_during_scan} removed={removal_seen} recreated={recreated_seen} committed={committed}:\n"
                     + "\n".join(screen.display)
                 )
+            if mutations:
+                print(
+                    "PASS: writes, deletion, and recreation rendered during the first scan"
+                )
+                return
             sample.write_bytes(b"x" * 256)
             deadline = time.monotonic() + 12
             while "256 B" not in "\n".join(screen.display):

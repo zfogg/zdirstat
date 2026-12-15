@@ -224,6 +224,8 @@ pub enum Preview {
 
 struct RootState {
     pending: BTreeSet<PathBuf>,
+    initial_file_hints: BTreeSet<PathBuf>,
+    initial_hint_overflow: bool,
     retries: BTreeMap<PathBuf, Instant>,
     ready_at: Instant,
     reconcile_at: Instant,
@@ -265,6 +267,8 @@ impl RootState {
         if root_scan {
             let first = self.managed_initial_pending;
             self.managed_initial_pending = false;
+            self.initial_file_hints.clear();
+            self.initial_hint_overflow = false;
             self.managed_change_gate = Some(if first {
                 now
             } else {
@@ -405,6 +409,8 @@ impl RefreshHandle {
             .map(|root| {
                 let state = RootState {
                     pending: BTreeSet::new(),
+                    initial_file_hints: BTreeSet::new(),
+                    initial_hint_overflow: false,
                     retries: BTreeMap::new(),
                     ready_at: now,
                     reconcile_at: if on_demand {
@@ -619,6 +625,8 @@ impl RefreshHandle {
             root,
             RootState {
                 pending: BTreeSet::new(),
+                initial_file_hints: BTreeSet::new(),
+                initial_hint_overflow: false,
                 retries: BTreeMap::new(),
                 ready_at: now,
                 reconcile_at: if on_demand {
@@ -1127,6 +1135,30 @@ impl RootWatch {
 
     fn record(&self, event: Event, shared: &Shared, read: Option<&Read>) {
         let now = Instant::now();
+        {
+            let mut states = shared.roots.lock().unwrap();
+            if let Some(state) = states.get_mut(&self.path)
+                && state.managed_initial_pending
+            {
+                for path in &event.paths {
+                    if path == &self.path
+                        || !path.starts_with(&self.path)
+                        || state.initial_file_hints.contains(path)
+                    {
+                        continue;
+                    }
+                    if state.initial_file_hints.len() < MAX_DIRTY_BRANCHES {
+                        state.initial_file_hints.insert(path.clone());
+                    } else if !state.initial_hint_overflow {
+                        state.initial_hint_overflow = true;
+                        eprintln!(
+                            "initial scan file-hint limit reached for {:?}; remaining changes await reconciliation",
+                            self.path
+                        );
+                    }
+                }
+            }
+        }
         #[cfg(windows)]
         if let Some((object, links)) = ntfs_journal::object_hint(&event) {
             if let Some(paths) =
@@ -3172,6 +3204,41 @@ mod tests {
     }
 
     #[test]
+    fn initial_file_hints_survive_root_coalescing_and_remain_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_path_buf()]).unwrap();
+        let root = handle.roots()[0].clone();
+        handle
+            .0
+            .roots
+            .lock()
+            .unwrap()
+            .get_mut(&root)
+            .unwrap()
+            .managed_initial_pending = true;
+        let watch = RootWatch::new(root.clone());
+        watch.record(
+            Event::new(EventKind::Any).add_path(root.clone()),
+            &handle.0,
+            None,
+        );
+        for number in 0..=MAX_DIRTY_BRANCHES {
+            watch.record(
+                Event::new(EventKind::Modify(ModifyKind::Any))
+                    .add_path(root.join(format!("{number}.txt"))),
+                &handle.0,
+                None,
+            );
+        }
+        let states = handle.0.roots.lock().unwrap();
+        let state = states.get(&root).unwrap();
+        assert_eq!(state.pending, BTreeSet::from([root.clone()]));
+        assert_eq!(state.initial_file_hints.len(), MAX_DIRTY_BRANCHES);
+        assert!(state.initial_file_hints.contains(&root.join("0.txt")));
+        assert!(state.initial_hint_overflow);
+    }
+
+    #[test]
     fn slow_managed_walk_publishes_partial_files_before_completion() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
@@ -3307,7 +3374,7 @@ mod tests {
                 .unwrap()
                 .get(&root)
                 .unwrap()
-                .pending
+                .initial_file_hints
                 .contains(&target)
             {
                 break;

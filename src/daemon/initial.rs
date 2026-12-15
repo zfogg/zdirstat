@@ -1,5 +1,5 @@
 //! Incremental, restartable first traversal for a managed service.
-use super::{Pacer, Preview, Progress, Settings, Shared, is_internal_path};
+use super::{Pacer, Preview, Progress, Settings, Shared, check_directory, is_internal_path};
 use crate::{
     index::{Change, Error, Index, IndexedEntry},
     scan::{Observation, ScanEvent, observe_file},
@@ -314,10 +314,9 @@ fn mark_stale(
     Ok(())
 }
 
-// Reobserve a bounded number of exact, already indexed files while the root
-// traversal is active. Keep every watcher hint queued for the normal follow-up
-// reconciliation: directory changes, deletion, replacement, and ambiguous
-// hard-link state still require that broader pass.
+// Reobserve a bounded number of exact file hints while the root traversal is
+// active. Keep every hint queued for normal follow-up reconciliation: a hint
+// alone cannot establish completeness or account for ambiguous hard links.
 fn refresh_pending_files<F: Fn(Preview)>(
     runtime: (&Index, &Path, &SyncSender<CommitRequest>, &Shared, &Pacer),
     cursor: &mut Option<PathBuf>,
@@ -331,7 +330,7 @@ fn refresh_pending_files<F: Fn(Preview)>(
             return Ok(());
         };
         let mut paths: Vec<_> = state
-            .pending
+            .initial_file_hints
             .iter()
             .filter(|path| {
                 path.as_path() != root && cursor.as_ref().is_none_or(|last| *path > last)
@@ -342,7 +341,7 @@ fn refresh_pending_files<F: Fn(Preview)>(
         if paths.is_empty() {
             *cursor = None;
             paths = state
-                .pending
+                .initial_file_hints
                 .iter()
                 .filter(|path| path.as_path() != root)
                 .take(8)
@@ -353,34 +352,83 @@ fn refresh_pending_files<F: Fn(Preview)>(
     };
     for path in candidates {
         *cursor = Some(path.clone());
-        let Some(previous) = index.read()?.by_path(root, &path)? else {
-            continue;
+        let read = index.read()?;
+        let previous = read.by_path(root, &path)?;
+        let anchor = match &previous {
+            Some(previous)
+                if previous.entry.kind == EntryKind::File
+                    && !previous.entry.stale
+                    && previous.entry.object.is_some()
+                    && previous.links == Some(1) =>
+            {
+                previous.entry.id
+            }
+            None => {
+                let Some(parent) = path
+                    .parent()
+                    .map(|path| read.by_path(root, path))
+                    .transpose()?
+                    .flatten()
+                else {
+                    continue;
+                };
+                if parent.entry.kind != EntryKind::Directory
+                    || parent.entry.stale
+                    || parent.entry.object.is_none()
+                {
+                    continue;
+                }
+                parent.entry.id
+            }
+            _ => continue,
         };
-        if previous.entry.kind != EntryKind::File
-            || previous.entry.stale
-            || previous.links != Some(1)
-        {
+        let ancestry = read.ancestry(root, anchor)?;
+        let stable_ancestors = || {
+            ancestry
+                .iter()
+                .skip(usize::from(previous.is_some()))
+                .rev()
+                .all(|ancestor| !ancestor.entry.stale && check_directory(&ancestor.entry).is_ok())
+        };
+        if !stable_ancestors() {
             continue;
         }
+        drop(read);
         if pacer.wait(shared).is_break() {
             return Err(
                 io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
             );
         }
-        let Ok((current, issues)) = observe(&path) else {
-            continue;
+        let (current, issues) = match observe(&path) {
+            Ok(result) => result,
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound
+                    && previous.is_some()
+                    && stable_ancestors() =>
+            {
+                live.remove(&path);
+                live.publish_if_due();
+                commit(
+                    sender,
+                    root,
+                    &mut vec![Change::Remove {
+                        path: path.clone(),
+                        at: SystemTime::now(),
+                    }],
+                    shared,
+                )?;
+                continue;
+            }
+            Err(_) => continue,
         };
         if !issues.is_empty()
             || current.kind != EntryKind::File
             || current.links != Some(1)
-            || previous.entry.object.is_none()
-            || previous.entry.object != current.object
+            || current.object.is_none()
+            || !stable_ancestors()
             || previous
-                .entry
-                .created_at
-                .zip(current.created_at)
-                .is_some_and(|(old, new)| old != new)
-            || unchanged_child(&previous, &current)
+                .as_ref()
+                .is_some_and(|previous| unchanged_child(previous, &current))
         {
             continue;
         }
