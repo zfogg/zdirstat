@@ -1310,6 +1310,13 @@ pub struct CursorStore<P> {
 }
 
 impl<P: Clone> CursorStore<P> {
+    fn discard(&mut self, token: &str) {
+        if let Some(cursor) = self.entries.remove(token) {
+            self.path_bytes -= cursor.path.as_os_str().len();
+            self.order.retain(|entry| entry != token);
+        }
+    }
+
     pub fn new(checkpoint: Checkpoint, max_entries: usize) -> io::Result<Self> {
         if !(1..=4096).contains(&max_entries) {
             return Err(io::Error::new(
@@ -3975,6 +3982,8 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<QueryPage> {
         self.ensure_consistent()?;
+        let mut pending_position = None;
+        let mut pending_token = None;
         let result = (|| {
             let cursor = continuation
                 .map(|token| self.cursors.resolve(&*self.source, token))
@@ -3989,6 +3998,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 cancelled,
             )?;
             let (mut entries, next) = page.into_provisional_entries();
+            pending_position = next.as_ref().map(|cursor| cursor.next.clone());
             for entry in &mut entries {
                 if entry.entry.kind == crate::snapshot::EntryKind::Directory
                     && self.totals.get(&*self.source, entry.entry.id.0)?.is_some()
@@ -3997,6 +4007,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 }
             }
             let next = next.map(|cursor| self.cursors.insert(cursor)).transpose()?;
+            pending_token = next.clone();
             if self.source.checkpoint()? != self.traversal.checkpoint {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -4005,6 +4016,14 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             }
             Ok(QueryPage { entries, next })
         })();
+        if result.is_err() {
+            if let Some(position) = pending_position.as_ref() {
+                self.source.release_position(position);
+            }
+            if let Some(token) = pending_token.as_deref() {
+                self.cursors.discard(token);
+            }
+        }
         if let Err(error) = &result
             && error.kind() == io::ErrorKind::StorageFull
         {
