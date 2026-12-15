@@ -3248,6 +3248,8 @@ mod tests {
             Bytes::Known(120)
         );
         assert_eq!(preview.files(), 1);
+        let progress = preview.pinned().unwrap().unwrap();
+        assert_eq!((progress.files_found, progress.files_sized), (1, 1));
         assert!(!pending.apply(&mut preview).unwrap());
         let too_many = vec![entry(1); crate::api::direct_live::MAX_BATCH_ITEMS + 1];
         assert!(matches!(

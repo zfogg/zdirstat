@@ -306,7 +306,8 @@ impl DirectPreview {
             if is_new && observation.kind == EntryKind::File {
                 self.files = self.files.saturating_add(1);
             }
-            self.preview.accept_provisional(&observation)?;
+            self.preview
+                .accept_provisional_update(&observation, is_new)?;
         }
         Ok(())
     }

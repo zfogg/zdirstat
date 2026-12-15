@@ -145,58 +145,6 @@ fn scope(matches: &ArgMatches) -> &'static str {
     }
 }
 
-#[cfg(test)]
-mod scope_tests {
-    use super::{command, scope};
-
-    #[test]
-    fn service_scope_and_install_start_defaults_are_consistent() {
-        for (flags, expected) in [
-            (vec![], "system"),
-            (vec!["--user"], "user"),
-            (vec!["--user=false"], "system"),
-            (vec!["--system"], "system"),
-            (vec!["--system=false"], "user"),
-        ] {
-            let mut args = vec!["service", "install"];
-            args.extend(flags);
-            let matches = command().try_get_matches_from(args).unwrap();
-            let (_, install) = matches.subcommand().unwrap();
-            assert_eq!(scope(install), expected);
-            assert_eq!(install.get_one::<bool>("start"), Some(&true));
-        }
-        let matches = command()
-            .try_get_matches_from(["service", "install", "--start=false"])
-            .unwrap();
-        assert_eq!(
-            matches.subcommand().unwrap().1.get_one::<bool>("start"),
-            Some(&false)
-        );
-        assert!(
-            command()
-                .try_get_matches_from(["service", "install", "--user", "--system"])
-                .is_err()
-        );
-        for verb in ["start", "stop", "restart", "uninstall"] {
-            for (flag, expected) in [
-                (None, "system"),
-                (Some("--user"), "user"),
-                (Some("--system"), "system"),
-            ] {
-                let mut args = vec!["service", verb];
-                args.extend(flag);
-                let matches = command().try_get_matches_from(args).unwrap();
-                assert_eq!(scope(matches.subcommand().unwrap().1), expected);
-            }
-            assert!(
-                command()
-                    .try_get_matches_from(["service", verb, "--user", "--system"])
-                    .is_err()
-            );
-        }
-    }
-}
-
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct InstallConfig {
@@ -568,5 +516,57 @@ fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
         Ok(())
     } else {
         Err(format!("service installed, but start failed ({status})").into())
+    }
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::{command, scope};
+
+    #[test]
+    fn service_scope_and_install_start_defaults_are_consistent() {
+        for (flags, expected) in [
+            (vec![], "system"),
+            (vec!["--user"], "user"),
+            (vec!["--user=false"], "system"),
+            (vec!["--system"], "system"),
+            (vec!["--system=false"], "user"),
+        ] {
+            let mut args = vec!["service", "install"];
+            args.extend(flags);
+            let matches = command().try_get_matches_from(args).unwrap();
+            let (_, install) = matches.subcommand().unwrap();
+            assert_eq!(scope(install), expected);
+            assert_eq!(install.get_one::<bool>("start"), Some(&true));
+        }
+        let matches = command()
+            .try_get_matches_from(["service", "install", "--start=false"])
+            .unwrap();
+        assert_eq!(
+            matches.subcommand().unwrap().1.get_one::<bool>("start"),
+            Some(&false)
+        );
+        assert!(
+            command()
+                .try_get_matches_from(["service", "install", "--user", "--system"])
+                .is_err()
+        );
+        for verb in ["start", "stop", "restart", "uninstall"] {
+            for (flag, expected) in [
+                (None, "system"),
+                (Some("--user"), "user"),
+                (Some("--system"), "system"),
+            ] {
+                let mut args = vec!["service", verb];
+                args.extend(flag);
+                let matches = command().try_get_matches_from(args).unwrap();
+                assert_eq!(scope(matches.subcommand().unwrap().1), expected);
+            }
+            assert!(
+                command()
+                    .try_get_matches_from(["service", verb, "--user", "--system"])
+                    .is_err()
+            );
+        }
     }
 }

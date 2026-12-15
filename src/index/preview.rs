@@ -882,7 +882,7 @@ impl PreviewIndex {
                 } else {
                     Coverage::Complete
                 };
-                self.accept_observation(observation, coverage)?;
+                self.accept_observation(observation, coverage, true)?;
             }
             ScanEvent::DirectoryFinished { path, coverage } => {
                 self.finish_directory(path, coverage)?
@@ -899,10 +899,19 @@ impl PreviewIndex {
     /// A remote direct-MFT observation has no proven continuity, even when
     /// its individual metadata was read successfully.
     pub(crate) fn accept_provisional(&mut self, observation: &Observation) -> io::Result<()> {
-        if observation.kind == EntryKind::File {
+        self.accept_provisional_update(observation, true)
+    }
+
+    /// Repeated observations update metadata without counting another file.
+    pub(crate) fn accept_provisional_update(
+        &mut self,
+        observation: &Observation,
+        is_new: bool,
+    ) -> io::Result<()> {
+        if is_new && observation.kind == EntryKind::File {
             self.files_found = self.files_found.saturating_add(1);
         }
-        self.accept_observation(observation, Coverage::Partial)
+        self.accept_observation(observation, Coverage::Partial, is_new)
     }
 
     /// Remove a directory that vanished before the managed traversal reached it.
@@ -937,8 +946,9 @@ impl PreviewIndex {
         &mut self,
         observation: &Observation,
         coverage: Coverage,
+        count_file: bool,
     ) -> io::Result<()> {
-        if observation.kind == EntryKind::File {
+        if count_file && observation.kind == EntryKind::File {
             self.files_sized = self.files_sized.saturating_add(1);
         }
         if self.failed_directory {
