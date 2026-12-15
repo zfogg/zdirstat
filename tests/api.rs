@@ -414,6 +414,35 @@ fn server_without_index_does_not_create_missing_database() {
 }
 
 #[tokio::test]
+async fn standalone_server_opens_index_when_default_home_is_missing() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let database = fixture.path().join("index.sqlite3");
+    let index = Index::open(&database).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    drop(index);
+    let missing_home = fixture.path().join("missing-home");
+    let (_server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--data-dir"])
+            .arg(fixture.path().join("unused-state"))
+            .arg("--index-file")
+            .arg(&database)
+            .env("HOME", &missing_home)
+            .env("USERPROFILE", &missing_home),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    assert!(client.snapshot(&root).await.unwrap().snapshot.is_some());
+    assert!(!missing_home.exists());
+}
+
+#[tokio::test]
 async fn server_without_index_reads_existing_database_and_follows_external_commits() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");

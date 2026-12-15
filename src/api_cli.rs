@@ -150,14 +150,16 @@ pub(super) fn server(
     matches: &ArgMatches,
     password: Option<Zeroizing<Vec<u8>>>,
 ) -> Result<(), FrameError> {
+    let runs_indexer = matches.get_flag("index");
     let roots = match matches.get_many::<PathBuf>("root") {
         Some(roots) => roots
             .map(PathBuf::as_path)
             .map(crate::local_input::resolve_directory)
             .collect::<Result<Vec<_>, _>>()?,
-        None => vec![crate::local_input::resolve_directory(
+        None if runs_indexer => vec![crate::local_input::resolve_directory(
             &crate::index_cli::default_root()?,
         )?],
+        None => Vec::new(),
     };
     let data_dir = match matches.get_one::<PathBuf>("data-dir") {
         Some(path) => crate::local_input::expand_home(path)?,
@@ -191,7 +193,6 @@ pub(super) fn server(
         .map(|path| crate::local_input::expand_home(path))
         .transpose()?
         .unwrap_or_else(|| data_dir.join("index.sqlite3"));
-    let runs_indexer = matches.get_flag("index");
     let (lease, database) = if runs_indexer {
         let (lease, path) = WriterLease::acquire_for_index(&data_dir, &database)?;
         (Some(lease), path)
