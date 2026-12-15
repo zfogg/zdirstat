@@ -1,0 +1,160 @@
+# /// script
+# requires-python = ">=3.10,<3.15"
+# dependencies = ["pywinpty>=3.0", "pyte>=0.8.2"]
+# ///
+"""Opt-in Windows ConPTY regression for a live, existing indexed TUI view.
+
+Run with `uv run tests/indexed_live_console.py path/to/zdirstat.exe`.
+"""
+
+import json
+import pathlib
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+
+import pyte
+from winpty import Backend, PtyProcess
+
+
+def wait_for_status(endpoint, predicate, server):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        if server.poll() is not None:
+            raise RuntimeError(f"server exited with {server.returncode}")
+        try:
+            with urllib.request.urlopen(endpoint + "/v1/status", timeout=1) as response:
+                status = json.load(response)
+            if predicate(status):
+                return status
+        except OSError:
+            pass
+        time.sleep(0.05)
+    raise TimeoutError("server did not reach the expected status")
+
+
+def main():
+    binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="zdirstat-live-console-") as temp:
+        temp = pathlib.Path(temp)
+        root = temp / "root"
+        root.mkdir()
+        sample = root / "sample.txt"
+        sample.write_bytes(b"x" * 32)
+        server = subprocess.Popen(
+            [
+                str(binary),
+                "server",
+                "--index",
+                "--scan-method",
+                "walk",
+                "--port",
+                "0",
+                "--root",
+                str(root),
+                "--data-dir",
+                str(temp / "state"),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            lines = queue.Queue()
+
+            def read_server():
+                for line in server.stdout:
+                    lines.put(line)
+
+            threading.Thread(target=read_server, daemon=True).start()
+            deadline = time.monotonic() + 20
+            endpoint = None
+            while time.monotonic() < deadline and endpoint is None:
+                if server.poll() is not None:
+                    raise RuntimeError(f"server exited with {server.returncode}")
+                try:
+                    line = lines.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                prefix = "zdirstat API listening at "
+                if line.startswith(prefix) and "127.0.0.1" in line:
+                    endpoint = line[len(prefix) :].strip()
+            if endpoint is None:
+                raise TimeoutError("server did not announce its IPv4 endpoint")
+            wait_for_status(
+                endpoint,
+                lambda status: any(
+                    item["phase"] == "complete" for item in status["progress"]
+                ),
+                server,
+            )
+
+            command = [
+                str(binary),
+                "--tui",
+                "--indexed",
+                "--server",
+                endpoint,
+                "--metric",
+                "apparent",
+                str(root),
+            ]
+            terminal = PtyProcess.spawn(
+                subprocess.list2cmdline(command),
+                dimensions=(35, 100),
+                backend=Backend.ConPTY,
+            )
+            events = queue.Queue()
+
+            def read_terminal():
+                try:
+                    while text := terminal.read(65536):
+                        events.put(text)
+                except (EOFError, OSError):
+                    pass
+                finally:
+                    events.put(None)
+
+            threading.Thread(target=read_terminal, daemon=True).start()
+            screen = pyte.Screen(100, 35)
+            stream = pyte.Stream(screen)
+
+            def wait_for_text(marker):
+                deadline = time.monotonic() + 20
+                while marker not in "\n".join(screen.display):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"missing {marker!r}:\n" + "\n".join(screen.display)
+                        )
+                    try:
+                        text = events.get(timeout=remaining)
+                    except queue.Empty as error:
+                        raise TimeoutError(f"missing {marker!r}") from error
+                    if text is None:
+                        raise RuntimeError(f"TUI exited before displaying {marker!r}")
+                    stream.feed(text)
+
+            try:
+                wait_for_text("32 B")
+                sample.write_bytes(b"x" * 128)
+                wait_for_text("128 B")
+            finally:
+                if terminal.isalive():
+                    terminal.terminate(force=True)
+            print("PASS: existing indexed TUI displayed a committed live update")
+        finally:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+
+
+if __name__ == "__main__":
+    main()
