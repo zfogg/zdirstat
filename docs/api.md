@@ -410,8 +410,10 @@ mode reads direct directory pages without starting a background scan. A forced r
 reserved stream into temporary, paged preview databases and does not preload earlier observations.
 The TUI clears an invalidated preview and retries with a fresh source generation, with bounded
 backoff. The live-server text CLI reads a bounded provisional tree through directory
-pages while checking the stream; its current limits are one million entries and 256 MiB of native
-paths.
+pages while checking the stream. It applies bounded post-discovery file updates received while
+loading; conflicting identities, excessive buffered updates, or a newer update during final
+materialization require a fresh snapshot. Its current limits are one million entries and 256 MiB
+of native paths. Stream delivery and filesystem notifications do not prove atomic live continuity.
 The direct worker supervisor can restart a failed source with a fresh instance while retaining an
 unavailable advertisement during recovery. A fenced source factory requires independent
 continuity evidence; supervision and filesystem notifications do not establish that evidence.

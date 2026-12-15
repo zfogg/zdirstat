@@ -1,7 +1,8 @@
 //! Full, bounded provisional text snapshots from direct-MFT directory pages.
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -18,6 +19,137 @@ use futures_util::{Stream, StreamExt};
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_PATH_BYTES: usize = 256 * 1024 * 1024;
 
+/// New file observations received after discovery, bounded independently of
+/// the full snapshot. Initial discovery events are not newer than pages and
+/// must not overwrite them.
+struct PendingUpdates {
+    scope: PathBuf,
+    entries: HashMap<EntryId, (Entry, usize)>,
+    paths: HashMap<PathBuf, EntryId>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl PendingUpdates {
+    fn new(scope: PathBuf) -> Self {
+        Self {
+            scope,
+            entries: HashMap::new(),
+            paths: HashMap::new(),
+            bytes: 0,
+            max_entries: super::direct_live::MAX_BATCH_ITEMS,
+            max_bytes: super::direct_live::MAX_BATCH_BYTES,
+        }
+    }
+
+    fn accept(&mut self, entries: Vec<crate::index::IndexedEntry>) -> Result<(), Error> {
+        for indexed in entries {
+            let entry = &indexed.entry;
+            if !entry.path.starts_with(&self.scope) || entry.path == self.scope {
+                continue;
+            }
+            if entry.kind != EntryKind::File
+                || entry.stale
+                || entry.coverage == Coverage::Complete
+                || indexed.direct_coverage == Coverage::Complete
+                || matches!(entry.subtree_bytes.apparent, Bytes::Known(_))
+                || matches!(entry.subtree_bytes.allocated, Bytes::Known(_))
+            {
+                return Err(Error::DirectResnapshot);
+            }
+            let size = super::direct_live::encoded_entry_bytes(std::slice::from_ref(&indexed))
+                .map_err(|_| Error::DirectResnapshot)?;
+            let previous = self.entries.get(&entry.id);
+            if let Some((old, _)) = previous {
+                if old.path != entry.path
+                    || old.parent != entry.parent
+                    || old.kind != entry.kind
+                    || old.object != entry.object
+                    || (old.object.is_none() && old != entry)
+                    || matches!((old.observed_at, entry.observed_at), (Some(old), Some(new)) if new < old)
+                {
+                    return Err(Error::DirectResnapshot);
+                }
+            } else if self.entries.len() >= self.max_entries
+                || self
+                    .paths
+                    .get(&entry.path)
+                    .is_some_and(|id| *id != entry.id)
+            {
+                return Err(Error::DirectResnapshot);
+            }
+            let old_bytes = previous.map_or(0, |(_, bytes)| *bytes);
+            let total = self
+                .bytes
+                .checked_sub(old_bytes)
+                .and_then(|value| value.checked_add(size))
+                .filter(|value| *value <= self.max_bytes)
+                .ok_or(Error::DirectResnapshot)?;
+            self.bytes = total;
+            self.paths.insert(entry.path.clone(), entry.id);
+            self.entries.insert(entry.id, (indexed.entry, size));
+        }
+        Ok(())
+    }
+
+    fn take(&mut self) -> HashMap<EntryId, (Entry, usize)> {
+        self.bytes = 0;
+        self.paths.clear();
+        std::mem::take(&mut self.entries)
+    }
+}
+
+fn apply_pending_updates(
+    entries: &mut [Entry],
+    updates: HashMap<EntryId, (Entry, usize)>,
+) -> Result<(), Error> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let positions: HashMap<_, _> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.id, index))
+        .collect();
+    for (id, (updated, _)) in updates {
+        let index = *positions.get(&id).ok_or(Error::DirectResnapshot)?;
+        let old = &entries[index];
+        if old.path != updated.path
+            || old.parent != updated.parent
+            || old.kind != updated.kind
+            || old.object != updated.object
+            || (old.object.is_none() && old != &updated)
+        {
+            return Err(Error::DirectResnapshot);
+        }
+        match (old.observed_at, updated.observed_at) {
+            (Some(page), Some(update)) if page > update => continue,
+            (Some(page), Some(update)) if page == update && old != &updated => {
+                return Err(Error::DirectResnapshot);
+            }
+            (Some(_), Some(_)) => {}
+            _ if old == &updated => continue,
+            _ => return Err(Error::DirectResnapshot),
+        }
+        entries[index] = updated;
+    }
+    Ok(())
+}
+
+fn ensure_no_pending_updates(pending: &Mutex<PendingUpdates>) -> Result<(), Error> {
+    if pending
+        .lock()
+        .map_err(|_| Error::DirectResnapshot)?
+        .entries
+        .is_empty()
+    {
+        Ok(())
+    } else {
+        Err(Error::DirectResnapshot)
+    }
+}
+
 struct StreamTask(tokio::task::JoinHandle<Result<(), Error>>);
 impl Drop for StreamTask {
     fn drop(&mut self) {
@@ -29,7 +161,10 @@ impl Drop for StreamTask {
 // the subscription alive until then so an invalidated generation interrupts a
 // pending page request. Older servers close normally after Finished; in that
 // case the final root verification remains the compatibility fence.
-async fn monitor_direct_events<S>(events: S) -> Result<(), Error>
+async fn monitor_direct_events<S>(
+    events: S,
+    updates: Arc<Mutex<PendingUpdates>>,
+) -> Result<(), Error>
 where
     S: Stream<Item = Result<DirectLiveEvent, Error>>,
 {
@@ -39,6 +174,12 @@ where
         match event {
             Ok(DirectLiveEvent::Finished { .. }) => finished = true,
             Ok(DirectLiveEvent::Invalidated { .. }) => return Err(Error::DirectResnapshot),
+            Ok(DirectLiveEvent::Batch { entries, .. }) if finished => {
+                updates
+                    .lock()
+                    .map_err(|_| Error::DirectResnapshot)?
+                    .accept(entries)?;
+            }
             Ok(DirectLiveEvent::Batch { .. }) => {}
             Err(Error::Disconnected) if finished => return Ok(()),
             Err(error) => return Err(error),
@@ -113,6 +254,7 @@ async fn load_mode(
         progress,
     )
     .await?;
+    let pending = Arc::new(Mutex::new(PendingUpdates::new(handle.path.clone())));
     let mut stream = if live {
         let subscription = client
             .subscribe_direct_mft(&handle.root, &handle.instance)
@@ -124,7 +266,10 @@ async fn load_mode(
             let event = subscription.recv().await;
             Some((event, subscription))
         });
-        Some(StreamTask(tokio::spawn(monitor_direct_events(events))))
+        Some(StreamTask(tokio::spawn(monitor_direct_events(
+            events,
+            pending.clone(),
+        ))))
     } else {
         None
     };
@@ -206,6 +351,9 @@ async fn load_mode(
     client
         .verify_direct_mft_root(&handle.root, &handle.instance)
         .await?;
+    // On the CLI's current-thread runtime, give the stream reader a chance
+    // to process already-ready frames before taking the pending updates.
+    tokio::task::yield_now().await;
     if let Some(task) = stream.as_mut()
         && task.0.is_finished()
     {
@@ -214,12 +362,15 @@ async fn load_mode(
         })??;
         stream = None;
     }
+    let updates = pending.lock().map_err(|_| Error::DirectResnapshot)?.take();
+    apply_pending_updates(&mut entries, updates)?;
     let snapshot = materialize(handle.id, entries, started, handle.continuity)?;
     // Materializing a large tree can take time, too. Do not publish a view
     // whose generation was revoked while calculating its aggregates.
     client
         .verify_direct_mft_root(&handle.root, &handle.instance)
         .await?;
+    tokio::task::yield_now().await;
     if let Some(task) = stream.as_mut()
         && task.0.is_finished()
     {
@@ -227,6 +378,9 @@ async fn load_mode(
             Error::Protocol(format!("direct MFT stream task failed: {error}"))
         })??;
     }
+    // A newer observation after materialization cannot be represented by the
+    // already-built snapshot. Return an explicit resnapshot error.
+    ensure_no_pending_updates(&pending)?;
     progress.finish();
     Ok(snapshot)
 }
@@ -426,11 +580,13 @@ mod tests {
 
     #[tokio::test]
     async fn finished_discovery_keeps_monitoring_until_invalidation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let pending = Arc::new(Mutex::new(PendingUpdates::new(temporary.path().to_owned())));
         let (sender, receiver) = tokio::sync::mpsc::channel(2);
         let events = futures_util::stream::unfold(receiver, |mut receiver| async move {
             receiver.recv().await.map(|event| (event, receiver))
         });
-        let mut monitor = tokio::spawn(monitor_direct_events(events));
+        let mut monitor = tokio::spawn(monitor_direct_events(events, pending.clone()));
         sender
             .send(Ok(DirectLiveEvent::Finished { sequence: 0 }))
             .await
@@ -450,11 +606,168 @@ mod tests {
             Ok(DirectLiveEvent::Finished { sequence: 0 }),
             Err(Error::Disconnected),
         ]);
-        assert!(monitor_direct_events(legacy).await.is_ok());
+        assert!(monitor_direct_events(legacy, pending.clone()).await.is_ok());
         let premature = futures_util::stream::iter([Err(Error::Disconnected)]);
         assert!(matches!(
-            monitor_direct_events(premature).await,
+            monitor_direct_events(premature, pending).await,
             Err(Error::Disconnected)
+        ));
+    }
+
+    fn live_file(root: &Path, size: u64, observed: u64) -> crate::index::IndexedEntry {
+        use crate::api::direct_mft::{LinkIdentity, ObservedLink};
+        ObservedLink {
+            id: 2,
+            parent_id: 1,
+            link: LinkIdentity {
+                parent: 1,
+                reference: 2,
+                name: "file".into(),
+            },
+            observation: crate::scan::Observation {
+                path: root.join("file"),
+                kind: EntryKind::File,
+                object: Some(crate::snapshot::ObjectId { volume: 1, file: 2 }),
+                links: Some(1),
+                bytes: ByteSizes {
+                    apparent: Bytes::Known(size),
+                    allocated: Bytes::Known(size),
+                },
+                observed_at: SystemTime::UNIX_EPOCH + Duration::from_secs(observed),
+                modified_at: None,
+                created_at: None,
+            },
+        }
+        .into_provisional_indexed()
+    }
+
+    #[tokio::test]
+    async fn completed_discovery_updates_are_applied_without_replaying_initial_events() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let pending = Arc::new(Mutex::new(PendingUpdates::new(root.to_owned())));
+        let initial = live_file(root, 1, 1);
+        let updated = live_file(root, 7, 2);
+        let events = futures_util::stream::iter([
+            Ok(DirectLiveEvent::Batch {
+                sequence: 1,
+                entries: vec![initial.clone()],
+                directories: Vec::new(),
+            }),
+            Ok(DirectLiveEvent::Finished { sequence: 1 }),
+            Ok(DirectLiveEvent::Batch {
+                sequence: 2,
+                entries: vec![updated.clone()],
+                directories: Vec::new(),
+            }),
+            Err(Error::Disconnected),
+        ]);
+        monitor_direct_events(events, pending.clone())
+            .await
+            .unwrap();
+        let mut entries = vec![
+            entry(1, None, root, EntryKind::Directory, Bytes::Unknown),
+            initial.entry,
+        ];
+        apply_pending_updates(&mut entries, pending.lock().unwrap().take()).unwrap();
+        assert_eq!(entries[1].observed_bytes.apparent, Bytes::Known(7));
+        assert!(ensure_no_pending_updates(&pending).is_ok());
+        pending
+            .lock()
+            .unwrap()
+            .accept(vec![live_file(root, 8, 3)])
+            .unwrap();
+        assert!(matches!(
+            ensure_no_pending_updates(&pending),
+            Err(Error::DirectResnapshot)
+        ));
+        let snapshot = materialize(
+            EntryId(1),
+            entries,
+            SystemTime::now(),
+            super::super::direct_mft::DirectContinuity::Observed,
+        )
+        .unwrap();
+        assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(7));
+
+        // A page observed after the event must not be replaced by an older
+        // streamed observation.
+        let newer_page = live_file(root, 9, 3);
+        let mut entries = vec![
+            entry(1, None, root, EntryKind::Directory, Bytes::Unknown),
+            newer_page.entry.clone(),
+        ];
+        let mut pending = PendingUpdates::new(root.to_owned());
+        pending.accept(vec![updated]).unwrap();
+        apply_pending_updates(&mut entries, pending.take()).unwrap();
+        assert_eq!(entries[1], newer_page.entry);
+    }
+
+    #[test]
+    fn pending_direct_updates_are_bounded_and_reject_ambiguous_identity() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let first = live_file(root, 1, 1);
+        let mut pending = PendingUpdates::new(root.to_owned());
+        pending.max_entries = 1;
+        for number in 1..=120 {
+            pending
+                .accept(vec![live_file(root, number, number)])
+                .unwrap();
+        }
+        assert_eq!(pending.entries.len(), 1);
+        let mut second = live_file(root, 2, 2);
+        second.entry.id = EntryId(3);
+        second.entry.path = root.join("other");
+        assert!(matches!(
+            pending.accept(vec![second]),
+            Err(Error::DirectResnapshot)
+        ));
+        let mut changed = live_file(root, 2, 121);
+        changed.entry.object.as_mut().unwrap().file += 1;
+        assert!(matches!(
+            pending.accept(vec![changed]),
+            Err(Error::DirectResnapshot)
+        ));
+        let mut pending = PendingUpdates::new(root.to_owned());
+        pending.max_bytes = 1;
+        assert!(matches!(
+            pending.accept(vec![first]),
+            Err(Error::DirectResnapshot)
+        ));
+    }
+
+    #[test]
+    fn pending_updates_reject_missing_or_unverified_snapshot_entries() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path();
+        let mut pending = PendingUpdates::new(root.to_owned());
+        pending.accept(vec![live_file(root, 7, 2)]).unwrap();
+        let mut missing = vec![entry(1, None, root, EntryKind::Directory, Bytes::Unknown)];
+        assert!(matches!(
+            apply_pending_updates(&mut missing, pending.take()),
+            Err(Error::DirectResnapshot)
+        ));
+
+        let mut old = live_file(root, 1, 1);
+        old.entry.object = None;
+        let mut update = live_file(root, 7, 2);
+        update.entry.object = None;
+        pending.accept(vec![update]).unwrap();
+        let mut entries = vec![
+            entry(1, None, root, EntryKind::Directory, Bytes::Unknown),
+            old.entry,
+        ];
+        assert!(matches!(
+            apply_pending_updates(&mut entries, pending.take()),
+            Err(Error::DirectResnapshot)
+        ));
+
+        let mut old = live_file(root, 1, 2).entry;
+        pending.accept(vec![live_file(root, 7, 2)]).unwrap();
+        assert!(matches!(
+            apply_pending_updates(std::slice::from_mut(&mut old), pending.take()),
+            Err(Error::DirectResnapshot)
         ));
     }
 
