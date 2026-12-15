@@ -5,8 +5,8 @@
 """Check a managed service's live TUI with a disposable, already indexed root.
 
 Run: uv run tests/managed_live_console.py BINARY ENDPOINT ROOT
-ROOT must contain sample.txt and must not contain managed-live-update.bin.
-The named update is created and removed by this test.
+ROOT must contain sample.txt and must not contain either test file.
+The test creates, renames and removes its own files.
 """
 
 import pathlib
@@ -28,8 +28,10 @@ def main():
     if not (root / "sample.txt").is_file():
         raise ValueError("fixture root must already contain sample.txt")
     update = root / "managed-live-update.bin"
-    if update.exists():
-        raise FileExistsError(f"refusing to overwrite {update}")
+    renamed = root / "managed-live-renamed.bin"
+    for path in (update, renamed):
+        if path.exists():
+            raise FileExistsError(f"refusing to overwrite {path}")
     terminal = spawn_terminal(
         [
             str(binary),
@@ -57,6 +59,7 @@ def main():
     screen = pyte.Screen(100, 35)
     stream = pyte.Stream(screen)
     created = False
+    renamed_created = False
     phase = "initial"
     captured = ""
     try:
@@ -85,17 +88,27 @@ def main():
                 phase = "resized"
                 deadline = time.monotonic() + 20
             elif phase == "resized" and "8.0 MiB" in visible:
-                update.unlink()
+                update.rename(renamed)
                 created = False
+                renamed_created = True
+                phase = "renamed"
+                deadline = time.monotonic() + 20
+            elif (
+                phase == "renamed"
+                and "managed-live-renamed" in visible
+                and "managed-live-update" not in visible
+            ):
+                renamed.unlink()
+                renamed_created = False
                 phase = "deleted"
                 deadline = time.monotonic() + 20
             elif (
                 phase == "deleted"
                 and "sample.txt" in visible
-                and "managed-live-update" not in visible
+                and "managed-live-renamed" not in visible
             ):
                 print(
-                    "PASS: managed indexed TUI rendered file creation, resize, and deletion"
+                    "PASS: managed indexed TUI rendered file creation, resize, rename, and deletion"
                 )
                 return
         raise TimeoutError(
@@ -109,6 +122,8 @@ def main():
         finally:
             if created:
                 update.unlink(missing_ok=True)
+            if renamed_created:
+                renamed.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
