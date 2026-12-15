@@ -9112,6 +9112,137 @@ fn fresh_local_scan_reaches_indexed_terminal_with_cleanup_authority() {
 }
 
 #[test]
+fn oversized_walk_handoff_reaches_terminal_and_follows_updates() {
+    use crate::api::{Api, Client, Refresh, RefreshReply};
+    use crate::loading::{LoadingKind, LoadingProgress};
+    use crate::tui::local_scan::RemoteFollow;
+
+    struct Fresh(PathBuf);
+    impl Refresh for Fresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join("nested/first"), b"first").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let scope = root.join("nested");
+    let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    index.commit(&[update]).unwrap();
+    let api = Api::new(index.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+    let client = Client::in_process(api.clone());
+    let initial = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(client.existing_index_directory(&scope, &scope, true, true))
+        .unwrap()
+        .unwrap();
+    let placeholder = LocalScanFeed::placeholder(&scope).unwrap();
+    let state = LocalScanView {
+        snapshot: Some(placeholder.clone()),
+        paged_ready: None,
+        remote_revision: None,
+        remote_follow: None,
+        authority: None,
+        progress: LoadingProgress {
+            kind: LoadingKind::RemoteIndex,
+            completed: 0,
+            total: None,
+        },
+        active: true,
+        following: true,
+        problem: None,
+    };
+    let (feed, updates) = LocalScanFeed::fixture(state.clone());
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(placeholder, options, TerminalMapSource::new(palette));
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(100, 30))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let mut handoff = state;
+    handoff.active = false;
+    handoff.remote_follow = Some(RemoteFollow {
+        client: Some(client),
+        root: root.clone(),
+        directory: Some(initial.directory.id),
+        live_canonical: None,
+        direct: None,
+        refresh_probe: None,
+        revision: None,
+        initial: Some(initial),
+    });
+    updates.send_replace(handoff);
+    let wait_for = |revision, needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut last = None;
+        loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!("paged walk handoff did not reach the terminal: {error}; last={last:?}")
+                });
+            if state.revision == Some(revision)
+                && state.browse_root.as_ref() == Some(&scope)
+                && state.snapshot_children.contains(needle)
+                && state.paged_connected
+            {
+                break;
+            }
+            last = Some(state);
+        }
+    };
+    wait_for(Revision(1), "first");
+    fs::write(scope.join("second"), b"second").unwrap();
+    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    let commit = index.commit(&[update]).unwrap().unwrap();
+    let revision = commit.revision;
+    api.publish(&[commit]).unwrap();
+    wait_for(revision, "second");
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    result
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    ui.join().unwrap();
+}
+
+#[test]
 fn direct_partial_snapshot_and_loading_progress_reach_terminal() {
     use crate::loading::{LoadingKind, LoadingProgress};
     use crate::snapshot::{ByteSizes, Bytes, Coverage, EntryId, EntryKind, Snapshot};

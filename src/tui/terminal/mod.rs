@@ -5514,6 +5514,9 @@ where
                 && let Some(client) = follow.client.clone().or_else(|| workspace.client.clone())
             {
                 workspace.force_follow_root.take();
+                if let Some(state) = &mut local_scan_state {
+                    state.remote_follow = None;
+                }
                 workspace.client = Some(client.clone());
                 if let Some(direct) = follow.refresh_probe {
                     if direct
