@@ -102,6 +102,10 @@ enum DirectFeedError {
     PageExisting(Box<Entry>),
 }
 
+fn direct_view_limit(error: &crate::api::Error) -> bool {
+    matches!(error, crate::api::Error::Protocol(message) if message == "direct MFT view entry limit exceeded" || message == "direct MFT view path limit exceeded")
+}
+
 /// Stage a read-only direct traversal into a private paged preview. The
 /// upstream identities fence observations; the preview has its own local IDs.
 #[derive(Default)]
@@ -154,6 +158,50 @@ impl ExistingDirectPreview {
             return Ok(None);
         };
         Ok(Some((epoch, handle, pinned)))
+    }
+
+    /// Apply only changes below the staged scope, preserving their wire order.
+    /// A changed or missing identity invalidates the entire preview.
+    fn follow(&self, pending: &mut PendingDirectFollow) -> Result<bool, crate::api::Error> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| crate::api::Error::DirectResnapshot)?;
+        let scope = state
+            .handle
+            .as_ref()
+            .ok_or(crate::api::Error::DirectResnapshot)?
+            .path
+            .clone();
+        let preview = state
+            .preview
+            .as_mut()
+            .ok_or(crate::api::Error::DirectResnapshot)?;
+        let mut changed = false;
+        for (mut entries, directories) in std::mem::take(pending).batches {
+            // Aggregate-only changes do not identify the affected paths here.
+            // Rescan instead of presenting an obsolete directory total.
+            if !directories.is_empty() {
+                return Err(crate::api::Error::DirectResnapshot);
+            }
+            entries
+                .retain(|entry| entry.entry.path != scope && entry.entry.path.starts_with(&scope));
+            if entries.is_empty() {
+                continue;
+            }
+            preview
+                .ingest(&entries, &[])
+                .map_err(|error| match error.kind() {
+                    io::ErrorKind::StorageFull
+                    | io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::OutOfMemory => {
+                        crate::api::Error::Protocol(format!("direct MFT preview: {error}"))
+                    }
+                    _ => crate::api::Error::DirectResnapshot,
+                })?;
+            changed = true;
+        }
+        Ok(changed)
     }
 }
 
@@ -910,6 +958,12 @@ struct DirectHandoffFocus {
     ready: Option<(Arc<Snapshot>, EntryId)>,
 }
 
+struct DirectPagingMode {
+    page_limit: u32,
+    local: bool,
+    live: bool,
+}
+
 fn same_handoff_directory(before: &Entry, after: &Entry) -> bool {
     before.path == after.path
         && before.object.is_some()
@@ -996,6 +1050,16 @@ impl LocalScanFeed {
     }
 
     pub fn browse_remote_page(&self, next: bool) -> bool {
+        // The page and its IDs are not usable until the matching snapshot is
+        // installed in the map. In particular, a keypress between publishing
+        // and applying a handoff must not change the pending cursor.
+        if self
+            .handoff_focus
+            .as_ref()
+            .is_some_and(|focus| focus.lock().map_or(true, |focus| focus.is_some()))
+        {
+            return false;
+        }
         let (Some(selected), Some(page)) = (&self.remote_directory, &self.remote_page) else {
             return false;
         };
@@ -1095,7 +1159,7 @@ impl LocalScanFeed {
         let cancelled = stop.clone();
         let remote_directory = Arc::new(Mutex::new(crate::api::PreviewBrowse::default()));
         let requested = remote_directory.clone();
-        let remote_page = (!live).then(|| Arc::new(Mutex::new(None)));
+        let remote_page = Some(Arc::new(Mutex::new(None)));
         let paged_output = remote_page.clone();
         let handoff_focus = Arc::new(Mutex::new(None));
         let pending_focus = handoff_focus.clone();
@@ -1287,7 +1351,11 @@ impl LocalScanFeed {
                             };
                             match event {
                                 ForwardedDirectEvent::Batches(pending) => {
-                                    if let Some(snapshot) = source.apply_live_ordered(pending.batches).await.map_err(direct_feed_error)? {
+                                    let snapshot = match source.apply_live_ordered(pending.batches).await {
+                                        Err(error) if direct_view_limit(&error) => return Err(DirectFeedError::PageExisting(Box::new(source.directory_entry().clone()))),
+                                        result => result.map_err(direct_feed_error)?,
+                                    };
+                                    if let Some(snapshot) = snapshot {
                                         let current = source.directory_id();
                                         if desired()? != current { continue; }
                                         if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
@@ -1410,7 +1478,7 @@ impl LocalScanFeed {
                                 if !page.has_more { finished = true; updates.send_modify(|state| { state.active = totals_task.0.is_some() || final_totals_pending; }); }
                             }
                             Step::Page(Ok(None)) => { finished = true; updates.send_modify(|state| { state.active = totals_task.0.is_some() || final_totals_pending; }); }
-                            Step::Page(Err(crate::api::Error::Protocol(message))) if !live && (message == "direct MFT view entry limit exceeded" || message == "direct MFT view path limit exceeded") => return Err(DirectFeedError::PageExisting(Box::new(source.directory_entry().clone()))),
+                            Step::Page(Err(error)) if direct_view_limit(&error) => return Err(DirectFeedError::PageExisting(Box::new(source.directory_entry().clone()))),
                             Step::Page(Err(error)) => return Err(direct_feed_error(error)),
                         }
                     }
@@ -1429,17 +1497,32 @@ impl LocalScanFeed {
                         if let Ok(mut focus) = pending_focus.lock() { *focus = Some(DirectHandoffFocus { target: *target, ready: None }); }
                         if let Ok(mut selected) = requested.lock() { *selected = crate::api::PreviewBrowse::default(); }
                         updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.active = true; state.problem = None; });
-                        let page = paged_output.clone().expect("read-only direct page state");
-                        match Self::start_existing_direct_paged_shared(client.clone(), root.clone(), requested.clone(), page, pending_focus.clone(), 256, local) {
+                        let page = paged_output.clone().expect("direct page state");
+                        let mut retry = None;
+                        match Self::start_existing_direct_paged_shared(client.clone(), root.clone(), requested.clone(), page, pending_focus.clone(), DirectPagingMode { page_limit: 256, local, live }) {
                             Ok(mut paged) => {
                                 while !cancelled.load(Ordering::Acquire) {
                                     let (latest, closed) = paged.poll();
-                                    if let Some(latest) = latest { updates.send_replace(latest); }
+                                    if let Some(latest) = latest {
+                                        if live && latest.following && !latest.active && latest.problem.is_some() { retry = latest.problem.clone(); }
+                                        updates.send_replace(latest);
+                                        if retry.is_some() { break; }
+                                    }
                                     if closed { break; }
                                     thread::sleep(Duration::from_millis(50));
                                 }
                             }
                             Err(error) => { if let Ok(mut focus) = pending_focus.lock() { *focus = None; } updates.send_modify(|state| { state.active = false; state.problem = Some(error.to_string()); }); }
+                        }
+                        if let Some(error) = retry {
+                            if let Ok(mut selected) = requested.lock() { *selected = crate::api::PreviewBrowse::default(); }
+                            updates.send_modify(|state| { state.snapshot = Some(retained_stale_view(state.snapshot.as_ref(), &placeholder)); state.active = true; state.following = true; state.problem = Some(format!("Stale view; reconnecting: {error}")); });
+                            let deadline = Instant::now() + backoff;
+                            while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
+                                thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
+                            }
+                            backoff = (backoff * 2).min(Duration::from_secs(5));
+                            continue;
                         }
                         break;
                     }
@@ -1497,8 +1580,11 @@ impl LocalScanFeed {
             Arc::new(Mutex::new(crate::api::PreviewBrowse::default())),
             Arc::new(Mutex::new(None)),
             Arc::new(Mutex::new(None)),
-            1,
-            true,
+            DirectPagingMode {
+                page_limit: 1,
+                local: true,
+                live: false,
+            },
         )
     }
 
@@ -1508,9 +1594,13 @@ impl LocalScanFeed {
         remote_directory: Arc<Mutex<crate::api::PreviewBrowse>>,
         remote_page: Arc<Mutex<Option<crate::api::PreviewDirectoryPage>>>,
         handoff_focus: Arc<Mutex<Option<DirectHandoffFocus>>>,
-        page_limit: u32,
-        local: bool,
+        mode: DirectPagingMode,
     ) -> io::Result<Self> {
+        let DirectPagingMode {
+            page_limit,
+            local,
+            live,
+        } = mode;
         let stage_owner = if client.direct_stage_directory().is_none() {
             let owner = Arc::new(crate::index::preview::PreviewDirectory::create(None)?);
             client = client.with_direct_stage_directory(owner.path().to_owned());
@@ -1535,7 +1625,7 @@ impl LocalScanFeed {
                 total: None,
             },
             active: true,
-            following: false,
+            following: live,
             problem: None,
         };
         let (updates, view) = watch::channel(initial);
@@ -1553,6 +1643,22 @@ impl LocalScanFeed {
             let result: Result<(), crate::api::Error> = runtime.block_on(async {
                 let observer = Arc::new(ExistingDirectPreview::default());
                 let tracker = Arc::new(LoadingTracker::new(if local { LoadingKind::LocalMftDirectory } else { LoadingKind::RemoteMftDirectory }));
+                // Subscribe before opening pages so a gap, changed instance, or
+                // invalidation fences the entire staged view.
+                let (live_tx, mut live_rx) = tokio::sync::mpsc::channel(8);
+                let live_invalid = Arc::new(AtomicBool::new(false));
+                let mut expected = None;
+                let _live_task = if live {
+                    let handle = client.wait_for_direct_mft_directory(&root, 1_000_000, tracker.as_ref(), || cancelled.load(Ordering::Acquire)).await?.ok_or(crate::api::Error::DirectUnavailable)?;
+                    let subscription = client.subscribe_direct_mft(&handle.root, &handle.instance).await?;
+                    if subscription.continuity() != handle.continuity { return Err(crate::api::Error::DirectResnapshot); }
+                    expected = Some(handle);
+                    let events = futures_util::stream::unfold(subscription, |mut subscription| async move {
+                        let event = subscription.recv().await;
+                        Some((event, subscription))
+                    });
+                    Some(DirectLiveTask(tokio::spawn(forward_direct_live(events, live_tx, live_invalid.clone()))))
+                } else { None };
                 let reader = client.clone();
                 let scope = root.clone();
                 let task_observer = observer.clone();
@@ -1563,11 +1669,28 @@ impl LocalScanFeed {
                 let mut epoch = observer.epoch();
                 let mut displayed = None;
                 let mut finished = false;
+                let mut discovery_finished = false;
+                let mut stream_open = live;
+                let mut pending = PendingDirectFollow::default();
                 let mut next_publication = tokio::time::Instant::now();
                 let mut tick = tokio::time::interval(Duration::from_millis(50));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     if cancelled.load(Ordering::Acquire) { return Ok(()); }
+                    if live_invalid.load(Ordering::Acquire) { return Err(crate::api::Error::DirectResnapshot); }
+                    while stream_open {
+                        match live_rx.try_recv() {
+                            Ok(Ok(ForwardedDirectEvent::Finished)) => discovery_finished = true,
+                            Ok(Ok(ForwardedDirectEvent::Batches(batches))) if discovery_finished => {
+                                for (entries, directories) in batches.batches { pending.push(entries, directories)?; }
+                            }
+                            Ok(Ok(ForwardedDirectEvent::Batches(_))) => {},
+                            Ok(Err(crate::api::Error::Disconnected)) if discovery_finished => stream_open = false,
+                            Ok(Err(error)) => return Err(error),
+                            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Err(crate::api::Error::DirectResnapshot),
+                        }
+                    }
                     if task.0.as_ref().is_some_and(|task| task.is_finished()) {
                         let result = task.0.take().expect("finished task exists").await
                             .map_err(|error| crate::api::Error::Protocol(format!("direct MFT paging worker failed: {error}")))?;
@@ -1592,6 +1715,9 @@ impl LocalScanFeed {
                     }
                     if tokio::time::Instant::now() >= next_publication {
                     next_publication = tokio::time::Instant::now() + PREVIEW_INTERVAL;
+                    if finished && !pending.batches.is_empty() {
+                        observer.follow(&mut pending)?;
+                    }
                     let mut progress = tracker.progress();
                     if local {
                         progress.kind = match progress.kind {
@@ -1604,6 +1730,7 @@ impl LocalScanFeed {
                         if state.progress == progress { false } else { state.progress = progress; true }
                     });
                     if let Some((publication_epoch, handle, pinned)) = observer.publish()? {
+                        if let Some(expected) = &expected && (expected.root != handle.root || expected.instance != handle.instance || expected.path != handle.path || expected.id != handle.id || expected.continuity != handle.continuity) { return Err(crate::api::Error::DirectResnapshot); }
                         let target = pending_focus.lock().map_err(|_| crate::api::Error::DirectResnapshot)?.as_ref().filter(|focus| focus.ready.is_none()).map(|focus| focus.target.clone());
                         if let Some(target) = target {
                             let root_entry = pinned.directory_for_path(&handle.path)
@@ -1640,14 +1767,21 @@ impl LocalScanFeed {
                                 .map_err(|error| crate::api::Error::Protocol(format!("direct MFT page: {error}")))?;
                             Some((page, snapshot))
                         };
-                        match verify_direct_publication(client.verify_direct_mft_root(&handle.root, &handle.instance), &observer.invalid, &cancelled).await {
+                        let verification = verify_direct_publication(client.verify_direct_mft_root(&handle.root, &handle.instance), &observer.invalid, &cancelled);
+                        tokio::pin!(verification);
+                        let verification = loop { tokio::select! {
+                            result = &mut verification => break result,
+                            _ = tokio::time::sleep(Duration::from_millis(25)) => if live_invalid.load(Ordering::Acquire) { return Err(crate::api::Error::DirectResnapshot); },
+                        }};
+                        match verification {
                             Ok(true) => {},
                             Ok(false) => return Ok(()),
                             Err(DirectFeedError::Retry(_)) if observer.epoch() != publication_epoch => continue,
+                            Err(DirectFeedError::Retry(_)) => return Err(crate::api::Error::DirectResnapshot),
                             Err(error) => return Err(crate::api::Error::Protocol(format!("direct MFT verification failed: {error:?}"))),
                         }
                         let selected_now = requested.lock().map_err(|_| crate::api::Error::DirectResnapshot)?;
-                        if observer.epoch() == publication_epoch && *selected_now == selected {
+                        if !live_invalid.load(Ordering::Acquire) && observer.epoch() == publication_epoch && *selected_now == selected {
                             if let Some((page, snapshot)) = publication {
                                 let focus_id = page.page.directory.entry.id;
                                 let snapshot = Arc::new(snapshot);
@@ -1678,9 +1812,11 @@ impl LocalScanFeed {
                 }
             });
             if !cancelled.load(Ordering::Acquire) && let Err(error) = result {
+                let detail = error.to_string();
+                let retryable = matches!(direct_feed_error(error), DirectFeedError::Retry(_));
                 if let Ok(mut page) = published_page.lock() { *page = None; }
                 if let Ok(mut focus) = pending_focus.lock() { *focus = None; }
-                updates.send_modify(|state| { state.snapshot = Some(placeholder.clone()); state.paged_ready = None; state.active = false; state.problem = Some(error.to_string()); });
+                updates.send_modify(|state| { state.snapshot = Some(if live { retained_stale_view(state.snapshot.as_ref(), &placeholder) } else { placeholder.clone() }); state.paged_ready = None; state.active = false; state.following = live && retryable; state.problem = Some(detail); });
             }
         })?;
         Ok(Self {
@@ -3097,6 +3233,73 @@ mod tests {
             Err(crate::api::Error::DirectResnapshot)
         ));
         assert!(pending.batches.is_empty());
+
+        use crate::api::direct_snapshot::DirectReadObserver;
+        let observer = ExistingDirectPreview::default();
+        observer
+            .begin(&crate::api::DirectDirectoryHandle {
+                root: root.clone(),
+                path: root.clone(),
+                instance: "test".into(),
+                id: EntryId(1),
+                continuity: crate::api::direct_mft::DirectContinuity::Observed,
+            })
+            .unwrap();
+        observer.page(&[entry(0)]).unwrap();
+        let (_, _, before) = observer.publish().unwrap().unwrap();
+        pending.push(vec![entry(1)], Vec::new()).unwrap();
+        pending.push(vec![entry(2)], Vec::new()).unwrap();
+        assert!(observer.follow(&mut pending).unwrap());
+        let (_, _, after) = observer.publish().unwrap().unwrap();
+        assert_eq!(
+            before
+                .directory(None, None, None, 8)
+                .unwrap()
+                .unwrap()
+                .children[0]
+                .entry
+                .observed_bytes
+                .apparent,
+            Bytes::Known(0)
+        );
+        assert_eq!(
+            after
+                .directory(None, None, None, 8)
+                .unwrap()
+                .unwrap()
+                .children[0]
+                .entry
+                .observed_bytes
+                .apparent,
+            Bytes::Known(2)
+        );
+        let mut replaced = entry(3);
+        replaced.entry.object = Some(crate::snapshot::ObjectId {
+            volume: 1,
+            file: 999,
+        });
+        pending.push(vec![replaced], Vec::new()).unwrap();
+        assert!(matches!(
+            observer.follow(&mut pending),
+            Err(crate::api::Error::DirectResnapshot)
+        ));
+        pending
+            .push(
+                Vec::new(),
+                vec![crate::api::direct_mft::DirectoryProgress {
+                    id: EntryId(1),
+                    descendants: Counts::default(),
+                    subtree_bytes: ByteSizes {
+                        apparent: Bytes::Partial(3),
+                        allocated: Bytes::Partial(3),
+                    },
+                }],
+            )
+            .unwrap();
+        assert!(matches!(
+            observer.follow(&mut pending),
+            Err(crate::api::Error::DirectResnapshot)
+        ));
     }
 
     #[test]
@@ -4069,6 +4272,7 @@ mod tests {
             entered: Arc<AtomicBool>,
             root_calls: Arc<AtomicUsize>,
             scan_calls: Arc<AtomicUsize>,
+            follow_size: Arc<AtomicUsize>,
             valid: Arc<AtomicBool>,
             scanned: bool,
         }
@@ -4228,7 +4432,7 @@ mod tests {
                         observation: crate::scan::Observation {
                             path: self.root.join("sub"),
                             kind: EntryKind::Directory,
-                            object: None,
+                            object: Some(crate::snapshot::ObjectId { volume: 1, file: 2 }),
                             links: Some(1),
                             bytes: ByteSizes {
                                 apparent: Bytes::Known(3),
@@ -4244,6 +4448,42 @@ mod tests {
             }
             fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
                 Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+            fn follow_next(
+                &mut self,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                let size = self.follow_size.swap(0, Ordering::AcqRel);
+                if size == 0 {
+                    return Ok(None);
+                }
+                let path = self.root.join("sub").join("leaf");
+                Ok(Some(vec![
+                    ObservedLink {
+                        id: 3,
+                        parent_id: 2,
+                        link: LinkIdentity {
+                            parent: 2,
+                            reference: 3,
+                            name: "leaf".into(),
+                        },
+                        observation: crate::scan::Observation {
+                            path,
+                            kind: EntryKind::File,
+                            object: Some(crate::snapshot::ObjectId { volume: 1, file: 3 }),
+                            links: Some(1),
+                            bytes: ByteSizes {
+                                apparent: Bytes::Known(size as u64),
+                                allocated: Bytes::Known(size as u64),
+                            },
+                            observed_at: SystemTime::UNIX_EPOCH,
+                            modified_at: None,
+                            created_at: None,
+                        },
+                    }
+                    .into_provisional_indexed(),
+                ]))
             }
             fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
                 Ok(Vec::new())
@@ -4274,6 +4514,7 @@ mod tests {
         let entered = Arc::new(AtomicBool::new(false));
         let root_calls = Arc::new(AtomicUsize::new(0));
         let scan_calls = Arc::new(AtomicUsize::new(0));
+        let follow_size = Arc::new(AtomicUsize::new(0));
         let valid = Arc::new(AtomicBool::new(true));
         let worker_root = root.clone();
         let worker_block = block.clone();
@@ -4284,6 +4525,7 @@ mod tests {
         let worker_entered = entered.clone();
         let worker_calls = root_calls.clone();
         let worker_scan_calls = scan_calls.clone();
+        let worker_follow_size = follow_size.clone();
         let worker_valid = valid.clone();
         let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
             api::direct_mft::serve_direct_requests(
@@ -4297,6 +4539,7 @@ mod tests {
                     entered: worker_entered,
                     root_calls: worker_calls,
                     scan_calls: worker_scan_calls,
+                    follow_size: worker_follow_size,
                     valid: worker_valid,
                     scanned: false,
                 },
@@ -4989,6 +5232,85 @@ mod tests {
             assert!(Instant::now() < deadline, "direct root did not load");
             thread::sleep(Duration::from_millis(5));
         }
+        let live_client = api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let live_paged = LocalScanFeed::start_direct_source_with_limits(
+            live_client,
+            root.clone(),
+            true,
+            false,
+            Some((1, 1)),
+        )
+        .unwrap();
+        let paged_deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = live_paged.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if !state.active && live_paged.has_remote_page() {
+                assert!(state.following);
+                let snapshot = state.snapshot.unwrap();
+                assert_eq!(
+                    live_paged.take_handoff_focus(&snapshot),
+                    Some(snapshot.root().id)
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < paged_deadline,
+                "live direct view did not switch to pages"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        let child = live_paged
+            .view
+            .borrow()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .entries()
+            .find(|entry| entry.path == root.join("sub"))
+            .unwrap()
+            .id;
+        live_paged.browse_remote_directory(Some(child));
+        loop {
+            let page = live_paged
+                .remote_page
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .clone();
+            if page
+                .as_ref()
+                .is_some_and(|page| page.page.directory.entry.id == child)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < paged_deadline,
+                "live paged child did not load"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        follow_size.store(11, Ordering::Release);
+        loop {
+            let state = live_paged.view.borrow().clone();
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            if state.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot.entries().any(|entry| {
+                    entry.path == root.join("sub/leaf")
+                        && entry.observed_bytes.apparent == Bytes::Known(11)
+                })
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < paged_deadline,
+                "live paged update did not arrive"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        drop(live_paged);
+        let deadline = Instant::now() + Duration::from_secs(8);
         feed.browse_remote_directory(Some(EntryId(2)));
         loop {
             let state = feed.view.borrow().clone();
@@ -5272,6 +5594,8 @@ mod tests {
         assert_eq!(feed.take_handoff_focus(&stale), None);
         feed.browse_remote_directory(Some(EntryId(7)));
         assert_eq!(selected.lock().unwrap().directory, None);
+        assert!(!feed.browse_remote_page(true));
+        assert_eq!(selected.lock().unwrap().after, None);
         assert_eq!(feed.take_handoff_focus(&snapshot), Some(snapshot.root().id));
         assert_eq!(feed.take_handoff_focus(&snapshot), None);
         assert!(feed.has_remote_pages());
