@@ -279,6 +279,7 @@ pub struct IdentityCache {
     name_bytes: usize,
     by_link: HashMap<LinkIdentity, u64>,
     by_id: HashMap<u64, LinkIdentity>,
+    by_parent_name: HashMap<(u64, OsString), u64>,
     order: VecDeque<u64>,
 }
 
@@ -305,6 +306,7 @@ impl IdentityCache {
             name_bytes: 0,
             by_link: HashMap::new(),
             by_id: HashMap::new(),
+            by_parent_name: HashMap::new(),
             order: VecDeque::new(),
         })
     }
@@ -315,6 +317,7 @@ impl IdentityCache {
             self.checkpoint = checkpoint;
             self.by_link.clear();
             self.by_id.clear();
+            self.by_parent_name.clear();
             self.order.clear();
             self.name_bytes = 0;
         }
@@ -327,7 +330,8 @@ impl IdentityCache {
                 "MFT identity generation is stale",
             ));
         }
-        let bytes = link.name.len();
+        // The name is retained by the link, ID and parent/name maps.
+        let bytes = link.name.len().saturating_mul(3);
         if !valid_name(&link.name) || bytes > self.max_name_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -336,6 +340,15 @@ impl IdentityCache {
         }
         if let Some(id) = self.by_link.get(&link) {
             return Ok(*id);
+        }
+        if self
+            .by_parent_name
+            .contains_key(&(link.parent, link.name.clone()))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT name resolved to a different file reference",
+            ));
         }
         while self.by_id.len() >= self.max_entries || self.name_bytes > self.max_name_bytes - bytes
         {
@@ -348,7 +361,9 @@ impl IdentityCache {
                 .remove(&id)
                 .ok_or_else(|| io::Error::other("MFT identity cache is inconsistent"))?;
             self.by_link.remove(&removed);
-            self.name_bytes -= removed.name.len();
+            self.by_parent_name
+                .remove(&(removed.parent, removed.name.clone()));
+            self.name_bytes -= removed.name.len().saturating_mul(3);
         }
         let id = self.next;
         self.next = id
@@ -356,6 +371,8 @@ impl IdentityCache {
             .ok_or_else(|| io::Error::other("MFT identity space exhausted"))?;
         self.name_bytes += bytes;
         self.by_id.insert(id, link.clone());
+        self.by_parent_name
+            .insert((link.parent, link.name.clone()), id);
         self.by_link.insert(link, id);
         self.order.push_back(id);
         Ok(id)
@@ -374,6 +391,41 @@ impl IdentityCache {
                 "MFT identity expired; reload the directory",
             )
         })
+    }
+
+    /// Look up an already observed exact link. Absence (including eviction)
+    /// requires a fresh traversal; a returned identity still needs scope and
+    /// full-reference verification before use.
+    #[allow(dead_code)]
+    fn known_link(
+        &self,
+        checkpoint: &Checkpoint,
+        parent: u64,
+        name: &std::ffi::OsStr,
+    ) -> io::Result<Option<(u64, &LinkIdentity)>> {
+        if checkpoint != &self.checkpoint {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT identity generation is stale",
+            ));
+        }
+        if !valid_name(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT link name",
+            ));
+        }
+        let Some(&id) = self.by_parent_name.get(&(parent, name.to_owned())) else {
+            return Ok(None);
+        };
+        let link = self
+            .by_id
+            .get(&id)
+            .ok_or_else(|| io::Error::other("MFT identity cache is inconsistent"))?;
+        if link.parent != parent || link.name != name {
+            return Err(io::Error::other("MFT identity cache is inconsistent"));
+        }
+        Ok(Some((id, link)))
     }
 }
 
@@ -6511,6 +6563,41 @@ mod tests {
         let a_id = cache.intern(&checkpoint, a.clone()).unwrap();
         let b_id = cache.intern(&checkpoint, b.clone()).unwrap();
         assert_ne!(a_id, b_id);
+        let mut separate = IdentityCache::new(checkpoint.clone(), 2, 64).unwrap();
+        let left_id = separate.intern(&checkpoint, a.clone()).unwrap();
+        let mut other_parent = a.clone();
+        other_parent.parent += 1;
+        let right_id = separate.intern(&checkpoint, other_parent.clone()).unwrap();
+        assert_ne!(left_id, right_id);
+        assert_eq!(
+            separate
+                .known_link(
+                    &checkpoint,
+                    other_parent.parent,
+                    std::ffi::OsStr::new("first")
+                )
+                .unwrap(),
+            Some((right_id, &other_parent))
+        );
+        assert_eq!(
+            cache
+                .known_link(&checkpoint, 10, std::ffi::OsStr::new("first"))
+                .unwrap(),
+            Some((a_id, &a))
+        );
+        assert_eq!(
+            cache
+                .known_link(&checkpoint, 10, std::ffi::OsStr::new("second"))
+                .unwrap(),
+            Some((b_id, &b))
+        );
+        let mut replaced = a.clone();
+        replaced.reference = (1_u64 << 48) | a.reference;
+        assert_eq!(
+            cache.intern(&checkpoint, replaced).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(cache.resolve(&checkpoint, a_id).unwrap(), &a);
         let mut weaker = checkpoint.clone();
         weaker.continuity = DirectContinuity::Observed;
         assert!(cache.resolve(&weaker, a_id).is_err());
@@ -6531,10 +6618,27 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert_ne!(c_id, a_id);
+        assert!(
+            cache
+                .known_link(&checkpoint, 10, std::ffi::OsStr::new("first"))
+                .unwrap()
+                .is_none()
+        );
         let mut restarted = checkpoint.clone();
         restarted.instance[0] += 1;
         cache.advance(restarted.clone());
         assert!(cache.resolve(&checkpoint, b_id).is_err());
+        assert!(
+            cache
+                .known_link(&checkpoint, 10, std::ffi::OsStr::new("second"))
+                .is_err()
+        );
+        assert!(
+            cache
+                .known_link(&restarted, 10, std::ffi::OsStr::new("second"))
+                .unwrap()
+                .is_none()
+        );
         let new_id = cache.intern(&restarted, b).unwrap();
         assert!(new_id > c_id);
         assert!(cache.resolve(&restarted, b_id).is_err());
