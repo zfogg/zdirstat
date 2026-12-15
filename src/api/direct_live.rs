@@ -259,11 +259,9 @@ async fn run(
             }
             tokio::time::sleep(INTERVAL).await;
             let follow = tokio::time::timeout(Duration::from_secs(5), async {
-                let entries =
-                    request_when_ready(|| source.follow_next(MAX_FOLLOW_CHILDREN)).await?;
-                let Some(entries) = entries else {
-                    return request_when_ready(|| source.verify()).await.map(|_| None);
-                };
+                let entries = request_when_ready(|| source.follow_next(MAX_FOLLOW_CHILDREN))
+                    .await?
+                    .unwrap_or_default();
                 if entries.len() > MAX_FOLLOW_CHILDREN || validate_entry_bytes(&entries).is_err() {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -279,11 +277,11 @@ async fn run(
                     ));
                 }
                 request_when_ready(|| source.verify()).await?;
-                Ok(Some((entries, directories)))
+                Ok((entries, directories))
             })
             .await;
             match follow {
-                Ok(Ok(Some((entries, directories))))
+                Ok(Ok((entries, directories)))
                     if !entries.is_empty() || !directories.is_empty() =>
                 {
                     let Some(next) = sequence.checked_add(1) else {
@@ -666,6 +664,100 @@ mod tests {
         assert!(
             matches!(next.as_ref(), DirectLiveEvent::Batch { sequence: 2, entries, .. } if entries.len() == 1 && entries[0].entry.id == EntryId(2))
         );
+        source.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn completed_stream_drains_directory_updates_without_file_batches() {
+        struct DirectoryOnly {
+            following: bool,
+            next: usize,
+        }
+        impl DirectQuery for DirectoryOnly {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                Ok(None)
+            }
+            fn follow_next(
+                &mut self,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                self.following = true;
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(
+                &mut self,
+                limit: usize,
+            ) -> io::Result<Vec<DirectoryProgress>> {
+                if !self.following {
+                    return Ok(Vec::new());
+                }
+                let end = (self.next + limit).min(MAX_DIRECTORY_UPDATES + 1);
+                let updates = (self.next..end)
+                    .map(|id| DirectoryProgress {
+                        id: EntryId(id as u64 + 1),
+                        descendants: Counts::default(),
+                        subtree_bytes: ByteSizes {
+                            apparent: Bytes::Partial(id as u64),
+                            allocated: Bytes::Unknown,
+                        },
+                    })
+                    .collect();
+                self.next = end;
+                Ok(updates)
+            }
+        }
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut DirectoryOnly {
+                    following: false,
+                    next: 0,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut receiver) = DirectLiveHub::start(source.clone());
+        let finished = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            finished.as_ref(),
+            DirectLiveEvent::Finished { sequence: 0 }
+        ));
+        for (sequence, expected) in [(1, MAX_DIRECTORY_UPDATES), (2, 1)] {
+            let event = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(event.as_ref(), DirectLiveEvent::Batch { sequence: actual, entries, directories } if *actual == sequence && entries.is_empty() && directories.len() == expected)
+            );
+        }
         source.shutdown();
         worker.join().unwrap().unwrap();
     }
