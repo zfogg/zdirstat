@@ -2049,7 +2049,13 @@ impl<P: Clone + Eq> DirectFileRefresh<P> {
                 .saturating_add(MAX_NAME_BYTES)
                 .saturating_add(1)
                 .saturating_mul(4);
-            let page_children = max_children.min((MAX_BATCH_PATH_BYTES / path_cost).max(1));
+            if path_cost > MAX_BATCH_PATH_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "MFT directory path exceeds the refresh page budget",
+                ));
+            }
+            let page_children = max_children.min(MAX_BATCH_PATH_BYTES / path_cost);
             let page = children(
                 source,
                 self.directory.reference,
@@ -7474,6 +7480,26 @@ mod tests {
             .err()
             .expect("duplicate must fail");
         assert!(error.to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn direct_file_refresh_rejects_path_exceeding_page_budget() {
+        let source = WithMetadata::new(
+            source(),
+            |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> { unreachable!() },
+            |_, _: &Path| Ok(()),
+        );
+        let checkpoint = source.checkpoint().unwrap();
+        let node = DirectoryNode {
+            reference: 1_u64 << 48,
+            id: 1,
+            path: std::env::temp_dir().join("x".repeat(MAX_BATCH_PATH_BYTES / 4)),
+        };
+        let frontier = MemoryFrontier::new(4).unwrap();
+        let mut refresh = DirectFileRefresh::new(checkpoint, node, 0).unwrap();
+        let result = refresh.step_page(&source, &frontier, 1, 1, || ControlFlow::Continue(()));
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+        assert!(refresh.failed);
     }
 
     #[test]
