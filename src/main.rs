@@ -40,6 +40,10 @@ mod process_log;
 mod query_cli;
 mod service_cli;
 
+fn default_scan_method(windows: bool) -> &'static str {
+    if windows { "mft" } else { "walk" }
+}
+
 fn ntfs_flag(default: bool) -> Arg {
     let arg = Arg::new("scan-method")
         .long("scan-method")
@@ -48,7 +52,7 @@ fn ntfs_flag(default: bool) -> Arg {
         .value_parser(PossibleValuesParser::new(["walk", "mft"]))
         .help("Scan by filesystem walk or NTFS MFT");
     if default {
-        arg.default_value("walk")
+        arg.default_value(default_scan_method(cfg!(windows)))
     } else {
         arg
     }
@@ -1243,11 +1247,13 @@ mod automatic_index_tests {
     use std::cell::Cell;
 
     #[test]
-    fn foreground_defaults_to_the_dust_walk() {
+    fn foreground_defaults_to_platform_scan_method() {
+        assert_eq!(default_scan_method(true), "mft");
+        assert_eq!(default_scan_method(false), "walk");
         let options = command().try_get_matches_from(["zdirstat"]).unwrap();
         assert_eq!(
             options.get_one::<String>("scan-method").map(String::as_str),
-            Some("walk")
+            Some(if cfg!(windows) { "mft" } else { "walk" })
         );
         let options = command()
             .try_get_matches_from(["zdirstat", "--scan-method", "mft"])
@@ -1256,6 +1262,21 @@ mod automatic_index_tests {
             options.get_one::<String>("scan-method").map(String::as_str),
             Some("mft")
         );
+        for (arguments, expected) in [
+            (
+                vec!["zdirstat", "index"],
+                if cfg!(windows) { "mft" } else { "walk" },
+            ),
+            (vec!["zdirstat", "index", "--scan-method", "walk"], "walk"),
+            (vec!["zdirstat", "index", "--scan-method", "mft"], "mft"),
+        ] {
+            let options = command().try_get_matches_from(arguments).unwrap();
+            let index = options.subcommand_matches("index").unwrap();
+            assert_eq!(
+                index.get_one::<String>("scan-method").map(String::as_str),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
