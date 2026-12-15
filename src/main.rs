@@ -1049,7 +1049,12 @@ fn dispatch(
             let client = api_cli::client(&config, options)?;
             let root = std::path::absolute(local_input::expand_home(root)?)?;
             let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-            let direct_root = if api_cli::direct_service_supports(&client, &root) {
+            // Existing direct views were handled above with refresh disabled.
+            // Do not probe again: a changing service response must not turn an
+            // existing-only request into a refresh-enabled direct view.
+            let direct_root = if !indexed {
+                None
+            } else if api_cli::direct_service_supports(&client, &root) {
                 Some(root.clone())
             } else if canonical != root && api_cli::direct_service_supports(&client, &canonical) {
                 Some(canonical.clone())
