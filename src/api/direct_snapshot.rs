@@ -18,6 +18,8 @@ use futures_util::{Stream, StreamExt};
 
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_PATH_BYTES: usize = 256 * 1024 * 1024;
+const SNAPSHOT_ATTEMPTS: usize = 3;
+const SNAPSHOT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// New file observations received after discovery, bounded independently of
 /// the full snapshot. Initial discovery events are not newer than pages and
@@ -194,13 +196,17 @@ where
 
 /// Resolve the requested scope, subscribe before reading pages, and drain the
 /// bounded stream concurrently. Directory pages are the initial snapshot;
-/// stream gaps or an invalidated generation fail the entire operation.
+/// stream gaps or an invalidated generation discard that attempt. A limited
+/// number of fresh attempts can recover from a concurrently changing source.
 pub async fn load(
     client: &Client,
     requested: &Path,
     progress: &dyn LoadingReporter,
 ) -> Result<Snapshot, Error> {
-    load_mode(client, requested, progress, true).await
+    retry_resnapshot(progress, SNAPSHOT_RETRY_DELAY, || {
+        load_mode(client, requested, progress, true)
+    })
+    .await
 }
 
 /// Read direct MFT pages without starting or advancing the background scan.
@@ -209,7 +215,38 @@ pub async fn load_existing(
     requested: &Path,
     progress: &dyn LoadingReporter,
 ) -> Result<Snapshot, Error> {
-    load_mode(client, requested, progress, false).await
+    retry_resnapshot(progress, SNAPSHOT_RETRY_DELAY, || {
+        load_mode(client, requested, progress, false)
+    })
+    .await
+}
+
+// A changed source generation invalidates an entire attempt. Retry from a
+// fresh directory handle rather than mixing pages or observations between
+// generations. Other failures must remain visible to the caller immediately.
+async fn retry_resnapshot<T, F, Fut>(
+    progress: &dyn LoadingReporter,
+    delay: Duration,
+    mut attempt: F,
+) -> Result<T, Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    for number in 0..SNAPSHOT_ATTEMPTS {
+        match attempt().await {
+            Err(Error::DirectResnapshot) if number + 1 < SNAPSHOT_ATTEMPTS => {
+                progress.set_progress(LoadingProgress {
+                    kind: LoadingKind::RemoteMftDirectory,
+                    completed: 0,
+                    total: None,
+                });
+                tokio::time::sleep(delay.saturating_mul((number + 1) as u32)).await;
+            }
+            result => return result,
+        }
+    }
+    unreachable!("snapshot attempts is nonzero")
 }
 
 async fn wait_for_directory<F, Fut>(
@@ -486,6 +523,60 @@ fn partial(value: Bytes) -> Result<Option<u64>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_snapshot_retries_only_changed_generations_with_reset_progress() {
+        #[derive(Default)]
+        struct Reporter(Mutex<Vec<LoadingProgress>>);
+        impl LoadingReporter for Reporter {
+            fn set_progress(&self, progress: LoadingProgress) {
+                self.0.lock().unwrap().push(progress);
+            }
+            fn advance(&self, _: u64) {}
+            fn finish(&self) {}
+        }
+        let reporter = Reporter::default();
+        let mut attempts = 0;
+        let result = retry_resnapshot(&reporter, Duration::ZERO, || {
+            attempts += 1;
+            std::future::ready(if attempts < 3 {
+                Err(Error::DirectResnapshot)
+            } else {
+                Ok(attempts)
+            })
+        })
+        .await;
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(
+            *reporter.0.lock().unwrap(),
+            vec![
+                LoadingProgress {
+                    kind: LoadingKind::RemoteMftDirectory,
+                    completed: 0,
+                    total: None,
+                };
+                2
+            ]
+        );
+
+        attempts = 0;
+        let result: Result<(), _> = retry_resnapshot(&reporter, Duration::ZERO, || {
+            attempts += 1;
+            std::future::ready(Err(Error::DirectResnapshot))
+        })
+        .await;
+        assert!(matches!(result, Err(Error::DirectResnapshot)));
+        assert_eq!(attempts, SNAPSHOT_ATTEMPTS);
+
+        attempts = 0;
+        let result: Result<(), _> = retry_resnapshot(&reporter, Duration::ZERO, || {
+            attempts += 1;
+            std::future::ready(Err(Error::DirectUnavailable))
+        })
+        .await;
+        assert!(matches!(result, Err(Error::DirectUnavailable)));
+        assert_eq!(attempts, 1);
+    }
 
     #[tokio::test]
     async fn direct_loading_reports_startup_and_resets_for_directory_entries() {
