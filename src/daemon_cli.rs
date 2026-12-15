@@ -1839,7 +1839,7 @@ mod tests {
         use std::{
             ops::ControlFlow,
             sync::{
-                Arc,
+                Arc, Mutex,
                 atomic::{AtomicU8, Ordering},
             },
             time::Duration,
@@ -1912,18 +1912,36 @@ mod tests {
             |_| {},
         )
         .unwrap();
-        let state = Arc::new(AtomicU8::new(0));
-        let (first, worker) = direct_mft::spawn_direct_worker(2, {
-            let state = state.clone();
-            move |requests| {
-                direct_mft::serve_direct_requests(&mut Source(state), requests);
-                Ok(())
-            }
-        })
-        .unwrap();
-        let first_id = api.attach_direct(root.clone(), first.clone()).unwrap();
-        assert!(api.start_background_direct(&root, &first_id).unwrap());
+        let states = Arc::new(Mutex::new(Vec::<Arc<AtomicU8>>::new()));
+        let supervisor =
+            zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+                let states = states.clone();
+                move || {
+                    let state = Arc::new(AtomicU8::new(0));
+                    states.lock().unwrap().push(state.clone());
+                    direct_mft::spawn_direct_worker(2, move |requests| {
+                        direct_mft::serve_direct_requests(&mut Source(state), requests);
+                        Ok(())
+                    })
+                }
+            });
         let (stop, stopped) = tokio::sync::watch::channel(false);
+        let monitor = tokio::spawn({
+            let mut stopped = stopped.clone();
+            let api = api.clone();
+            let root = root.clone();
+            async move {
+                super::monitor_managed_direct(
+                    supervisor,
+                    &root,
+                    &api,
+                    &mut stopped,
+                    Duration::from_secs(15),
+                    true,
+                )
+                .await
+            }
+        });
         let migration = tokio::spawn(super::retire_after_direct_traversal(
             api.clone(),
             walk.clone(),
@@ -1932,42 +1950,56 @@ mod tests {
             expected,
             stopped,
         ));
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        assert!(
-            index
-                .read()
-                .unwrap()
-                .by_path(&root, &root.join("old"))
-                .unwrap()
-                .is_some()
-        );
-        state.store(2, Ordering::Release);
-        assert!(
-            tokio::time::timeout(
-                Duration::from_secs(3),
-                api.wait_for_background_direct(&root, &first_id)
-            )
-            .await
-            .unwrap()
-            .is_err()
-        );
-        assert!(
-            index
-                .read()
-                .unwrap()
-                .by_path(&root, &root.join("old"))
-                .unwrap()
-                .is_some()
-        );
-        api.detach_direct_instance(&root, &first_id).unwrap();
-        worker.join().unwrap().unwrap();
-        let (second, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(&mut Source(Arc::new(AtomicU8::new(1))), requests);
-            Ok(())
+        let first_id = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(source) = api.bridge_direct_source(&root) {
+                    match tokio::time::timeout(
+                        Duration::from_millis(100),
+                        api.wait_for_background_direct(&root, &source.instance),
+                    )
+                    .await
+                    {
+                        Err(_) => break source.instance,
+                        Ok(Err(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                        result => panic!("unexpected initial traversal state: {result:?}"),
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         })
+        .await
         .unwrap();
-        let second_id = api.attach_direct(root.clone(), second.clone()).unwrap();
-        assert!(api.start_background_direct(&root, &second_id).unwrap());
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("old"))
+                .unwrap()
+                .is_some()
+        );
+        states.lock().unwrap()[0].store(2, Ordering::Release);
+        let second_state = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(source) = api.bridge_direct_source(&root)
+                    && source.instance != first_id
+                    && let Some(state) = states.lock().unwrap().get(1).cloned()
+                {
+                    break state;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("old"))
+                .unwrap()
+                .is_some()
+        );
+        second_state.store(1, Ordering::Release);
         tokio::time::timeout(Duration::from_secs(5), migration)
             .await
             .unwrap()
@@ -1981,8 +2013,13 @@ mod tests {
                 .is_none()
         );
         stop.send_replace(true);
-        api.detach_direct_instance(&root, &second_id).unwrap();
-        worker.join().unwrap().unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), monitor)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
         drop(runtime);
     }
 
@@ -2085,7 +2122,7 @@ mod tests {
             }
         })
         .unwrap();
-        let (_stop, mut stopped) = tokio::sync::watch::channel(false);
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
         assert!(
             super::retire_legacy_for_direct(&walk, root.clone(), expected, &sender, &mut stopped)
                 .await
@@ -2142,6 +2179,43 @@ mod tests {
                 .is_some()
         );
         valid.store(true, Ordering::Release);
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        {
+            let attempt = super::retire_legacy_for_direct(
+                &walk,
+                root.clone(),
+                expected,
+                &sender,
+                &mut stopped,
+            );
+            tokio::pin!(attempt);
+            tokio::select! {
+                result = &mut attempt => panic!("retirement finished while locked: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+            stop.send_replace(true);
+            tokio::select! {
+                result = &mut attempt => panic!("stop returned before rollback: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            }
+            lock.execute_batch("ROLLBACK").unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), attempt)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("old"))
+                .unwrap()
+                .is_some()
+        );
+        stop.send_replace(false);
+        stopped.borrow_and_update();
         super::retire_legacy_for_direct(&walk, root.clone(), expected, &sender, &mut stopped)
             .await
             .unwrap();
