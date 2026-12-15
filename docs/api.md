@@ -9,6 +9,8 @@ zdirstat --server 127.0.0.1 --indexed /path/to/tree
 
 Use `server --index` to run the indexer alongside the listener. Without `--index`, the server opens an existing database without acquiring a writer lease and follows committed updates from its writer. A separate `zdirstat index` process can supply scan requests, progress, and provisional frames through the local indexer bridge. Use `--index-file PATH` to select the database; both processes must select the same file.
 
+For foreground `index` and `server`, an explicit `--index-file` also selects its parent as the default state directory. Pass `--data-dir` to place process state elsewhere. Without an explicit database or state directory, both commands use the scope-dependent default.
+
 With `server --index --scan-method mft`, supported roots use the provisional
 direct-MFT source. If it cannot be established, the server uses the walk
 indexer on demand. A separate `index --scan-method mft` process also attempts

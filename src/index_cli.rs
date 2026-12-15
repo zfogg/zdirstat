@@ -194,6 +194,24 @@ pub fn default_data_dir() -> Result<PathBuf, FrameError> {
     Ok(base)
 }
 
+/// Use the explicit database's parent for process state unless overridden.
+pub fn data_dir_for_index(
+    data: Option<PathBuf>,
+    database: Option<&std::path::Path>,
+) -> Result<PathBuf, FrameError> {
+    if let Some(data) = data {
+        return Ok(data);
+    }
+    if let Some(database) = database {
+        return Ok(database
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_owned());
+    }
+    default_data_dir()
+}
+
 pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let requested = matches
         .get_one::<PathBuf>("root")
@@ -204,15 +222,15 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let data = matches
         .get_one::<PathBuf>("data-dir")
         .map(|path| crate::local_input::expand_home(path))
-        .transpose()?
-        .map_or_else(default_data_dir, Ok)?;
-    fs::create_dir_all(&data)?;
-    let data = dunce::canonicalize(data)?;
-    let requested_database = matches
+        .transpose()?;
+    let selected_database = matches
         .get_one::<PathBuf>("index-file")
         .map(|path| crate::local_input::expand_home(path))
-        .transpose()?
-        .unwrap_or_else(|| data.join("index.sqlite3"));
+        .transpose()?;
+    let data = data_dir_for_index(data, selected_database.as_deref())?;
+    fs::create_dir_all(&data)?;
+    let data = dunce::canonicalize(data)?;
+    let requested_database = selected_database.unwrap_or_else(|| data.join("index.sqlite3"));
     let (lease, database) = WriterLease::acquire_for_index(&data, &requested_database)?;
     let lease = Arc::new(lease);
     let index = Index::open(&database)?;
@@ -353,6 +371,23 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_data_directory_overrides_database_parent() {
+        let database = PathBuf::from("custom").join("index.sqlite3");
+        assert_eq!(
+            data_dir_for_index(None, Some(&database)).unwrap(),
+            PathBuf::from("custom")
+        );
+        assert_eq!(
+            data_dir_for_index(Some(PathBuf::from("state")), Some(&database)).unwrap(),
+            PathBuf::from("state")
+        );
+        assert_eq!(
+            data_dir_for_index(None, Some(std::path::Path::new("index.sqlite3"))).unwrap(),
+            PathBuf::from(".")
+        );
+    }
 
     #[cfg(all(unix, not(target_os = "macos")))]
     #[test]

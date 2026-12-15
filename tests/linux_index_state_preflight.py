@@ -44,41 +44,52 @@ def main():
             raise RuntimeError(
                 "the process created state relative to its working directory"
             )
-        environment["XDG_STATE_HOME"] = str(root / "valid-state")
-        process = subprocess.Popen(
-            [str(binary), "index", "--scan-method", "walk", "--root", str(scan)],
-            cwd=root,
-            env=environment,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-        try:
-            database = root / "valid-state" / "zdirstat" / "zdirstat" / "index.sqlite3"
-            deadline = time.monotonic() + 10
-            while (
-                not database.is_file()
-                and process.poll() is None
-                and time.monotonic() < deadline
-            ):
-                time.sleep(0.05)
-            if not database.is_file():
-                raise RuntimeError(
-                    "indexer did not create its database under the absolute XDG state directory"
-                )
-        finally:
-            if process.poll() is None:
-                process.send_signal(signal.SIGINT)
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                raise RuntimeError("indexer did not stop after SIGINT")
-        if process.returncode:
-            raise RuntimeError(
-                f"indexer failed: {process.stderr.read().decode(errors='replace')}"
+        custom = root / "custom" / "index.sqlite3"
+        default = root / "valid-state" / "zdirstat" / "zdirstat" / "index.sqlite3"
+        for database, arguments, state in [
+            (custom, ["--index-file", str(custom)], "relative-state"),
+            (default, [], str(root / "valid-state")),
+        ]:
+            environment["XDG_STATE_HOME"] = state
+            process = subprocess.Popen(
+                [
+                    str(binary),
+                    "index",
+                    "--scan-method",
+                    "walk",
+                    "--root",
+                    str(scan),
+                    *arguments,
+                ],
+                cwd=root,
+                env=environment,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
-    print("PASS: invalid state paths fail and a valid XDG directory is used")
+            try:
+                deadline = time.monotonic() + 10
+                while (
+                    not database.is_file()
+                    and process.poll() is None
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.05)
+                if not database.is_file():
+                    raise RuntimeError(f"indexer did not create {database}")
+            finally:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise RuntimeError("indexer did not stop after SIGINT")
+            if process.returncode:
+                raise RuntimeError(
+                    f"indexer failed: {process.stderr.read().decode(errors='replace')}"
+                )
+    print("PASS: invalid default state fails; explicit and XDG databases work")
 
 
 if __name__ == "__main__":

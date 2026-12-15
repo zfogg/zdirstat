@@ -182,19 +182,20 @@ def main():
         old_path = root / "removed-before-refresh.txt"
         old_path.touch()
         database = temp / "custom" / "index.sqlite3"
+        indexer_command = [
+            str(binary),
+            "index",
+            "--scan-method",
+            "walk",
+            "--root",
+            str(root),
+            "--index-file",
+            str(database),
+        ]
+        if "--database-parent" not in sys.argv[2:]:
+            indexer_command.extend(["--data-dir", str(temp / "state")])
         indexer = subprocess.Popen(
-            [
-                str(binary),
-                "index",
-                "--scan-method",
-                "walk",
-                "--root",
-                str(root),
-                "--data-dir",
-                str(temp / "state"),
-                "--index-file",
-                str(database),
-            ],
+            indexer_command,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )

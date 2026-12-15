@@ -46,6 +46,11 @@ def main():
     binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="zdirstat-live-console-") as temp:
         temp = pathlib.Path(temp)
+        database = (
+            temp
+            / ("custom" if "--database-parent" in sys.argv[2:] else "state")
+            / "index.sqlite3"
+        )
         root = temp / "root"
         root.mkdir()
         requested = root if "--root-view" in sys.argv[2:] else root / "nested"
@@ -62,20 +67,23 @@ def main():
             (root / "outside-sibling.txt").write_bytes(b"y" * 97)
         sample = requested / "sample.txt"
         sample.write_bytes(b"x" * 32)
+        server_command = [
+            str(binary),
+            "server",
+            "--index",
+            "--scan-method",
+            "walk",
+            "--port",
+            "0",
+            "--root",
+            str(root),
+        ]
+        if "--database-parent" in sys.argv[2:]:
+            server_command.extend(["--index-file", str(database)])
+        else:
+            server_command.extend(["--data-dir", str(temp / "state")])
         server = subprocess.Popen(
-            [
-                str(binary),
-                "server",
-                "--index",
-                "--scan-method",
-                "walk",
-                "--port",
-                "0",
-                "--root",
-                str(root),
-                "--data-dir",
-                str(temp / "state"),
-            ],
+            server_command,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
@@ -115,9 +123,7 @@ def main():
                     raise ValueError("--large-parent requires a nested view")
                 server.terminate()
                 server.wait(timeout=5)
-                with contextlib.closing(
-                    sqlite3.connect(temp / "state" / "index.sqlite3")
-                ) as db:
+                with contextlib.closing(sqlite3.connect(database)) as db:
                     root_key = str(root).encode("utf-16-le")
                     source_key = str(root / "outside-sibling.txt").encode("utf-16-le")
                     row = db.execute(
@@ -148,7 +154,7 @@ def main():
                         "--port",
                         "0",
                         "--index-file",
-                        str(temp / "state" / "index.sqlite3"),
+                        str(database),
                     ],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.DEVNULL,
@@ -245,7 +251,7 @@ def main():
                         str(binary),
                         "--indexed",
                         "--index-file",
-                        str(temp / "state" / "index.sqlite3"),
+                        str(database),
                         "--metric",
                         "apparent",
                         str(view_path),
@@ -298,7 +304,7 @@ def main():
                 index = command.index("--server")
                 command[index : index + 2] = [
                     "--index-file",
-                    str(temp / "state" / "index.sqlite3"),
+                    str(database),
                 ]
                 if "--local-access" in sys.argv[2:]:
                     command.extend(
