@@ -96,6 +96,16 @@ To verify sccache across clean targets, set `CARGO_INCREMENTAL=0` and run `cargo
 
 Run `make format` for repository-wide formatting, `dprint file-paths` to see its coverage, and `make format-check` to verify it. Pinned plugins cover Rust via `rustfmt --edition 2024`, TOML, YAML, Markdown, Python, JSON, and `.gitmodules`. Cargo fmt independently checks Rust. The hook submodule, lockfile, generated images, and build output are excluded. [dprint configuration](https://dprint.dev/config/), [Exec rustfmt setup](https://github.com/dprint/dprint-plugin-exec#example---rustfmt)
 
+## Direct MFT update fixture
+
+On Linux, an NTFS image containing a `sample` directory and the `ntfscp` utility can exercise the provisional file-update reader without mounting the image:
+
+```sh
+ZDIRSTAT_NTFS_TEST_IMAGE=/path/to/fixture.img cargo test --locked --lib observed_file_updates_read_changed_ntfs_image -- --ignored
+```
+
+The test copies the image to a temporary directory before modifying it. Its watcher observes a separate temporary directory, so this verifies the image reader and update pipeline, not live mounted-volume behavior or journal continuity.
+
 ## M1 contracts and lane handoff
 
 [`snapshot`](../src/snapshot.rs) holds the read-only scan data. Producers give each native path its own ID and parent. Hard-linked paths may share an object ID. Supply the observed bytes for details and the attributed subtree bytes for rollups, using the snapshot's attribution policy. `Bytes::Known(0)`, `Bytes::Partial(n)`, and `Bytes::Unknown` distinguish known zero, an incomplete sum, and an unavailable measurement. Scan issues retain the native path even when there is no entry. Use the snapshot reference time for age and per-entry observation time and staleness for freshness.

@@ -305,7 +305,7 @@ fn foreground_indexers_reject_unreadable_root_before_creating_state() {
     let root = temp.path().join("restricted");
     fs::create_dir(&root).unwrap();
     let _restore = Restore(root.clone());
-    fs::set_permissions(&root, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o000)).unwrap();
     assert_foreground_root_denied(temp.path(), &root);
 }
 

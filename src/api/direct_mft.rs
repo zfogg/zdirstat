@@ -6450,6 +6450,182 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture and ntfscp"]
+    fn observed_file_updates_read_changed_ntfs_image() {
+        use crate::scan::ntfs_index::DirectoryIndex;
+        use crate::snapshot::Bytes;
+        use std::os::unix::fs::PermissionsExt;
+        let template = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let fixture = tempfile::tempdir().unwrap();
+        let image = fixture.path().join("volume.img");
+        std::fs::copy(template, &image).unwrap();
+        std::fs::set_permissions(&image, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let initial_file = fixture.path().join("initial");
+        std::fs::write(&initial_file, b"a").unwrap();
+        assert!(
+            std::process::Command::new("ntfscp")
+                .arg(&image)
+                .arg(&initial_file)
+                .arg("/sample/single.txt")
+                .status()
+                .unwrap()
+                .success()
+        );
+        let volume = ntfs_mft::Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let mut index = DirectoryIndex::new(std::fs::File::open(&image).unwrap()).unwrap();
+        let volume_root = index.root_reference().unwrap();
+        let mut sample = None;
+        index
+            .visit_children(
+                volume_root,
+                || false,
+                |child| {
+                    if child.directory
+                        && String::from_utf16(&child.name).ok().as_deref() == Some("sample")
+                    {
+                        sample = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        let reference = sample.expect("sample directory missing");
+        let metadata = VerifiedObservation::new(&mft, index, 0, || Ok(())).unwrap();
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().to_path_buf();
+        std::fs::write(root.join("single.txt"), b"a").unwrap();
+        let watch = std::sync::Arc::new(
+            super::super::direct_changes::ContinuousHints::open(&root).unwrap(),
+        );
+        let (signal, initial, _) = watch.begin_batch().unwrap();
+        let baseline = std::rc::Rc::new(Cell::new(initial));
+        let source_signal = signal.clone();
+        let source_baseline = baseline.clone();
+        let guarded = Guarded::new(
+            Raw(&mft),
+            move || {
+                source_signal.ensure_unchanged(source_baseline.get())?;
+                Ok(Checkpoint {
+                    instance: [1; 16],
+                    volume: [2; 16],
+                    journal: 0,
+                    generation: 0,
+                    continuity: DirectContinuity::Observed,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let source = WithMetadata::new(
+            guarded,
+            |parent: &Path, link: &LinkIdentity| metadata.read(parent, link),
+            |_, _: &Path| Ok(()),
+        );
+        let query = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(128).unwrap(),
+            128,
+        )
+        .unwrap();
+        let mut observed = ObservedFollow {
+            query,
+            watch,
+            signal,
+            baseline,
+            changed: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            root: root.clone(),
+        };
+        let mut old = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while let Some(entries) = observed
+            .scan_next(65536, 1024, &mut || ControlFlow::Continue(()))
+            .unwrap()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "initial image traversal timed out"
+            );
+            for entry in entries {
+                if entry.entry.path == root.join("single.txt") {
+                    old = Some(entry.entry.observed_bytes.apparent);
+                }
+            }
+        }
+        assert_eq!(old, Some(Bytes::Known(1)));
+        let before = observed
+            .query
+            .totals
+            .get(&*observed.query.source, 1)
+            .unwrap()
+            .unwrap()
+            .1
+            .apparent;
+        let source_file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(source_file.path(), b"changed").unwrap();
+        let status = std::process::Command::new("ntfscp")
+            .arg(&image)
+            .arg(source_file.path())
+            .arg("/sample/single.txt")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // The watched directory is separate from the unmounted image. This
+        // exercises real notification delivery but is not a mounted-volume test.
+        std::fs::write(root.join("single.txt"), b"changed").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut last = initial;
+        let mut stable_since = std::time::Instant::now();
+        loop {
+            let generation = observed.signal.generation().unwrap();
+            if generation != last {
+                last = generation;
+                stable_since = std::time::Instant::now();
+            }
+            if generation > initial
+                && stable_since.elapsed() >= std::time::Duration::from_millis(150)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "watcher did not settle"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let entries = loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "image refresh timed out"
+            );
+            match observed.follow_next(1024, &mut || ControlFlow::Continue(())) {
+                Ok(Some(entries)) => break entries,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(1))
+                }
+                Err(error) => panic!("image refresh failed: {error}"),
+                Ok(None) => panic!("image refresh returned no update"),
+            }
+        };
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].entry.observed_bytes.apparent, Bytes::Known(7));
+        let after = observed
+            .query
+            .totals
+            .get(&*observed.query.source, 1)
+            .unwrap()
+            .unwrap()
+            .1
+            .apparent;
+        assert!(matches!((before, after), (Bytes::Partial(a), Bytes::Partial(b)) if b == a + 6));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
     fn pinned_scoped_source_streams_from_verified_mount() {
         let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
