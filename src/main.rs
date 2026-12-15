@@ -1043,7 +1043,7 @@ fn dispatch(
         })();
         return finish(result, appearance);
     }
-    if options.get_flag("tui") && indexed {
+    if options.get_flag("tui") && (indexed || mode == ScanMode::ServerExisting) {
         let result = (|| {
             let config = config_cli::startup(options)?;
             let client = api_cli::client(&config, options)?;
