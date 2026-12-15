@@ -2219,6 +2219,60 @@ pub fn run_local_scanning(
     )
 }
 
+/// Open the existing index after displaying the local loading view.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Local indexed map launch options"
+)]
+pub fn run_local_existing(
+    root: PathBuf,
+    database: PathBuf,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    let placeholder = LocalScanFeed::placeholder(&root)?;
+    with_terminal_appearance(
+        "the indexed disk map",
+        "indexed_map",
+        options.mouse,
+        appearance.eligible(),
+        |terminal, session| {
+            let mut app = MapApp::shared(placeholder, options, renderer);
+            app.set_vim(vim);
+            app.set_config_available(true);
+            app.input.set_types_available(true);
+            app.input.set_workspace_available(false, false);
+            terminal.try_draw(|frame| -> io::Result<()> {
+                let area = frame.area();
+                app.draw_in(frame, area, cell_aspect(area.width, area.height))
+                    .map_err(io::Error::other)
+            })?;
+            let feed = LocalScanFeed::start_existing_index(root, database)?;
+            let workspace = Workspace {
+                local_scan: Some(feed),
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                Some(app),
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, None, palette)),
+                vim,
+                fps,
+            )
+        },
+    )
+}
+
 /// Display a provisional direct-MFT directory without granting local actions.
 /// The current direct source does not yet follow live changes.
 #[expect(clippy::too_many_arguments, reason = "Direct map launch options")]
@@ -5238,8 +5292,20 @@ where
                     .clone()
                     .map(|owner| owner as Arc<dyn Send + Sync>)
                     .or_else(|| ready.database_owner.clone());
-                let mut local = crate::api::LocalIndex::open_with_owner(&ready.database, owner)?;
-                let mut initial = local.resolve_directory(&ready.root)?;
+                let existing = ready.opened.is_some();
+                let (mut local, mut initial) = if let Some(opened) = &ready.opened {
+                    opened
+                        .lock()
+                        .map_err(|_| io::Error::other("local index handoff failed"))?
+                        .take()
+                        .ok_or_else(|| {
+                            io::Error::other("local index handoff was already consumed")
+                        })?
+                } else {
+                    let local = crate::api::LocalIndex::open_with_owner(&ready.database, owner)?;
+                    let initial = local.resolve_directory(&ready.root)?;
+                    (local, initial)
+                };
                 if initial.revision < ready.revision
                     || (ready.preview.is_none() && initial.revision != ready.revision)
                 {
@@ -5273,7 +5339,7 @@ where
                         return Err("local index changed while enabling cleanup; retry".into());
                     }
                 }
-                initial.require_exact_revision = ready.preview.is_none();
+                initial.require_exact_revision = ready.preview.is_none() && !existing;
                 let client = local.client();
                 let request = crate::api::DirectoryRequest {
                     root: initial.source.path.clone(),

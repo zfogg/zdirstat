@@ -976,8 +976,26 @@ fn dispatch(
         let result = (|| {
             let config = config_cli::startup(options)?;
             let database = api_cli::local_database(options)?;
-            let local = zdirstat::api::LocalIndex::open(&database)?;
             let requested = std::path::absolute(local_input::expand_home(root)?)?;
+            if !options.get_flag("local-file-actions")
+                && !options.get_flag("trust-local-cleanup-index")
+                && options
+                    .get_many::<PathBuf>("trust-local-cleanup-root")
+                    .is_none()
+            {
+                return tui::run_local_existing(
+                    requested,
+                    database,
+                    map_options,
+                    TerminalMapSource::new(output_palette),
+                    config,
+                    config_cli::scope(options),
+                    output_palette,
+                    fps,
+                    appearance,
+                );
+            }
+            let local = zdirstat::api::LocalIndex::open(&database)?;
             let initial = local.resolve_directory(&requested)?;
             let local_files = options
                 .get_flag("local-file-actions")

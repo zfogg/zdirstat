@@ -339,7 +339,11 @@ def main():
 
             try:
                 if "--outside" in sys.argv[2:]:
-                    wait_for_text("the service's indexed roots")
+                    wait_for_text(
+                        "path is not present in the local index"
+                        if "--local-view" in sys.argv[2:]
+                        else "the service's indexed roots"
+                    )
                     deadline = time.monotonic() + 5
                     while terminal.isalive() and time.monotonic() < deadline:
                         time.sleep(0.05)

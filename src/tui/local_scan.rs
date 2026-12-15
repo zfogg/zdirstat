@@ -367,6 +367,8 @@ pub(super) struct LocalScanAuthority {
     pub ntfs_mft: bool,
 }
 
+type OpenedLocalIndex = Arc<Mutex<Option<(crate::api::LocalIndex, crate::api::LocalDirectory)>>>;
+
 #[derive(Clone)]
 pub(super) struct PagedLocalReady {
     pub database: PathBuf,
@@ -374,6 +376,7 @@ pub(super) struct PagedLocalReady {
     pub revision: crate::index::Revision,
     pub preview: Option<Arc<crate::index::preview::PreviewDirectory>>,
     pub database_owner: Option<Arc<dyn Send + Sync>>,
+    pub opened: Option<OpenedLocalIndex>,
 }
 
 struct TemporaryIndexDirectory {
@@ -455,6 +458,7 @@ fn finish_local_refresh(
         revision: read.watermark(),
         preview: None,
         database_owner: None,
+        opened: None,
     }))
 }
 
@@ -940,7 +944,7 @@ impl LocalScanFeed {
                             state.snapshot = None;
                             state.paged_ready = Some(PagedLocalReady {
                                 database: preview.database(), root: preview.scope().to_owned(), revision: preview.revision(),
-                                preview: Some(preview.owner()), database_owner: None,
+                                preview: Some(preview.owner()), database_owner: None, opened: None,
                             });
                         }
                         state.active = !finished;
@@ -1280,6 +1284,62 @@ impl LocalScanFeed {
                 }
             });
         })?;
+        Ok(Self {
+            view,
+            stop,
+            remote_directory: None,
+            remote_page: None,
+        })
+    }
+
+    /// Open and resolve a read-only index without blocking the terminal thread.
+    pub fn start_existing_index(root: PathBuf, database: PathBuf) -> io::Result<Self> {
+        let initial = LocalScanView {
+            snapshot: Some(Self::placeholder(&root)?),
+            paged_ready: None,
+            remote_revision: None,
+            remote_follow: None,
+            authority: None,
+            progress: LoadingProgress {
+                kind: LoadingKind::LocalIndex,
+                completed: 0,
+                total: None,
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let (updates, view) = watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        thread::Builder::new()
+            .name("zdirstat-local-index-open".into())
+            .spawn(move || {
+                let result = crate::api::LocalIndex::open(&database).and_then(|local| {
+                    local
+                        .resolve_directory(&root)
+                        .map(|initial| (local, initial))
+                });
+                if cancelled.load(Ordering::Acquire) {
+                    return;
+                }
+                updates.send_modify(|state| {
+                    state.active = false;
+                    match result {
+                        Ok((local, initial)) => {
+                            state.paged_ready = Some(PagedLocalReady {
+                                database,
+                                root,
+                                revision: initial.revision,
+                                preview: None,
+                                database_owner: None,
+                                opened: Some(Arc::new(Mutex::new(Some((local, initial))))),
+                            });
+                        }
+                        Err(error) => state.problem = Some(error.to_string()),
+                    }
+                });
+            })?;
         Ok(Self {
             view,
             stop,
@@ -1704,6 +1764,7 @@ impl LocalScanFeed {
                                     revision: builder.revision(),
                                     preview: Some(builder.owner()),
                                     database_owner: None,
+                                    opened: None,
                                 });
                             }
                             updates.send_replace(state.clone());
