@@ -105,6 +105,8 @@ def main():
                 "apparent",
                 str(requested),
             ]
+            if "--live" in sys.argv[2:]:
+                command.remove("--indexed")
             terminal = PtyProcess.spawn(
                 subprocess.list2cmdline(command),
                 dimensions=(35, 100),
@@ -148,7 +150,7 @@ def main():
             finally:
                 if terminal.isalive():
                     terminal.terminate(force=True)
-            print("PASS: existing indexed TUI displayed a committed live update")
+            print("PASS: server TUI displayed a committed live update")
         finally:
             server.terminate()
             try:

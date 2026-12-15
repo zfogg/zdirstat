@@ -1098,10 +1098,14 @@ fn dispatch(
                 .flatten()
                 .map(|path| std::path::absolute(local_input::expand_home(path)?))
                 .collect::<std::io::Result<Vec<_>>>()?;
-            if mode == ScanMode::ServerExisting
-                && let Some(initial) =
-                    api_cli::existing_remote_directory(&client, &root, &canonical)?
-            {
+            let existing = api_cli::existing_remote_directory(&client, &root, &canonical);
+            let existing = if mode == ScanMode::ServerExisting {
+                existing?
+            } else {
+                // A live service may still be building its first committed view.
+                existing.ok().flatten()
+            };
+            if let Some(initial) = existing {
                 return tui::run_local_indexed_paged_appearance(
                     client,
                     initial,
