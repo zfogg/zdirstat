@@ -126,6 +126,36 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-partial-probe-") as tmp:
                 print(
                     "PASS: initial scan publishes partial data and reports the denied directory"
                 )
+                blocked.chmod(0o700)
+                recovered = blocked / "recovered.txt"
+                recovered.write_bytes(b"recovered")
+                refresh = urllib.request.Request(
+                    endpoint + "/v1/refresh/force",
+                    data=json.dumps({"root": scope}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(refresh, timeout=5):
+                    pass
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    with urllib.request.urlopen(request, timeout=2) as response:
+                        latest = json.load(response).get("snapshot")
+                    if latest:
+                        entries = {entry["path"]: entry for entry in latest["entries"]}
+                        recovered_key = "unix:" + os.fsencode(recovered).hex()
+                        if (
+                            recovered_key in entries
+                            and not entries[blocked_key]["stale"]
+                            and entries[blocked_key]["coverage"] == "Complete"
+                        ):
+                            print(
+                                "PASS: a forced refresh clears the stale directory after access returns"
+                            )
+                            break
+                    time.sleep(0.1)
+                else:
+                    raise TimeoutError("recovered directory did not become complete")
                 break
             time.sleep(0.5)
         else:
