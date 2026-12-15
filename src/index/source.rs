@@ -32,6 +32,9 @@ impl SnapshotSource for LocalIndexSource {
                         format!("indexed path {:?} is not a directory", entry.entry.path).into(),
                     );
                 }
+                // This count and the following snapshot come from the same
+                // pinned read. It counts indexed paths, including hard links.
+                progress.set_total(entry.entry.descendants.files);
                 let snapshot = read
                     .snapshot_scope_with(&root, &entry.entry.path, |entry| {
                         if entry.entry.kind == EntryKind::File {
