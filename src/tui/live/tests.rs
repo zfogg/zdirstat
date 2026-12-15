@@ -806,6 +806,84 @@ async fn paged_feed_requests_first_scan_when_no_index_exists() {
     server.abort();
 }
 
+#[tokio::test]
+async fn paged_first_scan_refresh_does_not_block_navigation() {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let refresh_started = Arc::new(Notify::new());
+    let second_page_requested = Arc::new(Notify::new());
+    let pages = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let routes = Router::new()
+        .route(
+            "/v1/directory",
+            post({
+                let pages = pages.clone();
+                let second_page_requested = second_page_requested.clone();
+                move || {
+                    let pages = pages.clone();
+                    let second_page_requested = second_page_requested.clone();
+                    async move {
+                        if pages.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+                            second_page_requested.notify_one();
+                        }
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(serde_json::json!({
+                                "code": "first_scan", "message": "first scan pending"
+                            })),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/refresh",
+            post({
+                let refresh_started = refresh_started.clone();
+                move || {
+                    let refresh_started = refresh_started.clone();
+                    async move {
+                        refresh_started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                }
+            }),
+        );
+    let socket = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let endpoint = format!("http://{}", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, routes).await.unwrap() });
+    let root = std::env::current_dir().unwrap();
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 256,
+        watermark: None,
+    };
+    let feed = crate::tui::paged_live::PagedFeed::start_live(
+        crate::api::Client::new(&endpoint, None, None).unwrap(),
+        request.clone(),
+        None,
+        Duration::from_millis(16),
+    )
+    .unwrap();
+    tokio::time::timeout(WAIT, refresh_started.notified())
+        .await
+        .unwrap();
+    let mut next = request;
+    next.limit = 128;
+    feed.navigate(next);
+    tokio::time::timeout(Duration::from_secs(3), second_page_requested.notified())
+        .await
+        .expect("navigation must interrupt the pending refresh request");
+    drop(feed);
+    server.abort();
+}
+
 #[test]
 fn paged_projection_reports_stale_directory_and_clears_after_recovery() {
     let (_temp, root, index, snapshot) = indexed_tree();

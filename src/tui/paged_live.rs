@@ -1768,20 +1768,37 @@ pub(super) async fn follow(
             Some(Err(error)) => {
                 // A configured root with no committed first page needs an
                 // initial scan before the normal follow loop can subscribe.
+                let mut page_problem = error.to_string();
                 let first_scan = error.downcast_ref::<crate::api::Error>().is_some_and(|error| {
                     matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "first_scan")
                 });
-                if first_scan
-                    && request_refresh
-                    && admitted_root.as_ref() != Some(&admission_root)
-                    && let Ok(
-                        RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh,
-                    ) = client.refresh(&admission_root).await
+                if first_scan && request_refresh && admitted_root.as_ref() != Some(&admission_root)
                 {
-                    admitted_root = Some(admission_root.clone());
+                    let result = tokio::select! {
+                        changed = requests.changed() => {
+                            if changed.is_err() { return; }
+                            continue 'reconnect;
+                        }
+                        result = client.refresh(&admission_root) => result,
+                    };
+                    match result {
+                        Ok(
+                            RefreshReply::Queued
+                            | RefreshReply::AlreadyPending
+                            | RefreshReply::Fresh,
+                        ) => {
+                            admitted_root = Some(admission_root.clone());
+                            view.refresh_problem = None;
+                        }
+                        Ok(RefreshReply::Busy) => {}
+                        Err(error) => {
+                            page_problem = format!("Could not request the first scan: {error}");
+                            view.refresh_problem = Some(error.to_string());
+                        }
+                    }
                 }
                 mark_disconnected(&mut view);
-                view.problem = Some(error.to_string());
+                view.problem = Some(page_problem);
                 proof_gate.publish(&updates, view.clone());
                 tokio::select! {
                     changed = requests.changed() => if changed.is_err() { return; },
