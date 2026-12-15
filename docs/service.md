@@ -174,8 +174,11 @@ The separate `zdirstat index` process and a read-only `zdirstat server` can use
 the same `--index-file PATH`. The server discovers the indexer's verified direct
 sources through an authenticated local bridge. The bridge transfers bounded
 pages and fresh scan batches; a lost connection invalidates its active source,
-and a new connection starts a new generation before streaming again. Walk
-previews retain the latest state independently for up to 64 roots; if
+and a new connection starts a new generation before streaming again. The two
+processes must use matching local bridge protocol versions. Update the
+server and indexer from the same build and verify that they reconnect; protocol
+version 2 adds a distinct follow request and cannot communicate with version 1.
+Walk previews retain the latest state independently for up to 64 roots; if
 their estimated retained size exceeds the bridge's 63 MiB budget, the affected
 preview reports a memory-limit error while indexing continues. A preview that
 exceeds the 16 MiB bridge message limit reports an error without disconnecting

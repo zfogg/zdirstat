@@ -343,6 +343,9 @@ pub enum DirectOperation {
         max_work: usize,
         limit: usize,
     },
+    Follow {
+        limit: usize,
+    },
     Updates {
         limit: usize,
     },
@@ -652,7 +655,9 @@ impl PreviewPublisher {
 
 /// The same upper bound used for a public WebSocket message.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
-pub const PROTOCOL_VERSION: u8 = 1;
+// Version 2 adds a distinct follow operation; peers must agree before either
+// side can safely distinguish an idle follow poll from initial discovery.
+pub const PROTOCOL_VERSION: u8 = 2;
 const MAX_PENDING: usize = 64;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const DIRECT_BUSY_RESPONSE: &str = "direct source busy";
@@ -980,6 +985,9 @@ async fn execute_direct(
         DirectOperation::Scan { max_work, limit } => DirectResult::Scan {
             entries: sender.scan_next(max_work, limit).await?,
         },
+        DirectOperation::Follow { limit } => DirectResult::Scan {
+            entries: sender.follow_next(limit).await?,
+        },
         DirectOperation::Updates { limit } => DirectResult::Updates {
             directories: sender.directory_updates(limit).await?,
         },
@@ -1005,6 +1013,9 @@ async fn execute_shared_direct(
                     entries: feed.scan(limit).await?,
                 }
             }
+            DirectOperation::Follow { limit } => DirectResult::Scan {
+                entries: feed.scan(limit).await?,
+            },
             DirectOperation::Updates { limit } => DirectResult::Updates {
                 directories: feed.updates(limit)?,
             },
@@ -1292,7 +1303,7 @@ where
                             // do not stream unrelated preview events into it.
                             direct_only = true;
                             let source = control.direct_source(&root.root);
-                            let scan = matches!(&operation, DirectOperation::Scan { .. });
+                            let scan = matches!(&operation, DirectOperation::Scan { .. } | DirectOperation::Follow { .. });
                             let needs_lease = scan || matches!(&operation, DirectOperation::Updates { .. });
                             let valid_source = active.len() < MAX_PENDING && control.roots().contains(&root.root)
                                 && source_instance.len() == 32 && source_instance.bytes().all(|byte| byte.is_ascii_hexdigit())
@@ -2930,10 +2941,14 @@ mod tests {
         assert!(read_frame::<Request>(&mut [0xff; 4].as_slice()).is_err());
         assert!(read_frame::<Request>(&mut [0, 0, 0, 0].as_slice()).is_err());
         assert!(read_frame::<Request>(&mut [0, 0, 0, 2, b'{'].as_slice()).is_err());
-        let invalid_version = br#"{"version":2,"id":1,"message":{"op":"roots"}}"#;
+        let invalid_version = br#"{"version":3,"id":1,"message":{"op":"roots"}}"#;
         let mut bad_frame = (invalid_version.len() as u32).to_be_bytes().to_vec();
         bad_frame.extend_from_slice(invalid_version);
         assert!(read_frame::<Request>(&mut bad_frame.as_slice()).is_err());
+        let old_version = br#"{"version":1,"id":1,"message":{"op":"roots"}}"#;
+        let mut old_frame = (old_version.len() as u32).to_be_bytes().to_vec();
+        old_frame.extend_from_slice(old_version);
+        assert!(read_frame::<Request>(&mut old_frame.as_slice()).is_err());
     }
 
     #[test]

@@ -634,13 +634,7 @@ impl crate::api::direct_mft::DirectQuery for RemoteDirectQuery {
         limit: usize,
         cancelled: &mut dyn FnMut() -> std::ops::ControlFlow<()>,
     ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
-        match self.call(
-            DirectOperation::Scan {
-                max_work: limit,
-                limit,
-            },
-            || cancelled().is_break(),
-        )? {
+        match self.call(DirectOperation::Follow { limit }, || cancelled().is_break())? {
             DirectResult::Scan { entries } => Ok(entries),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1180,6 +1174,9 @@ impl DirectExpectation {
             DirectOperation::Scan { max_work, limit }
                 if (1..=65_536).contains(max_work) && (1..=1024).contains(limit) =>
             {
+                Self::Scan { limit: *limit }
+            }
+            DirectOperation::Follow { limit } if (1..=1024).contains(limit) => {
                 Self::Scan { limit: *limit }
             }
             DirectOperation::Updates { limit } if (1..=1024).contains(limit) => {
@@ -1857,6 +1854,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_bridged_direct_stream_forwards_follow_updates() {
         bridged_direct_stream_invalidates(false, true, false, true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unshared_bridged_direct_stream_forwards_follow_updates() {
+        bridged_direct_stream_invalidates(false, false, false, true).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3003,6 +3005,8 @@ mod tests {
             .is_err()
         );
         assert!(DirectExpectation::new(&DirectOperation::Updates { limit: 1025 }).is_err());
+        assert!(DirectExpectation::new(&DirectOperation::Follow { limit: 0 }).is_err());
+        assert!(DirectExpectation::new(&DirectOperation::Follow { limit: 1025 }).is_err());
         assert!(
             DirectExpectation::Verify
                 .validate(&root, &DirectResult::Scan { entries: None })
