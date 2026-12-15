@@ -3,12 +3,13 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 
 use crate::{
     api::{self, direct_snapshot::DirectReadObserver},
     index::IndexedEntry,
-    snapshot::{ByteSizes, Bytes, Counts, EntryId, EntryKind, ObjectId, Snapshot},
+    snapshot::{ByteSizes, Bytes, Counts, EntryId, EntryKind, IndexedAge, ObjectId, Snapshot},
 };
 
 const MAX_CACHED_DIRECTORIES: usize = 8192;
@@ -21,6 +22,9 @@ struct Directory {
     counts: Counts,
     apparent: Option<u64>,
     allocated: Option<u64>,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    age_usable: bool,
 }
 
 impl Directory {
@@ -31,6 +35,9 @@ impl Directory {
             counts: Counts::default(),
             apparent: None,
             allocated: None,
+            modified: None,
+            created: None,
+            age_usable: true,
         }
     }
 }
@@ -199,6 +206,7 @@ impl DirectReadTotals {
             None
         };
         let mut entries = Vec::new();
+        let mut ages = Vec::new();
         for (index, item) in page.entries().enumerate() {
             if index % 256 == 0 && cancelled() {
                 return Err(api::Error::Cancelled);
@@ -219,6 +227,15 @@ impl DirectReadTotals {
                         apparent: directory.apparent.map_or(Bytes::Unknown, Bytes::Partial),
                         allocated: directory.allocated.map_or(Bytes::Unknown, Bytes::Partial),
                     };
+                    if state.complete && directory.age_usable {
+                        ages.push((
+                            entry.id,
+                            IndexedAge {
+                                modified: directory.modified,
+                                created: directory.created,
+                            },
+                        ));
+                    }
                 } else {
                     entry.descendants = Counts::default();
                     entry.subtree_bytes = ByteSizes {
@@ -264,7 +281,7 @@ impl DirectReadTotals {
             page.attribution(),
             page.issues().to_vec(),
         )
-        .map(|snapshot| (snapshot, epoch))
+        .map(|snapshot| (snapshot.with_indexed_ages(ages), epoch))
         .map_err(|error| api::Error::Protocol(format!("invalid partial MFT totals: {error}")))
     }
 }
@@ -322,6 +339,7 @@ impl DirectReadObserver for DirectReadTotals {
                     .then(|| contribution(entry.observed_bytes.allocated))
                     .flatten();
                 let mut next = Some(parent);
+                let now = SystemTime::now();
                 let mut depth = 0;
                 while let Some(id) = next {
                     depth += 1;
@@ -341,6 +359,22 @@ impl DirectReadObserver for DirectReadTotals {
                         .directories
                         .checked_add(u64::from(directory))
                         .ok_or(api::Error::DirectResnapshot)?;
+                    if file {
+                        match entry.modified_at {
+                            Some(time) if time <= now => {
+                                node.modified =
+                                    Some(node.modified.map_or(time, |previous| previous.max(time)))
+                            }
+                            _ => node.age_usable = false,
+                        }
+                    }
+                    match entry.created_at {
+                        Some(time) if time <= now => {
+                            node.created =
+                                Some(node.created.map_or(time, |previous| previous.min(time)))
+                        }
+                        _ => node.age_usable = false,
+                    }
                     for (total, value) in [
                         (&mut node.apparent, apparent),
                         (&mut node.allocated, allocated),
@@ -516,6 +550,124 @@ mod tests {
             },
         }
         .into_provisional_indexed()
+    }
+
+    #[test]
+    fn projection_retains_descendant_ages_without_loading_the_files() {
+        use std::time::Duration;
+        let root = std::env::temp_dir();
+        let handle = api::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root.clone(),
+            instance: "generation-a".into(),
+            id: EntryId(1),
+            continuity: DirectContinuity::Observed,
+        };
+        let totals = DirectReadTotals::with_hardlink_settlement(&handle);
+        totals.begin(&handle).unwrap();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let stage = Arc::new(Mutex::new(
+            crate::api::direct_traversal_stage::DirectTraversalStage::new(
+                handle.id,
+                &root,
+                protected.path(),
+            )
+            .unwrap(),
+        ));
+        totals.attach_stage(stage.clone()).unwrap();
+        let now = SystemTime::now();
+        let earlier = now - Duration::from_secs(10);
+        let newest = now - Duration::from_secs(5);
+        let mut directory = item(2, 1, EntryKind::Directory, Some(1), 0);
+        directory.entry.created_at = Some(earlier);
+        let mut file = item(3, 2, EntryKind::File, Some(1), 9);
+        file.entry.modified_at = Some(newest);
+        file.entry.created_at = Some(newest);
+        stage
+            .lock()
+            .unwrap()
+            .append(handle.id, &[directory.clone()], 0)
+            .unwrap();
+        stage
+            .lock()
+            .unwrap()
+            .append(directory.entry.id, &[file.clone()], 0)
+            .unwrap();
+        totals.page(&[directory.clone(), file]).unwrap();
+        assert!(totals.finish_batch(256).unwrap());
+        let mut root_entry = item(1, 1, EntryKind::Directory, None, 0).entry;
+        root_entry.parent = None;
+        root_entry.path = root;
+        let page = Snapshot::new(
+            EntryId(1),
+            [root_entry, directory.entry],
+            crate::snapshot::SnapshotTimes {
+                started_at: now,
+                finished_at: now,
+                reference_at: now,
+            },
+            crate::snapshot::ByteAttribution::OncePerObject,
+            Vec::new(),
+        )
+        .unwrap();
+        let (projected, _) = totals.project(&page).unwrap();
+        assert_eq!(
+            projected.indexed_age(EntryId(1)).unwrap().modified,
+            Some(newest)
+        );
+        assert_eq!(
+            projected.indexed_age(EntryId(1)).unwrap().created,
+            Some(earlier)
+        );
+        assert_eq!(
+            projected.indexed_age(EntryId(2)).unwrap().created,
+            Some(newest)
+        );
+        let age = crate::map::TileDetails::for_entry(&projected, EntryId(2))
+            .unwrap()
+            .age;
+        assert_eq!(age.age.timestamp, Some(newest));
+        assert!(age.incomplete_scan);
+
+        let mut future = item(4, 2, EntryKind::File, Some(1), 1);
+        future.entry.modified_at = Some(SystemTime::now() + Duration::from_secs(60));
+        future.entry.created_at = Some(now);
+        totals.begin(&handle).unwrap();
+        let stage = Arc::new(Mutex::new(
+            crate::api::direct_traversal_stage::DirectTraversalStage::new(
+                handle.id,
+                &handle.root,
+                protected.path(),
+            )
+            .unwrap(),
+        ));
+        totals.attach_stage(stage.clone()).unwrap();
+        let mut directory = item(2, 1, EntryKind::Directory, Some(1), 0);
+        directory.entry.created_at = Some(earlier);
+        stage
+            .lock()
+            .unwrap()
+            .append(handle.id, &[directory.clone()], 0)
+            .unwrap();
+        stage
+            .lock()
+            .unwrap()
+            .append(directory.entry.id, &[future.clone()], 0)
+            .unwrap();
+        totals.page(&[directory, future]).unwrap();
+        assert!(totals.finish_batch(256).unwrap());
+        let (partial, _) = totals.project(&page).unwrap();
+        assert!(partial.indexed_age(EntryId(1)).is_none());
+        assert!(partial.indexed_age(EntryId(2)).is_none());
+        totals.invalidate();
+        assert!(
+            totals
+                .project(&page)
+                .unwrap()
+                .0
+                .indexed_age(EntryId(1))
+                .is_none()
+        );
     }
 
     #[test]
