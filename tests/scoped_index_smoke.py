@@ -22,9 +22,16 @@ def wire(path):
 def main():
     binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="zdirstat-scoped-index-") as temp:
-        temp = pathlib.Path(temp)
+        alias_temp = pathlib.Path(temp)
+        temp = alias_temp.resolve()
         root = temp / "root"
-        nested = root / (os.fsdecode(b"nested-\xff") if os.name != "nt" else "nested")
+        # Linux filesystems generally allow arbitrary filename bytes; APFS
+        # rejects invalid UTF-8 names.
+        nested = root / (
+            os.fsdecode(b"nested-\xff")
+            if sys.platform.startswith("linux")
+            else "nested"
+        )
         nested.mkdir(parents=True)
         (nested / "inside.txt").write_bytes(b"x" * 32)
         (root / "outside.txt").write_bytes(b"y" * 97)
@@ -91,6 +98,7 @@ def main():
             paths = {entry["path"] for entry in snapshot["entries"]}
             if paths != {wire(nested), wire(nested / "inside.txt")}:
                 raise RuntimeError(f"wrong scoped entries: {paths}")
+            requested = alias_temp / "root" / nested.name
             for options in (["--server", endpoint], ["--index-file", str(database)]):
                 result = subprocess.run(
                     [
@@ -99,7 +107,7 @@ def main():
                         *options,
                         "--metric",
                         "apparent",
-                        str(nested),
+                        str(requested),
                     ],
                     capture_output=True,
                     text=True,
