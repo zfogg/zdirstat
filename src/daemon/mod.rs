@@ -44,6 +44,8 @@ use service::RunResult;
 
 const IDLE_WAIT: Duration = Duration::from_millis(100);
 const WATCH_CHECK: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const PARTIAL_WATCH_RETRY: Duration = Duration::from_secs(300);
 const DEBOUNCE: Duration = Duration::from_millis(200);
 const MAX_DIRTY_BRANCHES: usize = 64;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
@@ -984,6 +986,8 @@ struct RootWatch {
     dropped: Arc<AtomicU64>,
     reported_error: bool,
     initialized: bool,
+    #[cfg(target_os = "linux")]
+    partial_retry_at: Option<Instant>,
 }
 
 enum WatchBackend {
@@ -992,6 +996,50 @@ enum WatchBackend {
     },
     #[cfg(windows)]
     Journal(Box<ntfs_journal::JournalWatch>),
+}
+
+// A single inaccessible directory can make inotify's recursive registration
+// fail for the entire root. Keep a bounded, best-effort set of nonrecursive
+// watches on readable directories; normal reconciliation still covers gaps.
+#[cfg(target_os = "linux")]
+fn partial_watch(
+    watcher: &mut RecommendedWatcher,
+    root: &Path,
+    state_directory: Option<&Path>,
+    index_file: Option<&Path>,
+) -> notify::Result<()> {
+    const MAX_DIRECTORIES: usize = 1024;
+    const MAX_ENTRIES: usize = 16_384;
+    watcher.watch(root, RecursiveMode::NonRecursive)?;
+    let mut directories = VecDeque::from([root.to_owned()]);
+    let mut watched = 1;
+    let mut inspected = 0;
+    while let Some(directory) = directories.pop_front() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries {
+            inspected += 1;
+            if inspected > MAX_ENTRIES {
+                return Ok(());
+            }
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if is_internal_path(&path, state_directory, index_file)
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                continue;
+            }
+            if watched == MAX_DIRECTORIES {
+                return Ok(());
+            }
+            if watcher.watch(&path, RecursiveMode::NonRecursive).is_ok() {
+                watched += 1;
+                directories.push_back(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 impl RootWatch {
@@ -1003,6 +1051,8 @@ impl RootWatch {
             dropped: Arc::new(AtomicU64::new(0)),
             reported_error: false,
             initialized: false,
+            #[cfg(target_os = "linux")]
+            partial_retry_at: None,
         }
     }
 
@@ -1021,13 +1071,22 @@ impl RootWatch {
             .filter(|(entry, _)| entry.kind == EntryKind::Directory)
             .map(|(entry, _)| entry.object);
         let initialized = std::mem::replace(&mut self.initialized, true);
+        #[cfg(target_os = "linux")]
+        let retry_partial = self.partial_retry_at.is_some_and(|at| Instant::now() >= at);
+        #[cfg(not(target_os = "linux"))]
+        let retry_partial = false;
         if self.current.as_ref().map(|(identity, _)| *identity) == identity
             && !self.overflow.load(Ordering::Acquire)
+            && !retry_partial
         {
             return;
         }
 
         self.current = None;
+        #[cfg(target_os = "linux")]
+        {
+            self.partial_retry_at = None;
+        }
         self.overflow.store(false, Ordering::Release);
         let dropped = self.dropped.swap(0, Ordering::Relaxed);
         if dropped > 0 {
@@ -1040,6 +1099,8 @@ impl RootWatch {
             let dropped = Arc::clone(&self.dropped);
             let state_directory = state_directory.map(Path::to_path_buf);
             let index_file = index_file.map(Path::to_path_buf);
+            #[cfg(target_os = "linux")]
+            let partial_exclusions = (state_directory.clone(), index_file.clone());
             #[cfg(windows)]
             let journal = ntfs_mft
                 .then(|| ntfs_journal::JournalWatch::open(&self.path))
@@ -1093,6 +1154,17 @@ impl RootWatch {
                         shared.wake();
                     })
                     .and_then(|mut watcher| {
+                        #[cfg(target_os = "linux")]
+                        if let Err(error) = watcher.watch(&self.path, RecursiveMode::Recursive) {
+                                // The failed recursive registration may have
+                                // installed watches before reaching the error.
+                                // Remove them before building a bounded set.
+                                let _ = watcher.unwatch(&self.path);
+                                partial_watch(&mut watcher, &self.path, partial_exclusions.0.as_deref(), partial_exclusions.1.as_deref())?;
+                                eprintln!("cannot watch {:?} recursively; using bounded partial watches and reconciliation: {error}", self.path);
+                                self.partial_retry_at = Some(Instant::now() + PARTIAL_WATCH_RETRY);
+                        }
+                        #[cfg(not(target_os = "linux"))]
                         watcher.watch(&self.path, RecursiveMode::Recursive)?;
                         Ok(WatchBackend::Notify { _watcher: watcher })
                     })
@@ -2003,6 +2075,7 @@ fn take_job(
                                         && ((!state.pending.is_empty()
                                             && !state.pending.contains(root)
                                             && state.ready_at <= now)
+                                            || !state.initial_file_hints.is_empty()
                                             || state.retries.iter().any(|(path, deadline)| {
                                                 path != root && *deadline <= now
                                             }))));
@@ -2072,6 +2145,14 @@ fn take_job(
         }
         ScanClass::Changed if state.managed_change_gate.is_some() => {
             if state.managed_batch.is_empty() {
+                if state.managed_initial_pending && state.initial_retry_attempts > 0 {
+                    // A root-level hint still requires a full retry, but it
+                    // must not hide later exact paths while that retry waits.
+                    // New notifications get a fresh entry while this batch runs.
+                    state
+                        .managed_batch
+                        .extend(std::mem::take(&mut state.initial_file_hints).into_keys());
+                }
                 if state.ready_at <= now
                     && (!state.managed_initial_pending || !state.pending.contains(&root))
                 {
@@ -2718,6 +2799,10 @@ mod tests {
             let state = states.get_mut(&root).unwrap();
             assert!(state.managed_initial_pending);
             state.pending.clear();
+            // A coalesced ambiguous notification must stay queued for the
+            // root retry without hiding the exact, independently safe hint.
+            state.enqueue(&root, root.clone(), Instant::now());
+            state.note_initial_hint(&root, &file);
             state.enqueue(&root, file.clone(), Instant::now());
             state.ready_at = Instant::now();
         }
@@ -2785,6 +2870,33 @@ mod tests {
             .path,
             root
         );
+    }
+
+    #[test]
+    fn initial_retry_schedules_exact_hints_even_when_root_is_pending() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
+        let root = handle.roots()[0].clone();
+        let file = root.join("file");
+        let now = Instant::now();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.managed_initial_pending = true;
+            state.initial_retry_attempts = 1;
+            state.managed_change_gate = Some(now);
+            state.retry(&root, root.clone(), now + Duration::from_secs(30));
+            state.enqueue(&root, root.clone(), now);
+            state.note_initial_hint(&root, &file);
+        }
+        let (job, _, _) = take_job(&handle.0, None, now, ScanClass::Changed, None).unwrap();
+        assert_eq!(job.path, file);
+        let states = handle.0.roots.lock().unwrap();
+        let state = states.get(&root).unwrap();
+        assert!(state.pending.contains(&root));
+        assert!(state.retries.contains_key(&root));
+        assert!(state.initial_file_hints.is_empty());
     }
 
     #[test]
