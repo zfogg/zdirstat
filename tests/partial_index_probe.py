@@ -1,0 +1,115 @@
+"""Check a partial first index scan on a non-root Unix account.
+
+Run with `python tests/partial_index_probe.py path/to/zdirstat`.
+"""
+
+import json
+import os
+import pathlib
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+
+binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
+if os.name == "nt" or os.geteuid() == 0:
+    raise RuntimeError("requires non-root Unix")
+with tempfile.TemporaryDirectory(prefix="zdirstat-partial-probe-") as tmp:
+    tmp = pathlib.Path(tmp)
+    root = tmp / "root"
+    blocked = root / "blocked"
+    blocked.mkdir(parents=True)
+    (root / "visible.txt").write_bytes(b"hello")
+    blocked.chmod(0)
+    server = None
+    try:
+        server = subprocess.Popen(
+            [
+                str(binary),
+                "server",
+                "--index",
+                "--scan-method",
+                "walk",
+                "--port",
+                "0",
+                "--root",
+                str(root),
+                "--data-dir",
+                str(tmp / "state"),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        lines = queue.Queue()
+
+        def read():
+            for line in server.stdout:
+                lines.put(line)
+
+        threading.Thread(target=read, daemon=True).start()
+        prefix = "zdirstat API listening at "
+        deadline = time.monotonic() + 8
+        endpoint = None
+        while time.monotonic() < deadline:
+            try:
+                line = lines.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if line.startswith(prefix) and "127.0.0.1" in line:
+                endpoint = line[len(prefix) :].strip()
+                break
+        if endpoint is None:
+            raise TimeoutError("server endpoint")
+        scope = "unix:" + os.fsencode(root).hex()
+        request = urllib.request.Request(
+            endpoint + "/v1/snapshot",
+            data=json.dumps({"root": scope}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        for _ in range(16):
+            with urllib.request.urlopen(endpoint + "/v1/status", timeout=2) as response:
+                status = json.load(response)
+            try:
+                with urllib.request.urlopen(request, timeout=2) as response:
+                    snapshot = json.load(response).get("snapshot")
+            except urllib.error.HTTPError as error:
+                snapshot = f"HTTP {error.code}"
+            failed = next(
+                (item for item in status["progress"] if item["phase"] == "failed"), None
+            )
+            if isinstance(snapshot, dict) and failed:
+                entries = {entry["path"]: entry for entry in snapshot["entries"]}
+                blocked_key = "unix:" + os.fsencode(blocked).hex()
+                if entries[scope]["coverage"] != "Partial":
+                    raise AssertionError("root did not retain partial coverage")
+                if (
+                    entries[blocked_key]["coverage"] != "Unobserved"
+                    or not entries[blocked_key]["stale"]
+                ):
+                    raise AssertionError(
+                        "denied directory was not marked stale and unobserved"
+                    )
+                if failed["issues"] < 1 or "PermissionDenied" not in failed["message"]:
+                    raise AssertionError("status omitted the permission failure")
+                print(
+                    "PASS: initial scan publishes partial data and reports the denied directory"
+                )
+                break
+            time.sleep(0.5)
+        else:
+            raise TimeoutError("partial snapshot and failure status did not arrive")
+    finally:
+        if server is not None:
+            server.terminate()
+            try:
+                server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+        blocked.chmod(0o700)
