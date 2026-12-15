@@ -430,12 +430,13 @@ async fn standalone_server_opens_index_when_default_home_is_missing() {
     let missing_home = fixture.path().join("missing-home");
     let (_server, endpoint) = Server::start(
         binary(fixture.path())
-            .args(["server", "--port", "0", "--data-dir"])
-            .arg(fixture.path().join("unused-state"))
+            .args(["server", "--port", "0"])
             .arg("--index-file")
             .arg(&database)
             .env("HOME", &missing_home)
-            .env("USERPROFILE", &missing_home),
+            .env("USERPROFILE", &missing_home)
+            .env_remove("LOCALAPPDATA")
+            .env_remove("XDG_STATE_HOME"),
     );
     let client = Client::new(&endpoint, None, None).unwrap();
     assert!(client.snapshot(&root).await.unwrap().snapshot.is_some());

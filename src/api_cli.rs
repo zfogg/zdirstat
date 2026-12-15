@@ -161,8 +161,18 @@ pub(super) fn server(
         )?],
         None => Vec::new(),
     };
+    let selected_database = matches
+        .get_one::<PathBuf>("index-file")
+        .map(|path| crate::local_input::expand_home(path))
+        .transpose()?;
     let data_dir = match matches.get_one::<PathBuf>("data-dir") {
         Some(path) => crate::local_input::expand_home(path)?,
+        None if !runs_indexer && selected_database.is_some() => selected_database
+            .as_ref()
+            .and_then(|path| path.parent())
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_owned(),
         None => crate::index_cli::default_data_dir()?,
     };
     let listener = ListenerConfig {
@@ -188,11 +198,7 @@ pub(super) fn server(
         token_file: matches.get_one::<PathBuf>("token-file").cloned(),
     };
 
-    let database = matches
-        .get_one::<PathBuf>("index-file")
-        .map(|path| crate::local_input::expand_home(path))
-        .transpose()?
-        .unwrap_or_else(|| data_dir.join("index.sqlite3"));
+    let database = selected_database.unwrap_or_else(|| data_dir.join("index.sqlite3"));
     let (lease, database) = if runs_indexer {
         let (lease, path) = WriterLease::acquire_for_index(&data_dir, &database)?;
         (Some(lease), path)
