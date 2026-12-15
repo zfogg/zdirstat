@@ -717,6 +717,7 @@ fn run_with_observer(
                 // own rather than counting those files twice as new finds.
                 found = 0;
                 sized = 0;
+                status.catch_up = true;
                 status.loading = Some(crate::loading::LoadingProgress {
                     kind: crate::loading::LoadingKind::Files,
                     completed: 0,
@@ -1159,6 +1160,7 @@ mod tests {
             last_completed: None,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         };
         let mut examples = IssueExamples::default();
@@ -1243,6 +1245,7 @@ mod tests {
                 last_completed: None,
                 error: None,
                 issue_examples: None,
+                catch_up: false,
                 loading: None,
             };
             let publish = |event: Preview| {
@@ -1472,6 +1475,7 @@ mod tests {
                 last_completed: None,
                 error: None,
                 issue_examples: None,
+                catch_up: false,
                 loading: None,
             };
             let run_once = |status: &mut Progress| {

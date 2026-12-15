@@ -7,10 +7,11 @@ revision while a scan runs. Initial-scan status includes the issue count and
 up to three affected paths and error kinds as they are encountered; if the scan
 cannot finish, its final status reports the examples and retry state.
 After an interrupted initial walk resumes, it performs a catch-up pass over
-previously visited directories before reporting completion. File progress
-counts restart for that pass; the cumulative observation count can therefore
-exceed the number of files. Both passes obey the configured scan pacing, so a
-restart can take longer than a single traversal.
+previously visited directories before reporting completion. The TUI labels
+this phase “Rechecking” and status reports it in the message field. File
+progress counts restart for that pass; the cumulative observation count can
+therefore exceed the number of files. Both passes obey the configured scan
+pacing, so a restart can take longer than a single traversal.
 During a managed initial walk, exact file changes can be refreshed before the
 root scan finishes when their indexed ancestors can be verified. For a known
 hard-linked file, the fast path requires the same object and link count and

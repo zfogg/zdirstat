@@ -105,7 +105,8 @@ add `--separate` to run the indexer and server as independent processes,
 `--disconnect-stream` to interrupt and reconnect the preview WebSocket. With
 `--separate --restart-indexer`, it restarts its temporary indexer mid-scan and
 checks the view and later updates recover through the local bridge. Add
-`--small` to use a smaller, more slowly paced tree for constrained hosts.
+`--small` to use a smaller, more slowly paced tree for constrained hosts, and
+`--expect-catch-up` with `--restart-indexer` to check the rechecking label.
 On Linux, `python tests/partial_index_probe.py target/debug/zdirstat --automatic`
 checks recovery after a denied directory becomes readable and verifies that
 later changes in that directory are indexed. Run it as a non-root user.

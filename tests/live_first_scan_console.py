@@ -293,6 +293,7 @@ def main():
             saw_partial = False
             handed_off = False
             restarted = False
+            saw_catch_up = False
             captured = ""
             while time.monotonic() < deadline:
                 try:
@@ -306,6 +307,7 @@ def main():
                 captured = (captured + chunk)[-12000:]
                 stream.feed(chunk)
                 text = "\n".join(screen.display)
+                saw_catch_up |= "Rechecking" in text
                 saw_progress |= bool(re.search(r"Scanning files\s+\d+/\d+", text))
                 if "a-leader" in text or re.search(r"file-\d{4}", text):
                     with urllib.request.urlopen(
@@ -367,6 +369,10 @@ def main():
                             )
                             deadline = time.monotonic() + 15
                 if handed_off and "new-after-commit" in text:
+                    if "--expect-catch-up" in sys.argv[2:] and not saw_catch_up:
+                        raise AssertionError(
+                            "resumed scan never displayed its catch-up phase"
+                        )
                     if inject_conflict and not injected.is_set():
                         raise AssertionError(
                             "no directory request received the fixture conflict"
@@ -409,7 +415,7 @@ def main():
             except (OSError, ValueError) as error:
                 final_status = str(error)
             raise TimeoutError(
-                f"progress={saw_progress}, partial={saw_partial}, handoff={handed_off}, "
+                f"progress={saw_progress}, partial={saw_partial}, handoff={handed_off}, catch_up={saw_catch_up}, "
                 f"indexer_exit={indexer.poll() if indexer else None}, status={final_status}:\n"
                 + "\n".join(screen.display)
             )

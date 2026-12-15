@@ -761,7 +761,19 @@ impl LiveView {
                     return format!("{} | {detail}", caption("Refresh failed"));
                 }
                 RefreshPhase::Queued | RefreshPhase::Scanning | RefreshPhase::Committing => {
-                    let stage = if self.preview.is_some() {
+                    let catch_up = progress
+                        .message
+                        .as_deref()
+                        .is_some_and(|message| message.starts_with(crate::api::CATCH_UP_MESSAGE));
+                    let stage = if catch_up && self.preview.is_some() {
+                        if unicode {
+                            "Rechecking · provisional"
+                        } else {
+                            "Rechecking - provisional"
+                        }
+                    } else if catch_up {
+                        "Rechecking"
+                    } else if self.preview.is_some() {
                         if unicode {
                             "Scanning · provisional"
                         } else {
@@ -775,6 +787,16 @@ impl LiveView {
                     let detail = progress
                         .message
                         .as_deref()
+                        .map(|message| {
+                            if catch_up {
+                                message
+                                    .strip_prefix(crate::api::CATCH_UP_MESSAGE)
+                                    .unwrap_or(message)
+                                    .trim_start_matches(". ")
+                            } else {
+                                message
+                            }
+                        })
                         .filter(|message| progress.issues > 0 && !message.is_empty())
                         .map(|message| {
                             let mut chars = message.chars();

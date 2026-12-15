@@ -192,7 +192,7 @@ impl From<crate::daemon::Progress> for Progress {
         } else {
             RefreshPhase::Complete
         };
-        let message = match (progress.error, progress.issue_examples) {
+        let mut message = match (progress.error, progress.issue_examples) {
             (Some(error), Some(examples)) => {
                 let details = examples.strip_prefix("Scan issues: ").unwrap_or(&examples);
                 if details.is_empty() || error.contains(details) {
@@ -203,6 +203,12 @@ impl From<crate::daemon::Progress> for Progress {
             }
             (error, examples) => error.or(examples),
         };
+        if progress.active && progress.catch_up {
+            message = Some(match message {
+                Some(message) => format!("{CATCH_UP_MESSAGE}. {message}"),
+                None => CATCH_UP_MESSAGE.to_owned(),
+            });
+        }
         Self {
             root: progress.root,
             phase,
@@ -213,6 +219,8 @@ impl From<crate::daemon::Progress> for Progress {
         }
     }
 }
+
+pub(crate) const CATCH_UP_MESSAGE: &str = "Rechecking previously visited directories";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootStatus {

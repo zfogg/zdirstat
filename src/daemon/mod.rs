@@ -193,6 +193,8 @@ pub struct Progress {
     pub error: Option<String>,
     /// Bounded examples of nonfatal issues observed during an active scan.
     pub issue_examples: Option<String>,
+    /// A resumed initial walk is revisiting previously scanned directories.
+    pub catch_up: bool,
     pub loading: Option<crate::loading::LoadingProgress>,
 }
 
@@ -2363,6 +2365,7 @@ fn take_job(
             last_completed: state.last_completed,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         },
         state.request_parent.take().unwrap_or_default(),
@@ -3214,6 +3217,7 @@ mod tests {
             last_completed: None,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         };
         let error = refresh(
@@ -3263,6 +3267,7 @@ mod tests {
             last_completed: None,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         };
         handle
@@ -4573,6 +4578,7 @@ mod tests {
             last_completed: None,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         };
         let mut retries = BTreeSet::new();
@@ -4628,6 +4634,7 @@ mod tests {
             last_completed: None,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         };
         let events = Mutex::new(Vec::new());
@@ -4691,6 +4698,7 @@ mod tests {
             last_completed: None,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         };
         let events = Mutex::new(Vec::new());
@@ -4767,6 +4775,7 @@ mod tests {
             last_completed: None,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         };
         let mut retries = BTreeSet::new();
@@ -4921,6 +4930,7 @@ mod tests {
             last_completed: None,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         };
         let pacer = Pacer::new(NonZeroU32::new(100_000).unwrap());
@@ -5224,6 +5234,7 @@ mod tests {
             last_completed: None,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         };
         let pacer = Pacer::new(NonZeroU32::new(100_000).unwrap());
@@ -5288,6 +5299,7 @@ mod tests {
             last_completed: None,
             error: None,
             issue_examples: None,
+            catch_up: false,
             loading: None,
         };
         let mut retries = BTreeSet::new();

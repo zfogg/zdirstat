@@ -45,6 +45,61 @@ fn apparent(index: &Index, root: &Path) -> Option<Bytes> {
         .map(|snapshot| snapshot.root().subtree_bytes.get(ByteMetric::Apparent))
 }
 
+#[test]
+fn resumed_initial_walk_reports_its_catch_up_pass() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    for number in 0..80 {
+        fs::write(root.join(format!("file-{number:03}")), b"x").unwrap();
+    }
+    let settings = Settings {
+        roots: vec![root],
+        ntfs_mft: false,
+        resumable_initial_walk: true,
+        observations_per_second: NonZeroU32::new(30).unwrap(),
+        ..Settings::default()
+    };
+    let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings.clone(),
+        handle,
+        |_| Ok(()),
+        move |progress| {
+            let _ = send.send(progress);
+        },
+    )
+    .unwrap();
+    until(&receive, |progress| {
+        progress.active && progress.observed >= 5
+    });
+    drop(runtime);
+
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index,
+        settings,
+        handle,
+        |_| Ok(()),
+        move |progress| {
+            let _ = send.send(progress);
+        },
+    )
+    .unwrap();
+    let progress = until(&receive, |progress| progress.active && progress.catch_up);
+    assert_eq!(progress.loading.unwrap().completed, 0);
+    let api_progress: zdirstat::api::Progress = progress.into();
+    assert_eq!(
+        api_progress.message.as_deref(),
+        Some("Rechecking previously visited directories")
+    );
+    drop(runtime);
+}
+
 #[cfg(unix)]
 #[test]
 fn initial_scan_reports_issue_examples_while_still_active() {
