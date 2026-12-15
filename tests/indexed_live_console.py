@@ -380,6 +380,13 @@ def main():
                 ):
                     sample.write_bytes(b"x" * 128)
                     wait_for_text("128 B")
+                    if "--refresh" in sys.argv[2:]:
+                        sample.write_bytes(b"x" * 256)
+                        wait_for_text("256 B")
+                        sample.unlink()
+                        wait_for_text("Empty directory")
+                        sample.write_bytes(b"x" * 64)
+                        wait_for_text("64 B")
             finally:
                 if terminal.isalive():
                     terminal.terminate(force=True)
