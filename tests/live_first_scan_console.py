@@ -292,13 +292,17 @@ def main():
             saw_partial = False
             handed_off = False
             restarted = False
+            captured = ""
             while time.monotonic() < deadline:
                 try:
                     chunk = events.get(timeout=0.1)
                 except queue.Empty:
                     continue
                 if chunk is None:
-                    raise RuntimeError("TUI exited during first scan")
+                    raise RuntimeError(
+                        "TUI exited during first scan:\n" + captured[-12000:]
+                    )
+                captured = (captured + chunk)[-12000:]
                 stream.feed(chunk)
                 text = "\n".join(screen.display)
                 saw_progress |= bool(re.search(r"Scanning files\s+\d+/\d+", text))

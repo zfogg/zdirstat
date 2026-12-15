@@ -1467,7 +1467,10 @@ impl LocalScanFeed {
                                 // authenticated and advertised the indexer's roots.
                                 let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                                 loop {
-                                    let scope = client.configured_refresh_scope(&root).await?;
+                                    let mut scope = client.configured_refresh_scope(&root).await?;
+                                    if scope.is_none() && canonical != root {
+                                        scope = client.configured_refresh_scope(&canonical).await?;
+                                    }
                                     if let Some(scope) = scope {
                                         return Ok((Ok(None), Some(scope)));
                                     }
