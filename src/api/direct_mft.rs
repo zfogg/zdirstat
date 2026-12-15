@@ -1988,8 +1988,8 @@ impl DirectFileTotals {
 /// result is usable only after the caller has independently established that
 /// this checkpoint covers all changes since the previous traversal.
 #[allow(dead_code)]
-struct DirectFileRefresh<'a, S: FencedMft> {
-    source: &'a S,
+struct DirectFileRefresh<S: FencedMft, R: std::ops::Deref<Target = S>> {
+    source: R,
     checkpoint: Checkpoint,
     directory: DirectoryNode,
     cursor: Option<DirectoryCursor<S::Position>>,
@@ -2020,9 +2020,9 @@ struct DirectFileObservation {
 }
 
 #[allow(dead_code)]
-impl<'a, S: FencedMft> DirectFileRefresh<'a, S> {
+impl<S: FencedMft, R: std::ops::Deref<Target = S>> DirectFileRefresh<S, R> {
     fn new(
-        source: &'a S,
+        source: R,
         checkpoint: Checkpoint,
         directory: DirectoryNode,
         expected_directories: u64,
@@ -2083,7 +2083,7 @@ impl<'a, S: FencedMft> DirectFileRefresh<'a, S> {
     where
         S: MetadataSource,
     {
-        let source = self.source;
+        let source = &*self.source;
         if self.finished || self.failed {
             return Err(io::Error::other(
                 "MFT directory refresh is no longer active",
@@ -2226,7 +2226,7 @@ impl<'a, S: FencedMft> DirectFileRefresh<'a, S> {
     }
 }
 
-impl<S: FencedMft> Drop for DirectFileRefresh<'_, S> {
+impl<S: FencedMft, R: std::ops::Deref<Target = S>> Drop for DirectFileRefresh<S, R> {
     fn drop(&mut self) {
         if let Some(cursor) = self.cursor.take() {
             self.source.release_position(&cursor.next);
@@ -3510,11 +3510,13 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
 /// One generation of direct-MFT queries and incremental traversal. All state is
 /// process-local; no file observations are written to a persistent index.
 pub struct QuerySession<S: MetadataSource, Q: DirectoryFrontier> {
-    source: S,
+    source: std::rc::Rc<S>,
     traversal: Traversal<S::Position, Q>,
     identities: IdentityCache,
     totals: ProvisionalTotals,
     cursors: CursorStore<S::Position>,
+    refresh: Option<DirectFileRefresh<S, std::rc::Rc<S>>>,
+    traversal_complete: bool,
     update_gate: crate::flow::TimedGate,
     storage_failure: Option<String>,
 }
@@ -3834,9 +3836,11 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             )?,
             totals: ProvisionalTotals::temporary(checkpoint.clone())?,
             cursors: CursorStore::new(checkpoint, 1024)?,
+            refresh: None,
+            traversal_complete: false,
             update_gate,
             storage_failure: None,
-            source,
+            source: std::rc::Rc::new(source),
         })
     }
 
@@ -3849,7 +3853,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
     ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
         self.ensure_active()?;
         let result = self.traversal.next_batch_with_totals(
-            &self.source,
+            &*self.source,
             &mut self.identities,
             &mut self.totals,
             max_work,
@@ -3862,6 +3866,9 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             self.storage_failure = Some(error.to_string());
         }
         let batch = result?;
+        if batch.is_none() {
+            self.traversal_complete = true;
+        }
         if batch.as_ref().is_some_and(|entries| !entries.is_empty()) {
             self.update_gate.changed();
         }
@@ -3885,10 +3892,10 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         self.ensure_active()?;
         let result = (|| {
             let cursor = continuation
-                .map(|token| self.cursors.resolve(&self.source, token))
+                .map(|token| self.cursors.resolve(&*self.source, token))
                 .transpose()?;
             let page = self.traversal.observed_directory_page(
-                &self.source,
+                &*self.source,
                 &mut self.identities,
                 directory_id,
                 cursor.as_ref(),
@@ -3899,9 +3906,9 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             let (mut entries, next) = page.into_provisional_entries();
             for entry in &mut entries {
                 if entry.entry.kind == crate::snapshot::EntryKind::Directory
-                    && self.totals.get(&self.source, entry.entry.id.0)?.is_some()
+                    && self.totals.get(&*self.source, entry.entry.id.0)?.is_some()
                 {
-                    self.totals.annotate_directory(&self.source, entry)?;
+                    self.totals.annotate_directory(&*self.source, entry)?;
                 }
             }
             let next = next.map(|cursor| self.cursors.insert(cursor)).transpose()?;
@@ -3924,7 +3931,77 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
     pub fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
         self.ensure_active()?;
         self.traversal
-            .lookup_entry(&self.source, &self.identities, id)
+            .lookup_entry(&*self.source, &self.identities, id)
+    }
+
+    /// Start re-enumerating a discovered directory without monopolizing the
+    /// worker. These pages are staging data only: publication still requires
+    /// an independent proof covering the entire change interval.
+    #[allow(dead_code)]
+    fn begin_fenced_directory_refresh(&mut self, id: u64) -> io::Result<()> {
+        self.ensure_active()?;
+        if !self.traversal_complete || self.refresh.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "MFT refresh is not available",
+            ));
+        }
+        let directory = self
+            .traversal
+            .lookup_directory(&*self.source, id)?
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, "MFT refresh directory not found")
+            })?;
+        let expected = self
+            .totals
+            .store
+            .get(id)?
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "MFT refresh aggregate not found",
+                )
+            })?
+            .direct_directories;
+        self.refresh = Some(DirectFileRefresh::new(
+            self.source.clone(),
+            self.traversal.checkpoint.clone(),
+            directory,
+            expected,
+        )?);
+        Ok(())
+    }
+
+    /// A page must not be published until the last page and the independent
+    /// interval proof have both succeeded. A failed pass invalidates the view.
+    #[allow(dead_code)]
+    fn step_fenced_directory_refresh(
+        &mut self,
+        max_work: usize,
+        max_children: usize,
+        cancelled: impl FnMut() -> ControlFlow<()>,
+    ) -> io::Result<DirectFilePage> {
+        self.ensure_active()?;
+        let refresh = self
+            .refresh
+            .as_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "MFT refresh is not active"))?;
+        let result = refresh.step_page(&self.traversal.frontier, max_work, max_children, cancelled);
+        if matches!(
+            &result,
+            Err(_)
+                | Ok(DirectFilePage {
+                    totals: Some(_),
+                    ..
+                })
+        ) {
+            self.refresh = None;
+        }
+        if result.is_err() {
+            self.traversal.failed = true;
+            self.totals.failed = true;
+        }
+        result
     }
 
     pub fn take_directory_updates(&mut self, limit: usize) -> io::Result<Vec<DirectoryProgress>> {
@@ -3952,7 +4029,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         if !self.update_gate.take_ready(now) {
             return Ok(Vec::new());
         }
-        let result = self.totals.drain_updates(&self.source, limit);
+        let result = self.totals.drain_updates(&*self.source, limit);
         if let Err(error) = &result
             && error.kind() == io::ErrorKind::StorageFull
         {
@@ -3976,7 +4053,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q>
     fn verify(&self) -> io::Result<()> {
         self.ensure_active()?;
         self.traversal
-            .lookup_directory(&self.source, 1)?
+            .lookup_directory(&*self.source, 1)?
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "direct MFT root unavailable")
             })?;
@@ -8349,13 +8426,13 @@ mod tests {
             },
             |_, _: &Path| Ok(()),
         );
-        let source = WithMetadata::new(
+        let source = std::rc::Rc::new(WithMetadata::new(
             guarded,
             |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> { unreachable!() },
             |_, _: &Path| Ok(()),
-        );
+        ));
         let mut refresh = DirectFileRefresh::new(
-            &source,
+            &*source,
             checkpoint,
             DirectoryNode {
                 reference: 1,
@@ -8390,7 +8467,7 @@ mod tests {
             .unwrap();
         raw.release_position(&page.next.unwrap());
         let mut abandoned = DirectFileRefresh::new(
-            &source,
+            source.clone(),
             source.checkpoint().unwrap(),
             DirectoryNode {
                 reference: 1,
@@ -8880,6 +8957,74 @@ mod tests {
                 .is_err()
         );
         assert!(session.lookup(batch[0].entry.id.0).is_err());
+    }
+
+    #[test]
+    fn session_refresh_is_bounded_resumable_and_invalidates_on_cancellation() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        let source = WithMetadata::new(
+            source(),
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: None,
+                    links: Some(1),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(7),
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let mut session = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        assert!(session.begin_fenced_directory_refresh(1).is_err());
+        while session
+            .scan_next(3, 1, || ControlFlow::Continue(()))
+            .unwrap()
+            .is_some()
+        {}
+        session.begin_fenced_directory_refresh(1).unwrap();
+        assert!(session.begin_fenced_directory_refresh(1).is_err());
+        let first = session
+            .step_fenced_directory_refresh(3, 1, || ControlFlow::Continue(()))
+            .unwrap();
+        assert_eq!(first.observations.len(), 1);
+        assert!(first.totals.is_none());
+        assert!(DirectQuery::verify(&session).is_ok());
+        let mut count = first.observations.len();
+        loop {
+            let page = session
+                .step_fenced_directory_refresh(3, 1, || ControlFlow::Continue(()))
+                .unwrap();
+            count += page.observations.len();
+            if let Some(totals) = page.totals {
+                assert_eq!((totals.files, totals.apparent), (2, 14));
+                break;
+            }
+        }
+        assert_eq!(count, 2);
+        session.begin_fenced_directory_refresh(1).unwrap();
+        assert!(
+            session
+                .step_fenced_directory_refresh(3, 1, || ControlFlow::Break(()))
+                .is_err()
+        );
+        assert!(DirectQuery::verify(&session).is_err());
     }
 
     #[test]
