@@ -96,6 +96,10 @@ counts; it is not a performance benchmark.
 `uv run tests/windows_live_subdirectory.py target/debug/zdirstat.exe` uses a
 temporary server and observes its loopback traffic to check that live TUI
 subdirectories request refresh while `--indexed` remains read-only.
+`uv run tests/managed_live_console.py BINARY ENDPOINT ROOT` connects a TUI to
+an already-running managed service and checks that a subsequent file appears.
+Use a disposable indexed root containing `sample.txt`; the test creates and
+removes `managed-live-update.bin` and refuses to overwrite an existing file.
 `uv run tests/live_first_scan_console.py target/debug/zdirstat.exe` (use
 `target/debug/zdirstat` on Unix) checks that a paced first service scan displays progress and a partial TUI map before
 commit, then follows a file created after the handoff. Pass `--subdirectory`
