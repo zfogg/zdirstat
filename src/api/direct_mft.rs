@@ -7500,6 +7500,87 @@ mod tests {
     }
 
     #[test]
+    fn direct_file_refresh_keeps_distinct_hard_link_names_without_double_charging() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        struct Links;
+        impl DirectorySource for Links {
+            type Position = u8;
+
+            fn page(
+                &self,
+                _: u64,
+                _: Option<&u8>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<SourcePage<u8>> {
+                Ok(SourcePage {
+                    children: ["first", "second"]
+                        .into_iter()
+                        .map(|name| Child {
+                            reference: (2_u64 << 48) | 42,
+                            directory: false,
+                            name: name.into(),
+                        })
+                        .collect(),
+                    next: None,
+                })
+            }
+        }
+        let checkpoint = source().checkpoint().unwrap();
+        let guarded = Guarded::new(Links, || Ok(checkpoint.clone()), |_, _: &Path| Ok(()));
+        let source = WithMetadata::new(
+            guarded,
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: None,
+                    links: Some(2),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(7),
+                        allocated: Bytes::Known(8),
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let parent = 1_u64 << 48;
+        let mut refresh = DirectFileRefresh::new(
+            &source,
+            checkpoint.clone(),
+            DirectoryNode {
+                reference: parent,
+                id: 1,
+                path: std::env::temp_dir().join("hard-link-refresh"),
+            },
+            0,
+        )
+        .unwrap();
+        let page = refresh
+            .step_page(&MemoryFrontier::new(1).unwrap(), 2, 2, || {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(page.observations.len(), 2);
+        assert_ne!(
+            page.observations[0].link.name,
+            page.observations[1].link.name
+        );
+        assert!(page.observations.iter().all(|item| {
+            item.link.parent == parent && item.link.reference == ((2_u64 << 48) | 42)
+        }));
+        let totals = page.totals.unwrap();
+        assert_eq!(
+            (totals.files, totals.apparent_known, totals.allocated_known),
+            (2, 0, 0)
+        );
+    }
+
+    #[test]
     fn direct_file_refresh_rejects_path_exceeding_page_budget() {
         let source = WithMetadata::new(
             source(),
