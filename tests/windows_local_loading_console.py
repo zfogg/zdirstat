@@ -33,6 +33,8 @@ def main():
                     "--indexed=false",
                     "--scan-method",
                     "walk",
+                    "--glyphs",
+                    "utf8",
                     str(root),
                 ]
             ),
@@ -55,6 +57,7 @@ def main():
         stream = pyte.Stream(screen)
         saw_loading = False
         saw_partial_map = False
+        animation_frames = set()
         deadline = time.monotonic() + 20
         try:
             while time.monotonic() < deadline:
@@ -71,14 +74,20 @@ def main():
                 if scanning and not saw_loading and time.monotonic() - started > 5:
                     raise TimeoutError("TUI did not display its loading view promptly")
                 saw_loading |= scanning
+                if scanning:
+                    animation = re.search(r"sized/found  ([·►◄● ]{4})", text)
+                    if animation:
+                        animation_frames.add(animation.group(1))
                 saw_partial_map |= bool(
                     progress and int(progress.group(1)) > 0 and "a-leader" in text
                 )
-                if saw_partial_map and not scanning:
-                    print("PASS: local TUI displays a growing map during its scan")
+                if saw_partial_map and len(animation_frames) >= 2 and not scanning:
+                    print(
+                        "PASS: local TUI animates and displays a growing map during its scan"
+                    )
                     return
             raise TimeoutError(
-                f"local scan loading={saw_loading}, partial_map={saw_partial_map}:\n"
+                f"local scan loading={saw_loading}, partial_map={saw_partial_map}, animation={animation_frames}:\n"
                 + "\n".join(screen.display)
             )
         finally:

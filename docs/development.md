@@ -86,8 +86,8 @@ The [M1 performance baseline](m1-performance.md) has workloads for the productio
 
 On Windows, `uv run tests/windows_local_loading_console.py target/debug/zdirstat.exe`
 checks that an in-process walk opens the TUI immediately and displays a partial
-map with file counts before scanning finishes. It uses a temporary 1,201-file
-fixture and does not connect to the managed service.
+map with file counts and changing UTF-8 animation frames before scanning finishes. It
+uses a temporary 1,201-file fixture and does not connect to the managed service.
 
 ## Compiler cache
 
