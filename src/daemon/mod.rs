@@ -1617,14 +1617,23 @@ impl RuntimeWriter {
             Self::Revisions(writer) => writer.is_finished(),
         }
     }
+    fn discard_uncommitted(&mut self) {
+        match self {
+            Self::Full(writer) => writer.discard_uncommitted(),
+            Self::Revisions(writer) => writer.discard_uncommitted(),
+        }
+    }
     fn drive(
         &mut self,
         publication: &Publication,
+        cancelled: Option<Arc<AtomicBool>>,
     ) -> crate::index::WriterResult<service::RunError> {
         match (self, publication) {
-            (Self::Full(writer), Publication::Full(publish)) => writer.drive(Instant::now, publish),
+            (Self::Full(writer), Publication::Full(publish)) => {
+                writer.drive_with_cancel(Instant::now, publish, cancelled)
+            }
             (Self::Revisions(writer), Publication::Revisions(publish)) => {
-                writer.drive(Instant::now, publish)
+                writer.drive_with_cancel(Instant::now, publish, cancelled)
             }
             _ => unreachable!("writer and publication modes match"),
         }
@@ -1954,7 +1963,7 @@ fn process_retirement(
 fn drain_writer(writer: &mut RuntimeWriter, publish: &Publication) -> RunResult {
     writer.close();
     while !writer.is_finished() {
-        drive(writer, publish)?;
+        drive(writer, publish, None)?;
     }
     Ok(())
 }
@@ -2788,11 +2797,15 @@ fn resolved_root(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn drive(writer: &mut RuntimeWriter, publish: &Publication) -> RunResult {
+fn drive(
+    writer: &mut RuntimeWriter,
+    publish: &Publication,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> RunResult {
     if let Some(deadline) = writer.next_deadline() {
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
-    let result = writer.drive(publish);
+    let result = writer.drive(publish, cancelled);
     if let Some(result) = result.stages.commit {
         result?;
     }
@@ -2821,7 +2834,7 @@ fn submit(
     // backoff, leaving the previous snapshot visible throughout.
     let mut delay = Duration::from_millis(200);
     while writer.next_deadline().is_some() {
-        match drive(writer, publish) {
+        match drive(writer, publish, Some(Arc::clone(&shared.stop))) {
             Ok(()) => {}
             Err(error) if writer.next_deadline().is_some() && !shared.stopping() => {
                 eprintln!("index commit failed, retrying: {error}");
@@ -2835,7 +2848,14 @@ fn submit(
                 }
                 delay = (delay * 2).min(Duration::from_secs(5));
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if shared.stopping()
+                    && matches!(error.downcast_ref::<crate::index::Error>(), Some(crate::index::Error::Scan(cause)) if cause.kind() == io::ErrorKind::Interrupted)
+                {
+                    writer.discard_uncommitted();
+                }
+                return Err(error);
+            }
         }
     }
     Ok(())
@@ -2843,6 +2863,36 @@ fn submit(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn stopping_cancels_uncommitted_writer_work_and_allows_drain() {
+        use super::*;
+        use std::ops::ControlFlow;
+        for full in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            std::fs::write(root.join("file"), b"data").unwrap();
+            let handle = RefreshHandle::new(vec![root]).unwrap();
+            let root = handle.roots()[0].clone();
+            let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+            let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            let publication = if full {
+                Publication::Full(Box::new(|_| Ok(())))
+            } else {
+                Publication::Revisions(Box::new(|_| Ok(())))
+            };
+            let mut writer = RuntimeWriter::new(index.clone(), &publication);
+            handle.0.stop.store(true, Ordering::Release);
+            let error = submit(&mut writer, update, &handle.0, &publication).unwrap_err();
+            assert!(
+                matches!(error.downcast_ref::<crate::index::Error>(), Some(crate::index::Error::Scan(cause)) if cause.kind() == io::ErrorKind::Interrupted)
+            );
+            drain_writer(&mut writer, &publication).unwrap();
+            assert!(writer.is_finished());
+            assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
+        }
+    }
+
     #[tokio::test]
     async fn initial_watch_setup_catches_an_immediate_change() {
         use super::*;

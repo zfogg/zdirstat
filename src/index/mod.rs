@@ -295,6 +295,10 @@ impl IndexWriter {
         self.pipeline.close();
     }
 
+    pub(crate) fn discard_uncommitted(&mut self) {
+        self.pipeline.discard_uncommitted();
+    }
+
     pub fn is_finished(&self) -> bool {
         self.pipeline.is_finished()
     }
@@ -306,12 +310,21 @@ impl IndexWriter {
         clock: impl Fn() -> Instant,
         publish: impl FnOnce(&[Commit]) -> Result<(), PublishError>,
     ) -> WriterResult<PublishError> {
+        self.drive_with_cancel(clock, publish, None)
+    }
+
+    pub(crate) fn drive_with_cancel<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Commit]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> WriterResult<PublishError> {
         let mut rejected = Vec::new();
         let stages = self.pipeline.drive(
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit(&self.index.database, updates, true) {
+                match writer::commit_with_cancel(&self.index.database, updates, true, cancelled) {
                     Ok((commit, failures)) => {
                         rejected = failures;
                         Ok(commit)
@@ -373,6 +386,10 @@ impl RevisionIndexWriter {
         self.pipeline.close();
     }
 
+    pub(crate) fn discard_uncommitted(&mut self) {
+        self.pipeline.discard_uncommitted();
+    }
+
     pub fn is_finished(&self) -> bool {
         self.pipeline.is_finished()
     }
@@ -384,12 +401,26 @@ impl RevisionIndexWriter {
         clock: impl Fn() -> Instant,
         publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
     ) -> WriterResult<PublishError> {
+        self.drive_with_cancel(clock, publish, None)
+    }
+
+    pub(crate) fn drive_with_cancel<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> WriterResult<PublishError> {
         let mut rejected = Vec::new();
         let stages = self.pipeline.drive(
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit_revision(&self.index.database, updates, true) {
+                match writer::commit_revision_with_cancel(
+                    &self.index.database,
+                    updates,
+                    true,
+                    cancelled,
+                ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
                         Ok(commit)
@@ -1231,27 +1262,35 @@ mod staged_scan_tests {
         let update = index
             .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
             .unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let trigger = Arc::clone(&cancelled);
         // The second update is produced only after the first has written its
         // entries in the same transaction. Cancellation must roll them back.
-        let updates =
-            [(0, &update), (1, &update)]
-                .into_iter()
-                .enumerate()
-                .map(|(position, update)| {
-                    if position == 1 {
-                        trigger.store(true, Ordering::Release);
-                    }
-                    update
-                });
-        let result = writer::commit_revision_cancellable(&database, updates, cancelled);
-        assert!(
-            matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
-        );
-        let read = index.read().unwrap();
-        assert_eq!(read.watermark(), Revision(0));
-        assert!(read.snapshot(&root).unwrap().is_none());
+        for mode in 0..3 {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let trigger = Arc::clone(&cancelled);
+            let updates =
+                [(0, &update), (1, &update)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(position, update)| {
+                        if position == 1 {
+                            trigger.store(true, Ordering::Release);
+                        }
+                        update
+                    });
+            let result = match mode {
+                0 => writer::commit_revision_cancellable(&database, updates, cancelled).map(|_| ()),
+                1 => writer::commit_revision_with_cancel(&database, updates, true, Some(cancelled))
+                    .map(|_| ()),
+                _ => writer::commit_with_cancel(&database, updates, true, Some(cancelled))
+                    .map(|_| ()),
+            };
+            assert!(
+                matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
+            );
+            let read = index.read().unwrap();
+            assert_eq!(read.watermark(), Revision(0));
+            assert!(read.snapshot(&root).unwrap().is_none());
+        }
     }
 
     #[test]

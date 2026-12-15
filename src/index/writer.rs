@@ -323,7 +323,26 @@ pub(super) fn commit<'a>(
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
 ) -> CommitResult {
-    let (committed, rejected) = commit_inner(database, updates, isolate_rejections, true, None)?;
+    commit_with_cancel(database, updates, isolate_rejections, None)
+}
+
+pub(super) fn commit_with_cancel<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> CommitResult {
+    let result = commit_inner(
+        database,
+        updates,
+        isolate_rejections,
+        true,
+        cancelled.clone(),
+    );
+    if result.is_err() {
+        check_cancelled(cancelled.as_deref())?;
+    }
+    let (committed, rejected) = result?;
     let commit = committed
         .map(|value| {
             value
@@ -339,7 +358,26 @@ pub(super) fn commit_revision<'a>(
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
 ) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
-    let (committed, rejected) = commit_inner(database, updates, isolate_rejections, false, None)?;
+    commit_revision_with_cancel(database, updates, isolate_rejections, None)
+}
+
+pub(super) fn commit_revision_with_cancel<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+    cancelled: Option<Arc<AtomicBool>>,
+) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
+    let result = commit_inner(
+        database,
+        updates,
+        isolate_rejections,
+        false,
+        cancelled.clone(),
+    );
+    if result.is_err() {
+        check_cancelled(cancelled.as_deref())?;
+    }
+    let (committed, rejected) = result?;
     Ok((committed.map(|value| value.revision), rejected))
 }
 

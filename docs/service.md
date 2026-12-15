@@ -71,6 +71,9 @@ using `--user` or `--system` consistently. System operations require an
 Administrator terminal on Windows or `sudo` on Unix. On Windows press
 Windows+X, then A, and approve the prompt to open an Administrator terminal.
 Stop and uninstall preserve configuration and index data.
+Stopping during an index transaction cancels and rolls back that uncommitted
+transaction; already committed revisions still finish publication. The next
+start reconciles any scan work that did not commit.
 If the installed executable is missing, `service stop` and `service uninstall`
 use the invoking executable to verify the writer lease before completing. Start
 and restart require the installed executable.
