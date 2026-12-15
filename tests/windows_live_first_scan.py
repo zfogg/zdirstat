@@ -4,8 +4,8 @@
 # ///
 """Exercise TUI previews during a real service's first, paced scan."""
 
-import json
 import contextlib
+import json
 import os
 import pathlib
 import queue
@@ -41,23 +41,27 @@ def main():
         environment = os.environ.copy()
         environment["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "30"
         separate = "--separate" in sys.argv[2:]
+        restart_indexer = "--restart-indexer" in sys.argv[2:]
+        if restart_indexer and not separate:
+            raise ValueError("--restart-indexer requires --separate")
         database = base / "index.sqlite3"
         indexer = None
         server = None
+        indexer_args = [
+            str(binary),
+            "index",
+            "--scan-method",
+            "walk",
+            "--root",
+            str(root),
+            "--index-file",
+            str(database),
+            "--data-dir",
+            str(base / "state"),
+        ]
         if separate:
             indexer = subprocess.Popen(
-                [
-                    str(binary),
-                    "index",
-                    "--scan-method",
-                    "walk",
-                    "--root",
-                    str(root),
-                    "--index-file",
-                    str(database),
-                    "--data-dir",
-                    str(base / "state"),
-                ],
+                indexer_args,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env=environment,
@@ -132,6 +136,7 @@ def main():
             injected = threading.Event()
             disconnect_stream = "--disconnect-stream" in sys.argv[2:]
             disconnected = threading.Event()
+            indexer_restarted = threading.Event()
             injection_lock = threading.Lock()
             port = int(endpoint.rsplit(":", 1)[1])
 
@@ -149,6 +154,10 @@ def main():
                                 should_inject = (
                                     (inject_conflict and not injected.is_set())
                                     or (disconnect_stream and not disconnected.is_set())
+                                    or (
+                                        restart_indexer
+                                        and not indexer_restarted.is_set()
+                                    )
                                 ) and line.startswith(b"POST /v1/directory ")
                                 if should_inject:
                                     injected.set()
@@ -227,6 +236,7 @@ def main():
             saw_progress = False
             saw_partial = False
             handed_off = False
+            restarted = False
             while time.monotonic() < deadline:
                 try:
                     chunk = events.get(timeout=0.1)
@@ -247,6 +257,31 @@ def main():
                         for item in status["progress"]
                     ):
                         saw_partial = True
+                if restart_indexer and saw_progress and not restarted:
+                    indexer.terminate()
+                    indexer.wait(timeout=10)
+                    detach_deadline = time.monotonic() + 8
+                    while time.monotonic() < detach_deadline:
+                        with urllib.request.urlopen(
+                            endpoint + "/v1/status", timeout=2
+                        ) as response:
+                            state = json.load(response)
+                        if not any(item.get("configured") for item in state["roots"]):
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise TimeoutError(
+                            "server did not detect indexer disconnection"
+                        )
+                    indexer = subprocess.Popen(
+                        indexer_args,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        env=environment,
+                    )
+                    restarted = True
+                    indexer_restarted.set()
+                    deadline = time.monotonic() + 30
                 if saw_progress and saw_partial and not handed_off:
                     if selected != root and "outside-only" in text:
                         raise AssertionError(
@@ -276,6 +311,8 @@ def main():
                         raise AssertionError(
                             "no directory request received the fixture conflict"
                         )
+                    if restart_indexer and not restarted:
+                        raise AssertionError("indexer was not restarted")
                     observed = []
                     while not requests.empty():
                         observed.append(requests.get_nowait())
@@ -301,6 +338,8 @@ def main():
                         "PASS: committed view updates after a subsequent file creation"
                     )
                     print("PASS: initial view did not request a forced refresh")
+                    if restarted:
+                        print("PASS: first-scan view recovered after indexer restart")
                     return
             raise TimeoutError(
                 f"progress={saw_progress}, partial={saw_partial}, handoff={handed_off}:\n"
