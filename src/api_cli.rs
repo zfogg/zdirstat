@@ -708,6 +708,7 @@ pub(super) fn existing_remote_directory(
     client: &Client,
     requested: &Path,
     canonical: &Path,
+    require_existing: bool,
 ) -> Result<Option<api::LocalDirectory>, FrameError> {
     runtime()?.block_on(async {
         let status = client.status().await?;
@@ -721,8 +722,23 @@ pub(super) fn existing_remote_directory(
             })
             .max_by_key(|root| root.root.components().count());
         let Some(source) = selected else {
-            return Ok(None);
+            return if require_existing {
+                Err(format!(
+                    "{} is outside the service's indexed roots",
+                    requested.display()
+                )
+                .into())
+            } else {
+                Ok(None)
+            };
         };
+        if require_existing && source.revision == Revision(0) {
+            return Err(format!(
+                "no committed index exists yet for {}",
+                source.root.display()
+            )
+            .into());
+        }
         if requested == source.root || canonical == source.root {
             return Ok(None);
         }
@@ -789,7 +805,7 @@ pub(super) fn open_existing(
             ))
             .map_err(|error| connect_error(&client, error).into());
     }
-    let initial = existing_remote_directory(&client, &root, &canonical)?;
+    let initial = existing_remote_directory(&client, &root, &canonical, true)?;
     if let Some(initial) = &initial {
         match runtime()?
             .block_on(client.scoped_snapshot(&initial.source.path, &initial.directory.path))

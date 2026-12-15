@@ -55,6 +55,9 @@ def main():
             if "--case-alias" in sys.argv[2:]
             else requested
         )
+        if "--outside" in sys.argv[2:]:
+            view_path = temp / "outside-index"
+            view_path.mkdir()
         if requested != root:
             (root / "outside-sibling.txt").write_bytes(b"y" * 97)
         sample = requested / "sample.txt"
@@ -220,7 +223,15 @@ def main():
                 encoding="utf-8",
                 timeout=20,
             )
-            if cli.returncode or "32 B" not in cli.stdout:
+            if "--outside" in sys.argv[2:]:
+                if (
+                    cli.returncode == 0
+                    or "outside the service's indexed roots" not in cli.stderr
+                ):
+                    raise RuntimeError(
+                        f"indexed CLI did not reject the outside path: {cli.stderr}"
+                    )
+            elif cli.returncode or "32 B" not in cli.stdout:
                 raise RuntimeError(
                     f"indexed CLI could not open requested directory: {cli.stdout}\n{cli.stderr}"
                 )
@@ -320,18 +331,36 @@ def main():
                     except queue.Empty as error:
                         raise TimeoutError(f"missing {marker!r}") from error
                     if text is None:
-                        raise RuntimeError(f"TUI exited before displaying {marker!r}")
+                        raise RuntimeError(
+                            f"TUI exited before displaying {marker!r}:\n"
+                            + "\n".join(screen.display)
+                        )
                     stream.feed(text)
 
             try:
-                wait_for_text("32 B")
-                if "--large-parent" not in sys.argv[2:]:
+                if "--outside" in sys.argv[2:]:
+                    wait_for_text("the service's indexed roots")
+                    deadline = time.monotonic() + 5
+                    while terminal.isalive() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    if terminal.isalive() or terminal.exitstatus in (None, 0):
+                        raise RuntimeError(
+                            f"out-of-scope TUI did not exit with an error: {terminal.exitstatus}"
+                        )
+                    print("PASS: indexed TUI reports an out-of-scope path")
+                else:
+                    wait_for_text("32 B")
+                if (
+                    "--outside" not in sys.argv[2:]
+                    and "--large-parent" not in sys.argv[2:]
+                ):
                     sample.write_bytes(b"x" * 128)
                     wait_for_text("128 B")
             finally:
                 if terminal.isalive():
                     terminal.terminate(force=True)
-            print("PASS: indexed TUI displayed its requested data")
+            if "--outside" not in sys.argv[2:]:
+                print("PASS: indexed TUI displayed its requested data")
         finally:
             server.terminate()
             try:

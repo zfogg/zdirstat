@@ -1098,7 +1098,12 @@ fn dispatch(
                 .flatten()
                 .map(|path| std::path::absolute(local_input::expand_home(path)?))
                 .collect::<std::io::Result<Vec<_>>>()?;
-            let existing = api_cli::existing_remote_directory(&client, &root, &canonical);
+            let existing = api_cli::existing_remote_directory(
+                &client,
+                &root,
+                &canonical,
+                mode == ScanMode::ServerExisting,
+            );
             let existing = if mode == ScanMode::ServerExisting {
                 existing?
             } else {
