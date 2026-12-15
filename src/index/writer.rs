@@ -1191,14 +1191,22 @@ impl<'a> Writer<'a> {
             .execute(self.db)?
             != 0
         {}
+        let mut after = 0_i64;
         loop {
             check_cancelled(self.cancelled)?;
             let leaves = PageCommitAffectedLeaves::builder()
                 .root(&self.root.0)
+                .after(after)
                 .limit(1024)
                 .build()
                 .map(self.db, Ok::<_, rusqlite::Error>)?;
             if leaves.is_empty() {
+                // Parents often have smaller IDs than their children. Once a
+                // forward pass ends, revisit earlier IDs that became leaves.
+                if after != 0 {
+                    after = 0;
+                    continue;
+                }
                 if HasCommitAffected::builder()
                     .root(&self.root.0)
                     .build()
@@ -1212,6 +1220,7 @@ impl<'a> Writer<'a> {
             }
             for leaf in leaves {
                 check_cancelled(self.cancelled)?;
+                after = leaf.entry;
                 let id = EntryId(
                     u64::try_from(leaf.entry)
                         .map_err(|_| Error::Invalid("invalid affected entry ID"))?,

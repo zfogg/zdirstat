@@ -955,6 +955,48 @@ fn rollup_processes_multiple_disk_backed_leaf_pages_before_parents() {
 }
 
 #[test]
+fn rollup_revisits_earlier_parents_across_broad_leaf_pages() {
+    let f = Fixture::new();
+    let mut changes = vec![f.directory("")];
+    changes.extend((0..300).map(|directory| f.directory(&format!("dir-{directory:03}"))));
+    for directory in 0..300 {
+        for file in 0..4 {
+            changes.push(f.file(
+                &format!("dir-{directory:03}/file-{file}"),
+                (directory * 4 + file + 1) as u128,
+                1,
+                11,
+                1,
+            ));
+        }
+    }
+    f.commit(changes);
+    let read = f.index.read().unwrap();
+    let root = read.by_path(&f.root, &f.root).unwrap().unwrap().entry;
+    assert_eq!(root.descendants.files, 1200);
+    assert_eq!(root.descendants.directories, 300);
+    assert_eq!(root.subtree_bytes.apparent, Bytes::Known(1200));
+    drop(read);
+
+    f.commit(vec![
+        f.remove("dir-000", 30),
+        f.remove("dir-299", 30),
+        f.file("dir-001/file-0", 5, 5, 30, 2),
+    ]);
+    let read = f.index.read().unwrap();
+    let root = read.by_path(&f.root, &f.root).unwrap().unwrap().entry;
+    assert_eq!(root.descendants.files, 1192);
+    assert_eq!(root.descendants.directories, 298);
+    assert_eq!(root.subtree_bytes.apparent, Bytes::Known(1196));
+    let child = read
+        .by_path(&f.root, &f.root.join("dir-001"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    assert_eq!(child.subtree_bytes.apparent, Bytes::Known(8));
+}
+
+#[test]
 fn hard_link_owner_is_preserved_across_alias_pages_and_removal() {
     let f = Fixture::new();
     let mut changes = vec![f.directory(""), f.directory("a"), f.directory("b")];

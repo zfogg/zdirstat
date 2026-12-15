@@ -309,20 +309,24 @@ impl PageCommitAffectedLeavesRow {
 }
 pub struct PageCommitAffectedLeaves<'a> {
     root: &'a [u8],
+    after: i64,
     limit: i64,
 }
 impl TypedQuery for PageCommitAffectedLeaves<'_> {
     const NAME: &'static str = "PageCommitAffectedLeaves";
     const SQL: &'static str = r#"SELECT a.entry FROM commit_affected a
-WHERE a.root = :root AND NOT EXISTS (
+WHERE a.root = :root AND a.entry > :after AND NOT EXISTS (
   SELECT 1 FROM commit_affected child
   WHERE child.root = a.root AND child.parent = a.entry
 )
 ORDER BY a.entry LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
-        let params: [(&str, &dyn rusqlite::ToSql); 2] =
-            [(":root", &self.root), (":limit", &self.limit)];
+        let params: [(&str, &dyn rusqlite::ToSql); 3] = [
+            (":root", &self.root),
+            (":after", &self.after),
+            (":limit", &self.limit),
+        ];
         params
     }
 }
@@ -333,41 +337,54 @@ impl ReadQuery for PageCommitAffectedLeaves<'_> {
         PageCommitAffectedLeavesRow::from_row;
 }
 impl<'a> PageCommitAffectedLeaves<'a> {
-    pub const fn builder() -> PageCommitAffectedLeavesBuilder<'a, ((), ())> {
+    pub const fn builder() -> PageCommitAffectedLeavesBuilder<'a, ((), (), ())> {
         PageCommitAffectedLeavesBuilder {
-            fields: ((), ()),
+            fields: ((), (), ()),
             _phantom: std::marker::PhantomData,
         }
     }
 }
-pub struct PageCommitAffectedLeavesBuilder<'a, Fields = ((), ())> {
+pub struct PageCommitAffectedLeavesBuilder<'a, Fields = ((), (), ())> {
     fields: Fields,
     _phantom: std::marker::PhantomData<&'a ()>,
 }
-impl<'a, Limit> PageCommitAffectedLeavesBuilder<'a, ((), Limit)> {
-    pub fn root(self, root: &'a [u8]) -> PageCommitAffectedLeavesBuilder<'a, (&'a [u8], Limit)> {
-        let ((), limit) = self.fields;
+impl<'a, After, Limit> PageCommitAffectedLeavesBuilder<'a, ((), After, Limit)> {
+    pub fn root(
+        self,
+        root: &'a [u8],
+    ) -> PageCommitAffectedLeavesBuilder<'a, (&'a [u8], After, Limit)> {
+        let ((), after, limit) = self.fields;
         let _phantom = self._phantom;
         PageCommitAffectedLeavesBuilder {
-            fields: (root, limit),
+            fields: (root, after, limit),
             _phantom,
         }
     }
 }
-impl<'a, Root> PageCommitAffectedLeavesBuilder<'a, (Root, ())> {
-    pub fn limit(self, limit: i64) -> PageCommitAffectedLeavesBuilder<'a, (Root, i64)> {
-        let (root, ()) = self.fields;
+impl<'a, Root, Limit> PageCommitAffectedLeavesBuilder<'a, (Root, (), Limit)> {
+    pub fn after(self, after: i64) -> PageCommitAffectedLeavesBuilder<'a, (Root, i64, Limit)> {
+        let (root, (), limit) = self.fields;
         let _phantom = self._phantom;
         PageCommitAffectedLeavesBuilder {
-            fields: (root, limit),
+            fields: (root, after, limit),
             _phantom,
         }
     }
 }
-impl<'a> PageCommitAffectedLeavesBuilder<'a, (&'a [u8], i64)> {
+impl<'a, Root, After> PageCommitAffectedLeavesBuilder<'a, (Root, After, ())> {
+    pub fn limit(self, limit: i64) -> PageCommitAffectedLeavesBuilder<'a, (Root, After, i64)> {
+        let (root, after, ()) = self.fields;
+        let _phantom = self._phantom;
+        PageCommitAffectedLeavesBuilder {
+            fields: (root, after, limit),
+            _phantom,
+        }
+    }
+}
+impl<'a> PageCommitAffectedLeavesBuilder<'a, (&'a [u8], i64, i64)> {
     pub fn build(self) -> PageCommitAffectedLeaves<'a> {
-        let (root, limit) = self.fields;
-        PageCommitAffectedLeaves { root, limit }
+        let (root, after, limit) = self.fields;
+        PageCommitAffectedLeaves { root, after, limit }
     }
 }
 pub struct DeleteCommitAffected<'a> {

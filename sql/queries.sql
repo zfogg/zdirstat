@@ -24,7 +24,7 @@ WHERE e.root = :root;
 
 -- name: PageCommitAffectedLeaves :many
 SELECT a.entry FROM commit_affected a
-WHERE a.root = :root AND NOT EXISTS (
+WHERE a.root = :root AND a.entry > :after AND NOT EXISTS (
   SELECT 1 FROM commit_affected child
   WHERE child.root = a.root AND child.parent = a.entry
 )
