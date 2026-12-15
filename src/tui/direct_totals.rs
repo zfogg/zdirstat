@@ -1,6 +1,6 @@
 //! Bounded lower bounds for a read-only, parent-first direct MFT traversal.
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::PathBuf,
     sync::{Arc, Mutex},
 };
@@ -41,15 +41,39 @@ struct State {
     epoch: u64,
     valid: bool,
     directories: HashMap<EntryId, Directory>,
+    access_order: BTreeMap<u64, EntryId>,
+    access_index: HashMap<EntryId, u64>,
+    access_sequence: u64,
     settling: bool,
     complete: bool,
     stage: Option<Arc<Mutex<crate::api::direct_traversal_stage::DirectTraversalStage>>>,
 }
 
 impl State {
-    fn directory(&self, id: EntryId) -> Result<Option<Directory>, api::Error> {
-        if let Some(directory) = self.directories.get(&id) {
-            return Ok(Some(*directory));
+    fn touch_directory(&mut self, id: EntryId) -> Result<(), api::Error> {
+        let next = self
+            .access_sequence
+            .checked_add(1)
+            .ok_or(api::Error::DirectResnapshot)?;
+        if let Some(previous) = self.access_index.insert(id, next) {
+            self.access_order.remove(&previous);
+        }
+        self.access_order.insert(next, id);
+        self.access_sequence = next;
+        Ok(())
+    }
+
+    fn clear_directories(&mut self) {
+        self.directories.clear();
+        self.access_order.clear();
+        self.access_index.clear();
+        self.access_sequence = 0;
+    }
+
+    fn directory(&mut self, id: EntryId) -> Result<Option<Directory>, api::Error> {
+        if let Some(&directory) = self.directories.get(&id) {
+            self.touch_directory(id)?;
+            return Ok(Some(directory));
         }
         let Some(stage) = &self.stage else {
             return Ok(None);
@@ -72,10 +96,13 @@ impl State {
                     "partial MFT directory cache exhausted without staging".into(),
                 ));
             };
-            let (&old_id, old) = self
+            let (&sequence, &old_id) = self
+                .access_order
+                .first_key_value()
+                .ok_or(api::Error::DirectResnapshot)?;
+            let old = self
                 .directories
-                .iter()
-                .next()
+                .get(&old_id)
                 .ok_or(api::Error::DirectResnapshot)?;
             let value = bincode::serialize(old).map_err(|error| {
                 api::Error::Protocol(format!("cannot encode MFT directory total: {error}"))
@@ -85,8 +112,11 @@ impl State {
                 .map_err(|_| api::Error::DirectResnapshot)?
                 .store_directory_total(old_id, &value)?;
             self.directories.remove(&old_id);
+            self.access_order.remove(&sequence);
+            self.access_index.remove(&old_id);
         }
         self.directories.insert(id, directory);
+        self.touch_directory(id)?;
         Ok(())
     }
 }
@@ -150,7 +180,7 @@ impl DirectReadTotals {
         if page.root().id != self.root || page.root().path != self.path {
             return Err(api::Error::DirectResnapshot);
         }
-        let state = self
+        let mut state = self
             .state
             .lock()
             .map_err(|_| api::Error::DirectResnapshot)?;
@@ -248,13 +278,11 @@ impl DirectReadObserver for DirectReadTotals {
             .state
             .lock()
             .map_err(|_| api::Error::DirectResnapshot)?;
-        state.directories.clear();
+        state.clear_directories();
         state.settling = false;
         state.complete = false;
         state.stage = None;
-        state
-            .directories
-            .insert(self.root, Directory::new(None, None));
+        state.put_directory(self.root, Directory::new(None, None))?;
         state.valid = true;
         state.version = state.version.saturating_add(1);
         state.epoch = state.epoch.saturating_add(1);
@@ -337,7 +365,7 @@ impl DirectReadObserver for DirectReadTotals {
         })();
         if apply.is_err() {
             state.valid = false;
-            state.directories.clear();
+            state.clear_directories();
             state.stage = None;
             state.epoch = state.epoch.saturating_add(1);
         }
@@ -436,7 +464,7 @@ impl DirectReadObserver for DirectReadTotals {
         })();
         if result.is_err() {
             state.valid = false;
-            state.directories.clear();
+            state.clear_directories();
             state.settling = false;
             state.stage = None;
             state.epoch = state.epoch.saturating_add(1);
@@ -448,7 +476,7 @@ impl DirectReadObserver for DirectReadTotals {
     fn invalidate(&self) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.valid = false;
-        state.directories.clear();
+        state.clear_directories();
         state.settling = false;
         state.complete = false;
         state.stage = None;
@@ -539,6 +567,39 @@ mod tests {
             state.directory(EntryId(evicted)).unwrap().unwrap().apparent,
             Some(123456)
         );
+    }
+
+    #[test]
+    fn directory_cache_keeps_recent_ancestors_resident() {
+        let root = std::env::temp_dir();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let stage = crate::api::direct_traversal_stage::DirectTraversalStage::new(
+            EntryId(1),
+            &root,
+            protected.path(),
+        )
+        .unwrap();
+        let mut state = State {
+            stage: Some(Arc::new(Mutex::new(stage))),
+            ..State::default()
+        };
+        for id in 0..MAX_CACHED_DIRECTORIES as u64 {
+            state
+                .put_directory(EntryId(id), Directory::new(None, None))
+                .unwrap();
+        }
+        state.directory(EntryId(0)).unwrap().unwrap();
+        state
+            .put_directory(
+                EntryId(MAX_CACHED_DIRECTORIES as u64),
+                Directory::new(None, None),
+            )
+            .unwrap();
+        assert!(state.directories.contains_key(&EntryId(0)));
+        assert!(!state.directories.contains_key(&EntryId(1)));
+        assert!(state.directory(EntryId(1)).unwrap().is_some());
+        assert_eq!(state.access_order.len(), MAX_CACHED_DIRECTORIES);
+        assert_eq!(state.access_index.len(), MAX_CACHED_DIRECTORIES);
     }
 
     #[test]
