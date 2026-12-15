@@ -28,6 +28,15 @@ def main():
         root.mkdir()
         sample = root / "000-sample.txt"
         sample.write_bytes(b"x" * 32)
+        hint_recycling = "--hint-recycling" in sys.argv[2:]
+        hint_files = []
+        if hint_recycling:
+            for number in range(80):
+                path = root / f"001-hint-{number:03}.txt"
+                path.write_bytes(b"x" * 32)
+                hint_files.append(path)
+            for number in range(1000):
+                (root / f"zzz-filler-{number:04}.txt").touch()
         replace_alias = "--hardlink-replace" in sys.argv[2:]
         overflow = "--hardlink-overflow" in sys.argv[2:]
         hardlinks = "--hardlinks" in sys.argv[2:] or replace_alias or overflow
@@ -42,7 +51,10 @@ def main():
                     aliases.append(extra)
         for number in range(32):
             (root / f"empty-{number:02}").touch()
-        env = dict(os.environ, ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND="4")
+        env = dict(
+            os.environ,
+            ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND="64" if hint_recycling else "4",
+        )
         server = subprocess.Popen(
             [
                 str(binary),
@@ -156,6 +168,40 @@ def main():
                     return False
                 total = entries[wire(root)]["subtree_bytes"]["apparent"]
                 return total in ({"Known": size}, {"Partial": size})
+
+            if hint_recycling:
+
+                def wait_for_sizes(paths, size):
+                    deadline = time.monotonic() + 12
+                    while time.monotonic() < deadline:
+                        with urllib.request.urlopen(
+                            endpoint + "/v1/status", timeout=1
+                        ) as response:
+                            if not any(
+                                item["phase"] == "scanning"
+                                for item in json.load(response)["progress"]
+                            ):
+                                raise RuntimeError(
+                                    "initial scan ended before hint verification"
+                                )
+                        entries = indexed_entries()
+                        if all(
+                            wire(path) in entries
+                            and entries[wire(path)]["observed_bytes"]["apparent"]
+                            == {"Known": size}
+                            for path in paths
+                        ):
+                            return
+                        time.sleep(0.1)
+                    raise TimeoutError(f"{len(paths)} hints did not reach size {size}")
+
+                wait_for_sizes(hint_files, 32)
+                for wave in (hint_files[:40], hint_files[40:]):
+                    for path in wave:
+                        path.write_bytes(b"y" * 128)
+                    wait_for_sizes(wave, 128)
+                print("PASS: more than 64 distinct hints update during the first scan")
+                return
 
             while time.monotonic() < deadline and not (
                 recreated_seen and committed
