@@ -138,6 +138,14 @@ ZDIRSTAT_NTFS_TEST_IMAGE=/path/to/fixture.img cargo test --locked --lib observed
 
 The test copies the image to a temporary directory before modifying it. Its watcher observes a separate temporary directory, so this verifies the image reader and update pipeline, not live mounted-volume behavior or journal continuity.
 
+The smaller direct-query integration test reads an unmounted, unchanged image containing `sample/hello.txt`. It checks bounded paging and rejects a continuation after a synthetic generation change:
+
+```sh
+ZDIRSTAT_NTFS_TEST_IMAGE=/path/to/fixture.img cargo test --locked --test direct_mft_image -- --ignored
+```
+
+Do not modify or mount the image while this test runs. Its synthetic checkpoint is not evidence of live-volume continuity.
+
 ## M1 contracts and lane handoff
 
 [`snapshot`](../src/snapshot.rs) holds the read-only scan data. Producers give each native path its own ID and parent. Hard-linked paths may share an object ID. Supply the observed bytes for details and the attributed subtree bytes for rollups, using the snapshot's attribution policy. `Bytes::Known(0)`, `Bytes::Partial(n)`, and `Bytes::Unknown` distinguish known zero, an incomplete sum, and an unavailable measurement. Scan issues retain the native path even when there is no entry. Use the snapshot reference time for age and per-entry observation time and staleness for freshness.
