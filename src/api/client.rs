@@ -713,6 +713,24 @@ impl Client {
             .await
     }
 
+    /// Download a root snapshot while reporting received bytes.
+    /// The callback follows the same bounded cadence as scoped downloads.
+    pub async fn snapshot_with_progress(
+        &self,
+        root: &Path,
+        progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<SnapshotResponse, Error> {
+        let body = serde_json::to_vec(&RootRequest { root: root.into() }).map_err(protocol)?;
+        self.request_with_progress(
+            Method::POST,
+            "/v1/snapshot",
+            body.into(),
+            false,
+            Some(progress),
+        )
+        .await
+    }
+
     pub async fn scoped_snapshot(
         &self,
         root: &Path,

@@ -14,51 +14,63 @@ use zdirstat::api::{Client, Error};
 #[tokio::test]
 async fn snapshot_download_reports_bytes_only_for_successful_responses() {
     let calls = Arc::new(AtomicUsize::new(0));
-    let routes = Router::new().route(
-        "/v1/scoped-snapshot",
-        post({
-            let calls = calls.clone();
-            move || {
-                let call = calls.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    if call == 2 {
-                        return Response::builder()
-                            .status(409)
-                            .body(Body::from(
-                                r#"{"code":"watermark_changed","message":"changed"}"#,
-                            ))
-                            .unwrap();
+    let routes = Router::new()
+        .route(
+            "/v1/scoped-snapshot",
+            post({
+                let calls = calls.clone();
+                move || {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if call == 2 {
+                            return Response::builder()
+                                .status(409)
+                                .body(Body::from(
+                                    r#"{"code":"watermark_changed","message":"changed"}"#,
+                                ))
+                                .unwrap();
+                        }
+                        if call == 3 {
+                            return Response::builder()
+                                .header("content-length", 512_u64 * 1024 * 1024 + 1)
+                                .body(Body::from_stream(
+                                    futures_util::stream::once(async {
+                                        Ok::<_, Infallible>(Bytes::from_static(b" "))
+                                    })
+                                    .chain(futures_util::stream::pending()),
+                                ))
+                                .unwrap();
+                        }
+                        let parts = [
+                            Bytes::from_static(br#"{"watermark":0,"#),
+                            Bytes::from_static(br#""snapshot":null}"#),
+                        ];
+                        let total: usize = parts.iter().map(Bytes::len).sum();
+                        let mut builder =
+                            Response::builder().header("content-type", "application/json");
+                        if call == 0 {
+                            builder = builder.header("content-length", total);
+                        }
+                        builder
+                            .body(Body::from_stream(futures_util::stream::iter(
+                                parts.into_iter().map(Ok::<_, Infallible>),
+                            )))
+                            .unwrap()
                     }
-                    if call == 3 {
-                        return Response::builder()
-                            .header("content-length", 512_u64 * 1024 * 1024 + 1)
-                            .body(Body::from_stream(
-                                futures_util::stream::once(async {
-                                    Ok::<_, Infallible>(Bytes::from_static(b" "))
-                                })
-                                .chain(futures_util::stream::pending()),
-                            ))
-                            .unwrap();
-                    }
-                    let parts = [
-                        Bytes::from_static(br#"{"watermark":0,"#),
-                        Bytes::from_static(br#""snapshot":null}"#),
-                    ];
-                    let total: usize = parts.iter().map(Bytes::len).sum();
-                    let mut builder =
-                        Response::builder().header("content-type", "application/json");
-                    if call == 0 {
-                        builder = builder.header("content-length", total);
-                    }
-                    builder
-                        .body(Body::from_stream(futures_util::stream::iter(
-                            parts.into_iter().map(Ok::<_, Infallible>),
-                        )))
-                        .unwrap()
                 }
-            }
-        }),
-    );
+            }),
+        )
+        .route(
+            "/v1/snapshot",
+            post(|| async {
+                Response::builder()
+                    .body(Body::from_stream(futures_util::stream::iter([
+                        Ok::<_, Infallible>(Bytes::from_static(br#"{"watermark":0,"#)),
+                        Ok::<_, Infallible>(Bytes::from_static(br#""snapshot":null}"#)),
+                    ])))
+                    .unwrap()
+            }),
+        );
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
         .unwrap();
@@ -102,6 +114,11 @@ async fn snapshot_download_reports_bytes_only_for_successful_responses() {
         "unexpected oversized response result: {oversized:?}"
     );
     assert!(seen.lock().unwrap().is_empty());
+    let response = client.snapshot_with_progress(&path, &report).await.unwrap();
+    assert!(response.snapshot.is_none());
+    let observed = std::mem::take(&mut *seen.lock().unwrap());
+    assert_eq!(observed.first(), Some(&(0, None)));
+    assert!(observed.last().unwrap().0 > 0);
     server.abort();
 }
 

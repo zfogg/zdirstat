@@ -8,7 +8,7 @@ use std::{
 
 use super::{Client, Error};
 use crate::{
-    loading::{LoadingReporter, SnapshotSource},
+    loading::{LoadingKind, LoadingProgress, LoadingReporter, SnapshotSource},
     snapshot::{EntryKind, Snapshot},
 };
 
@@ -28,13 +28,26 @@ impl SnapshotSource for RemoteIndexSource {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let download = |completed, total| {
+            progress.set_progress(LoadingProgress {
+                kind: LoadingKind::RemoteIndexBytes,
+                completed,
+                total,
+            })
+        };
         let response = runtime.block_on(async {
-            match self.client.snapshot(&self.requested).await {
+            match self
+                .client
+                .snapshot_with_progress(&self.requested, &download)
+                .await
+            {
                 Err(Error::Response { status, code, .. })
                     if self.canonical != self.requested
                         && (status == 404 || code == "invalid_request") =>
                 {
-                    self.client.snapshot(&self.canonical).await
+                    self.client
+                        .snapshot_with_progress(&self.canonical, &download)
+                        .await
                 }
                 result => result,
             }
@@ -43,6 +56,12 @@ impl SnapshotSource for RemoteIndexSource {
             .snapshot
             .ok_or_else(|| format!("no committed index exists for {}", self.requested.display()))?
             .into_snapshot()?;
+        progress.set_progress(LoadingProgress {
+            kind: LoadingKind::RemoteIndex,
+            completed: 0,
+            total: Some(snapshot.root().descendants.files),
+        });
+        progress.set_total(snapshot.root().descendants.files);
         for entry in snapshot.entries() {
             if entry.kind == EntryKind::File {
                 progress.advance(1);

@@ -556,6 +556,13 @@ pub(super) fn open(
     let mut root = std::path::absolute(&path)?;
     let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let runtime = runtime()?;
+    let download = |completed, total| {
+        tracker.update(
+            zdirstat::loading::LoadingKind::RemoteIndexBytes,
+            completed,
+            total,
+        );
+    };
     if direct_service_supports(&client, &root)
         || (canonical != root && direct_service_supports(&client, &canonical) && {
             root = canonical.clone();
@@ -570,12 +577,12 @@ pub(super) fn open(
     }
     let cached = runtime
         .block_on(async {
-            match client.snapshot(&root).await {
+            match client.snapshot_with_progress(&root, &download).await {
                 Err(api::Error::Response { status, code, .. })
                     if canonical != root && (status == 404 || code == "invalid_request") =>
                 {
                     root = canonical;
-                    client.snapshot(&root).await
+                    client.snapshot_with_progress(&root, &download).await
                 }
                 result => result,
             }
@@ -593,6 +600,8 @@ pub(super) fn open(
         return Ok((snapshot, catch_up));
     }
 
+    tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
+
     let snapshot = runtime.block_on(async {
         match client
             .refresh(&root)
@@ -606,7 +615,7 @@ pub(super) fn open(
             }
             RefreshReply::Fresh => {
                 let current = client
-                    .snapshot(&root)
+                    .snapshot_with_progress(&root, &download)
                     .await
                     .map_err(|error| connect_error(&client, error))?;
                 if let Some(snapshot) = current.snapshot {
@@ -1091,15 +1100,37 @@ async fn first_snapshot(
             Err(error) if retryable(&error) => {}
             Err(error) => return Err(connect_error(client, error)),
         }
-        match timeout_at(deadline, client.snapshot(root))
-            .await
-            .map_err(|_| expired())?
-        {
+        let fetch = async {
+            if let Some(tracker) = tracker {
+                let report = |completed, total| {
+                    tracker.update(
+                        zdirstat::loading::LoadingKind::RemoteIndexBytes,
+                        completed,
+                        total,
+                    );
+                };
+                client.snapshot_with_progress(root, &report).await
+            } else {
+                client.snapshot(root).await
+            }
+        };
+        match timeout_at(deadline, fetch).await.map_err(|_| expired())? {
             Ok(latest) => {
                 if let Some(snapshot) = latest.snapshot {
                     return snapshot.into_snapshot().map_err(|error| error.to_string());
                 }
                 after = latest.watermark;
+                if let Some(tracker) = tracker {
+                    let loading = last_progress
+                        .as_ref()
+                        .and_then(|progress| progress.loading)
+                        .unwrap_or(zdirstat::loading::LoadingProgress {
+                            kind: zdirstat::loading::LoadingKind::RemoteIndex,
+                            completed: 0,
+                            total: None,
+                        });
+                    tracker.update(loading.kind, loading.completed, loading.total);
+                }
             }
             Err(error) if retryable(&error) => {}
             Err(error) => return Err(connect_error(client, error)),

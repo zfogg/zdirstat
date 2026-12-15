@@ -32,6 +32,7 @@ def main():
         sample.write_bytes(b"x" * 32)
         busy = "--busy-race" in sys.argv[2:]
         no_directory = "--legacy-no-directory" in sys.argv[2:]
+        live_cli = "--live-cli" in sys.argv[2:]
         race = (
             busy or "--revision-race" in sys.argv[2:] or "--legacy-race" in sys.argv[2:]
         )
@@ -122,7 +123,11 @@ def main():
 
                 def forward(self):
                     body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                    time.sleep(1.1 if self.path == "/v1/scoped-snapshot" else 0.4)
+                    time.sleep(
+                        1.1
+                        if self.path in ("/v1/scoped-snapshot", "/v1/snapshot")
+                        else 0.4
+                    )
                     if (
                         no_directory
                         and race_enabled.is_set()
@@ -191,7 +196,7 @@ def main():
                         self.send_header("Content-Length", str(len(data)))
                         self.end_headers()
                         if (
-                            self.path == "/v1/scoped-snapshot"
+                            self.path in ("/v1/scoped-snapshot", "/v1/snapshot")
                             and response.status == 200
                         ):
                             step = max(1, (len(data) + 7) // 8)
@@ -274,7 +279,7 @@ def main():
                 subprocess.list2cmdline(
                     [
                         str(binary),
-                        "--indexed",
+                        *([] if live_cli else ["--indexed"]),
                         "--server",
                         address,
                         "--metric",
@@ -317,19 +322,16 @@ def main():
                 or expected_size not in output
                 or (
                     not no_directory
+                    and not live_cli
                     and not re.search(r"Loading index from server\s+0/1", output)
                 )
-                or (
-                    not no_directory
-                    and not any(0 < loaded < total for loaded, total in downloads)
-                )
+                or (not any(0 < loaded < total for loaded, total in downloads))
             ):
                 raise RuntimeError(
                     f"remote CLI loading failed: exit={terminal.exitstatus}, frames={frames}, output={output!r}"
                 )
             print("PASS: remote CLI loading animates before its indexed output")
-            if not no_directory:
-                print("PASS: remote CLI reports intermediate download-byte progress")
+            print("PASS: remote CLI reports intermediate download-byte progress")
             if race and (
                 len(scoped_statuses) < 2
                 or ("--revision-race" in sys.argv[2:] and 409 not in scoped_statuses)

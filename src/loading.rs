@@ -196,6 +196,8 @@ pub trait LoadingSource: Send + Sync {
 
 /// Receives progress without tying a producer to a particular terminal or UI.
 pub trait LoadingReporter: Send + Sync {
+    /// Change phase and absolute progress when a source changes its units.
+    fn set_progress(&self, _progress: LoadingProgress) {}
     /// Set the number of items expected from the selected source, when known.
     /// Sources that cannot know a total may leave it unset.
     fn set_total(&self, _total: u64) {}
@@ -259,6 +261,10 @@ impl LoadingSource for LoadingTracker {
 }
 
 impl LoadingReporter for LoadingTracker {
+    fn set_progress(&self, progress: LoadingProgress) {
+        self.update(progress.kind, progress.completed, progress.total);
+    }
+
     fn set_total(&self, total: u64) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.total = Some(total);
