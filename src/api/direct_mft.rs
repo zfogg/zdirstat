@@ -3774,6 +3774,15 @@ impl DirectRequestSender {
             .lock()
             .map_err(|_| io::Error::other("direct MFT retirement fence unavailable"))?
             .clone();
+        if self
+            .startup
+            .continuity
+            .load(std::sync::atomic::Ordering::Acquire)
+            == CONTINUITY_OBSERVED
+            && fence.is_none()
+        {
+            return Err(io::Error::other("direct MFT retirement fence unavailable"));
+        }
         let stopped = self.stopped.clone();
         let startup = self.startup.clone();
         Ok(std::sync::Arc::new(move || {
@@ -4812,6 +4821,8 @@ mod tests {
         let signal = watch.signal();
         let baseline = signal.generation().unwrap();
         let (sender, requests) = direct_request_channel(1).unwrap();
+        sender.mark_test_observed();
+        assert!(sender.retirement_guard().is_err());
         *requests.startup.retirement_fence.lock().unwrap() = Some((signal, baseline));
         let guard = sender.retirement_guard().unwrap();
         assert!(!guard());
