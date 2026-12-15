@@ -30,6 +30,14 @@ const MAX_BATCH_PATH_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_DIRECT_ROOTS: usize = 256;
 pub(crate) const MAX_DIRECT_ROOT_BYTES: usize = 32 * 1024;
 
+fn check_request_cancelled(cancelled: &mut dyn FnMut() -> ControlFlow<()>) -> io::Result<()> {
+    if cancelled().is_break() {
+        Err(io::ErrorKind::Interrupted.into())
+    } else {
+        Ok(())
+    }
+}
+
 fn valid_name(name: &std::ffi::OsStr) -> bool {
     let mut components = std::path::Path::new(name).components();
     name.len() <= MAX_NAME_BYTES
@@ -2148,6 +2156,7 @@ impl<S: FencedMft, R: std::ops::Deref<Target = S>> DirectFileRefresh<S, R> {
             if page.checkpoint != self.checkpoint {
                 return Err(io::Error::other("MFT directory refresh checkpoint changed"));
             }
+            check_request_cancelled(&mut cancelled)?;
             self.names
                 .execute_batch("BEGIN")
                 .map_err(temporary_sqlite_error)?;
@@ -2204,6 +2213,7 @@ impl<S: FencedMft, R: std::ops::Deref<Target = S>> DirectFileRefresh<S, R> {
                     observation: item,
                 });
             }
+            check_request_cancelled(&mut cancelled)?;
             self.names
                 .execute_batch("COMMIT")
                 .map_err(temporary_sqlite_error)?;
@@ -2216,6 +2226,7 @@ impl<S: FencedMft, R: std::ops::Deref<Target = S>> DirectFileRefresh<S, R> {
             if source.checkpoint()? != self.checkpoint {
                 return Err(io::Error::other("MFT directory refresh checkpoint changed"));
             }
+            check_request_cancelled(&mut cancelled)?;
             self.cursor = page.next;
             if self.cursor.is_some() {
                 return Ok(DirectFilePage {
@@ -2423,7 +2434,9 @@ impl ProvisionalTotals {
         source: &impl FencedMft,
         replacements: &[(u64, DirectFileTotals)],
     ) -> io::Result<()> {
-        self.replace_direct_files_checked(source, replacements, false)
+        self.replace_direct_files_checked(source, replacements, false, &mut || {
+            ControlFlow::Continue(())
+        })
     }
 
     fn replace_direct_files_checked(
@@ -2431,11 +2444,13 @@ impl ProvisionalTotals {
         source: &impl FencedMft,
         replacements: &[(u64, DirectFileTotals)],
         allow_observed: bool,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
     ) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::other("MFT aggregate must be restarted"));
         }
         let result = (|| {
+            check_request_cancelled(cancelled)?;
             if self.checkpoint.continuity != DirectContinuity::Fenced
                 && !(allow_observed && self.checkpoint.continuity == DirectContinuity::Observed)
             {
@@ -2456,6 +2471,7 @@ impl ProvisionalTotals {
             let mut changes = HashMap::<u64, ProvisionalDirectory>::new();
             let mut replaced = HashSet::new();
             for &(id, replacement) in replacements {
+                check_request_cancelled(cancelled)?;
                 if !replaced.insert(id) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -2479,6 +2495,7 @@ impl ProvisionalTotals {
                 let mut seen = HashSet::new();
                 let mut current = Some(id);
                 while let Some(entry) = current {
+                    check_request_cancelled(cancelled)?;
                     if seen.len() >= 4096 || !seen.insert(entry) {
                         return Err(io::Error::other("invalid MFT aggregate ancestry"));
                     }
@@ -2549,12 +2566,15 @@ impl ProvisionalTotals {
             self.store.batch("BEGIN")?;
             let write = (|| {
                 for (entry, directory) in changes {
+                    check_request_cancelled(cancelled)?;
                     self.store.put(entry, directory)?;
                 }
                 if source.checkpoint()? != self.checkpoint {
                     return Err(io::Error::other("MFT aggregate checkpoint changed"));
                 }
+                check_request_cancelled(cancelled)?;
                 self.store.batch("COMMIT")?;
+                check_request_cancelled(cancelled)?;
                 if source.checkpoint()? != self.checkpoint {
                     return Err(io::Error::other("MFT aggregate checkpoint changed"));
                 }
@@ -4217,13 +4237,14 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         &mut self,
         max_work: usize,
         max_children: usize,
-        cancelled: impl FnMut() -> ControlFlow<()>,
+        mut cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
         self.ensure_active()?;
         let mut batch = self.file_batch.take().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotFound, "MFT file batch is not active")
         })?;
         let result = (|| {
+            check_request_cancelled(&mut cancelled)?;
             (batch.guard)()?;
             if batch.current.is_none() {
                 let id = batch
@@ -4233,8 +4254,10 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 self.begin_directory_refresh_checked(id, batch.allow_observed)?;
                 batch.current = Some(id);
             }
-            let page = self.step_fenced_directory_refresh(max_work, max_children, cancelled)?;
+            let page =
+                self.step_fenced_directory_refresh(max_work, max_children, &mut cancelled)?;
             for item in page.observations {
+                check_request_cancelled(&mut cancelled)?;
                 if let Some(mut expected) = batch.expected.remove(&item.link) {
                     let old = &expected.observation;
                     let new = &item.observation;
@@ -4274,7 +4297,9 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 &*self.source,
                 &batch.replacements,
                 batch.allow_observed,
+                &mut cancelled,
             )?;
+            check_request_cancelled(&mut cancelled)?;
             (batch.guard)()?;
             if self.source.checkpoint()? != self.traversal.checkpoint {
                 return Err(io::Error::new(
@@ -9497,6 +9522,38 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_during_replacement_invalidates_aggregate() {
+        let source = source();
+        for temporary in [false, true] {
+            let checkpoint = source.checkpoint().unwrap();
+            let mut totals = if temporary {
+                ProvisionalTotals::temporary(checkpoint).unwrap()
+            } else {
+                ProvisionalTotals::new(checkpoint, 4).unwrap()
+            };
+            let replacement = DirectFileTotals {
+                files: 1,
+                ..Default::default()
+            };
+            let checks = Cell::new(0);
+            let error = totals
+                .replace_direct_files_checked(&source, &[(1, replacement)], false, &mut || {
+                    checks.set(checks.get() + 1);
+                    if checks.get() == 5 {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                })
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            assert_eq!(checks.get(), 5);
+            assert!(totals.failed);
+            assert!(totals.get(&source, 1).is_err());
+        }
+    }
+
+    #[test]
     fn temporary_aggregate_preserves_sqlite_full_error() {
         let source = source();
         let mut totals = ProvisionalTotals::temporary(source.checkpoint().unwrap()).unwrap();
@@ -9752,9 +9809,12 @@ mod tests {
     #[test]
     fn session_refresh_is_bounded_resumable_and_invalidates_on_cancellation() {
         use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+        let observed = std::rc::Rc::new(Cell::new(false));
+        let mark_observed = observed.clone();
         let source = WithMetadata::new(
             source(),
-            |parent: &Path, link: &LinkIdentity| {
+            move |parent: &Path, link: &LinkIdentity| {
+                mark_observed.set(true);
                 Ok(crate::scan::Observation {
                     path: parent.join(&link.name),
                     kind: EntryKind::File,
@@ -9809,11 +9869,19 @@ mod tests {
         }
         assert_eq!(count, 2);
         session.begin_fenced_directory_refresh(1).unwrap();
-        assert!(
-            session
-                .step_fenced_directory_refresh(3, 1, || ControlFlow::Break(()))
-                .is_err()
-        );
+        observed.set(false);
+        let error = session
+            .step_fenced_directory_refresh(3, 1, || {
+                if observed.get() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .err()
+            .expect("cancellation after metadata observation must reject the page");
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(observed.get());
         assert!(DirectQuery::verify(&session).is_err());
     }
 
