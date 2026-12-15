@@ -101,6 +101,10 @@ an already-running managed service and checks file creation, resize, rename, and
 deletion. Use a disposable indexed root containing `sample.txt`; the test creates
 and removes `managed-live-update.bin` and `managed-live-renamed.bin` and refuses
 to overwrite an existing file.
+`uv run tests/separate_index_server_smoke.py BINARY --preview --reconnect`
+exercises separate indexer/server live updates, forced refresh, and recovery.
+On a fixture volume where raw MFT is unavailable, add `--expect-mft-fallback`
+to request MFT and verify the fallback diagnostic before those checks.
 `uv run tests/live_first_scan_console.py target/debug/zdirstat.exe` (use
 `target/debug/zdirstat` on Unix) checks that a paced first service scan displays progress and a partial TUI map before
 commit, then follows a file created after the handoff. Pass `--subdirectory`

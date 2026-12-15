@@ -2,7 +2,10 @@
 # requires-python = ">=3.10,<3.16"
 # dependencies = ["websockets>=12,<16"]
 # ///
-"""Opt-in real-process smoke test: uv run tests/separate_index_server_smoke.py BINARY."""
+"""Opt-in real-process smoke test: uv run tests/separate_index_server_smoke.py BINARY.
+
+Use --expect-mft-fallback only where the fixture volume cannot use raw MFT.
+"""
 
 import asyncio
 import contextlib
@@ -206,7 +209,7 @@ def main():
             str(binary),
             "index",
             "--scan-method",
-            "walk",
+            "mft" if "--expect-mft-fallback" in sys.argv[2:] else "walk",
             "--root",
             str(root),
             "--index-file",
@@ -254,6 +257,17 @@ def main():
                 time.sleep(0.05)
             else:
                 raise TimeoutError("indexer did not commit the initial file")
+            if "--expect-mft-fallback" in sys.argv[2:]:
+                indexer_log.flush()
+                diagnostics = pathlib.Path(indexer_log.name).read_text(encoding="utf-8")
+                if (
+                    "direct MFT unavailable" not in diagnostics
+                    or "using walk" not in diagnostics
+                ):
+                    raise AssertionError(
+                        f"expected MFT fallback diagnostic: {diagnostics}"
+                    )
+                print("PASS: separate indexer fell back from MFT to walk")
             server = subprocess.Popen(
                 [str(binary), "server", "--port", "0", "--index-file", str(database)],
                 stdout=subprocess.PIPE,
