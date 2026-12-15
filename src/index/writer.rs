@@ -89,6 +89,17 @@ impl Refresh {
         } = staged;
         let root_key = NativePath::new(root);
         let scan_key = NativePath::new(path);
+        // A fresh root has no prior observations to reconcile. Test once in
+        // the pinned read transaction instead of looking up every new path.
+        let mut has_prior = false;
+        VisitRootEntries::builder()
+            .root(&root_key.0)
+            .lower(&[])
+            .build()
+            .visit::<Error>(&read.connection, |_| {
+                has_prior = true;
+                Ok(std::ops::ControlFlow::Break(()))
+            })?;
         let missing_root = stage.find(path)?.is_none();
         if missing_root && by_path(&read.connection, &root_key, &scan_key)?.is_none() {
             return Err(
@@ -104,7 +115,11 @@ impl Refresh {
             check_cancelled()?;
             let entry = &node.entry;
             let key = NativePath::new(&entry.path);
-            let previous = by_path(&read.connection, &root_key, &key)?;
+            let previous = if has_prior {
+                by_path(&read.connection, &root_key, &key)?
+            } else {
+                None
+            };
             let parent_path = node
                 .parent
                 .map(|position| {
