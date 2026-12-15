@@ -45,6 +45,8 @@ def main():
         root.mkdir()
         requested = root if "--root-view" in sys.argv[2:] else root / "nested"
         requested.mkdir(exist_ok=True)
+        if requested != root:
+            (root / "outside-sibling.txt").write_bytes(b"y" * 97)
         sample = requested / "sample.txt"
         sample.write_bytes(b"x" * 32)
         server = subprocess.Popen(
@@ -94,6 +96,30 @@ def main():
                 ),
                 server,
             )
+
+            cli = subprocess.run(
+                [
+                    str(binary),
+                    "--indexed",
+                    "--server",
+                    endpoint,
+                    "--metric",
+                    "apparent",
+                    str(requested),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=20,
+            )
+            if cli.returncode or "32 B" not in cli.stdout:
+                raise RuntimeError(
+                    f"indexed CLI could not open requested directory: {cli.stdout}\n{cli.stderr}"
+                )
+            if requested != root and "outside-sibling.txt" in cli.stdout:
+                raise RuntimeError(
+                    "indexed CLI included an entry outside the requested directory"
+                )
 
             command = [
                 str(binary),

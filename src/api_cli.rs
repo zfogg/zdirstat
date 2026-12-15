@@ -781,13 +781,30 @@ pub(super) fn open_existing(
             ))
             .map_err(|error| connect_error(&client, error).into());
     }
+    let initial = existing_remote_directory(&client, &root, &canonical)?;
+    let (source_root, source_canonical) = initial.as_ref().map_or_else(
+        || (root.clone(), canonical.clone()),
+        |initial| (initial.source.path.clone(), initial.source.path.clone()),
+    );
     let mut source = api::source::RemoteIndexSource {
         client: client.clone(),
-        requested: root,
-        canonical,
+        requested: source_root,
+        canonical: source_canonical,
     };
-    source.load(tracker.as_ref(), &mut |_| std::ops::ControlFlow::Continue(()))
-        .map_err(|error| format!("indexed API {}: {error}. Start the service or foreground server and check the endpoint and TLS settings", client.endpoint()).into())
+    let snapshot = source
+        .load(tracker.as_ref(), &mut |_| std::ops::ControlFlow::Continue(()))
+        .map_err(|error| format!("indexed API {}: {error}. Start the service or foreground server and check the endpoint and TLS settings", client.endpoint()))?;
+    if let Some(initial) = initial {
+        let entry = snapshot
+            .entries()
+            .find(|entry| entry.id == initial.directory.id && entry.path == initial.directory.path)
+            .ok_or("requested indexed directory changed while loading; retry")?;
+        snapshot
+            .subtree(entry.id)
+            .ok_or_else(|| "requested indexed directory is unavailable".into())
+    } else {
+        Ok(snapshot)
+    }
 }
 
 pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
