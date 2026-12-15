@@ -19,7 +19,7 @@ binary = pathlib.Path(sys.argv[1]).resolve(strict=True)
 if os.name == "nt" or os.geteuid() == 0:
     raise RuntimeError("requires non-root Unix")
 with tempfile.TemporaryDirectory(prefix="zdirstat-partial-probe-") as tmp:
-    tmp = pathlib.Path(tmp)
+    tmp = pathlib.Path(tmp).resolve()
     root = tmp / "root"
     blocked = root / "blocked"
     blocked.mkdir(parents=True)
