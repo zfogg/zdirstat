@@ -312,7 +312,10 @@ fn foreground_indexers_reject_unreadable_root_before_creating_state() {
 #[cfg(target_os = "linux")]
 #[test]
 fn user_install_without_start_registers_and_preserves_existing_config() {
-    use std::{fs, os::unix::fs::PermissionsExt};
+    use std::{
+        fs,
+        os::unix::{ffi::OsStringExt, fs::PermissionsExt},
+    };
 
     if zdirstat::util::elevation::is_elevated().unwrap() {
         return;
@@ -324,8 +327,17 @@ fn user_install_without_start_registers_and_preserves_existing_config() {
     let config_home = temporary.path().join("config");
     let data_home = temporary.path().join("data");
     let state_home = temporary.path().join("state");
+    let binary = temporary
+        .path()
+        .join(std::ffi::OsString::from_vec(b"zdirstat-\xff".to_vec()));
+    let temp_home = temporary
+        .path()
+        .join(std::ffi::OsString::from_vec(b"tmp-\xfe".to_vec()));
     fs::create_dir(&root).unwrap();
     fs::create_dir(&commands).unwrap();
+    fs::create_dir(&temp_home).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_zdirstat"), &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
     let systemctl = commands.join("systemctl");
     fs::write(
         &systemctl,
@@ -338,12 +350,13 @@ fn user_install_without_start_registers_and_preserves_existing_config() {
     )
     .unwrap();
     let install = |selected_root: &std::path::Path, fail_stop: bool| {
-        Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        Command::new(&binary)
             .args(["service", "install", "--user", "--start=false", "--root"])
             .arg(selected_root)
             .env("XDG_CONFIG_HOME", &config_home)
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_STATE_HOME", &state_home)
+            .env("TMPDIR", &temp_home)
             .env("ZDIRSTAT_TEST_CALLS", &calls)
             .env("ZDIRSTAT_TEST_FAIL_STOP", if fail_stop { "1" } else { "0" })
             .env("PATH", &path)

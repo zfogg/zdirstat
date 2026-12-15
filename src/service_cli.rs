@@ -13,6 +13,13 @@ fn boolean(name: &'static str) -> Arg {
         .action(ArgAction::Set)
 }
 
+#[cfg(not(windows))]
+fn path_option(name: &str, path: &std::path::Path) -> std::ffi::OsString {
+    let mut argument = std::ffi::OsString::from(name);
+    argument.push(path.as_os_str());
+    argument
+}
+
 fn service_name(value: &str) -> Result<String, String> {
     let bytes = value.as_bytes();
     if bytes.is_empty()
@@ -456,8 +463,8 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         if verb == "install" {
             child
                 .arg(format!("--install={scope}"))
-                .arg(format!("--binary={}", std::env::current_exe()?.display()))
-                .arg(format!("--config={}", config.as_ref().unwrap().display()))
+                .arg(path_option("--binary=", &std::env::current_exe()?))
+                .arg(path_option("--config=", config.as_ref().unwrap()))
                 .arg("--validate-config");
             if options.get_one::<PathBuf>("root").is_some() {
                 child.arg("--check-root");
