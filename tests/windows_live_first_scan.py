@@ -130,6 +130,8 @@ def main():
             requests = queue.Queue()
             inject_conflict = "--inject-conflict" in sys.argv[2:]
             injected = threading.Event()
+            disconnect_stream = "--disconnect-stream" in sys.argv[2:]
+            disconnected = threading.Event()
             injection_lock = threading.Lock()
             port = int(endpoint.rsplit(":", 1)[1])
 
@@ -145,10 +147,9 @@ def main():
                             requests.put(line)
                             with injection_lock:
                                 should_inject = (
-                                    inject_conflict
-                                    and not injected.is_set()
-                                    and line.startswith(b"POST /v1/directory ")
-                                )
+                                    (inject_conflict and not injected.is_set())
+                                    or (disconnect_stream and not disconnected.is_set())
+                                ) and line.startswith(b"POST /v1/directory ")
                                 if should_inject:
                                     injected.set()
                             if should_inject:
@@ -161,6 +162,15 @@ def main():
                                 )
                                 return
                             upstream.sendall(first)
+                            with injection_lock:
+                                should_disconnect = (
+                                    disconnect_stream
+                                    and not disconnected.is_set()
+                                    and line.startswith(b"GET /v1/stream?")
+                                    and b"preview=true" in line
+                                )
+                                if should_disconnect:
+                                    disconnected.set()
                             peers = (self.request, upstream)
                             while True:
                                 readable, _, _ = select.select(peers, [], [], 10)
@@ -173,6 +183,8 @@ def main():
                                         if source is self.request
                                         else self.request
                                     ).sendall(data)
+                                    if should_disconnect and source is upstream:
+                                        return
                     except OSError:
                         return
 
@@ -272,6 +284,18 @@ def main():
                     ):
                         raise AssertionError(
                             "initial view requested an extra forced scan"
+                        )
+                    if disconnect_stream and (
+                        not disconnected.is_set()
+                        or sum(
+                            line.startswith(b"GET /v1/stream?")
+                            and b"preview=true" in line
+                            for line in observed
+                        )
+                        < 2
+                    ):
+                        raise AssertionError(
+                            f"preview stream did not reconnect after the injected disconnect: dropped={disconnected.is_set()} streams={[line for line in observed if b'/v1/stream?' in line]}"
                         )
                     print(
                         "PASS: committed view updates after a subsequent file creation"

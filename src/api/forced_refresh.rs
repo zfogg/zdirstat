@@ -322,12 +322,59 @@ pub(crate) async fn stream_initial_scan_browsing(
     directory: Arc<Mutex<PreviewBrowse>>,
     mut publish: impl FnMut(ForcedRefreshUpdate),
 ) -> Result<ForcedRefreshResult, String> {
-    let initial = client.status().await.map_err(|error| error.to_string())?;
+    loop {
+        match initial_scan_attempt(client, root, scope, &directory, &mut publish).await {
+            Ok(result) => return Ok(result),
+            Err(InitialScanError::Fatal(error)) => return Err(error),
+            Err(InitialScanError::Retry(error)) => {
+                publish(ForcedRefreshUpdate::Clear);
+                publish(ForcedRefreshUpdate::Problem(format!(
+                    "Initial scan reconnecting: {error}"
+                )));
+                if let Ok(mut selected) = directory.lock() {
+                    *selected = PreviewBrowse::default();
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+    }
+}
+
+enum InitialScanError {
+    Retry(String),
+    Fatal(String),
+}
+
+impl InitialScanError {
+    fn api(error: super::Error) -> Self {
+        let retry = matches!(
+            &error,
+            super::Error::Transport(_)
+                | super::Error::Timeout
+                | super::Error::Disconnected
+                | super::Error::UnexpectedRevision { .. }
+        ) || matches!(&error, super::Error::Response { status, .. } if *status == 429 || *status >= 500);
+        if retry {
+            Self::Retry(error.to_string())
+        } else {
+            Self::Fatal(error.to_string())
+        }
+    }
+}
+
+async fn initial_scan_attempt(
+    client: &Client,
+    root: &Path,
+    scope: &Path,
+    directory: &Arc<Mutex<PreviewBrowse>>,
+    publish: &mut impl FnMut(ForcedRefreshUpdate),
+) -> Result<ForcedRefreshResult, InitialScanError> {
+    let initial = client.status().await.map_err(InitialScanError::api)?;
     let mut cursor = initial.watermark;
     let mut stream = client
         .subscribe_preview(cursor)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(InitialScanError::api)?;
     let active = initial.progress.iter().any(|progress| {
         dunce::simplified(&progress.root) == dunce::simplified(root)
             && matches!(
@@ -342,10 +389,10 @@ pub(crate) async fn stream_initial_scan_browsing(
             dunce::simplified(&item.root) == dunce::simplified(root) && item.revision == Revision(0)
         })
     {
-        client
-            .refresh(root)
-            .await
-            .map_err(|error| error.to_string())?;
+        let reply = client.refresh(root).await.map_err(InitialScanError::api)?;
+        if reply == super::RefreshReply::Busy {
+            return Err(InitialScanError::Retry("refresh queue is full".into()));
+        }
     }
     let mut current: Option<(String, u64, Revision, super::PreviewDescriptor)> = None;
     let mut task = tokio::task::JoinSet::<(
@@ -364,7 +411,7 @@ pub(crate) async fn stream_initial_scan_browsing(
                     && let Some((instance, generation, base, descriptor)) = &current
                     && request.instance == *instance && request.generation == *generation
                     && request.epoch == descriptor.epoch && *base == cursor
-                    && matches_browse_request(Some(&directory), browse)
+                    && matches_browse_request(Some(directory), browse)
                 {
                     match page {
                         Ok(Some(page)) if super::bridge::proxy::valid_preview_page(&request, &page) => {
@@ -373,27 +420,30 @@ pub(crate) async fn stream_initial_scan_browsing(
                             publish(ForcedRefreshUpdate::Paged { instance: instance.clone(), root: root.to_path_buf(), generation: *generation, descriptor, page: Some(page), page_request: Some(browse) });
                         }
                         Ok(None) => { requested = None; }
-                        Err(super::Error::Protocol(error)) => return Err(error),
+                        Err(super::Error::Protocol(error)) => return Err(InitialScanError::Fatal(error)),
                         _ => { requested = None; }
                     }
                 }
             }
             _ = poll.tick() => {
-                let status = client.status().await.map_err(|error| error.to_string())?;
-                let selected = status.roots.iter().find(|item| dunce::simplified(&item.root) == dunce::simplified(root)).ok_or("configured root disappeared")?;
+                let status = client.status().await.map_err(InitialScanError::api)?;
+                let selected = status.roots.iter().find(|item| dunce::simplified(&item.root) == dunce::simplified(root)).ok_or_else(|| InitialScanError::Retry("configured root is temporarily unavailable".into()))?;
                 if selected.revision != Revision(0) {
                     match client.resolve_directory_scope(root, scope, status.watermark, 4096).await {
                         Ok(Some(_)) => return Ok(ForcedRefreshResult::Paged { root: root.to_path_buf(), watermark: status.watermark }),
                         Ok(None) => {},
                         Err(error) if error.watermark_changed() => continue,
-                        Err(error) => return Err(error.to_string()),
+                        Err(error) => return Err(InitialScanError::api(error)),
                     }
                     if status.progress.iter().any(|progress| dunce::simplified(&progress.root) == dunce::simplified(root) && progress.phase == super::RefreshPhase::Complete) {
-                        return Err("requested directory was not observed during the initial scan".into());
+                        return Err(InitialScanError::Fatal("requested directory was not observed during the initial scan".into()));
                     }
                 }
+                if selected.revision == Revision(0) && selected.configured == Some(false) {
+                    return Err(InitialScanError::Retry("indexer is temporarily unavailable".into()));
+                }
                 if let Some(failed) = status.progress.iter().find(|progress| dunce::simplified(&progress.root) == dunce::simplified(root) && progress.phase == super::RefreshPhase::Failed) {
-                    return Err(format!("initial scan failed: {}", failed.message.as_deref().unwrap_or("see daemon logs")));
+                    return Err(InitialScanError::Fatal(format!("initial scan failed: {}", failed.message.as_deref().unwrap_or("see daemon logs"))));
                 }
                 if let Some((instance, generation, base, descriptor)) = &current {
                     let browse = directory.lock().map(|value| *value).unwrap_or_default();
@@ -407,35 +457,35 @@ pub(crate) async fn stream_initial_scan_browsing(
                 }
             }
             event = stream.recv_deferred() => {
-                match event.map_err(|error| format!("initial scan stream disconnected: {error}"))? {
+                match event.map_err(InitialScanError::api)? {
                     StreamEvent::Preview { instance, generation, base, root: preview_root, paged, problem, snapshot } if dunce::simplified(&preview_root) == dunce::simplified(root) && base == cursor => {
                         if current.as_ref().is_some_and(|(old_instance, old_generation, _, _)| old_instance == &instance && generation < *old_generation) { continue; }
                         if let Some(problem) = problem { publish(ForcedRefreshUpdate::Problem(problem)); }
                         if let Some(descriptor) = paged {
                             let changed = current.as_ref().is_none_or(|(old_instance, old_generation, old_base, old)| old_instance != &instance || *old_generation != generation || *old_base != base || old.epoch != descriptor.epoch);
-                            if changed { task.abort_all(); reset_browse(Some(&directory), &mut requested); last = None; publish(ForcedRefreshUpdate::Clear); }
+                            if changed { task.abort_all(); reset_browse(Some(directory), &mut requested); last = None; publish(ForcedRefreshUpdate::Clear); }
                             current = Some((instance.clone(), generation, base, descriptor.clone()));
                             requested = None;
                             publish(ForcedRefreshUpdate::Paged { instance, root: preview_root, generation, descriptor, page: None, page_request: None });
                         } else if let Some(snapshot) = snapshot {
-                            let snapshot = snapshot.into_snapshot().map_err(|error| error.to_string())?;
-                            if dunce::simplified(&snapshot.root().path) != dunce::simplified(root) { return Err("initial scan preview returned a different root".into()); }
+                            let snapshot = snapshot.into_snapshot().map_err(|error| InitialScanError::Fatal(error.to_string()))?;
+                            if dunce::simplified(&snapshot.root().path) != dunce::simplified(root) { return Err(InitialScanError::Fatal("initial scan preview returned a different root".into())); }
                             publish(ForcedRefreshUpdate::Preview(snapshot));
                         } else { current = None; task.abort_all(); publish(ForcedRefreshUpdate::Clear); }
                     }
                     StreamEvent::Commit { commit } => {
-                        if commit.revision != Revision(cursor.0.saturating_add(1)) { return Err("initial scan stream has a revision gap".into()); }
-                        stream.acknowledge(commit.revision).await.map_err(|error| error.to_string())?;
+                        if commit.revision != Revision(cursor.0.saturating_add(1)) { return Err(InitialScanError::Retry("initial scan stream has a revision gap".into())); }
+                        stream.acknowledge(commit.revision).await.map_err(InitialScanError::api)?;
                         cursor = commit.revision;
                         current = None; task.abort_all(); publish(ForcedRefreshUpdate::Clear);
                     }
                     StreamEvent::CommitPaged { revision } => {
-                        if revision != Revision(cursor.0.saturating_add(1)) { return Err("initial scan stream has a revision gap".into()); }
-                        stream.acknowledge(revision).await.map_err(|error| error.to_string())?;
+                        if revision != Revision(cursor.0.saturating_add(1)) { return Err(InitialScanError::Retry("initial scan stream has a revision gap".into())); }
+                        stream.acknowledge(revision).await.map_err(InitialScanError::api)?;
                         cursor = revision;
                         current = None; task.abort_all(); publish(ForcedRefreshUpdate::Clear);
                     }
-                    StreamEvent::Resnapshot { .. } => return Err("initial scan stream lost its revision history".into()),
+                    StreamEvent::Resnapshot { .. } => return Err(InitialScanError::Retry("initial scan stream lost its revision history".into())),
                     _ => {}
                 }
             }

@@ -100,8 +100,9 @@ subdirectories request refresh while `--indexed` remains read-only.
 a paced first service scan displays progress and a partial TUI map before
 commit, then follows a file created after the handoff. Pass `--subdirectory`
 to exercise the scoped preview and verify that it does not force another scan;
-add `--separate` to run the indexer and server as independent processes, and
-`--inject-conflict` to check recovery from a directory revision conflict.
+add `--separate` to run the indexer and server as independent processes,
+`--inject-conflict` to check recovery from a directory revision conflict, or
+`--disconnect-stream` to interrupt and reconnect the preview WebSocket.
 On Linux, `python tests/partial_index_probe.py target/debug/zdirstat --automatic`
 checks recovery after a denied directory becomes readable and verifies that
 later changes in that directory are indexed. Run it as a non-root user.
