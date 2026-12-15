@@ -298,6 +298,15 @@ def main():
                     "--index-file",
                     str(temp / "state" / "index.sqlite3"),
                 ]
+                if "--local-access" in sys.argv[2:]:
+                    command.extend(
+                        [
+                            "--local-file-actions",
+                            "--trust-local-cleanup-index",
+                            "--trust-local-cleanup-root",
+                            str(requested),
+                        ]
+                    )
             terminal = PtyProcess.spawn(
                 subprocess.list2cmdline(command),
                 dimensions=(35, 100),

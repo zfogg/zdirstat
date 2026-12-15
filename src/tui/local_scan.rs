@@ -367,7 +367,13 @@ pub(super) struct LocalScanAuthority {
     pub ntfs_mft: bool,
 }
 
-type OpenedLocalIndex = Arc<Mutex<Option<(crate::api::LocalIndex, crate::api::LocalDirectory)>>>;
+pub(super) struct OpenedLocalIndexData {
+    pub local: crate::api::LocalIndex,
+    pub initial: crate::api::LocalDirectory,
+    pub file_root: Option<PathBuf>,
+    pub cleanup_roots: Vec<crate::cleanup::NativeCleanupRoot>,
+}
+type OpenedLocalIndex = Arc<Mutex<Option<OpenedLocalIndexData>>>;
 
 #[derive(Clone)]
 pub(super) struct PagedLocalReady {
@@ -1293,7 +1299,11 @@ impl LocalScanFeed {
     }
 
     /// Open and resolve a read-only index without blocking the terminal thread.
-    pub fn start_existing_index(root: PathBuf, database: PathBuf) -> io::Result<Self> {
+    pub fn start_existing_index(
+        root: PathBuf,
+        database: PathBuf,
+        access: super::terminal::LocalIndexAccess,
+    ) -> io::Result<Self> {
         let initial = LocalScanView {
             snapshot: Some(Self::placeholder(&root)?),
             paged_ready: None,
@@ -1315,25 +1325,47 @@ impl LocalScanFeed {
         thread::Builder::new()
             .name("zdirstat-local-index-open".into())
             .spawn(move || {
-                let result = crate::api::LocalIndex::open(&database).and_then(|local| {
-                    local
-                        .resolve_directory(&root)
-                        .map(|initial| (local, initial))
-                });
+                let result = (|| -> Result<OpenedLocalIndexData, String> {
+                    let local =
+                        crate::api::LocalIndex::open(&database).map_err(|e| e.to_string())?;
+                    let initial = local.resolve_directory(&root).map_err(|e| e.to_string())?;
+                    let file_root = access
+                        .file_actions
+                        .then(|| (access.resolve)(&initial.directory.path))
+                        .transpose()?;
+                    let mut paths = access.cleanup_roots;
+                    if access.trust_index {
+                        let path = (access.resolve)(&initial.source.path)?;
+                        if !paths.contains(&path) {
+                            paths.push(path);
+                        }
+                    }
+                    let cleanup_roots = paths
+                        .iter()
+                        .map(|p| crate::cleanup::NativeCleanupRoot::capture(p))
+                        .collect::<io::Result<Vec<_>>>()
+                        .map_err(|e| e.to_string())?;
+                    Ok(OpenedLocalIndexData {
+                        local,
+                        initial,
+                        file_root,
+                        cleanup_roots,
+                    })
+                })();
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
                 updates.send_modify(|state| {
                     state.active = false;
                     match result {
-                        Ok((local, initial)) => {
+                        Ok(opened) => {
                             state.paged_ready = Some(PagedLocalReady {
                                 database,
                                 root,
-                                revision: initial.revision,
+                                revision: opened.initial.revision,
                                 preview: None,
                                 database_owner: None,
-                                opened: Some(Arc::new(Mutex::new(Some((local, initial))))),
+                                opened: Some(Arc::new(Mutex::new(Some(opened)))),
                             });
                         }
                         Err(error) => state.problem = Some(error.to_string()),

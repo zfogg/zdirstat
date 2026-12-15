@@ -2220,6 +2220,13 @@ pub fn run_local_scanning(
 }
 
 /// Open the existing index after displaying the local loading view.
+pub struct LocalIndexAccess {
+    pub file_actions: bool,
+    pub trust_index: bool,
+    pub cleanup_roots: Vec<PathBuf>,
+    pub resolve: fn(&std::path::Path) -> Result<PathBuf, String>,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Local indexed map launch options"
@@ -2227,6 +2234,7 @@ pub fn run_local_scanning(
 pub fn run_local_existing(
     root: PathBuf,
     database: PathBuf,
+    access: LocalIndexAccess,
     mut options: Options,
     mut renderer: impl FrameSource,
     config: Config,
@@ -2254,7 +2262,7 @@ pub fn run_local_existing(
                 app.draw_in(frame, area, cell_aspect(area.width, area.height))
                     .map_err(io::Error::other)
             })?;
-            let feed = LocalScanFeed::start_existing_index(root, database)?;
+            let feed = LocalScanFeed::start_existing_index(root, database, access)?;
             let workspace = Workspace {
                 local_scan: Some(feed),
                 ..Workspace::default()
@@ -5293,18 +5301,26 @@ where
                     .map(|owner| owner as Arc<dyn Send + Sync>)
                     .or_else(|| ready.database_owner.clone());
                 let existing = ready.opened.is_some();
-                let (mut local, mut initial) = if let Some(opened) = &ready.opened {
-                    opened
+                let (mut local, mut initial, file_root, cleanup_roots) = if let Some(opened) =
+                    &ready.opened
+                {
+                    let opened = opened
                         .lock()
                         .map_err(|_| io::Error::other("local index handoff failed"))?
                         .take()
                         .ok_or_else(|| {
                             io::Error::other("local index handoff was already consumed")
-                        })?
+                        })?;
+                    (
+                        opened.local,
+                        opened.initial,
+                        opened.file_root,
+                        opened.cleanup_roots,
+                    )
                 } else {
                     let local = crate::api::LocalIndex::open_with_owner(&ready.database, owner)?;
                     let initial = local.resolve_directory(&ready.root)?;
-                    (local, initial)
+                    (local, initial, None, Vec::new())
                 };
                 if initial.revision < ready.revision
                     || (ready.preview.is_none() && initial.revision != ready.revision)
@@ -5360,8 +5376,8 @@ where
                     workspace.local_after_scan = false;
                 }
                 workspace.local = false;
-                workspace.local_file_root = None;
-                workspace.trusted_cleanup_roots.clear();
+                workspace.local_file_root = file_root;
+                workspace.trusted_cleanup_roots = cleanup_roots;
                 if requested_local_authority && authority.is_none() {
                     workspace.file_message = Some("The scan root could not be verified; local cleanup and file actions are unavailable".into());
                 }
