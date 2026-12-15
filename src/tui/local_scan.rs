@@ -100,6 +100,38 @@ enum DirectFeedError {
     Walk { root: PathBuf, scope: PathBuf },
 }
 
+/// Do not publish a throttled page after its stream has been invalidated,
+/// even if the verification request itself is slow or still in flight.
+async fn verify_direct_publication<F>(
+    verification: F,
+    invalid: &AtomicBool,
+    cancelled: &AtomicBool,
+) -> Result<bool, DirectFeedError>
+where
+    F: std::future::Future<Output = Result<(), crate::api::Error>>,
+{
+    let verification = tokio::time::timeout(Duration::from_secs(5), verification);
+    tokio::pin!(verification);
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if invalid.load(Ordering::Acquire) {
+            return Err(DirectFeedError::Retry(
+                "direct MFT stream invalidated before publication".into(),
+            ));
+        }
+        tokio::select! {
+            result = &mut verification => {
+                result.map_err(|_| DirectFeedError::Retry("direct MFT verification timed out".into()))?.map_err(direct_feed_error)?;
+                if invalid.load(Ordering::Acquire) { return Err(DirectFeedError::Retry("direct MFT stream invalidated before publication".into())); }
+                return Ok(!cancelled.load(Ordering::Acquire));
+            }
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+}
+
 fn retained_stale_view(
     current: Option<&Arc<Snapshot>>,
     placeholder: &Arc<Snapshot>,
@@ -683,6 +715,9 @@ impl LocalScanFeed {
                                 crate::api::direct_live::DirectLiveEvent::Batch { entries, directories, .. } => {
                                     if let Some(snapshot) = source.apply_live(entries, directories).await.map_err(direct_feed_error)? {
                                         let current = source.directory_id();
+                                        if desired()? != current { continue; }
+                                        if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
+                                        if desired()? != current { continue; }
                                         let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
                                         updates.send_modify(|state| {
                                             state.snapshot = Some(Arc::new(snapshot));
@@ -763,6 +798,8 @@ impl LocalScanFeed {
                             Step::Page(Ok(Some(page))) => {
                                 if desired()? != current { continue; }
                                 if let Some(snapshot) = page.snapshot {
+                                    if !verify_direct_publication(source.verify(), &invalid, &cancelled).await? { return Ok(()); }
+                                    if desired()? != current { continue; }
                                     let count = snapshot.entries().filter(|entry| entry.parent == Some(current)).count() as u64;
                                     updates.send_modify(|state| {
                                         state.snapshot = Some(Arc::new(snapshot));
@@ -1796,6 +1833,32 @@ impl Drop for LocalScanFeed {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn direct_publication_stops_when_invalidation_arrives_during_verification() {
+        use super::*;
+        let invalid = Arc::new(AtomicBool::new(false));
+        let cancelled = AtomicBool::new(false);
+        let signal = invalid.clone();
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            signal.store(true, Ordering::Release);
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            verify_direct_publication(std::future::pending(), &invalid, &cancelled),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(DirectFeedError::Retry(_))));
+        task.await.unwrap();
+        invalid.store(false, Ordering::Release);
+        cancelled.store(true, Ordering::Release);
+        assert!(matches!(
+            verify_direct_publication(std::future::pending(), &invalid, &cancelled).await,
+            Ok(false)
+        ));
+    }
+
     #[test]
     fn direct_follow_batches_wait_for_publication_and_are_bounded() {
         use super::*;
