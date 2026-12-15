@@ -449,6 +449,13 @@ pub(super) struct LocalScanView {
 }
 
 #[derive(Clone)]
+pub(super) enum RemoteRefreshProbe {
+    Direct,
+    Forced,
+    Initial,
+}
+
+#[derive(Clone)]
 pub(super) struct RemoteFollow {
     // Direct-MFT views deliberately do not retain a workspace client. Supply
     // one only when a verified walk-directory handoff is ready.
@@ -457,7 +464,7 @@ pub(super) struct RemoteFollow {
     pub directory: Option<EntryId>,
     pub live_canonical: Option<PathBuf>,
     pub direct: Option<bool>,
-    pub refresh_probe: Option<bool>,
+    pub refresh_probe: Option<RemoteRefreshProbe>,
     pub revision: Option<crate::index::Revision>,
     pub initial: Option<crate::api::LocalDirectory>,
 }
@@ -1135,7 +1142,7 @@ impl LocalScanFeed {
                 updates.send_replace(state.clone());
                 if !retry { return; }
                 if runtime.block_on(async { tokio::time::timeout(Duration::from_secs(5), client.configured_refresh_scope(&requested)).await }).ok().and_then(Result::ok).flatten().is_some() {
-                    match Self::start_remote_refresh_shared(client.clone(), requested.clone(), Arc::clone(&fallback_directory), Arc::clone(&fallback_page)) {
+                    match Self::start_remote_refresh_shared(client.clone(), requested.clone(), Arc::clone(&fallback_directory), Arc::clone(&fallback_page), false) {
                         Ok(mut fallback) => {
                             while !cancelled.load(Ordering::Acquire) {
                                 let (latest, closed) = fallback.poll();
@@ -1173,6 +1180,17 @@ impl LocalScanFeed {
             root,
             Arc::new(Mutex::new(crate::api::PreviewBrowse::default())),
             Arc::new(Mutex::new(None)),
+            false,
+        )
+    }
+
+    pub fn start_remote_initial(client: crate::api::Client, root: PathBuf) -> io::Result<Self> {
+        Self::start_remote_refresh_shared(
+            client,
+            root,
+            Arc::new(Mutex::new(crate::api::PreviewBrowse::default())),
+            Arc::new(Mutex::new(None)),
+            true,
         )
     }
 
@@ -1181,6 +1199,7 @@ impl LocalScanFeed {
         root: PathBuf,
         remote_directory: Arc<Mutex<crate::api::PreviewBrowse>>,
         remote_page: Arc<Mutex<Option<crate::api::PreviewDirectoryPage>>>,
+        initial_scan: bool,
     ) -> io::Result<Self> {
         let placeholder = Self::placeholder(&root)?;
         let initial = LocalScanView {
@@ -1222,7 +1241,8 @@ impl LocalScanFeed {
             let mut preview_epoch = None;
             let result = runtime.block_on(async {
                 tokio::select! {
-                    result = crate::api::stream_forced_refresh_browsing(&client, &refresh_root, requested_directory, &selected_scope, |update| {
+                    result = async {
+                        let publish = |update| {
                         if matches!(&update, crate::api::ForcedRefreshUpdate::Committed { .. }) {
                             return;
                         }
@@ -1295,7 +1315,13 @@ impl LocalScanFeed {
                             }
                             crate::api::ForcedRefreshUpdate::Problem(problem) => state.problem = Some(problem),
                         });
-                    }) => Some(result),
+                        };
+                        if initial_scan {
+                            crate::api::stream_initial_scan_browsing(&client, &refresh_root, &selected_scope, requested_directory, publish).await
+                        } else {
+                            crate::api::stream_forced_refresh_browsing(&client, &refresh_root, requested_directory, &selected_scope, publish).await
+                        }
+                    } => Some(result),
                     _ = async {
                         while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; }
                     } => None,
@@ -1421,7 +1447,7 @@ impl LocalScanFeed {
                     }
                     Ok((Ok(None), Some((source, selected)))) if live && source != selected => {
                         state.remote_follow = Some(RemoteFollow { client: None, root: selected, directory: None,
-                            live_canonical: None, direct: None, refresh_probe: Some(false), revision: None, initial: None });
+                            live_canonical: None, direct: None, refresh_probe: Some(RemoteRefreshProbe::Initial), revision: None, initial: None });
                     }
                     Ok((Ok(None), _)) | Err(_) if live => {
                         state.remote_follow = Some(RemoteFollow { client: None, root, directory: None,
@@ -1474,7 +1500,7 @@ impl LocalScanFeed {
                 state.active = false;
                 match result {
                     Ok(direct) => state.remote_follow = Some(RemoteFollow { client: None, root, directory: None,
-                        live_canonical: None, direct: None, refresh_probe: Some(direct), revision: None, initial: None }),
+                        live_canonical: None, direct: None, refresh_probe: Some(if direct { RemoteRefreshProbe::Direct } else { RemoteRefreshProbe::Forced }), revision: None, initial: None }),
                     Err(error) => state.problem = Some(error.to_string()),
                 }
             });

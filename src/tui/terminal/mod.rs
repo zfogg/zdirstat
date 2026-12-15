@@ -39,7 +39,7 @@ use super::{
     file_target::FileTarget,
     input::{Action, Context, Input, KeyboardShortcutTextColorized, ShortcutHelp},
     live::{LiveFeed, LiveView},
-    local_scan::{LocalScanAuthority, LocalScanFeed, LocalScanView},
+    local_scan::{LocalScanAuthority, LocalScanFeed, LocalScanView, RemoteRefreshProbe},
     native_open,
     paged_live::{self, PagedFeed, PagedView},
     search::SearchPane,
@@ -5518,8 +5518,8 @@ where
                     state.remote_follow = None;
                 }
                 workspace.client = Some(client.clone());
-                if let Some(direct) = follow.refresh_probe {
-                    if direct
+                if let Some(probe) = follow.refresh_probe {
+                    if matches!(probe, RemoteRefreshProbe::Direct)
                         && (workspace.local_file_root.is_some()
                             || !workspace.trusted_cleanup_roots.is_empty())
                     {
@@ -5528,11 +5528,17 @@ where
                                 .into(),
                         );
                     }
-                    let feed = if direct {
-                        workspace.file_message = Some("Direct MFT data is provisional; notifications can be delayed or missed".into());
-                        LocalScanFeed::start_direct_refresh(client, follow.root.clone())?
-                    } else {
-                        LocalScanFeed::start_remote_refresh(client, follow.root.clone())?
+                    let feed = match probe {
+                        RemoteRefreshProbe::Direct => {
+                            workspace.file_message = Some("Direct MFT data is provisional; notifications can be delayed or missed".into());
+                            LocalScanFeed::start_direct_refresh(client, follow.root.clone())?
+                        }
+                        RemoteRefreshProbe::Forced => {
+                            LocalScanFeed::start_remote_refresh(client, follow.root.clone())?
+                        }
+                        RemoteRefreshProbe::Initial => {
+                            LocalScanFeed::start_remote_initial(client, follow.root.clone())?
+                        }
                     };
                     local_scan_state = Some(feed.view.borrow().clone());
                     workspace.local_scan = Some(feed);

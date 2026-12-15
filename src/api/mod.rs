@@ -49,11 +49,11 @@ pub use client::{
     Client, DirectDirectoryHandle, DirectDirectoryPager, DirectSubscription, Error, Subscription,
 };
 pub use direct_preview::load_fresh_direct;
-pub(crate) use forced_refresh::stream_forced_refresh_browsing;
 pub use forced_refresh::{
     ForcedRefreshResult, ForcedRefreshUpdate, PreviewBrowse, stream_forced_refresh,
     stream_forced_refresh_paged,
 };
+pub(crate) use forced_refresh::{stream_forced_refresh_browsing, stream_initial_scan_browsing};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
 pub use local_index::{LocalDirectory, LocalIndex};

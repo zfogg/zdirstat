@@ -312,6 +312,137 @@ pub(crate) async fn stream_forced_refresh_browsing(
     .await
 }
 
+/// Follow the already-running first scan without scheduling a second full scan.
+/// All preview pages remain fenced by the active instance, generation, base
+/// revision and preview epoch. A committed root replaces the preview.
+pub(crate) async fn stream_initial_scan_browsing(
+    client: &Client,
+    root: &Path,
+    scope: &Path,
+    directory: Arc<Mutex<PreviewBrowse>>,
+    mut publish: impl FnMut(ForcedRefreshUpdate),
+) -> Result<ForcedRefreshResult, String> {
+    let initial = client.status().await.map_err(|error| error.to_string())?;
+    let mut cursor = initial.watermark;
+    let mut stream = client
+        .subscribe_preview(cursor)
+        .await
+        .map_err(|error| error.to_string())?;
+    let active = initial.progress.iter().any(|progress| {
+        dunce::simplified(&progress.root) == dunce::simplified(root)
+            && matches!(
+                progress.phase,
+                super::RefreshPhase::Queued
+                    | super::RefreshPhase::Scanning
+                    | super::RefreshPhase::Committing
+            )
+    });
+    if !active
+        && initial.roots.iter().any(|item| {
+            dunce::simplified(&item.root) == dunce::simplified(root) && item.revision == Revision(0)
+        })
+    {
+        client
+            .refresh(root)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    let mut current: Option<(String, u64, Revision, super::PreviewDescriptor)> = None;
+    let mut task = tokio::task::JoinSet::<(
+        super::PreviewDirectoryRequest,
+        PreviewBrowse,
+        Result<Option<super::PreviewDirectoryPage>, super::Error>,
+    )>::new();
+    let mut last = None;
+    let mut requested = None;
+    let mut poll = tokio::time::interval(Duration::from_millis(250));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            result = task.join_next(), if !task.is_empty() => {
+                if let Some(Ok((request, browse, page))) = result
+                    && let Some((instance, generation, base, descriptor)) = &current
+                    && request.instance == *instance && request.generation == *generation
+                    && request.epoch == descriptor.epoch && *base == cursor
+                    && matches_browse_request(Some(&directory), browse)
+                {
+                    match page {
+                        Ok(Some(page)) if super::bridge::proxy::valid_preview_page(&request, &page) => {
+                            let mut descriptor = descriptor.clone();
+                            descriptor.revision = request.revision;
+                            publish(ForcedRefreshUpdate::Paged { instance: instance.clone(), root: root.to_path_buf(), generation: *generation, descriptor, page: Some(page), page_request: Some(browse) });
+                        }
+                        Ok(None) => { requested = None; }
+                        Err(super::Error::Protocol(error)) => return Err(error),
+                        _ => { requested = None; }
+                    }
+                }
+            }
+            _ = poll.tick() => {
+                let status = client.status().await.map_err(|error| error.to_string())?;
+                let selected = status.roots.iter().find(|item| dunce::simplified(&item.root) == dunce::simplified(root)).ok_or("configured root disappeared")?;
+                if selected.revision != Revision(0) {
+                    match client.resolve_directory_scope(root, scope, status.watermark, 4096).await {
+                        Ok(Some(_)) => return Ok(ForcedRefreshResult::Paged { root: root.to_path_buf(), watermark: status.watermark }),
+                        Ok(None) => {},
+                        Err(error) if error.watermark_changed() => continue,
+                        Err(error) => return Err(error.to_string()),
+                    }
+                    if status.progress.iter().any(|progress| dunce::simplified(&progress.root) == dunce::simplified(root) && progress.phase == super::RefreshPhase::Complete) {
+                        return Err("requested directory was not observed during the initial scan".into());
+                    }
+                }
+                if let Some(failed) = status.progress.iter().find(|progress| dunce::simplified(&progress.root) == dunce::simplified(root) && progress.phase == super::RefreshPhase::Failed) {
+                    return Err(format!("initial scan failed: {}", failed.message.as_deref().unwrap_or("see daemon logs")));
+                }
+                if let Some((instance, generation, base, descriptor)) = &current {
+                    let browse = directory.lock().map(|value| *value).unwrap_or_default();
+                    if *base == cursor && task.is_empty() && navigation_due(browse, requested, &mut last, descriptor.epoch, Instant::now()) {
+                        requested = Some(browse);
+                        let request = super::PreviewDirectoryRequest { instance: instance.clone(), root: root.to_path_buf(), generation: *generation, epoch: descriptor.epoch, revision: descriptor.revision, directory: browse.directory, after: browse.after, before: browse.before, limit: super::MAX_QUERY_PAGE };
+                        let client = client.clone();
+                        let scope = scope.to_path_buf();
+                        task.spawn(async move { let (request, page) = scoped_preview_page(&client, request, Some(&scope)).await; (request, browse, page) });
+                    }
+                }
+            }
+            event = stream.recv_deferred() => {
+                match event.map_err(|error| format!("initial scan stream disconnected: {error}"))? {
+                    StreamEvent::Preview { instance, generation, base, root: preview_root, paged, problem, snapshot } if dunce::simplified(&preview_root) == dunce::simplified(root) && base == cursor => {
+                        if current.as_ref().is_some_and(|(old_instance, old_generation, _, _)| old_instance == &instance && generation < *old_generation) { continue; }
+                        if let Some(problem) = problem { publish(ForcedRefreshUpdate::Problem(problem)); }
+                        if let Some(descriptor) = paged {
+                            let changed = current.as_ref().is_none_or(|(old_instance, old_generation, old_base, old)| old_instance != &instance || *old_generation != generation || *old_base != base || old.epoch != descriptor.epoch);
+                            if changed { task.abort_all(); reset_browse(Some(&directory), &mut requested); last = None; publish(ForcedRefreshUpdate::Clear); }
+                            current = Some((instance.clone(), generation, base, descriptor.clone()));
+                            requested = None;
+                            publish(ForcedRefreshUpdate::Paged { instance, root: preview_root, generation, descriptor, page: None, page_request: None });
+                        } else if let Some(snapshot) = snapshot {
+                            let snapshot = snapshot.into_snapshot().map_err(|error| error.to_string())?;
+                            if dunce::simplified(&snapshot.root().path) != dunce::simplified(root) { return Err("initial scan preview returned a different root".into()); }
+                            publish(ForcedRefreshUpdate::Preview(snapshot));
+                        } else { current = None; task.abort_all(); publish(ForcedRefreshUpdate::Clear); }
+                    }
+                    StreamEvent::Commit { commit } => {
+                        if commit.revision != Revision(cursor.0.saturating_add(1)) { return Err("initial scan stream has a revision gap".into()); }
+                        stream.acknowledge(commit.revision).await.map_err(|error| error.to_string())?;
+                        cursor = commit.revision;
+                        current = None; task.abort_all(); publish(ForcedRefreshUpdate::Clear);
+                    }
+                    StreamEvent::CommitPaged { revision } => {
+                        if revision != Revision(cursor.0.saturating_add(1)) { return Err("initial scan stream has a revision gap".into()); }
+                        stream.acknowledge(revision).await.map_err(|error| error.to_string())?;
+                        cursor = revision;
+                        current = None; task.abort_all(); publish(ForcedRefreshUpdate::Clear);
+                    }
+                    StreamEvent::Resnapshot { .. } => return Err("initial scan stream lost its revision history".into()),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 async fn stream_forced_refresh_inner(
     client: &Client,
     requested: &Path,

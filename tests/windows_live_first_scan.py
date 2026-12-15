@@ -9,6 +9,9 @@ import os
 import pathlib
 import queue
 import re
+import select
+import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -55,6 +58,7 @@ def main():
             env=environment,
         )
         terminal = None
+        proxy = None
         try:
             lines = queue.Queue()
             threading.Thread(
@@ -75,13 +79,48 @@ def main():
                     break
             if not endpoint:
                 raise TimeoutError("server did not announce an endpoint")
+            requests = queue.Queue()
+            port = int(endpoint.rsplit(":", 1)[1])
+
+            class Proxy(socketserver.BaseRequestHandler):
+                def handle(self):
+                    try:
+                        with socket.create_connection(
+                            ("127.0.0.1", port), timeout=5
+                        ) as upstream:
+                            upstream.settimeout(None)
+                            first = self.request.recv(65536)
+                            requests.put(first.split(b"\r\n", 1)[0])
+                            upstream.sendall(first)
+                            peers = (self.request, upstream)
+                            while True:
+                                readable, _, _ = select.select(peers, [], [], 10)
+                                for source in readable:
+                                    data = source.recv(65536)
+                                    if not data:
+                                        return
+                                    (
+                                        upstream
+                                        if source is self.request
+                                        else self.request
+                                    ).sendall(data)
+                    except OSError:
+                        return
+
+            class ProxyServer(socketserver.ThreadingTCPServer):
+                allow_reuse_address = True
+                daemon_threads = True
+
+            proxy = ProxyServer(("127.0.0.1", 0), Proxy)
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            client_endpoint = f"http://127.0.0.1:{proxy.server_address[1]}"
             terminal = PtyProcess.spawn(
                 subprocess.list2cmdline(
                     [
                         str(binary),
                         "--tui",
                         "--server",
-                        endpoint,
+                        client_endpoint,
                         "--glyphs",
                         "utf8",
                         str(selected),
@@ -152,9 +191,19 @@ def main():
                             )
                             deadline = time.monotonic() + 15
                 if handed_off and "new-after-commit" in text:
+                    observed = []
+                    while not requests.empty():
+                        observed.append(requests.get_nowait())
+                    if any(
+                        line.startswith(b"POST /v1/refresh/force ") for line in observed
+                    ):
+                        raise AssertionError(
+                            "initial view requested an extra forced scan"
+                        )
                     print(
                         "PASS: committed view updates after a subsequent file creation"
                     )
+                    print("PASS: initial view did not request a forced refresh")
                     return
             raise TimeoutError(
                 f"progress={saw_progress}, partial={saw_partial}, handoff={handed_off}:\n"
@@ -163,6 +212,9 @@ def main():
         finally:
             if terminal and terminal.isalive():
                 terminal.terminate(force=True)
+            if proxy:
+                proxy.shutdown()
+                proxy.server_close()
             server.terminate()
             server.wait(timeout=10)
 

@@ -99,8 +99,7 @@ subdirectories request refresh while `--indexed` remains read-only.
 `uv run tests/windows_live_first_scan.py target/debug/zdirstat.exe` checks that
 a paced first service scan displays progress and a partial TUI map before
 commit, then follows a file created after the handoff. Pass `--subdirectory`
-to exercise the scoped preview; this currently
-requests a forced refresh and can add a scan after one already in progress.
+to exercise the scoped preview and verify that it does not force another scan.
 On Linux, `python tests/partial_index_probe.py target/debug/zdirstat --automatic`
 checks recovery after a denied directory becomes readable and verifies that
 later changes in that directory are indexed. Run it as a non-root user.
