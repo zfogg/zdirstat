@@ -329,6 +329,7 @@ struct Retirement {
     root: PathBuf,
     guard: PathBuf,
     expected: Revision,
+    cancelled: Arc<AtomicBool>,
     completion: tokio::sync::oneshot::Sender<Result<Revision, String>>,
 }
 
@@ -444,6 +445,17 @@ impl RefreshHandle {
         root: PathBuf,
         expected: Revision,
     ) -> io::Result<tokio::sync::oneshot::Receiver<Result<Revision, String>>> {
+        self.retire_root_cancellable(root, expected, Arc::clone(&self.0.stop))
+    }
+
+    /// The caller must set `cancelled` on shutdown or if its source becomes
+    /// invalid. An in-progress SQLite transaction observes it and rolls back.
+    pub fn retire_root_cancellable(
+        &self,
+        root: PathBuf,
+        expected: Revision,
+        cancelled: Arc<AtomicBool>,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<Result<Revision, String>>> {
         if !root.is_absolute()
             || root
                 .components()
@@ -509,6 +521,7 @@ impl RefreshHandle {
             root,
             guard,
             expected,
+            cancelled,
             completion,
         });
         drop(pending);
@@ -1642,12 +1655,14 @@ fn process_retirement(
         root,
         guard,
         expected,
+        cancelled,
         completion,
     } = request;
-    let result = if completion.is_closed() || shared.stopping() {
+    let result = if completion.is_closed() || shared.stopping() || cancelled.load(Ordering::Acquire)
+    {
         Err("root retirement was cancelled".to_owned())
     } else if let Publication::Revisions(publish) = publication {
-        match index.retire_root_cancellable(&root, expected, Arc::clone(&shared.stop)) {
+        match index.retire_root_cancellable(&root, expected, cancelled) {
             Ok(revision) => {
                 let mut delay = Duration::from_millis(200);
                 loop {

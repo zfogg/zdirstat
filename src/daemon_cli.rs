@@ -601,6 +601,14 @@ async fn retire_legacy_for_direct(
     sender: &api::direct_mft::DirectRequestSender,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancelOnDrop(Arc<AtomicBool>);
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
     let verified = tokio::select! {
         _ = stop.changed() => return Err("service is stopping".into()),
         result = tokio::time::timeout(Duration::from_secs(5), sender.verify()) => matches!(result, Ok(Ok(()))),
@@ -608,16 +616,34 @@ async fn retire_legacy_for_direct(
     if !verified {
         return Err("direct MFT root changed before migration".into());
     }
-    let retirement = walk
-        .retire_root(root, expected)
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+    let mut retirement = walk
+        .retire_root_cancellable(root, expected, Arc::clone(&cancelled))
         .map_err(|error| error.to_string())?;
-    match tokio::select! {
-        _ = stop.changed() => return Err("service is stopping".into()),
-        result = retirement => result,
-    } {
-        Ok(Ok(_)) => {}
-        Ok(Err(message)) => return Err(message),
-        Err(_) => return Err("index retirement worker stopped".into()),
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return Err("service is stopping".into()),
+            result = &mut retirement => match result {
+                Ok(Ok(_)) => break,
+                Ok(Err(message)) => return Err(message),
+                Err(_) => return Err("index retirement worker stopped".into()),
+            },
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                let verified = tokio::select! {
+                    _ = stop.changed() => return Err("service is stopping".into()),
+                    result = tokio::time::timeout(Duration::from_secs(5), sender.verify()) => matches!(result, Ok(Ok(()))),
+                };
+                if !verified {
+                    cancelled.store(true, Ordering::Release);
+                    // Wait for rollback before allowing the walk fallback to
+                    // reuse this index. A commit that already won the race is
+                    // still reported as a failed handoff below.
+                    let _ = retirement.await;
+                    return Err("direct MFT root changed during migration".into());
+                }
+            }
+        }
     }
     let verified = tokio::select! {
         _ = stop.changed() => return Err("service is stopping".into()),
@@ -1734,8 +1760,9 @@ mod tests {
             ops::ControlFlow,
             sync::{
                 Arc,
-                atomic::{AtomicBool, Ordering},
+                atomic::{AtomicBool, AtomicUsize, Ordering},
             },
+            time::Duration,
         };
         use zdirstat::{
             api::{
@@ -1745,9 +1772,10 @@ mod tests {
             index::{IndexedEntry, Revision},
             scan::Observation,
         };
-        struct Source(Arc<AtomicBool>);
+        struct Source(Arc<AtomicBool>, Arc<AtomicUsize>);
         impl DirectQuery for Source {
             fn verify(&self) -> std::io::Result<()> {
+                self.1.fetch_add(1, Ordering::AcqRel);
                 if self.0.load(Ordering::Acquire) {
                     Ok(())
                 } else {
@@ -1791,7 +1819,8 @@ mod tests {
         std::fs::write(other.join("keep"), b"keep").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let other = dunce::canonicalize(other).unwrap();
-        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = zdirstat::index::Index::open(&database).unwrap();
         let a = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let b = index.scan(&other, |_| ControlFlow::Continue(())).unwrap();
         index.commit(&[a, b]).unwrap();
@@ -1813,10 +1842,12 @@ mod tests {
         )
         .unwrap();
         let valid = Arc::new(AtomicBool::new(false));
+        let checks = Arc::new(AtomicUsize::new(0));
         let (sender, worker) = api::direct_mft::spawn_direct_worker(2, {
             let valid = valid.clone();
+            let checks = checks.clone();
             move |requests| {
-                api::direct_mft::serve_direct_requests(&mut Source(valid), requests);
+                api::direct_mft::serve_direct_requests(&mut Source(valid, checks), requests);
                 Ok(())
             }
         })
@@ -1827,6 +1858,48 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("old"))
+                .unwrap()
+                .is_some()
+        );
+        valid.store(true, Ordering::Release);
+        // Hold the writer lock so verification can fail after admission but
+        // before the retirement transaction commits.
+        let lock = rusqlite::Connection::open(&database).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let before = checks.load(Ordering::Acquire);
+        {
+            let attempt = super::retire_legacy_for_direct(
+                &walk,
+                root.clone(),
+                expected,
+                &sender,
+                &mut stopped,
+            );
+            tokio::pin!(attempt);
+            tokio::select! {
+                result = &mut attempt => panic!("retirement finished while locked: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+            }
+            assert!(checks.load(Ordering::Acquire) > before);
+            valid.store(false, Ordering::Release);
+            tokio::select! {
+                result = &mut attempt => panic!("retirement finished while locked: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(450)) => {}
+            }
+            assert!(checks.load(Ordering::Acquire) >= before + 2);
+            lock.execute_batch("ROLLBACK").unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), attempt)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
         assert!(
             index
                 .read()
