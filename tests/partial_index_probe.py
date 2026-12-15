@@ -97,6 +97,32 @@ with tempfile.TemporaryDirectory(prefix="zdirstat-partial-probe-") as tmp:
                     )
                 if failed["issues"] < 1 or "PermissionDenied" not in failed["message"]:
                     raise AssertionError("status omitted the permission failure")
+                for options in (
+                    ["--index-file", str(tmp / "state" / "index.sqlite3")],
+                    ["--server", endpoint],
+                ):
+                    result = subprocess.run(
+                        [
+                            str(binary),
+                            "--indexed",
+                            *options,
+                            "--metric",
+                            "apparent",
+                            str(root),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        timeout=5,
+                    )
+                    if (
+                        result.returncode
+                        or "partial" not in result.stdout.lower()
+                        or "visible.txt" not in result.stdout
+                    ):
+                        raise AssertionError(
+                            f"partial index view failed: {result.stdout}\n{result.stderr}"
+                        )
                 print(
                     "PASS: initial scan publishes partial data and reports the denied directory"
                 )
