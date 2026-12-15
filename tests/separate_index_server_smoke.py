@@ -158,12 +158,24 @@ async def watch_update(endpoint, after, sample):
             raise RuntimeError(f"unexpected initial websocket event: {ready}")
         sample.write_bytes(b"x" * 128)
         deadline = time.monotonic() + 12
+        seen = []
         while time.monotonic() < deadline:
-            event = json.loads(
-                await asyncio.wait_for(
-                    stream.recv(), timeout=max(0.1, deadline - time.monotonic())
+            try:
+                event = json.loads(
+                    await asyncio.wait_for(
+                        stream.recv(), timeout=max(0.1, deadline - time.monotonic())
+                    )
                 )
-            )
+            except TimeoutError as error:
+                with urllib.request.urlopen(
+                    endpoint + "/v1/status", timeout=2
+                ) as response:
+                    status = json.load(response)
+                raise TimeoutError(
+                    f"update missing; events={seen}; status={status}; file_size={sample.stat().st_size}"
+                ) from error
+            if len(seen) < 20:
+                seen.append(event.get("type"))
             if event.get("type") != "commit":
                 continue
             commit = event["commit"]
@@ -205,10 +217,17 @@ def main():
             and "--database-under-root" not in sys.argv[2:]
         ):
             indexer_command.extend(["--data-dir", str(temp / "state")])
+        indexer_log = (temp / "indexer.stderr.log").open("w+", encoding="utf-8")
+        server_log = (temp / "server.stderr.log").open("w+", encoding="utf-8")
+        indexer_environment = os.environ.copy()
+        if "--preview" in sys.argv[2:]:
+            # Keep the preview observable with a small fixture on slow hosts.
+            indexer_environment["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "40"
         indexer = subprocess.Popen(
             indexer_command,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=indexer_log,
+            env=indexer_environment,
         )
         server = None
         try:
@@ -238,7 +257,7 @@ def main():
             server = subprocess.Popen(
                 [str(binary), "server", "--port", "0", "--index-file", str(database)],
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=server_log,
                 text=True,
             )
             lines = queue.Queue()
@@ -307,9 +326,8 @@ def main():
                 old_path.unlink()
                 bulk = root / "bulk"
                 bulk.mkdir()
-                # Exceed one 500 ms preview interval at the indexer's default
-                # observation rate without requiring a large filesystem scan.
-                for number in range(700):
+                # Exceed one 500 ms preview interval at the configured rate.
+                for number in range(80):
                     (bulk / f"item-{number:03}").touch()
                 with urllib.request.urlopen(
                     endpoint + "/v1/status", timeout=2
@@ -374,16 +392,27 @@ def main():
                         "server did not retain the committed view after indexer exit"
                     )
                 indexer = subprocess.Popen(
-                    command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                    command,
+                    stdout=subprocess.DEVNULL,
+                    stderr=indexer_log,
+                    env=indexer_environment,
                 )
                 reconnected = wait_configured(True)
                 asyncio.run(watch_update(endpoint, reconnected["watermark"], sample))
                 print(
                     "PASS: server retains the index and reconnects to the restarted indexer"
                 )
+        except Exception:
+            for label, log in (("indexer", indexer_log), ("server", server_log)):
+                log.flush()
+                log.seek(0)
+                print(f"{label} diagnostics:\n{log.read()}", file=sys.stderr)
+            raise
         finally:
             stop(server)
             stop(indexer)
+            indexer_log.close()
+            server_log.close()
 
 
 if __name__ == "__main__":
