@@ -617,9 +617,9 @@ impl LocalScanView {
         self.problem = None;
     }
 
-    #[cfg(test)]
     fn fail_generation(&mut self, initial: Option<Arc<Snapshot>>, message: String) {
         self.snapshot = initial;
+        self.paged_ready = None;
         self.problem = Some(message);
     }
 }
@@ -2129,8 +2129,7 @@ impl LocalScanFeed {
                         state.problem = Some("Refresh is incomplete; showing only newly observed entries".into());
                     }
                     Err(error) => {
-                        state.snapshot = Some(placeholder);
-                        state.problem = Some(error.to_string());
+                        state.fail_generation(Some(placeholder), error.to_string());
                     }
                 }
                 updates.send_replace(state.clone());
@@ -3539,9 +3538,17 @@ mod tests {
         let initial = LocalScanFeed::placeholder(root.path()).unwrap();
         let other = tempfile::tempdir().unwrap();
         let provisional = LocalScanFeed::placeholder(other.path()).unwrap();
+        let preview = crate::index::preview::PreviewIndex::new(root.path().to_owned()).unwrap();
         let mut view = LocalScanView {
             snapshot: Some(provisional),
-            paged_ready: None,
+            paged_ready: Some(PagedLocalReady {
+                database: preview.database(),
+                root: root.path().to_owned(),
+                revision: preview.revision(),
+                preview: Some(preview.owner()),
+                database_owner: None,
+                opened: None,
+            }),
             remote_revision: None,
             remote_follow: None,
             authority: None,
@@ -3556,6 +3563,7 @@ mod tests {
         };
         view.fail_generation(Some(initial.clone()), "scan failed".into());
         assert!(Arc::ptr_eq(view.snapshot.as_ref().unwrap(), &initial));
+        assert!(view.paged_ready.is_none());
         assert_eq!(view.problem.as_deref(), Some("scan failed"));
     }
 

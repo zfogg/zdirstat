@@ -1165,6 +1165,13 @@ mod tests {
         assert_eq!(normalize(&preview_snapshot), normalize(&final_snapshot));
         assert!(preview_snapshot.issues().is_empty());
         assert!(final_snapshot.issues().is_empty());
+
+        // Matching entries alone do not make the provisional database a
+        // completed scan: only the final refresh records scan times and
+        // issues. In particular, replacing the final commit with the preview
+        // would silently lose that evidence for incomplete scans.
+        assert!(preview_read.completed_scan(&root).unwrap().is_none());
+        assert!(final_read.completed_scan(&root).unwrap().is_some());
     }
 
     #[test]
