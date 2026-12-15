@@ -50,6 +50,11 @@ def main():
         root.mkdir()
         requested = root if "--root-view" in sys.argv[2:] else root / "nested"
         requested.mkdir(exist_ok=True)
+        view_path = (
+            pathlib.Path(str(requested).upper())
+            if "--case-alias" in sys.argv[2:]
+            else requested
+        )
         if requested != root:
             (root / "outside-sibling.txt").write_bytes(b"y" * 97)
         sample = requested / "sample.txt"
@@ -208,7 +213,7 @@ def main():
                     endpoint,
                     "--metric",
                     "apparent",
-                    str(requested),
+                    str(view_path),
                 ],
                 capture_output=True,
                 text=True,
@@ -232,7 +237,7 @@ def main():
                         str(temp / "state" / "index.sqlite3"),
                         "--metric",
                         "apparent",
-                        str(requested),
+                        str(view_path),
                     ],
                     capture_output=True,
                     text=True,
@@ -272,7 +277,7 @@ def main():
                 endpoint,
                 "--metric",
                 "apparent",
-                str(requested),
+                str(view_path),
             ]
             if "--live" in sys.argv[2:]:
                 command.remove("--indexed")

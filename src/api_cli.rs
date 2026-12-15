@@ -714,24 +714,32 @@ pub(super) fn existing_remote_directory(
         let selected = status
             .roots
             .iter()
-            .filter_map(|root| {
+            .filter(|root| {
                 [requested, canonical]
                     .into_iter()
-                    .find(|path| path.starts_with(&root.root))
-                    .map(|path| (root, path))
+                    .any(|path| path.starts_with(&root.root))
             })
-            .max_by_key(|(root, _)| root.root.components().count());
-        let Some((source, path)) = selected else {
+            .max_by_key(|root| root.root.components().count());
+        let Some(source) = selected else {
             return Ok(None);
         };
-        if path == source.root {
+        if requested == source.root || canonical == source.root {
             return Ok(None);
         }
         let watermark = status.watermark;
-        let id = client
-            .resolve_directory_scope(&source.root, path, watermark, 1_000_000)
-            .await?
-            .ok_or_else(|| format!("indexed directory {} was not found", path.display()))?;
+        let mut id = None;
+        for path in [requested, canonical] {
+            if path.starts_with(&source.root) {
+                id = client
+                    .resolve_directory_scope(&source.root, path, watermark, 1_000_000)
+                    .await?;
+                if id.is_some() {
+                    break;
+                }
+            }
+        }
+        let id =
+            id.ok_or_else(|| format!("indexed directory {} was not found", requested.display()))?;
         let mut request = api::DirectoryRequest {
             root: source.root.clone(),
             directory: None,
@@ -763,7 +771,7 @@ pub(super) fn open_existing(
     let client = client(config, args)?;
     let path = crate::local_input::expand_home(requested)?;
     let root = std::path::absolute(path)?;
-    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let direct_root = if direct_service_supports(&client, &root) {
         Some(root.clone())
     } else if canonical != root && direct_service_supports(&client, &canonical) {

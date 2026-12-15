@@ -99,6 +99,10 @@ def main():
             if paths != {wire(nested), wire(nested / "inside.txt")}:
                 raise RuntimeError(f"wrong scoped entries: {paths}")
             requested = alias_temp / "root" / nested.name
+            if "--case-alias" in sys.argv[2:]:
+                if os.name != "nt":
+                    raise RuntimeError("--case-alias requires Windows")
+                requested = pathlib.Path(str(requested).upper())
             for options in (["--server", endpoint], ["--index-file", str(database)]):
                 result = subprocess.run(
                     [

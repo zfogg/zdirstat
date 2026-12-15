@@ -887,7 +887,7 @@ fn dispatch(
             let config = config_cli::startup(options)?;
             let client = api_cli::client(&config, options)?;
             let requested = std::path::absolute(local_input::expand_home(root)?)?;
-            let canonical = std::fs::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+            let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
             let path = if api_cli::direct_service_supports(&client, &requested) {
                 Some(requested)
             } else if canonical != requested
@@ -1048,7 +1048,7 @@ fn dispatch(
             let config = config_cli::startup(options)?;
             let client = api_cli::client(&config, options)?;
             let root = std::path::absolute(local_input::expand_home(root)?)?;
-            let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
             // Existing direct views were handled above with refresh disabled.
             // Do not probe again: a changing service response must not turn an
             // existing-only request into a refresh-enabled direct view.
