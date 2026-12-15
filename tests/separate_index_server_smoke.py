@@ -1,5 +1,10 @@
-"""Opt-in real-process smoke test: python tests/separate_index_server_smoke.py BINARY."""
+# /// script
+# requires-python = ">=3.10,<3.16"
+# dependencies = ["websockets>=12,<16"]
+# ///
+"""Opt-in real-process smoke test: uv run tests/separate_index_server_smoke.py BINARY."""
 
+import asyncio
 import contextlib
 import json
 import os
@@ -13,6 +18,8 @@ import threading
 import time
 import urllib.request
 
+import websockets
+
 
 def stop(process):
     if process is None:
@@ -23,6 +30,38 @@ def stop(process):
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+
+
+async def watch_update(endpoint, after, sample):
+    url = endpoint.replace("http://", "ws://", 1) + f"/v1/stream?after={after}"
+    encoded_path = (
+        "utf16le:" + str(sample).encode("utf-16-le").hex()
+        if os.name == "nt"
+        else "unix:" + os.fsencode(sample).hex()
+    )
+    async with websockets.connect(url, open_timeout=5) as stream:
+        ready = json.loads(await asyncio.wait_for(stream.recv(), timeout=5))
+        if ready.get("type") != "ready":
+            raise RuntimeError(f"unexpected initial websocket event: {ready}")
+        sample.write_bytes(b"x" * 128)
+        deadline = time.monotonic() + 12
+        while time.monotonic() < deadline:
+            event = json.loads(
+                await asyncio.wait_for(
+                    stream.recv(), timeout=max(0.1, deadline - time.monotonic())
+                )
+            )
+            if event.get("type") != "commit":
+                continue
+            commit = event["commit"]
+            for root in commit["roots"]:
+                for delta in root["entries"]:
+                    entry = delta.get("Upsert", {}).get("entry", {})
+                    if entry.get("path") == encoded_path and entry.get(
+                        "observed_bytes", {}
+                    ).get("apparent") == {"Known": 128}:
+                        return commit["revision"]
+        raise TimeoutError("websocket did not deliver the updated file")
 
 
 def main():
@@ -125,21 +164,23 @@ def main():
                 raise RuntimeError(f"initial server read failed: {initial.stderr}")
             with urllib.request.urlopen(endpoint + "/v1/status", timeout=2) as response:
                 before = json.load(response)["watermark"]
-            sample.write_bytes(b"x" * 128)
+            revision = asyncio.run(watch_update(endpoint, before, sample))
             deadline = time.monotonic() + 12
             while time.monotonic() < deadline:
                 with urllib.request.urlopen(
                     endpoint + "/v1/status", timeout=2
                 ) as response:
                     after = json.load(response)["watermark"]
-                if after > before:
+                if after >= revision:
                     result = read_cli()
                     if result.returncode == 0 and "128 B" in result.stdout:
                         break
                 time.sleep(0.1)
             else:
                 raise TimeoutError("server did not expose the indexer's file update")
-            print("PASS: separate indexer and server expose the live file update")
+            print(
+                "PASS: separate indexer and server stream and expose the live file update"
+            )
         finally:
             stop(server)
             stop(indexer)
