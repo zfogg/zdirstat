@@ -84,10 +84,12 @@ The Make runners use nightly libtest for `--shuffle`, request pretty output, and
 
 The [M1 performance baseline](m1-performance.md) has workloads for the production scanner, first map and interactive terminal transport.
 
-On Windows, `uv run tests/windows_local_loading_console.py target/debug/zdirstat.exe`
-checks that an in-process walk opens the TUI immediately and displays a partial
-map with file counts and changing UTF-8 animation frames before scanning finishes. It
-uses a temporary 1,201-file fixture and does not connect to the managed service.
+`uv run tests/local_loading_console.py BINARY` checks that an in-process walk
+opens the TUI immediately and displays a partial map with file counts and
+changing UTF-8 animation frames before scanning finishes. It uses a temporary
+fixture and does not connect to the managed service. An optional second argument
+sets the number of small files (1–1200) for a constrained host. The earlier
+Windows-specific entry point remains available.
 `uv run tests/windows_index_loading_console.py target/debug/zdirstat.exe`
 checks CLI and TUI loading animations for an existing index, both directly and
 through a real local service. It uses a temporary SQLite lock and a delayed
