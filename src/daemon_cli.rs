@@ -1580,13 +1580,18 @@ mod tests {
             io,
             ops::ControlFlow,
             sync::{
-                Arc,
+                Arc, Mutex,
                 atomic::{AtomicBool, AtomicUsize, Ordering},
             },
             time::Duration,
         };
         use zdirstat::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
-        struct Source(Arc<AtomicUsize>, Arc<AtomicBool>);
+        struct Source {
+            scans: Arc<AtomicUsize>,
+            finish: Arc<AtomicBool>,
+            file: std::path::PathBuf,
+            observed_sizes: Arc<Mutex<Vec<u64>>>,
+        }
         impl DirectQuery for Source {
             fn verify(&self) -> io::Result<()> {
                 Ok(())
@@ -1607,10 +1612,14 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<zdirstat::index::IndexedEntry>>> {
-                if !self.1.load(Ordering::Acquire) {
+                if !self.finish.load(Ordering::Acquire) {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
-                self.0.fetch_add(1, Ordering::AcqRel);
+                self.scans.fetch_add(1, Ordering::AcqRel);
+                self.observed_sizes
+                    .lock()
+                    .unwrap()
+                    .push(std::fs::metadata(&self.file)?.len());
                 Ok(None)
             }
             fn lookup(&self, _: u64) -> io::Result<zdirstat::scan::Observation> {
@@ -1623,6 +1632,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"a").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
@@ -1630,17 +1640,30 @@ mod tests {
         let scans = Arc::new(AtomicUsize::new(0));
         let starts = Arc::new(AtomicUsize::new(0));
         let finish = Arc::new(AtomicBool::new(false));
+        let observed_sizes = Arc::new(Mutex::new(Vec::new()));
         let supervisor =
             zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
                 let scans = scans.clone();
                 let starts = starts.clone();
                 let finish = finish.clone();
+                let file = root.join("file");
+                let observed_sizes = observed_sizes.clone();
                 move || {
                     starts.fetch_add(1, Ordering::AcqRel);
                     let scans = scans.clone();
                     let finish = finish.clone();
+                    let file = file.clone();
+                    let observed_sizes = observed_sizes.clone();
                     direct_mft::spawn_direct_worker(2, move |requests| {
-                        direct_mft::serve_direct_requests(&mut Source(scans, finish), requests);
+                        direct_mft::serve_direct_requests(
+                            &mut Source {
+                                scans,
+                                finish,
+                                file,
+                                observed_sizes,
+                            },
+                            requests,
+                        );
                         Ok(())
                     })
                 }
@@ -1657,7 +1680,7 @@ mod tests {
                     &mut stopped,
                     Duration::from_secs(15),
                     true,
-                    Duration::from_millis(200),
+                    Duration::from_secs(1),
                 )
                 .await
             }
@@ -1690,6 +1713,7 @@ mod tests {
         })
         .await
         .unwrap();
+        std::fs::write(root.join("file"), b"longer").unwrap();
         let second = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(source) = api.bridge_direct_source(&root)
@@ -1707,6 +1731,7 @@ mod tests {
         .unwrap();
         assert_ne!(first, second);
         assert!(scans.load(Ordering::Acquire) >= 2);
+        assert_eq!(&observed_sizes.lock().unwrap()[..2], &[1, 6]);
         stop.send_replace(true);
         assert!(
             tokio::time::timeout(Duration::from_secs(5), monitor)
