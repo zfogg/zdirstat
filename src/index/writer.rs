@@ -1210,7 +1210,14 @@ impl<'a> Writer<'a> {
                     let data = leaf
                         .data
                         .ok_or(Error::Invalid("affected index entry is missing"))?;
-                    record(leaf.entry, path, leaf.parent, &data)
+                    let record = record(leaf.entry, path, leaf.parent, &data)?;
+                    let object = file_object(&record.data.metadata)
+                        .map(|value| bincode::serialize(&value))
+                        .transpose()?;
+                    if object != leaf.object {
+                        return Err(Error::Invalid("index object key does not match entry"));
+                    }
+                    Ok((record, leaf.owner))
                 })?;
             if leaves.is_empty() {
                 // Parents often have smaller IDs than their children. Once a
@@ -1232,10 +1239,10 @@ impl<'a> Writer<'a> {
             }
             // Leaves in one page cannot be ancestors of each other, so folding
             // one cannot change another page record before it is processed.
-            for mut record in leaves {
+            for (mut record, owner) in leaves {
                 check_cancelled(self.cancelled)?;
                 after = record.id.0 as i64;
-                let rollup = fold(self.db, &self.root, &record)?;
+                let rollup = fold(self.db, &self.root, &record, owner)?;
                 if record.data.rollup != rollup {
                     self.remember_before(record.id, Some(&record))?;
                     record.data.rollup = rollup;
@@ -1460,7 +1467,12 @@ fn visit_object_aliases(
     }
 }
 
-fn fold(connection: &Connection, root: &NativePath, record: &Record) -> Result<Rollup, Error> {
+fn fold(
+    connection: &Connection,
+    root: &NativePath,
+    record: &Record,
+    owner: Option<i64>,
+) -> Result<Rollup, Error> {
     let metadata = &record.data.metadata;
     let mut rollup = Rollup {
         coverage: metadata.direct,
@@ -1470,13 +1482,7 @@ fn fold(connection: &Connection, root: &NativePath, record: &Record) -> Result<R
         rollup.newest = metadata.modified;
         rollup.earliest = metadata.created;
         rollup.contribution = match metadata.object {
-            Some(object) => {
-                let owner = ReadCommitObjectOwner::builder()
-                    .root(&root.0)
-                    .object_key(&bincode::serialize(&object)?)
-                    .build()
-                    .optional(connection)?
-                    .and_then(|row| row.owner);
+            Some(_) => {
                 if owner == Some(record.id.0 as i64) {
                     Some(metadata.bytes)
                 } else {

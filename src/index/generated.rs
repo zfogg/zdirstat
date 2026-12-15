@@ -304,6 +304,8 @@ pub struct PageCommitAffectedLeavesRow {
     pub path: Option<Vec<u8>>,
     pub parent: Option<i64>,
     pub data: Option<Vec<u8>>,
+    pub object: Option<Vec<u8>>,
+    pub owner: Option<i64>,
 }
 impl PageCommitAffectedLeavesRow {
     pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
@@ -312,6 +314,8 @@ impl PageCommitAffectedLeavesRow {
             path: row.get(1)?,
             parent: row.get(2)?,
             data: row.get(3)?,
+            object: row.get(4)?,
+            owner: row.get(5)?,
         })
     }
 }
@@ -322,8 +326,9 @@ pub struct PageCommitAffectedLeaves<'a> {
 }
 impl TypedQuery for PageCommitAffectedLeaves<'_> {
     const NAME: &'static str = "PageCommitAffectedLeaves";
-    const SQL: &'static str = r#"SELECT a.entry, e.path, e.parent, e.data FROM commit_affected a
+    const SQL: &'static str = r#"SELECT a.entry, e.path, e.parent, e.data, e.object, o.owner FROM commit_affected a
 LEFT JOIN entries e ON e.root = a.root AND e.id = a.entry
+LEFT JOIN commit_object o ON o.root = e.root AND o.object_key = e.object
 WHERE a.root = :root AND a.entry > :after AND NOT EXISTS (
   SELECT 1 FROM commit_affected child
   WHERE child.root = a.root AND child.parent = a.entry
@@ -774,76 +779,6 @@ impl<'a> SetCommitObjectOwnerBuilder<'a, (Option<i64>, &'a [u8], &'a [u8])> {
             root,
             object_key,
         }
-    }
-}
-pub struct ReadCommitObjectOwnerRow {
-    pub owner: Option<i64>,
-}
-impl ReadCommitObjectOwnerRow {
-    pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
-        Ok(Self { owner: row.get(0)? })
-    }
-}
-pub struct ReadCommitObjectOwner<'a> {
-    root: &'a [u8],
-    object_key: &'a [u8],
-}
-impl TypedQuery for ReadCommitObjectOwner<'_> {
-    const NAME: &'static str = "ReadCommitObjectOwner";
-    const SQL: &'static str =
-        r#"SELECT owner FROM commit_object WHERE root = :root AND object_key = :object_key"#;
-
-    fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
-        let params: [(&str, &dyn rusqlite::ToSql); 2] =
-            [(":root", &self.root), (":object_key", &self.object_key)];
-        params
-    }
-}
-impl ReadQuery for ReadCommitObjectOwner<'_> {
-    type Row = ReadCommitObjectOwnerRow;
-
-    const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
-        ReadCommitObjectOwnerRow::from_row;
-}
-impl<'a> ReadCommitObjectOwner<'a> {
-    pub const fn builder() -> ReadCommitObjectOwnerBuilder<'a, ((), ())> {
-        ReadCommitObjectOwnerBuilder {
-            fields: ((), ()),
-            _phantom: std::marker::PhantomData,
-        }
-    }
-}
-pub struct ReadCommitObjectOwnerBuilder<'a, Fields = ((), ())> {
-    fields: Fields,
-    _phantom: std::marker::PhantomData<&'a ()>,
-}
-impl<'a, ObjectKey> ReadCommitObjectOwnerBuilder<'a, ((), ObjectKey)> {
-    pub fn root(self, root: &'a [u8]) -> ReadCommitObjectOwnerBuilder<'a, (&'a [u8], ObjectKey)> {
-        let ((), object_key) = self.fields;
-        let _phantom = self._phantom;
-        ReadCommitObjectOwnerBuilder {
-            fields: (root, object_key),
-            _phantom,
-        }
-    }
-}
-impl<'a, Root> ReadCommitObjectOwnerBuilder<'a, (Root, ())> {
-    pub fn object_key(
-        self,
-        object_key: &'a [u8],
-    ) -> ReadCommitObjectOwnerBuilder<'a, (Root, &'a [u8])> {
-        let (root, ()) = self.fields;
-        let _phantom = self._phantom;
-        ReadCommitObjectOwnerBuilder {
-            fields: (root, object_key),
-            _phantom,
-        }
-    }
-}
-impl<'a> ReadCommitObjectOwnerBuilder<'a, (&'a [u8], &'a [u8])> {
-    pub fn build(self) -> ReadCommitObjectOwner<'a> {
-        let (root, object_key) = self.fields;
-        ReadCommitObjectOwner { root, object_key }
     }
 }
 pub struct PageCommitObjectAliasesRow {

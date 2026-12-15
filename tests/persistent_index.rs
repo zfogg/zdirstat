@@ -997,6 +997,51 @@ fn rollup_revisits_earlier_parents_across_broad_leaf_pages() {
 }
 
 #[test]
+fn rollup_rejects_a_mismatched_object_key_without_partial_commit() {
+    let f = Fixture::new();
+    let revision = f.commit(vec![
+        f.directory(""),
+        f.directory("dir"),
+        f.file("dir/file", 7, 1, 11, 1),
+    ]);
+    let read = f.index.read().unwrap();
+    let directory = read
+        .by_path(&f.root, &f.root.join("dir"))
+        .unwrap()
+        .unwrap()
+        .entry
+        .id;
+    drop(read);
+    let connection = rusqlite::Connection::open(&f.database).unwrap();
+    connection
+        .execute(
+            "UPDATE entries SET object = ?1 WHERE id = ?2",
+            rusqlite::params![vec![0u8], directory.0 as i64],
+        )
+        .unwrap();
+    drop(connection);
+
+    let error = f
+        .index
+        .commit(&[f.update(vec![f.file("dir/file", 7, 5, 30, 2)])]);
+    assert!(matches!(
+        error,
+        Err(Error::Invalid("index object key does not match entry"))
+    ));
+    let read = f.index.read().unwrap();
+    assert_eq!(read.watermark(), revision);
+    assert_eq!(
+        read.by_path(&f.root, &f.root.join("dir/file"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_bytes
+            .apparent,
+        Bytes::Known(1)
+    );
+}
+
+#[test]
 fn hard_link_owner_is_preserved_across_alias_pages_and_removal() {
     let f = Fixture::new();
     let mut changes = vec![f.directory(""), f.directory("a"), f.directory("b")];
