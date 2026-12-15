@@ -1,6 +1,11 @@
 #[path = "api/remote_file_types.rs"]
 mod remote_file_types;
 
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "support/windows_security.rs"]
+mod windows_security;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -441,6 +446,39 @@ async fn standalone_server_opens_index_when_default_home_is_missing() {
     let client = Client::new(&endpoint, None, None).unwrap();
     assert!(client.snapshot(&root).await.unwrap().snapshot.is_some());
     assert!(!missing_home.exists());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn standalone_server_reads_index_when_scan_root_is_unreadable() {
+    use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("source");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let database = fixture.path().join("index.sqlite3");
+    let index = Index::open(&database).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[update]).unwrap();
+    drop(index);
+    let acl = windows_security::DenyAcl::apply(&root, FILE_LIST_DIRECTORY).unwrap();
+    if fs::read_dir(&root).is_ok() {
+        eprintln!("process can bypass fixture ACL; skipping access check");
+        drop(acl);
+        return;
+    }
+    let (server, endpoint) = Server::start(
+        binary(fixture.path())
+            .args(["server", "--port", "0", "--index-file"])
+            .arg(&database),
+    );
+    let client = Client::new(&endpoint, None, None).unwrap();
+    assert!(client.snapshot(&root).await.unwrap().snapshot.is_some());
+    drop(server);
+    drop(acl);
 }
 
 #[tokio::test]

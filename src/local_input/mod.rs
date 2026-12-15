@@ -241,6 +241,14 @@ pub(super) fn resolve_directory(requested: &Path) -> Result<PathBuf, FrameError>
     Ok(path)
 }
 
+/// Fail before creating index state when the selected root cannot be scanned.
+/// A read-only server that serves an existing index does not need this access.
+pub(super) fn check_scan_root(path: &Path) -> Result<(), FrameError> {
+    fs::read_dir(path).map_err(|error| path_error("read scan root", path, error))?;
+    fs::metadata(path.join(".")).map_err(|error| path_error("traverse scan root", path, error))?;
+    Ok(())
+}
+
 fn check_root_access(
     path: &Path,
     volume_root: bool,

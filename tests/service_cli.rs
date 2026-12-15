@@ -1,5 +1,10 @@
 use std::process::Command;
 
+#[cfg(windows)]
+#[allow(dead_code)]
+#[path = "support/windows_security.rs"]
+mod windows_security;
+
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_zdirstat"))
         .args(args)
@@ -145,6 +150,108 @@ fn unreadable_user_root_is_rejected_before_installation() {
         !state.join("zdirstat/zdirstat").exists(),
         "installer created service state for an unreadable root"
     );
+}
+
+#[cfg(any(unix, windows))]
+fn assert_foreground_root_denied(temp: &std::path::Path, root: &std::path::Path) {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    for server in [false, true] {
+        let state = temp.join(if server {
+            "server-state"
+        } else {
+            "index-state"
+        });
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+        if server {
+            command.args(["server", "--index", "--port", "0"]);
+        } else {
+            command.arg("index");
+        }
+        let mut child = command
+            .arg("--root")
+            .arg(root)
+            .arg("--data-dir")
+            .arg(&state)
+            .env("PROGRAMDATA", temp.join("programdata"))
+            .env("APPDATA", temp.join("appdata"))
+            .env("USERPROFILE", temp)
+            .env("HOME", temp)
+            .env("XDG_CONFIG_HOME", temp.join("config"))
+            .env("XDG_STATE_HOME", temp.join("state"))
+            .env("LOCALAPPDATA", temp.join("local"))
+            .env("TEMP", temp)
+            .env("TMP", temp)
+            .env("OTEL_SDK_DISABLED", "true")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                let _ = child.wait();
+                panic!("indexer did not reject unreadable root promptly");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{error}");
+        assert!(error.contains("permission denied"), "{error}");
+        #[cfg(windows)]
+        assert!(
+            error.contains("Administrator terminal")
+                && error.contains("Windows+X")
+                && error.contains("then A"),
+            "{error}"
+        );
+        #[cfg(unix)]
+        assert!(error.contains("sudo"), "{error}");
+        assert!(!state.exists(), "unreadable root created index state");
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn foreground_indexers_reject_unreadable_root_before_creating_state() {
+    use std::fs;
+    use windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("restricted");
+    fs::create_dir(&root).unwrap();
+    let acl = windows_security::DenyAcl::apply(&root, FILE_LIST_DIRECTORY).unwrap();
+    if fs::read_dir(&root).is_ok() {
+        eprintln!("process can bypass fixture ACL; skipping access check");
+        drop(acl);
+        return;
+    }
+    assert_foreground_root_denied(temp.path(), &root);
+    drop(acl);
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_indexers_reject_unreadable_root_before_creating_state() {
+    use std::{fs, os::unix::fs::PermissionsExt, path::PathBuf};
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("restricted");
+    fs::create_dir(&root).unwrap();
+    let _restore = Restore(root.clone());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0)).unwrap();
+    assert_foreground_root_denied(temp.path(), &root);
 }
 
 #[cfg(target_os = "linux")]

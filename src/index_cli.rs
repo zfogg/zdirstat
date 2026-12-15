@@ -188,6 +188,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         .cloned()
         .map_or_else(default_root, Ok)?;
     let root = crate::local_input::resolve_directory(&requested)?;
+    crate::local_input::check_scan_root(&root)?;
     let data = matches
         .get_one::<PathBuf>("data-dir")
         .map(|path| crate::local_input::expand_home(path))

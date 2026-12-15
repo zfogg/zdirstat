@@ -161,6 +161,11 @@ pub(super) fn server(
         )?],
         None => Vec::new(),
     };
+    if runs_indexer {
+        for root in &roots {
+            crate::local_input::check_scan_root(root)?;
+        }
+    }
     let selected_database = matches
         .get_one::<PathBuf>("index-file")
         .map(|path| crate::local_input::expand_home(path))
