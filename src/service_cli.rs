@@ -483,7 +483,8 @@ pub fn run(matches: &ArgMatches) -> RunResult {
                     "--{}",
                     if verb == "uninstall" { "remove" } else { verb }
                 ))
-                .arg(format!("--scope={scope}"));
+                .arg(format!("--scope={scope}"))
+                .arg(path_option("--control-binary=", &std::env::current_exe()?));
         }
         child
     };

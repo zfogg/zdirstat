@@ -31,6 +31,9 @@ using `--user` or `--system` consistently. System operations require an
 Administrator terminal on Windows or `sudo` on Unix. On Windows press
 Windows+X, then A, and approve the prompt to open an Administrator terminal.
 Stop and uninstall preserve configuration and index data.
+If the installed executable is missing, `service stop` and `service uninstall`
+use the invoking executable to verify the writer lease before completing. Start
+and restart require the installed executable.
 Use `--name NAME` on each lifecycle command to manage a separate named instance;
 the default name is `zdirstat`.
 

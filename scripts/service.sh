@@ -4,13 +4,14 @@ set -eu
 usage() {
     cat <<'EOF'
 Usage: service.sh --install=system|user [--binary=PATH] [--config=PATH] [--run-as=USER]
-       service.sh --start|--stop|--restart|--status|--remove [--scope=system|user]
+       service.sh --start|--stop|--restart|--status|--remove [--scope=system|user] [--control-binary=PATH]
        service.sh --install=system|user --stage=DIR [install options]
 
 Lifecycle operations default to user scope. Use --name=NAME for separate instances
 (default: zdirstat). Install copies the binary and seeds an editable config.
 --stage writes an inspectable definition without registering it or requiring root.
 --remove unregisters the service and preserves its config and index.
+--control-binary supplies zdirstat for the lease check if the installed binary is missing.
 EOF
 }
 
@@ -20,7 +21,7 @@ set_action() {
     action=$1
 }
 
-action= scope= install_scope= binary= source_config= stage= run_as= name=zdirstat
+action= scope= install_scope= binary= control_binary= source_config= stage= run_as= name=zdirstat
 validate_config= check_root= check_method=
 for arg in "$@"; do
     case "$arg" in
@@ -30,6 +31,7 @@ for arg in "$@"; do
         --scope=*) scope=${arg#*=} ;;
         --name=*) name=${arg#*=} ;;
         --binary=*) binary=${arg#*=} ;;
+        --control-binary=*) control_binary=${arg#*=} ;;
         --config=*) source_config=${arg#*=} ;;
         --validate-config) validate_config=1 ;;
         --check-root) check_root=1 ;;
@@ -154,6 +156,7 @@ fi
 config=$config_dir/config.toml
 executable=$program/zdirstat
 for path in "$program" "$config_dir" "$data" "$definition"; do absolute "$path"; done
+[ -z "$control_binary" ] || absolute "$control_binary"
 
 if [ "$action" = install ] || [ "$action" = status ]; then
     printf 'Backend %s | scope %s | instance %s\nDefinition %s\nConfig %s\nData %s\nLogs %s\n' \
@@ -286,8 +289,22 @@ install_files() {
 }
 
 require_install() {
-    [ -f "$definition" ] && [ -x "$executable" ] ||
+    [ -f "$definition" ] ||
         die "No $scope installation for $name. Run --install=$scope with --name=$name."
+}
+
+require_executable() {
+    [ -x "$executable" ] && [ -f "$executable" ] || die "Installed executable is missing: $executable"
+}
+
+select_control() {
+    if [ -f "$executable" ] && [ -x "$executable" ]; then
+        control=$executable
+    elif [ -n "$control_binary" ] && [ -f "$control_binary" ] && [ -x "$control_binary" ]; then
+        control=$control_binary
+    else
+        die "The installed executable is missing: $executable. Supply --control-binary with a zdirstat executable for the writer-lease check."
+    fi
 }
 
 wait_stopped() {
@@ -295,7 +312,7 @@ wait_stopped() {
     # launchd can still list the old job while bootout is finishing. Wait for
     # the job to disappear as well as for the daemon to release its index.
     while { [ "$backend" = launchctl ] && launchctl print "$domain/$label" >/dev/null 2>&1; } ||
-        ! "$executable" daemon stopped --data-dir "$data" 2>/dev/null; do
+        ! "$control" daemon stopped --data-dir "$data" 2>/dev/null; do
         attempt=$((attempt + 1))
         [ "$attempt" -lt 45 ] || die "Timed out waiting for $scope instance $name to stop and release its index. See $logs."
         sleep 1
@@ -330,6 +347,7 @@ start() {
 }
 
 stop() {
+    select_control
     if [ "$backend" = systemd ]; then
         systemctl_for_scope stop "$unit"
     else
@@ -357,9 +375,9 @@ case "$action" in
         fi
         printf 'State installed\n'
         ;;
-    start) require_install; start ;;
+    start) require_install; require_executable; start ;;
     stop) require_install; stop; printf 'State stopped\n' ;;
-    restart) require_install; stop; start ;;
+    restart) require_install; require_executable; stop; start ;;
     status)
         require_install
         if [ "$backend" = systemd ]; then
@@ -377,7 +395,8 @@ case "$action" in
         if [ "$domain_status" -eq 125 ]; then
             # An absent user domain cannot contain a loaded job. Still prove
             # the daemon released its index before removing the definition.
-            "$executable" daemon stopped --data-dir "$data" >/dev/null 2>&1 ||
+            select_control
+            "$control" daemon stopped --data-dir "$data" >/dev/null 2>&1 ||
                 die "The $domain launchd domain is unavailable and the service has not released its index. Stop it before removing the definition."
         elif [ "$domain_status" -ne 0 ]; then
             die "Cannot inspect the $domain launchd domain (exit $domain_status); the service was not removed."

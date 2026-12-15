@@ -36,6 +36,21 @@ fn help_and_invalid_scope_return_the_expected_status() {
 
 #[cfg(unix)]
 #[test]
+fn unix_missing_binary_still_checks_the_lease_before_removal() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let result = Command::new("sh")
+        .arg(root.join("tests/unix_missing_service_binary.sh"))
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn mac_user_install_checks_launchd_domain_before_copying() {
     use std::os::unix::fs::PermissionsExt;
     // The user-scope manager intentionally rejects root before domain checks.
