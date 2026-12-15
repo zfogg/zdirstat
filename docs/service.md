@@ -6,11 +6,13 @@ be no committed snapshot yet. Status reports progress and the last committed
 revision while a scan runs. Initial-scan status includes the issue count and
 up to three affected paths and error kinds as they are encountered; if the scan
 cannot finish, its final status reports the examples and retry state.
-During a managed initial walk, exact changes to single-link files can be
-refreshed before the root scan finishes when their indexed ancestors can be
-verified. Ambiguous changes, directory changes, hard-link cases, and hints
-beyond the bounded fast-path queue remain queued for reconciliation. A live
-view can lag those changes during a long scan.
+During a managed initial walk, exact file changes can be refreshed before the
+root scan finishes when their indexed ancestors can be verified. For a known
+hard-linked file, the fast path requires the same object and link count and
+verifies up to eight known aliases before updating them together. Ambiguous
+changes, directory changes, hard-link topology changes, more than eight known
+aliases, and hints beyond the bounded fast-path queue remain queued for
+reconciliation. A live view can lag those changes during a long scan.
 If a directory changes while it is being enumerated, the initial walk marks it
 unobserved and can retry it once after other pending directories, with at most
 64 such retries in one pass. Repeated changes or unreadable directories remain

@@ -28,6 +28,18 @@ def main():
         root.mkdir()
         sample = root / "000-sample.txt"
         sample.write_bytes(b"x" * 32)
+        replace_alias = "--hardlink-replace" in sys.argv[2:]
+        overflow = "--hardlink-overflow" in sys.argv[2:]
+        hardlinks = "--hardlinks" in sys.argv[2:] or replace_alias or overflow
+        alias = root / "001-alias.txt"
+        aliases = [alias]
+        if hardlinks:
+            os.link(sample, alias)
+            if overflow:
+                for number in range(8):
+                    extra = root / f"002-alias-{number}.txt"
+                    os.link(sample, extra)
+                    aliases.append(extra)
         for number in range(32):
             (root / f"empty-{number:02}").touch()
         env = dict(os.environ, ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND="4")
@@ -111,6 +123,40 @@ def main():
             recreated_seen = False
             committed = False
             mutations = "--mutations" in sys.argv[2:]
+            if mutations and hardlinks:
+                raise ValueError("--mutations and --hardlinks test different scenarios")
+
+            def wire(path):
+                return "utf16le:" + str(path).encode("utf-16-le").hex()
+
+            def indexed_entries():
+                request = urllib.request.Request(
+                    endpoint + "/v1/scoped-snapshot",
+                    data=json.dumps({"root": wire(root), "scope": wire(root)}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(request, timeout=1) as response:
+                        snapshot = json.load(response)["snapshot"]
+                except (OSError, urllib.error.HTTPError):
+                    return {}
+                if snapshot is None:
+                    return {}
+                return {entry["path"]: entry for entry in snapshot["entries"]}
+
+            def aliases_are(size):
+                entries = indexed_entries()
+                if not all(wire(path) in entries for path in (root, sample, *aliases)):
+                    return False
+                if not all(
+                    entries[wire(path)]["observed_bytes"]["apparent"] == {"Known": size}
+                    for path in (sample, *aliases)
+                ):
+                    return False
+                total = entries[wire(root)]["subtree_bytes"]["apparent"]
+                return total in ({"Known": size}, {"Partial": size})
+
             while time.monotonic() < deadline and not (
                 recreated_seen and committed
                 if mutations
@@ -139,8 +185,62 @@ def main():
                     "scanning" in phases
                     and "sample.txt" in text
                     and not changed_during_scan
+                    and (not hardlinks or aliases_are(32))
                 ):
                     preview_seen = True
+                    if overflow:
+                        sample.write_bytes(b"x" * 128)
+                        verify_until = time.monotonic() + 1.5
+                        while time.monotonic() < verify_until:
+                            if not aliases_are(32):
+                                raise RuntimeError(
+                                    "oversized alias set was partially updated"
+                                )
+                            time.sleep(0.05)
+                        with urllib.request.urlopen(
+                            endpoint + "/v1/status", timeout=1
+                        ) as response:
+                            if not any(
+                                item["phase"] == "scanning"
+                                for item in json.load(response)["progress"]
+                            ):
+                                raise RuntimeError(
+                                    "initial scan ended before the alias limit check"
+                                )
+                        print("PASS: oversized alias sets are left for reconciliation")
+                        return
+                    if replace_alias:
+                        alias.unlink()
+                        # Preserve the original object's link count while
+                        # replacing one previously indexed path with a new object.
+                        os.link(sample, root / "002-new-alias.txt")
+                        alias.write_bytes(b"other")
+                        sample.write_bytes(b"x" * 128)
+                        verify_until = time.monotonic() + 1.5
+                        while time.monotonic() < verify_until:
+                            entries = indexed_entries()
+                            item = entries.get(wire(alias))
+                            if item and item["observed_bytes"]["apparent"] == {
+                                "Known": 128
+                            }:
+                                raise RuntimeError(
+                                    "replacement alias received the old object's metadata"
+                                )
+                            time.sleep(0.05)
+                        with urllib.request.urlopen(
+                            endpoint + "/v1/status", timeout=1
+                        ) as response:
+                            if not any(
+                                item["phase"] == "scanning"
+                                for item in json.load(response)["progress"]
+                            ):
+                                raise RuntimeError(
+                                    "initial scan ended before the alias check"
+                                )
+                        print(
+                            "PASS: changed hard-link topology is not treated as a verified alias"
+                        )
+                        return
                     sample.write_bytes(b"x" * 128)
                     changed_during_scan = True
                 elif (
@@ -148,6 +248,7 @@ def main():
                     and not removed
                     and "scanning" in phases
                     and "128 B" in text
+                    and (not hardlinks or aliases_are(128))
                 ):
                     update_seen_during_scan = True
                     if mutations:
@@ -203,7 +304,11 @@ def main():
                 if chunk is None:
                     raise RuntimeError("TUI exited before the update")
                 stream.feed(chunk)
-            print("PASS: changes rendered during the first scan and after completion")
+            print(
+                "PASS: hard-link aliases update without double-counting during the first scan"
+                if hardlinks
+                else "PASS: changes rendered during the first scan and after completion"
+            )
         finally:
             if terminal and terminal.isalive():
                 terminal.terminate(force=True)

@@ -1,7 +1,7 @@
 //! Incremental, restartable first traversal for a managed service.
 use super::{Pacer, Preview, Progress, Settings, Shared, check_directory, is_internal_path};
 use crate::{
-    index::{Change, Error, Index, IndexedEntry},
+    index::{Change, Error, Index, IndexedEntry, Read},
     scan::{Observation, ScanEvent, observe_file},
     snapshot::{Coverage, EntryKind, ObjectId},
 };
@@ -316,6 +316,70 @@ fn mark_stale(
     Ok(())
 }
 
+const MAX_FAST_ALIAS_CHECKS: u32 = 8;
+
+fn known_aliases_still_match(
+    read: &Read,
+    root: &Path,
+    current: &Observation,
+    shared: &Shared,
+    pacer: &Pacer,
+    observe: &impl Fn(&Path) -> io::Result<(Observation, Vec<io::Error>)>,
+) -> Result<bool, Error> {
+    let Some(object) = current.object else {
+        return Ok(false);
+    };
+    let paths = match read.paths_for_object(root, object, MAX_FAST_ALIAS_CHECKS) {
+        Ok(paths) => paths,
+        Err(Error::LimitExceeded { .. }) => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for path in paths {
+        if path == current.path {
+            continue;
+        }
+        let Some(alias) = read.by_path(root, &path)? else {
+            return Ok(false);
+        };
+        if alias.entry.stale || alias.entry.object != Some(object) || alias.links != current.links {
+            return Ok(false);
+        }
+        let ancestry = read.ancestry(root, alias.entry.id)?;
+        let stable = || {
+            ancestry
+                .iter()
+                .skip(1)
+                .rev()
+                .all(|item| !item.entry.stale && check_directory(&item.entry).is_ok())
+        };
+        if !stable() {
+            return Ok(false);
+        }
+        if pacer.wait(shared).is_break() {
+            return Err(
+                io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
+            );
+        }
+        let Ok((observed, issues)) = observe(&path) else {
+            return Ok(false);
+        };
+        if !issues.is_empty()
+            || observed.kind != EntryKind::File
+            || observed.object != Some(object)
+            || observed.links != current.links
+            || alias
+                .entry
+                .created_at
+                .zip(observed.created_at)
+                .is_some_and(|(old, new)| old != new)
+            || !stable()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 // Reobserve a bounded number of exact file hints while the root traversal is
 // active. Keep every hint queued for normal follow-up reconciliation: a hint
 // alone cannot establish completeness or account for ambiguous hard links.
@@ -361,7 +425,7 @@ fn refresh_pending_files<F: Fn(Preview)>(
                 if previous.entry.kind == EntryKind::File
                     && !previous.entry.stale
                     && previous.entry.object.is_some()
-                    && previous.links == Some(1) =>
+                    && previous.links.is_some_and(|links| links > 0) =>
             {
                 previous.entry.id
             }
@@ -401,11 +465,13 @@ fn refresh_pending_files<F: Fn(Preview)>(
                 io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
             );
         }
-        let (current, issues) = match observe(&path) {
+        let (mut current, issues) = match observe(&path) {
             Ok(result) => result,
             Err(error)
                 if error.kind() == io::ErrorKind::NotFound
-                    && previous.is_some()
+                    && previous
+                        .as_ref()
+                        .is_some_and(|entry| entry.links == Some(1))
                     && stable_ancestors() =>
             {
                 live.remove(&path);
@@ -425,14 +491,53 @@ fn refresh_pending_files<F: Fn(Preview)>(
         };
         if !issues.is_empty()
             || current.kind != EntryKind::File
-            || current.links != Some(1)
             || current.object.is_none()
             || !stable_ancestors()
+            || match &previous {
+                Some(previous) if previous.links.is_some_and(|links| links > 1) => {
+                    current.links != previous.links
+                        || current.object != previous.entry.object
+                        || previous
+                            .entry
+                            .created_at
+                            .zip(current.created_at)
+                            .is_some_and(|(old, new)| old != new)
+                }
+                _ => current.links != Some(1),
+            }
             || previous
                 .as_ref()
                 .is_some_and(|previous| unchanged_child(previous, &current))
         {
             continue;
+        }
+        if current.links.is_some_and(|links| links > 1) {
+            let read = index.read()?;
+            if !known_aliases_still_match(&read, root, &current, shared, pacer, observe)? {
+                continue;
+            }
+            drop(read);
+            if pacer.wait(shared).is_break() {
+                return Err(
+                    io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
+                );
+            }
+            let Ok((verified, errors)) = observe(&path) else {
+                continue;
+            };
+            if !errors.is_empty()
+                || verified.kind != EntryKind::File
+                || verified.object != current.object
+                || verified.links != current.links
+                || current
+                    .created_at
+                    .zip(verified.created_at)
+                    .is_some_and(|(old, new)| old != new)
+                || !stable_ancestors()
+            {
+                continue;
+            }
+            current = verified;
         }
         live.accept(ScanEvent::Observed(&current));
         live.publish_if_due();

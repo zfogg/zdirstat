@@ -745,7 +745,6 @@ impl Read {
     /// Return a bounded set of indexed paths for one filesystem object.
     /// Callers must establish coverage and the source volume before treating
     /// an empty result as evidence that the object is outside the root.
-    #[cfg(any(windows, test))]
     pub(crate) fn paths_for_object(
         &self,
         root: &Path,
