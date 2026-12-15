@@ -127,17 +127,17 @@ def main():
                 if "Loading index from server 0/?" in line
             )
             deadline = time.monotonic() + 2
-            while (
-                next(
+            while True:
+                current_line = next(
                     (
                         line
                         for line in screen.display
                         if "Loading index from server 0/?" in line
                     ),
-                    "",
+                    None,
                 )
-                == initial_line
-            ):
+                if current_line is not None and current_line != initial_line:
+                    break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(
