@@ -480,6 +480,19 @@ fn direct_feed_error(error: crate::api::Error) -> DirectFeedError {
     }
 }
 
+fn direct_open_error(error: crate::api::Error, local: bool) -> DirectFeedError {
+    if local && matches!(error, crate::api::Error::DirectUnavailable) {
+        return local_direct_unavailable();
+    }
+    direct_feed_error(error)
+}
+
+fn local_direct_unavailable() -> DirectFeedError {
+    DirectFeedError::Retry(
+        "local MFT is unavailable; check raw-volume access or use --server HOST --indexed with an elevated service".into(),
+    )
+}
+
 #[derive(Clone)]
 pub(super) struct LocalScanView {
     pub snapshot: Option<Arc<Snapshot>>,
@@ -863,7 +876,7 @@ impl LocalScanFeed {
                     let handle = loop {
                         tokio::select! {
                             result = &mut opening => {
-                                match result.map_err(direct_feed_error)? {
+                                match result.map_err(|error| direct_open_error(error, local))? {
                                     Some(handle) => break handle,
                                     None if live => {
                                         let status = client.status().await.map_err(direct_feed_error)?;
@@ -881,6 +894,7 @@ impl LocalScanFeed {
                                         }
                                         return Err(DirectFeedError::Retry("direct MFT root is unavailable".into()));
                                     }
+                                    None if local => return Err(local_direct_unavailable()),
                                     None => return Err(DirectFeedError::Retry("direct MFT root is unavailable".into())),
                                 }
                             },
@@ -3123,6 +3137,51 @@ mod tests {
         .unwrap();
         drop(finished_feed);
         supervisor.shutdown().await;
+    }
+
+    #[test]
+    fn local_direct_unavailable_reports_how_to_use_service_without_refreshing() {
+        use crate::api::{self, Refresh, RefreshReply};
+        use std::sync::atomic::AtomicUsize;
+
+        struct NoRefresh(Arc<AtomicUsize>);
+        impl Refresh for NoRefresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &std::path::Path) -> RefreshReply {
+                self.0.fetch_add(1, Ordering::AcqRel);
+                RefreshReply::Busy
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let api = api::Api::new(index, Arc::new(NoRefresh(requests.clone()))).unwrap();
+        let feed =
+            LocalScanFeed::start_direct(api::Client::in_process(api.clone()), root, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let state = feed.view.borrow().clone();
+            if !state.active {
+                let problem = state
+                    .problem
+                    .expect("missing direct source must be reported");
+                assert!(problem.contains("local MFT is unavailable"), "{problem}");
+                assert!(problem.contains("--server HOST --indexed"), "{problem}");
+                assert_eq!(state.progress.kind, LoadingKind::LocalMftRoot);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "local MFT failure did not settle"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(requests.load(Ordering::Acquire), 0);
+        drop(feed);
     }
 
     #[test]
