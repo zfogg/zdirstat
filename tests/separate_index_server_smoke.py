@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import urllib.error
 
 import websockets
 
@@ -30,6 +31,112 @@ def stop(process):
     except subprocess.TimeoutExpired:
         process.kill()
         process.wait()
+
+
+def wire(path):
+    return (
+        "utf16le:" + str(path).encode("utf-16-le").hex()
+        if os.name == "nt"
+        else "unix:" + os.fsencode(path).hex()
+    )
+
+
+def post(endpoint, route, body):
+    request = urllib.request.Request(
+        endpoint + route,
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=5) as response:
+        return json.load(response)
+
+
+async def watch_forced_preview(endpoint, after, root, old_path, sample):
+    url = (
+        endpoint.replace("http://", "ws://", 1)
+        + f"/v1/stream?after={after}&preview=true"
+    )
+    async with websockets.connect(url, open_timeout=5) as stream:
+        ready = json.loads(await asyncio.wait_for(stream.recv(), timeout=5))
+        if ready.get("type") != "ready":
+            raise RuntimeError(f"unexpected initial websocket event: {ready}")
+        ticket = post(endpoint, "/v1/refresh/force", {"root": wire(root)})
+        deadline = time.monotonic() + 12
+        seen = []
+        while time.monotonic() < deadline:
+            try:
+                event = json.loads(
+                    await asyncio.wait_for(
+                        stream.recv(), timeout=max(0.1, deadline - time.monotonic())
+                    )
+                )
+            except TimeoutError as error:
+                raise TimeoutError(
+                    f"forced refresh preview timed out; ticket={ticket}; events={seen}"
+                ) from error
+            if len(seen) < 24:
+                seen.append(
+                    {
+                        key: event.get(key)
+                        for key in (
+                            "type",
+                            "generation",
+                            "instance",
+                            "paged",
+                            "problem",
+                        )
+                    }
+                )
+            if event.get("type") == "commit":
+                await stream.send(json.dumps({"ack": event["commit"]["revision"]}))
+            elif event.get("type") == "commit_paged":
+                await stream.send(json.dumps({"ack": event["revision"]}))
+            if (
+                event.get("type") != "preview"
+                or event.get("generation") != ticket["generation"]
+                or event.get("instance") != ticket["instance"]
+                or event.get("paged") is None
+            ):
+                continue
+            page_request = {
+                "instance": ticket["instance"],
+                "root": wire(root),
+                "generation": ticket["generation"],
+                "epoch": event["paged"]["epoch"],
+                "revision": event["paged"]["revision"],
+                "directory": None,
+                "after": None,
+                "before": None,
+                "limit": 50,
+            }
+            try:
+                page = post(endpoint, "/v2/preview/directory", page_request)["page"]
+            except urllib.error.HTTPError as error:
+                if error.code in (404, 409):
+                    seen.append({"page_error": error.code})
+                    continue
+                raise
+            if page["directory"]["entry"]["path"] != wire(root):
+                raise RuntimeError("preview returned a different indexed root")
+            if any(
+                entry["entry"]["stale"] or entry["entry"]["path"] == wire(old_path)
+                for entry in page["children"]
+            ):
+                raise RuntimeError("refresh preview included stale or removed data")
+            if not any(
+                entry["entry"]["path"] == wire(sample)
+                and entry["entry"]["observed_bytes"]["apparent"] == {"Known": 256}
+                for entry in page["children"]
+            ):
+                continue
+            state = post(endpoint, "/v1/refresh/force-status", ticket)
+            if state["state"] != "pending":
+                raise RuntimeError(
+                    f"preview was only verified after refresh completed: {state}"
+                )
+            return
+        raise TimeoutError("forced refresh did not expose a paged preview")
 
 
 async def watch_update(endpoint, after, sample):
@@ -72,6 +179,8 @@ def main():
         root.mkdir()
         sample = root / "sample.txt"
         sample.write_bytes(b"x" * 32)
+        old_path = root / "removed-before-refresh.txt"
+        old_path.touch()
         database = temp / "custom" / "index.sqlite3"
         indexer = subprocess.Popen(
             [
@@ -182,6 +291,24 @@ def main():
                 "PASS: separate indexer and server stream and expose the live file update"
             )
             sample.write_bytes(b"x" * 256)
+            if "--preview" in sys.argv[2:]:
+                old_path.unlink()
+                bulk = root / "bulk"
+                bulk.mkdir()
+                # Exceed one 500 ms preview interval at the indexer's default
+                # observation rate without requiring a large filesystem scan.
+                for number in range(700):
+                    (bulk / f"item-{number:03}").touch()
+                with urllib.request.urlopen(
+                    endpoint + "/v1/status", timeout=2
+                ) as response:
+                    base = json.load(response)["watermark"]
+                asyncio.run(
+                    watch_forced_preview(endpoint, base, root, old_path, sample)
+                )
+                print(
+                    "PASS: forced refresh streams a fresh paged preview across processes"
+                )
             refreshed = subprocess.run(
                 [
                     str(binary),
