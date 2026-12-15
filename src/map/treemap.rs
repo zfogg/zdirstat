@@ -127,60 +127,72 @@ struct Tree<'a> {
 }
 
 impl<'a> Tree<'a> {
-    fn new(
-        snapshot: &'a Snapshot,
-        roots: impl IntoIterator<Item = &'a Entry>,
-        age_source: AgeSource,
-    ) -> Self {
-        let reference = snapshot.times().reference_at;
-        let mut order: Vec<_> = roots.into_iter().collect();
-        let mut index = 0;
-        while let Some(entry) = order.get(index) {
-            order.extend(snapshot.children(entry.id));
-            index += 1;
-        }
-        let mut ages = HashMap::new();
-        for entry in order.into_iter().rev() {
-            let mut summary = AgeSummary::for_entry(entry, reference, age_source);
-            if let Some(age) = snapshot.indexed_age(entry.id) {
-                // The index stores timestamp extrema. A projected page has no
-                // per-file completeness evidence or byte-by-age distribution.
-                summary.mark_incomplete();
-                summary.observe(
-                    match age_source {
-                        AgeSource::Modification => age.modified,
-                        AgeSource::Birth => age.created,
-                    },
-                    reference,
-                    age_source,
-                );
-            } else if entry.kind == EntryKind::Directory {
-                for child in snapshot.children(entry.id) {
-                    if age_source == AgeSource::Birth
-                        || matches!(child.kind, EntryKind::File | EntryKind::Directory)
-                    {
-                        summary.include(ages[&child.id], age_source);
-                    }
-                    if age_source == AgeSource::Birth && child.kind == EntryKind::Directory {
-                        summary.observe(child.created_at, reference, age_source);
-                    }
-                }
-            }
-            ages.insert(entry.id, summary);
-        }
+    fn new(snapshot: &'a Snapshot, age_source: AgeSource) -> Self {
         Self {
             snapshot,
-            ages,
+            ages: HashMap::new(),
             age_source,
         }
     }
 
-    fn age(&self, id: EntryId, members: &[EntryId]) -> AgeEvidence {
+    fn ensure_age(&mut self, root: EntryId) {
+        let reference = self.snapshot.times().reference_at;
+        let mut pending = vec![(root, false)];
+        while let Some((id, visited)) = pending.pop() {
+            if self.ages.contains_key(&id) {
+                continue;
+            }
+            let entry = self.snapshot.entry(id).expect("map age entry exists");
+            if !visited
+                && entry.kind == EntryKind::Directory
+                && self.snapshot.indexed_age(id).is_none()
+            {
+                pending.push((id, true));
+                pending.extend(
+                    self.snapshot
+                        .children(id)
+                        .filter(|child| !self.ages.contains_key(&child.id))
+                        .map(|child| (child.id, false)),
+                );
+                continue;
+            }
+            let mut summary = AgeSummary::for_entry(entry, reference, self.age_source);
+            if let Some(age) = self.snapshot.indexed_age(entry.id) {
+                // The index stores timestamp extrema. A projected page has no
+                // per-file completeness evidence or byte-by-age distribution.
+                summary.mark_incomplete();
+                summary.observe(
+                    match self.age_source {
+                        AgeSource::Modification => age.modified,
+                        AgeSource::Birth => age.created,
+                    },
+                    reference,
+                    self.age_source,
+                );
+            } else if entry.kind == EntryKind::Directory {
+                for child in self.snapshot.children(entry.id) {
+                    if self.age_source == AgeSource::Birth
+                        || matches!(child.kind, EntryKind::File | EntryKind::Directory)
+                    {
+                        summary.include(self.ages[&child.id], self.age_source);
+                    }
+                    if self.age_source == AgeSource::Birth && child.kind == EntryKind::Directory {
+                        summary.observe(child.created_at, reference, self.age_source);
+                    }
+                }
+            }
+            self.ages.insert(entry.id, summary);
+        }
+    }
+
+    fn age(&mut self, id: EntryId, members: &[EntryId]) -> AgeEvidence {
         let summary = if members.is_empty() {
+            self.ensure_age(id);
             self.ages[&id]
         } else {
             let mut summary = AgeSummary::default();
             for member in members {
+                self.ensure_age(*member);
                 summary.include(self.ages[member], self.age_source);
                 let entry = self.snapshot.entry(*member).unwrap();
                 if self.age_source == AgeSource::Birth && entry.kind == EntryKind::Directory {
@@ -220,7 +232,7 @@ impl TileDetails<'_> {
     ) -> Option<TileDetails<'_>> {
         let entry = snapshot.entry(id)?;
         let (age, children) = if entry.kind == EntryKind::Directory {
-            let tree = Tree::new(snapshot, [entry], age_source);
+            let mut tree = Tree::new(snapshot, age_source);
             (tree.age(id, &[]), snapshot.children(id).collect())
         } else {
             let reference = snapshot.times().reference_at;
@@ -251,7 +263,7 @@ impl TileDetails<'_> {
         if children.is_empty() || children.iter().any(|entry| entry.parent != Some(parent)) {
             return None;
         }
-        let tree = Tree::new(snapshot, children.iter().copied(), age_source);
+        let mut tree = Tree::new(snapshot, age_source);
         let attributed = ByteSizes {
             apparent: sum_bytes(children.iter().map(|entry| entry.subtree_bytes.apparent)),
             allocated: sum_bytes(children.iter().map(|entry| entry.subtree_bytes.allocated)),
@@ -603,7 +615,7 @@ impl Treemap {
         if bounds.width() == 0.0 || bounds.height() == 0.0 || amount(weight) == 0 {
             return Ok(layout);
         }
-        let tree = Tree::new(snapshot, [root], self.age_source);
+        let mut tree = Tree::new(snapshot, self.age_source);
         let mut pending = vec![Tile {
             id: TileId::Entry(root.id),
             rect: bounds,
@@ -658,5 +670,65 @@ impl Treemap {
             layout.tiles.push(tile);
         }
         Ok(layout)
+    }
+}
+
+#[cfg(test)]
+mod lazy_age_tests {
+    use super::*;
+    use crate::snapshot::{ByteAttribution, IndexedAge, SnapshotTimes};
+    use std::time::SystemTime;
+
+    #[test]
+    fn indexed_age_does_not_force_unvisited_descendant_summaries() {
+        let now = SystemTime::UNIX_EPOCH;
+        let sizes = ByteSizes {
+            apparent: Bytes::Known(1),
+            allocated: Bytes::Known(1),
+        };
+        let root = std::env::temp_dir().join("zdirstat-age-test");
+        let entry = |id, parent: Option<u64>, path, kind| Entry {
+            id: EntryId(id),
+            parent: parent.map(EntryId),
+            path,
+            kind,
+            object: None,
+            observed_bytes: sizes,
+            subtree_bytes: sizes,
+            descendants: Counts::default(),
+            observed_at: Some(now),
+            modified_at: Some(now),
+            created_at: Some(now),
+            coverage: Coverage::Complete,
+            stale: false,
+        };
+        let snapshot = Snapshot::new(
+            EntryId(1),
+            [
+                entry(1, None, root.clone(), EntryKind::Directory),
+                entry(2, Some(1), root.join("child"), EntryKind::Directory),
+                entry(3, Some(2), root.join("child/file"), EntryKind::File),
+            ],
+            SnapshotTimes {
+                started_at: now,
+                finished_at: now,
+                reference_at: now,
+            },
+            ByteAttribution::OncePerObject,
+            Vec::new(),
+        )
+        .unwrap()
+        .with_indexed_ages([(
+            EntryId(1),
+            IndexedAge {
+                modified: Some(now),
+                created: Some(now),
+            },
+        )]);
+        let mut tree = Tree::new(&snapshot, AgeSource::Modification);
+        let _ = tree.age(EntryId(1), &[]);
+        assert_eq!(tree.ages.len(), 1);
+        let _ = tree.age(EntryId(2), &[]);
+        assert_eq!(tree.ages.len(), 3);
     }
 }
