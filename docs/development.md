@@ -88,6 +88,10 @@ On Windows, `uv run tests/windows_local_loading_console.py target/debug/zdirstat
 checks that an in-process walk opens the TUI immediately and displays a partial
 map with file counts and changing UTF-8 animation frames before scanning finishes. It
 uses a temporary 1,201-file fixture and does not connect to the managed service.
+`uv run tests/windows_index_loading_console.py target/debug/zdirstat.exe`
+checks CLI and TUI loading animations for an existing index, both directly and
+through a real local service. It uses a temporary SQLite lock and a delayed
+loopback proxy to make loading visible; it is not a performance benchmark.
 
 ## Compiler cache
 
