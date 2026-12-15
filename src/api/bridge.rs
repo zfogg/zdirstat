@@ -137,6 +137,18 @@ impl DirectFeed {
                             "direct MFT feed invalidated",
                         ));
                     }
+                    if !self.finished
+                        && let DirectLiveEvent::Batch { sequence, .. } = event.as_ref()
+                    {
+                        let terminal = self.terminal.borrow().clone();
+                        if let Some(finished) = terminal
+                            && matches!(finished.as_ref(), DirectLiveEvent::Finished { sequence: last } if sequence > last)
+                        {
+                            self.pending = Some(event);
+                            self.finished = true;
+                            return Ok(finished);
+                        }
+                    }
                     if matches!(event.as_ref(), DirectLiveEvent::Finished { .. }) {
                         if self.finished {
                             continue;
@@ -192,12 +204,8 @@ impl DirectFeed {
             tokio::select! {
                 event = self.events.recv() => match event {
                     Ok(event) => {
-                        if matches!(event.as_ref(), DirectLiveEvent::Invalidated { .. }) { return Err(io::Error::new(io::ErrorKind::InvalidData, "direct MFT feed invalidated")); }
-                        if matches!(event.as_ref(), DirectLiveEvent::Finished { .. }) {
-                            if self.finished { continue; }
-                            self.finished = true;
-                        }
-                        return Ok(event);
+                        self.pending = Some(event);
+                        continue;
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => return Err(io::Error::new(io::ErrorKind::InvalidData, "direct MFT feed fell behind")),
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "direct MFT feed closed")),
@@ -2584,6 +2592,31 @@ mod tests {
         assert!(matches!(
             &receiver.borrow().get(&root).unwrap().preview,
             crate::daemon::Preview::Clear { generation: 7 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn late_direct_feed_sends_completion_before_later_batches() {
+        use crate::api::direct_live::DirectLiveEvent;
+        use std::sync::Arc;
+        let (events, receiver) = tokio::sync::broadcast::channel(4);
+        let (terminal, terminal_receiver) = tokio::sync::watch::channel(None);
+        terminal.send_replace(Some(Arc::new(DirectLiveEvent::Finished { sequence: 5 })));
+        events
+            .send(Arc::new(DirectLiveEvent::Batch {
+                sequence: 6,
+                entries: Vec::new(),
+                directories: Vec::new(),
+            }))
+            .unwrap();
+        let mut feed = DirectFeed::new(receiver, terminal_receiver);
+        assert!(matches!(
+            feed.next().await.unwrap().as_ref(),
+            DirectLiveEvent::Finished { sequence: 5 }
+        ));
+        assert!(matches!(
+            feed.next().await.unwrap().as_ref(),
+            DirectLiveEvent::Batch { sequence: 6, .. }
         ));
     }
 

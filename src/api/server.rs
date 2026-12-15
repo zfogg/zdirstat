@@ -3626,6 +3626,13 @@ fn direct_initial_events(
     loop {
         match receiver.try_recv() {
             Ok(event) => {
+                if matches!((finished.as_ref(), event.as_ref()),
+                    (DirectLiveEvent::Finished { sequence: last }, DirectLiveEvent::Batch { sequence, .. }) if sequence > last)
+                {
+                    pending.push_back(finished);
+                    pending.push_back(event);
+                    return Ok(pending);
+                }
                 let terminal = matches!(
                     event.as_ref(),
                     DirectLiveEvent::Finished { .. } | DirectLiveEvent::Invalidated { .. }
@@ -4189,6 +4196,29 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn direct_late_join_places_completion_before_later_batches() {
+        use super::super::direct_live::DirectLiveEvent;
+        let (sender, mut receiver) = tokio::sync::broadcast::channel(4);
+        sender
+            .send(Arc::new(DirectLiveEvent::Batch {
+                sequence: 6,
+                entries: Vec::new(),
+                directories: Vec::new(),
+            }))
+            .unwrap();
+        let finished = Arc::new(DirectLiveEvent::Finished { sequence: 5 });
+        let mut pending = direct_initial_events(&mut receiver, Some(finished)).unwrap();
+        assert!(matches!(
+            pending.pop_front().unwrap().as_ref(),
+            DirectLiveEvent::Finished { sequence: 5 }
+        ));
+        assert!(matches!(
+            pending.pop_front().unwrap().as_ref(),
+            DirectLiveEvent::Batch { sequence: 6, .. }
+        ));
     }
 
     #[test]
