@@ -249,6 +249,9 @@ the indexer and server. Initial walk scans and forced walk refreshes use
 disk-backed paged previews from their first root observation when temporary
 storage is available, avoiding a large in-memory snapshot frame and exposing
 only newly scanned results.
+While a direct-MFT source starts, CLI loading reports the number of root entries
+checked; it switches to directory-entry counts once the source is ready. The
+root-entry total is unknown until the service can establish the scope.
 Direct results remain provisional, including after reconnect: notifications alone do
 not prove that every filesystem change was observed. A matching Windows USN
 journal position by itself also cannot prove an unchanged live snapshot,

@@ -7,7 +7,7 @@ use std::{
 
 use super::{Client, DirectDirectoryPager, Error, direct_live::DirectLiveEvent};
 use crate::{
-    loading::LoadingReporter,
+    loading::{LoadingKind, LoadingProgress, LoadingReporter},
     snapshot::{
         ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind, Snapshot,
         SnapshotTimes,
@@ -71,25 +71,48 @@ pub async fn load_existing(
     load_mode(client, requested, progress, false).await
 }
 
+async fn wait_for_directory<F, Fut>(
+    mut resolve: F,
+    progress: &dyn LoadingReporter,
+) -> Result<super::DirectDirectoryHandle, Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<super::DirectDirectoryHandle>, Error>>,
+{
+    let handle = loop {
+        match resolve().await {
+            Ok(Some(handle)) => break handle,
+            Ok(None) => return Err(Error::DirectUnavailable),
+            Err(Error::DirectStarting { entries_inspected }) => {
+                progress.set_progress(LoadingProgress {
+                    kind: LoadingKind::RemoteMftRoot,
+                    completed: entries_inspected,
+                    total: None,
+                });
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    progress.set_progress(LoadingProgress {
+        kind: LoadingKind::RemoteMftDirectory,
+        completed: 0,
+        total: None,
+    });
+    Ok(handle)
+}
+
 async fn load_mode(
     client: &Client,
     requested: &Path,
     progress: &dyn LoadingReporter,
     live: bool,
 ) -> Result<Snapshot, Error> {
-    let handle = loop {
-        match client
-            .resolve_direct_mft_directory(requested, 1_000_000)
-            .await
-        {
-            Ok(Some(handle)) => break handle,
-            Ok(None) => return Err(Error::DirectUnavailable),
-            Err(Error::DirectStarting { .. }) => {
-                tokio::time::sleep(Duration::from_millis(100)).await
-            }
-            Err(error) => return Err(error),
-        }
-    };
+    let handle = wait_for_directory(
+        || client.resolve_direct_mft_directory(requested, 1_000_000),
+        progress,
+    )
+    .await?;
     let mut stream = if live {
         let subscription = client
             .subscribe_direct_mft(&handle.root, &handle.instance)
@@ -309,6 +332,97 @@ fn partial(value: Bytes) -> Result<Option<u64>, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_loading_reports_startup_and_resets_for_directory_entries() {
+        #[derive(Default)]
+        struct Reporter(std::sync::Mutex<Vec<LoadingProgress>>);
+        impl LoadingReporter for Reporter {
+            fn set_progress(&self, progress: LoadingProgress) {
+                self.0.lock().unwrap().push(progress);
+            }
+            fn advance(&self, _: u64) {}
+            fn finish(&self) {}
+        }
+        let root = std::env::temp_dir().join("direct-loading");
+        let handle = super::super::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root,
+            instance: "0123456789abcdef0123456789abcdef".into(),
+            id: EntryId(1),
+            continuity: super::super::direct_mft::DirectContinuity::Observed,
+        };
+        let mut attempts = 0;
+        let reporter = Reporter::default();
+        let ready = wait_for_directory(
+            || {
+                attempts += 1;
+                std::future::ready(match attempts {
+                    1 => Err(Error::DirectStarting {
+                        entries_inspected: 7,
+                    }),
+                    2 => Err(Error::DirectStarting {
+                        entries_inspected: 19,
+                    }),
+                    _ => Ok(Some(handle.clone())),
+                })
+            },
+            &reporter,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ready.id, handle.id);
+        assert_eq!(
+            *reporter.0.lock().unwrap(),
+            vec![
+                LoadingProgress {
+                    kind: LoadingKind::RemoteMftRoot,
+                    completed: 7,
+                    total: None
+                },
+                LoadingProgress {
+                    kind: LoadingKind::RemoteMftRoot,
+                    completed: 19,
+                    total: None
+                },
+                LoadingProgress {
+                    kind: LoadingKind::RemoteMftDirectory,
+                    completed: 0,
+                    total: None
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_loading_preserves_startup_progress_on_failure() {
+        use crate::loading::{LoadingSource, LoadingTracker};
+        let tracker = LoadingTracker::new(LoadingKind::RemoteIndex);
+        let mut attempts = 0;
+        let result = wait_for_directory(
+            || {
+                attempts += 1;
+                std::future::ready(if attempts == 1 {
+                    Err(Error::DirectStarting {
+                        entries_inspected: 7,
+                    })
+                } else {
+                    Err(Error::DirectUnavailable)
+                })
+            },
+            &tracker,
+        )
+        .await;
+        assert!(matches!(result, Err(Error::DirectUnavailable)));
+        assert_eq!(
+            tracker.progress(),
+            LoadingProgress {
+                kind: LoadingKind::RemoteMftRoot,
+                completed: 7,
+                total: None,
+            }
+        );
+    }
 
     #[tokio::test]
     async fn finished_discovery_keeps_monitoring_until_invalidation() {
