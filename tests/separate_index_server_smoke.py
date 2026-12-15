@@ -330,6 +330,43 @@ def main():
                     f"separate forced refresh failed: {refreshed.stdout}\n{refreshed.stderr}"
                 )
             print("PASS: forced indexed refresh crosses the process boundary")
+            if "--reconnect" in sys.argv[2:]:
+                command = indexer.args
+                stop(indexer)
+                indexer = None
+
+                def wait_configured(expected):
+                    deadline = time.monotonic() + 12
+                    while time.monotonic() < deadline:
+                        with urllib.request.urlopen(
+                            endpoint + "/v1/status", timeout=2
+                        ) as response:
+                            status = json.load(response)
+                        if any(
+                            item["root"] == wire(root)
+                            and item.get("configured") is expected
+                            for item in status["roots"]
+                        ):
+                            return status
+                        time.sleep(0.05)
+                    raise TimeoutError(
+                        f"indexer configured={expected} was not observed"
+                    )
+
+                wait_configured(False)
+                retained = read_cli()
+                if retained.returncode or "256 B" not in retained.stdout:
+                    raise RuntimeError(
+                        "server did not retain the committed view after indexer exit"
+                    )
+                indexer = subprocess.Popen(
+                    command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
+                reconnected = wait_configured(True)
+                asyncio.run(watch_update(endpoint, reconnected["watermark"], sample))
+                print(
+                    "PASS: server retains the index and reconnects to the restarted indexer"
+                )
         finally:
             stop(server)
             stop(indexer)
