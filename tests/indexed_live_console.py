@@ -5,11 +5,15 @@
 """Opt-in Windows ConPTY regression for a live, existing indexed TUI view.
 
 Run with `uv run tests/indexed_live_console.py path/to/zdirstat.exe`.
+Add `--large-parent` to test a small scoped read against a synthetic
+100,000-plus-entry parent index without scanning a large filesystem tree.
 """
 
 import json
+import contextlib
 import pathlib
 import queue
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -98,6 +102,69 @@ def main():
                 server,
             )
 
+            if "--large-parent" in sys.argv[2:]:
+                if requested == root:
+                    raise ValueError("--large-parent requires a nested view")
+                server.terminate()
+                server.wait(timeout=5)
+                with contextlib.closing(
+                    sqlite3.connect(temp / "state" / "index.sqlite3")
+                ) as db:
+                    root_key = str(root).encode("utf-16-le")
+                    source_key = str(root / "outside-sibling.txt").encode("utf-16-le")
+                    row = db.execute(
+                        "SELECT parent, data, extension FROM entries WHERE root = ? AND path = ?",
+                        (root_key, source_key),
+                    ).fetchone()
+                    if row is None:
+                        raise RuntimeError("missing fixture entry")
+                    parent, data, extension = row
+                    db.executemany(
+                        "INSERT INTO entries(root, path, parent, object, data, extension) VALUES (?, ?, ?, NULL, ?, ?)",
+                        (
+                            (
+                                root_key,
+                                str(root / f"bulk-{n:06}").encode("utf-16-le"),
+                                parent,
+                                data,
+                                extension,
+                            )
+                            for n in range(100_001)
+                        ),
+                    )
+                    db.commit()
+                server = subprocess.Popen(
+                    [
+                        str(binary),
+                        "server",
+                        "--port",
+                        "0",
+                        "--index-file",
+                        str(temp / "state" / "index.sqlite3"),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                lines = queue.Queue()
+                threading.Thread(target=read_server, daemon=True).start()
+                deadline = time.monotonic() + 20
+                endpoint = None
+                while time.monotonic() < deadline and endpoint is None:
+                    if server.poll() is not None:
+                        raise RuntimeError(
+                            f"read-only server exited with {server.returncode}"
+                        )
+                    try:
+                        line = lines.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    prefix = "zdirstat API listening at "
+                    if line.startswith(prefix) and "127.0.0.1" in line:
+                        endpoint = line[len(prefix) :].strip()
+                if endpoint is None:
+                    raise TimeoutError("read-only server did not announce its endpoint")
+
             def wire_path(path):
                 return "utf16le:" + str(path).encode("utf-16-le").hex()
 
@@ -156,6 +223,24 @@ def main():
                 raise RuntimeError(
                     "indexed CLI included an entry outside the requested directory"
                 )
+            if "--large-parent" in sys.argv[2:]:
+                root_cli = subprocess.run(
+                    [str(binary), "--indexed", "--server", endpoint, str(root)],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    timeout=20,
+                )
+                if root_cli.returncode == 0:
+                    raise RuntimeError("full root unexpectedly fit the snapshot limit")
+                if "limit" not in root_cli.stderr.lower():
+                    raise RuntimeError(
+                        f"full-root failure was not a limit: {root_cli.stderr}"
+                    )
+                print(
+                    "PASS: scoped CLI opened a small subtree of a 100,000-plus-entry parent"
+                )
+                return
 
             command = [
                 str(binary),
