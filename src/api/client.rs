@@ -386,6 +386,102 @@ impl Client {
             .await
     }
 
+    /// Resolve a committed indexed directory without admitting a refresh.
+    pub async fn existing_index_directory(
+        &self,
+        requested: &Path,
+        canonical: &Path,
+        require_existing: bool,
+        include_root: bool,
+    ) -> Result<Option<super::LocalDirectory>, Error> {
+        for attempt in 0..3 {
+            match self
+                .existing_index_directory_once(requested, canonical, require_existing, include_root)
+                .await
+            {
+                Err(error) if error.watermark_changed() && attempt < 2 => continue,
+                result => return result,
+            }
+        }
+        unreachable!("the final attempt returns its result")
+    }
+
+    async fn existing_index_directory_once(
+        &self,
+        requested: &Path,
+        canonical: &Path,
+        require_existing: bool,
+        include_root: bool,
+    ) -> Result<Option<super::LocalDirectory>, Error> {
+        let status = self.status().await?;
+        let selected = status
+            .roots
+            .iter()
+            .filter(|root| {
+                [requested, canonical]
+                    .into_iter()
+                    .any(|path| path.starts_with(&root.root))
+            })
+            .max_by_key(|root| root.root.components().count());
+        let Some(source) = selected else {
+            return if require_existing {
+                Err(protocol(format!(
+                    "{} is outside the service's indexed roots",
+                    requested.display()
+                )))
+            } else {
+                Ok(None)
+            };
+        };
+        if source.revision == Revision(0) {
+            return if require_existing {
+                Err(protocol(format!(
+                    "no committed index exists yet for {}",
+                    source.root.display()
+                )))
+            } else {
+                Ok(None)
+            };
+        }
+        if !include_root && (requested == source.root || canonical == source.root) {
+            return Ok(None);
+        }
+        let mut id = None;
+        for path in [requested, canonical] {
+            if path.starts_with(&source.root) {
+                id = self
+                    .resolve_directory_scope(&source.root, path, status.watermark, 1_000_000)
+                    .await?;
+                if id.is_some() {
+                    break;
+                }
+            }
+        }
+        let id = id.ok_or_else(|| {
+            protocol(format!(
+                "indexed directory {} was not found",
+                requested.display()
+            ))
+        })?;
+        let mut request = super::DirectoryRequest {
+            root: source.root.clone(),
+            directory: None,
+            after: None,
+            before: None,
+            limit: 1,
+            watermark: Some(status.watermark),
+        };
+        let root_entry = self.directory(&request).await?.directory.entry;
+        request.directory = Some(id);
+        let directory = self.directory(&request).await?.directory.entry;
+        Ok(Some(super::LocalDirectory {
+            source: root_entry,
+            directory,
+            revision: status.watermark,
+            require_exact_revision: false,
+        }))
+    }
+
     /// Find the most specific configured walk root containing a requested
     /// directory, retaining the service's native path spelling.
     pub async fn configured_refresh_scope(

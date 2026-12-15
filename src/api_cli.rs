@@ -710,70 +710,12 @@ pub(super) fn existing_remote_directory(
     canonical: &Path,
     require_existing: bool,
 ) -> Result<Option<api::LocalDirectory>, FrameError> {
-    runtime()?.block_on(async {
-        let status = client.status().await?;
-        let selected = status
-            .roots
-            .iter()
-            .filter(|root| {
-                [requested, canonical]
-                    .into_iter()
-                    .any(|path| path.starts_with(&root.root))
-            })
-            .max_by_key(|root| root.root.components().count());
-        let Some(source) = selected else {
-            return if require_existing {
-                Err(format!(
-                    "{} is outside the service's indexed roots",
-                    requested.display()
-                )
-                .into())
-            } else {
-                Ok(None)
-            };
-        };
-        if require_existing && source.revision == Revision(0) {
-            return Err(format!(
-                "no committed index exists yet for {}",
-                source.root.display()
-            )
-            .into());
-        }
-        if requested == source.root || canonical == source.root {
-            return Ok(None);
-        }
-        let watermark = status.watermark;
-        let mut id = None;
-        for path in [requested, canonical] {
-            if path.starts_with(&source.root) {
-                id = client
-                    .resolve_directory_scope(&source.root, path, watermark, 1_000_000)
-                    .await?;
-                if id.is_some() {
-                    break;
-                }
-            }
-        }
-        let id =
-            id.ok_or_else(|| format!("indexed directory {} was not found", requested.display()))?;
-        let mut request = api::DirectoryRequest {
-            root: source.root.clone(),
-            directory: None,
-            after: None,
-            before: None,
-            limit: 1,
-            watermark: Some(watermark),
-        };
-        let root_entry = client.directory(&request).await?.directory.entry;
-        request.directory = Some(id);
-        let directory = client.directory(&request).await?.directory.entry;
-        Ok(Some(api::LocalDirectory {
-            source: root_entry,
-            directory,
-            revision: watermark,
-            require_exact_revision: false,
-        }))
-    })
+    Ok(runtime()?.block_on(client.existing_index_directory(
+        requested,
+        canonical,
+        require_existing,
+        false,
+    ))?)
 }
 
 /// Fetch only the committed snapshot; never request scan admission or catch-up.

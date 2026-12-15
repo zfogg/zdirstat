@@ -2282,6 +2282,78 @@ pub fn run_remote_refresh(
     direct: bool,
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_paths: Vec<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    run_remote_loading(
+        client,
+        root,
+        RemoteLoading::Refresh { direct },
+        local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_paths,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance,
+    )
+}
+
+enum RemoteLoading {
+    Refresh { direct: bool },
+    Existing { canonical: PathBuf },
+}
+
+/// Open the terminal before resolving an existing remote indexed directory.
+#[expect(clippy::too_many_arguments, reason = "Remote map launch options")]
+pub fn run_remote_existing(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_paths: Vec<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    run_remote_loading(
+        client,
+        root,
+        RemoteLoading::Existing { canonical },
+        local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_paths,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "Remote map launch options")]
+fn run_remote_loading(
+    client: Client,
+    root: PathBuf,
+    mode: RemoteLoading,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
     mut trusted_cleanup_paths: Vec<PathBuf>,
     mut options: Options,
     mut renderer: impl FrameSource,
@@ -2291,6 +2363,7 @@ pub fn run_remote_refresh(
     fps: NonZeroU16,
     appearance: crate::appearance::Appearance,
 ) -> Result<(), FrameError> {
+    let direct = matches!(&mode, RemoteLoading::Refresh { direct: true });
     if direct
         && (local_file_root.is_some()
             || local_cleanup_root.is_some()
@@ -2332,10 +2405,16 @@ pub fn run_remote_refresh(
                 app.draw_in(frame, area, cell_aspect(area.width, area.height))
                     .map_err(io::Error::other)
             })?;
-            let feed = if direct {
-                LocalScanFeed::start_direct_refresh(client.clone(), root.clone())?
-            } else {
-                LocalScanFeed::start_remote_refresh(client.clone(), root.clone())?
+            let feed = match mode {
+                RemoteLoading::Refresh { direct: true } => {
+                    LocalScanFeed::start_direct_refresh(client.clone(), root.clone())?
+                }
+                RemoteLoading::Refresh { direct: false } => {
+                    LocalScanFeed::start_remote_refresh(client.clone(), root.clone())?
+                }
+                RemoteLoading::Existing { canonical } => {
+                    LocalScanFeed::start_remote_existing(client.clone(), root.clone(), canonical)?
+                }
             };
             let workspace = Workspace {
                 client: Some(client),
@@ -5332,6 +5411,7 @@ where
                     watermark: None,
                 };
                 let revision = follow.revision;
+                workspace.initial_local_directory = follow.initial.clone();
                 if workspace.file_message.as_deref()
                     == Some(
                         "Direct MFT data is provisional; notifications can be delayed or missed",

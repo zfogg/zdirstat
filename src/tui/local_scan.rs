@@ -358,6 +358,7 @@ pub(super) struct RemoteFollow {
     pub root: PathBuf,
     pub directory: EntryId,
     pub revision: Option<crate::index::Revision>,
+    pub initial: Option<crate::api::LocalDirectory>,
 }
 
 #[derive(Clone)]
@@ -1202,7 +1203,7 @@ impl LocalScanFeed {
                             if let Some(scoped) = scoped.filter(|snapshot| !snapshot.entries().any(|entry| entry.stale)) {
                                 state.snapshot = Some(Arc::new(scoped));
                                 state.remote_revision = Some(watermark);
-                                state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory, revision: Some(watermark) });
+                                state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory, revision: Some(watermark), initial: None });
                                 state.problem = None;
                             } else {
                                 state.snapshot = Some(placeholder.clone());
@@ -1212,7 +1213,7 @@ impl LocalScanFeed {
                         (Ok(crate::api::ForcedRefreshResult::Paged { watermark, .. }), Ok(directory)) => {
                             state.snapshot = Some(placeholder.clone());
                             state.remote_revision = Some(watermark);
-                            state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory, revision: Some(watermark) });
+                            state.remote_follow = Some(RemoteFollow { root: refresh_root.clone(), directory, revision: Some(watermark), initial: None });
                             state.problem = None;
                         }
                         (Err(error), _) | (_, Err(error)) => {
@@ -1228,6 +1229,62 @@ impl LocalScanFeed {
             stop,
             remote_directory: Some(remote_directory),
             remote_page: Some(remote_page),
+        })
+    }
+
+    /// Resolve an existing remote index after the terminal has opened.
+    pub fn start_remote_existing(
+        client: crate::api::Client,
+        root: PathBuf,
+        canonical: PathBuf,
+    ) -> io::Result<Self> {
+        let initial = LocalScanView {
+            snapshot: Some(Self::placeholder(&root)?),
+            paged_ready: None,
+            remote_revision: None,
+            remote_follow: None,
+            authority: None,
+            progress: LoadingProgress {
+                kind: LoadingKind::RemoteIndex,
+                completed: 0,
+                total: None,
+            },
+            active: true,
+            following: false,
+            problem: None,
+        };
+        let (updates, view) = watch::channel(initial);
+        let stop = Arc::new(AtomicBool::new(false));
+        let cancelled = stop.clone();
+        thread::Builder::new().name("zdirstat-remote-index".into()).spawn(move || {
+            let result = tokio::runtime::Builder::new_current_thread().enable_all().build()
+                .map_err(|error| error.to_string())
+                .and_then(|runtime| runtime.block_on(async {
+                    tokio::select! {
+                        result = client.existing_index_directory(&root, &canonical, true, true) => result.map_err(|error| error.to_string()),
+                        _ = async { while !cancelled.load(Ordering::Acquire) { tokio::time::sleep(Duration::from_millis(50)).await; } } => Err("loading cancelled".to_owned()),
+                    }
+                }));
+            if cancelled.load(Ordering::Acquire) { return; }
+            updates.send_modify(|state| {
+                state.active = false;
+                match result {
+                    Ok(Some(initial)) => {
+                        state.remote_follow = Some(RemoteFollow {
+                            root: initial.source.path.clone(), directory: initial.directory.id,
+                            revision: None, initial: Some(initial),
+                        });
+                    }
+                    Ok(None) => state.problem = Some("no committed indexed directory is available".into()),
+                    Err(error) => state.problem = Some(error),
+                }
+            });
+        })?;
+        Ok(Self {
+            view,
+            stop,
+            remote_directory: None,
+            remote_page: None,
         })
     }
 

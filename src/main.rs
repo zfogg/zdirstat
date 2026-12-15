@@ -1098,18 +1098,27 @@ fn dispatch(
                 .flatten()
                 .map(|path| std::path::absolute(local_input::expand_home(path)?))
                 .collect::<std::io::Result<Vec<_>>>()?;
-            let existing = api_cli::existing_remote_directory(
-                &client,
-                &root,
-                &canonical,
-                mode == ScanMode::ServerExisting,
-            );
-            let existing = if mode == ScanMode::ServerExisting {
-                existing?
-            } else {
-                // A live service may still be building its first committed view.
-                existing.ok().flatten()
-            };
+            if mode == ScanMode::ServerExisting {
+                return tui::run_remote_existing(
+                    client,
+                    root,
+                    canonical,
+                    local_files,
+                    cleanup_root,
+                    cleanup_roots,
+                    map_options,
+                    TerminalMapSource::new(output_palette),
+                    config,
+                    config_cli::scope(options),
+                    output_palette,
+                    fps,
+                    appearance,
+                );
+            }
+            // A live service may still be building its first committed view.
+            let existing = api_cli::existing_remote_directory(&client, &root, &canonical, false)
+                .ok()
+                .flatten();
             if let Some(initial) = existing {
                 return tui::run_local_indexed_paged_appearance(
                     client,
