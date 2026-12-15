@@ -626,7 +626,11 @@ async fn retire_legacy_for_direct(
         .map_err(|error| error.to_string())?;
     loop {
         tokio::select! {
-            _ = stop.changed() => return Err("service is stopping".into()),
+            _ = stop.changed() => {
+                cancelled.store(true, Ordering::Release);
+                let _ = retirement.await;
+                return Err("service is stopping".into());
+            },
             result = &mut retirement => match result {
                 Ok(Ok(_)) => break,
                 Ok(Err(message)) => return Err(message),
@@ -634,7 +638,11 @@ async fn retire_legacy_for_direct(
             },
             _ = tokio::time::sleep(Duration::from_millis(250)) => {
                 let verified = tokio::select! {
-                    _ = stop.changed() => return Err("service is stopping".into()),
+                    _ = stop.changed() => {
+                        cancelled.store(true, Ordering::Release);
+                        let _ = retirement.await;
+                        return Err("service is stopping".into());
+                    },
                     result = tokio::time::timeout(Duration::from_secs(5), sender.verify()) => matches!(result, Ok(Ok(()))),
                 };
                 if !verified {
@@ -656,6 +664,57 @@ async fn retire_legacy_for_direct(
         Ok(())
     } else {
         Err("direct MFT root changed during migration".into())
+    }
+}
+
+/// Keep the legacy index until a supervised direct generation completes.
+/// If the generation changes, wait for its replacement instead of deleting
+/// the only retained data or abandoning the live direct service.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+async fn retire_after_direct_traversal(
+    api: Api,
+    walk: RefreshHandle,
+    direct_root: PathBuf,
+    legacy_root: PathBuf,
+    expected: zdirstat::index::Revision,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut retry = Duration::from_millis(250);
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        if let Some(source) = api.bridge_direct_source(&direct_root) {
+            let completed = tokio::select! {
+                _ = stop.changed() => return,
+                result = api.wait_for_background_direct(&direct_root, &source.instance) => result,
+            };
+            if completed.is_ok() {
+                match retire_legacy_for_direct(
+                    &walk,
+                    legacy_root.clone(),
+                    expected,
+                    &source.sender,
+                    &mut stop,
+                )
+                .await
+                {
+                    Ok(()) => return,
+                    Err(message) if message.contains("indexed root is no longer present") => return,
+                    Err(message) if !*stop.borrow() => {
+                        eprintln!(
+                            "zdirstat: retaining legacy index while direct MFT migration retries: {message}"
+                        );
+                    }
+                    Err(_) => return,
+                }
+            }
+        }
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = tokio::time::sleep(retry) => {},
+        }
+        retry = (retry * 2).min(Duration::from_secs(30));
     }
 }
 
@@ -793,7 +852,13 @@ pub(super) async fn classify_managed_root(
             DirectCandidateState::Ready => break,
         }
     }
-    if let Some((legacy_root, expected)) = legacy {
+    if legacy.is_some() {
+        if !background {
+            fallback(
+                "existing index retained until a background direct traversal is available".into(),
+            );
+            return;
+        }
         let checked = tokio::select! {
             _ = stop.changed() => return,
             result = tokio::time::timeout(Duration::from_secs(5), candidate.verify_for_migration()) => result,
@@ -803,28 +868,19 @@ pub(super) async fn classify_managed_root(
             fallback("direct MFT candidate could not be verified for migration".into());
             return;
         }
-        api.progress(api::Progress {
-            root: root.clone(),
-            phase: RefreshPhase::Committing,
-            observed: 0,
-            issues: 0,
-            message: Some("Retiring the duplicate indexed root".into()),
-            loading: None,
-        });
-        let Some(sender) = candidate.sender() else {
-            drop(registration.take());
-            fallback("direct MFT candidate stopped before migration".into());
-            return;
-        };
-        if let Err(message) =
-            retire_legacy_for_direct(&walk, legacy_root, expected, &sender, &mut stop).await
-        {
-            drop(registration.take());
-            if !*stop.borrow() {
-                fallback(message);
+        let instance = match api.attach_direct(candidate_root.clone(), sender.clone()) {
+            Ok(instance) => instance,
+            Err(error) => {
+                fallback(error.to_string());
+                return;
             }
-            return;
-        }
+        };
+        registration = Some(DirectStartupRegistration {
+            api: api.clone(),
+            root: candidate_root.clone(),
+            instance: instance.clone(),
+            armed: true,
+        });
     }
     let mut registration = match registration {
         Some(registration) => registration,
@@ -853,7 +909,24 @@ pub(super) async fn classify_managed_root(
                 return;
             }
         };
-    if let Some(message) = monitor_managed_direct(
+    let (migration_stop, migration_stopped) = tokio::sync::watch::channel(false);
+    let migration = legacy.map(|(legacy_root, expected)| {
+        let api = api.clone();
+        let walk = walk.clone();
+        let direct_root = registration.root.clone();
+        tokio::spawn(async move {
+            retire_after_direct_traversal(
+                api,
+                walk,
+                direct_root,
+                legacy_root,
+                expected,
+                migration_stopped,
+            )
+            .await;
+        })
+    });
+    let result = monitor_managed_direct(
         supervisor,
         &registration.root,
         &api,
@@ -861,8 +934,12 @@ pub(super) async fn classify_managed_root(
         Duration::from_secs(15),
         background,
     )
-    .await
-    {
+    .await;
+    migration_stop.send_replace(true);
+    if let Some(migration) = migration {
+        let _ = migration.await;
+    }
+    if let Some(message) = result {
         fallback(message);
     }
 }
@@ -1754,6 +1831,159 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn legacy_index_survives_failed_direct_scan_until_replacement_finishes() {
+        use std::{
+            ops::ControlFlow,
+            sync::{
+                Arc,
+                atomic::{AtomicU8, Ordering},
+            },
+            time::Duration,
+        };
+        use zdirstat::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        struct Source(Arc<AtomicU8>);
+        impl DirectQuery for Source {
+            fn verify(&self) -> std::io::Result<()> {
+                if self.0.load(Ordering::Acquire) == 2 {
+                    Err(std::io::Error::other("changed"))
+                } else {
+                    Ok(())
+                }
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> std::io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> std::io::Result<Option<Vec<zdirstat::index::IndexedEntry>>> {
+                match self.0.load(Ordering::Acquire) {
+                    0 => Err(std::io::ErrorKind::WouldBlock.into()),
+                    1 => Ok(None),
+                    _ => Err(std::io::Error::other("changed")),
+                }
+            }
+            fn lookup(&self, _: u64) -> std::io::Result<zdirstat::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(
+                &mut self,
+                _: usize,
+            ) -> std::io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old"), b"old").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap();
+        let expected = index.read().unwrap().root_revision(&root).unwrap();
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let api =
+            zdirstat::api::Api::new(index.clone(), Arc::new(super::ManagedRefresh(walk.clone())))
+                .unwrap();
+        let publish = api.clone();
+        let runtime = zdirstat::daemon::Runtime::start_revisions_with_preview(
+            index.clone(),
+            zdirstat::daemon::Settings::default(),
+            walk.clone(),
+            move |revisions| {
+                publish.publish_revisions(revisions)?;
+                Ok(())
+            },
+            |_| {},
+            |_| {},
+        )
+        .unwrap();
+        let state = Arc::new(AtomicU8::new(0));
+        let (first, worker) = direct_mft::spawn_direct_worker(2, {
+            let state = state.clone();
+            move |requests| {
+                direct_mft::serve_direct_requests(&mut Source(state), requests);
+                Ok(())
+            }
+        })
+        .unwrap();
+        let first_id = api.attach_direct(root.clone(), first.clone()).unwrap();
+        assert!(api.start_background_direct(&root, &first_id).unwrap());
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let migration = tokio::spawn(super::retire_after_direct_traversal(
+            api.clone(),
+            walk.clone(),
+            root.clone(),
+            root.clone(),
+            expected,
+            stopped,
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("old"))
+                .unwrap()
+                .is_some()
+        );
+        state.store(2, Ordering::Release);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_secs(3),
+                api.wait_for_background_direct(&root, &first_id)
+            )
+            .await
+            .unwrap()
+            .is_err()
+        );
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("old"))
+                .unwrap()
+                .is_some()
+        );
+        api.detach_direct_instance(&root, &first_id).unwrap();
+        worker.join().unwrap().unwrap();
+        let (second, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
+            direct_mft::serve_direct_requests(&mut Source(Arc::new(AtomicU8::new(1))), requests);
+            Ok(())
+        })
+        .unwrap();
+        let second_id = api.attach_direct(root.clone(), second.clone()).unwrap();
+        assert!(api.start_background_direct(&root, &second_id).unwrap());
+        tokio::time::timeout(Duration::from_secs(5), migration)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("old"))
+                .unwrap()
+                .is_none()
+        );
+        stop.send_replace(true);
+        api.detach_direct_instance(&root, &second_id).unwrap();
+        worker.join().unwrap().unwrap();
+        drop(runtime);
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

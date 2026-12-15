@@ -812,6 +812,56 @@ impl Api {
         Ok(true)
     }
 
+    /// Wait for this exact direct generation to finish its initial stream.
+    /// The result remains provisional; callers must still verify the source.
+    #[doc(hidden)]
+    pub async fn wait_for_background_direct(
+        &self,
+        root: &std::path::Path,
+        instance: &str,
+    ) -> io::Result<()> {
+        use super::direct_live::DirectLiveEvent;
+        let mut terminal = {
+            let roots = self
+                .inner
+                .direct
+                .lock()
+                .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+            let backend = roots
+                .get(root)
+                .filter(|backend| backend.instance == instance)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "direct MFT source changed")
+                })?;
+            let live = backend
+                .live
+                .lock()
+                .map_err(|_| io::Error::other("direct MFT live state unavailable"))?;
+            let hub = live.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "direct MFT traversal has not started",
+                )
+            })?;
+            hub.subscribe().1
+        };
+        loop {
+            match terminal.borrow_and_update().as_deref() {
+                Some(DirectLiveEvent::Finished { .. }) => return Ok(()),
+                Some(DirectLiveEvent::Invalidated { .. }) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "direct MFT traversal was invalidated",
+                    ));
+                }
+                Some(DirectLiveEvent::Batch { .. }) | None => {}
+            }
+            terminal.changed().await.map_err(|_| {
+                io::Error::new(io::ErrorKind::BrokenPipe, "direct MFT traversal stopped")
+            })?;
+        }
+    }
+
     /// A remote indexer may resend an older per-root status when another root
     /// changes. An active local direct stream owns that root's progress until
     /// it invalidates or its source is detached.

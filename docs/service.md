@@ -144,9 +144,10 @@ shared direct traversal in the background; live clients join it and late
 clients load the current view. A forced refresh reserves its new traversal
 until the requesting client is subscribed.
 Slow probes remain pending rather than triggering a second indexer. Direct
-results use best-effort notifications, which can be delayed or missed. Once a
-direct source for an exact indexed root is verified, the daemon retires that
-root's duplicate entries and removes its records from the replay journal. Other
+results use best-effort notifications, which can be delayed or missed. For an
+exact indexed root, the daemon retains its existing walk index while a direct
+traversal runs. After a direct generation completes and remains verified, the
+daemon retires that root's duplicate entries and removes its records from the replay journal. Other
 roots and their journal records are retained; live clients resnapshot across
 the transition. Ambiguous or overlapping indexed roots remain on walk.
 The direct traversal reserves its active directory continuation. If all
