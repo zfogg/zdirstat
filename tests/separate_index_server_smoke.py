@@ -181,6 +181,28 @@ def main():
             print(
                 "PASS: separate indexer and server stream and expose the live file update"
             )
+            sample.write_bytes(b"x" * 256)
+            refreshed = subprocess.run(
+                [
+                    str(binary),
+                    "--indexed",
+                    "--refresh-index",
+                    "--server",
+                    endpoint,
+                    "--metric",
+                    "apparent",
+                    str(root),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=15,
+            )
+            if refreshed.returncode or "256 B" not in refreshed.stdout:
+                raise RuntimeError(
+                    f"separate forced refresh failed: {refreshed.stdout}\n{refreshed.stderr}"
+                )
+            print("PASS: forced indexed refresh crosses the process boundary")
         finally:
             stop(server)
             stop(indexer)
