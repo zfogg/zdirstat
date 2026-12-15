@@ -3579,6 +3579,15 @@ pub trait DirectQuery {
         max_children: usize,
         cancelled: &mut dyn FnMut() -> ControlFlow<()>,
     ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>>;
+    /// Poll a completed discovery for later provisional observations.
+    /// Sources without a follow feed remain idle and retain normal verification.
+    fn follow_next(
+        &mut self,
+        _limit: usize,
+        _cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        Ok(None)
+    }
     fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation>;
     fn take_directory_updates(&mut self, limit: usize) -> io::Result<Vec<DirectoryProgress>>;
 }
@@ -3816,6 +3825,11 @@ pub enum DirectRequest {
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
         reply: DirectReplySender<Option<Vec<crate::index::IndexedEntry>>>,
     },
+    Follow {
+        limit: usize,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        reply: DirectReplySender<Option<Vec<crate::index::IndexedEntry>>>,
+    },
     Updates {
         limit: usize,
         reply: DirectReplySender<Vec<DirectoryProgress>>,
@@ -4049,6 +4063,7 @@ impl DirectRequestSender {
                 ..
             } => (1..=MAX_RECORDS).contains(max_work) && (1..=MAX_CHILDREN).contains(max_children),
             DirectRequest::Updates { limit, .. } => (1..=MAX_CHILDREN).contains(limit),
+            DirectRequest::Follow { limit, .. } => (1..=MAX_CHILDREN).contains(limit),
             DirectRequest::Lookup { id, .. } => *id != 0,
         };
         if !valid {
@@ -4146,6 +4161,20 @@ impl DirectRequestSender {
     pub async fn directory_updates(&self, limit: usize) -> io::Result<Vec<DirectoryProgress>> {
         let (reply, receiver) = direct_reply_channel();
         self.try_send(DirectRequest::Updates { limit, reply })?;
+        wait_direct_reply(receiver).await
+    }
+
+    pub async fn follow_next(
+        &self,
+        limit: usize,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        let cancellation = DirectCancellation::new();
+        let (reply, receiver) = direct_reply_channel();
+        self.try_send(DirectRequest::Follow {
+            limit,
+            cancelled: cancellation.0.clone(),
+            reply,
+        })?;
         wait_direct_reply(receiver).await
     }
 
@@ -4907,6 +4936,24 @@ pub fn serve_direct_requests(query: &mut dyn DirectQuery, requests: DirectReques
             DirectRequest::Updates { limit, reply } => {
                 if !reply.is_closed() {
                     let _ = reply.send(query.take_directory_updates(limit));
+                }
+            }
+            DirectRequest::Follow {
+                limit,
+                cancelled,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let result = query.follow_next(limit, &mut || {
+                        if cancelled.load(Ordering::Acquire)
+                            || requests.stopped.load(Ordering::Acquire)
+                        {
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    });
+                    let _ = reply.send(result);
                 }
             }
             DirectRequest::Lookup { id, reply } => {

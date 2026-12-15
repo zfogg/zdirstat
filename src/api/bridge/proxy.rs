@@ -629,6 +629,25 @@ impl crate::api::direct_mft::DirectQuery for RemoteDirectQuery {
             )),
         }
     }
+    fn follow_next(
+        &mut self,
+        limit: usize,
+        cancelled: &mut dyn FnMut() -> std::ops::ControlFlow<()>,
+    ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        match self.call(
+            DirectOperation::Scan {
+                max_work: limit,
+                limit,
+            },
+            || cancelled().is_break(),
+        )? {
+            DirectResult::Scan { entries } => Ok(entries),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unexpected direct bridge follow",
+            )),
+        }
+    }
     fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
         match self.call(DirectOperation::Lookup { id }, || false)? {
             DirectResult::Lookup { observation } => Ok(observation.into()),
@@ -1817,22 +1836,27 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bridged_direct_stream_invalidates_after_discovery() {
-        bridged_direct_stream_invalidates(false, false, false).await;
+        bridged_direct_stream_invalidates(false, false, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bridged_direct_stream_invalidates_when_indexer_disconnects() {
-        bridged_direct_stream_invalidates(true, false, false).await;
+        bridged_direct_stream_invalidates(true, false, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shared_bridged_direct_stream_invalidates_after_discovery() {
-        bridged_direct_stream_invalidates(false, true, false).await;
+        bridged_direct_stream_invalidates(false, true, false, false).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bridged_direct_stream_invalidates_if_final_verification_fails() {
-        bridged_direct_stream_invalidates(false, false, true).await;
+        bridged_direct_stream_invalidates(false, false, true, false).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shared_bridged_direct_stream_forwards_follow_updates() {
+        bridged_direct_stream_invalidates(false, true, false, true).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2356,7 +2380,12 @@ mod tests {
         supervisor.shutdown().await;
     }
 
-    async fn bridged_direct_stream_invalidates(disconnect: bool, shared: bool, fail_at_end: bool) {
+    async fn bridged_direct_stream_invalidates(
+        disconnect: bool,
+        shared: bool,
+        fail_at_end: bool,
+        follow: bool,
+    ) {
         use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
@@ -2366,6 +2395,8 @@ mod tests {
             valid: Arc<AtomicBool>,
             verifies: Arc<AtomicUsize>,
             fail_at_end: bool,
+            follow: Arc<AtomicBool>,
+            root: PathBuf,
         }
         impl DirectQuery for Source {
             fn verify(&self) -> io::Result<()> {
@@ -2399,6 +2430,43 @@ mod tests {
             }
             fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
                 unreachable!()
+            }
+            fn follow_next(
+                &mut self,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+                if !self.follow.swap(false, Ordering::SeqCst) {
+                    return Ok(None);
+                }
+                use crate::api::direct_mft::{LinkIdentity, ObservedLink};
+                use crate::snapshot::{ByteSizes, Bytes, EntryKind};
+                let path = self.root.join("follow");
+                Ok(Some(vec![
+                    ObservedLink {
+                        id: 2,
+                        parent_id: 1,
+                        link: LinkIdentity {
+                            parent: 1,
+                            reference: 2,
+                            name: "follow".into(),
+                        },
+                        observation: crate::scan::Observation {
+                            path,
+                            kind: EntryKind::File,
+                            object: None,
+                            links: Some(1),
+                            bytes: ByteSizes {
+                                apparent: Bytes::Known(1),
+                                allocated: Bytes::Known(1),
+                            },
+                            observed_at: std::time::SystemTime::UNIX_EPOCH,
+                            modified_at: None,
+                            created_at: None,
+                        },
+                    }
+                    .into_provisional_indexed(),
+                ]))
             }
             fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
                 Ok(Vec::new())
@@ -2451,12 +2519,17 @@ mod tests {
         let verifies = Arc::new(AtomicUsize::new(0));
         let source_valid = valid.clone();
         let source_verifies = verifies.clone();
+        let follow_requested = Arc::new(AtomicBool::new(false));
+        let source_follow = follow_requested.clone();
+        let source_root = root.clone();
         let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, move |requests| {
             crate::api::direct_mft::serve_direct_requests(
                 &mut Source {
                     valid: source_valid,
                     verifies: source_verifies,
                     fail_at_end,
+                    follow: source_follow,
+                    root: source_root,
                 },
                 requests,
             );
@@ -2553,6 +2626,16 @@ mod tests {
                 .unwrap(),
             crate::api::direct_live::DirectLiveEvent::Finished { .. }
         ));
+        if follow {
+            follow_requested.store(true, Ordering::SeqCst);
+            let event = tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(event, crate::api::direct_live::DirectLiveEvent::Batch { entries, .. } if entries.len() == 1 && entries[0].entry.path == root.join("follow"))
+            );
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(650), subscription.recv())
                 .await

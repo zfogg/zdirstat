@@ -3359,6 +3359,7 @@ fn direct_live_observer(
     use super::direct_live::DirectLiveEvent;
     use std::sync::atomic::AtomicU64;
     let observed = AtomicU64::new(0);
+    let finished = std::sync::atomic::AtomicBool::new(false);
     let api = api.downgrade();
     Arc::new(move |event| {
         let Some(api) = api.upgrade() else { return };
@@ -3379,23 +3380,34 @@ fn direct_live_observer(
         }
         let (phase, count, message) = match event {
             DirectLiveEvent::Batch { entries, .. } => {
-                let count = observed
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-                        Some(current.saturating_add(entries.len() as u64))
-                    })
-                    .expect("the update always succeeds")
-                    .saturating_add(entries.len() as u64);
+                if finished.load(Ordering::Acquire) {
+                    (
+                        RefreshPhase::Complete,
+                        observed.load(Ordering::Relaxed),
+                        "Direct MFT updated; results remain provisional",
+                    )
+                } else {
+                    let count = observed
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                            Some(current.saturating_add(entries.len() as u64))
+                        })
+                        .expect("the update always succeeds")
+                        .saturating_add(entries.len() as u64);
+                    (
+                        RefreshPhase::Scanning,
+                        count,
+                        "Scanning direct MFT; results are provisional",
+                    )
+                }
+            }
+            DirectLiveEvent::Finished { .. } => {
+                finished.store(true, Ordering::Release);
                 (
-                    RefreshPhase::Scanning,
-                    count,
-                    "Scanning direct MFT; results are provisional",
+                    RefreshPhase::Complete,
+                    observed.load(Ordering::Relaxed),
+                    "Direct MFT traversal finished; results remain provisional",
                 )
             }
-            DirectLiveEvent::Finished { .. } => (
-                RefreshPhase::Complete,
-                observed.load(Ordering::Relaxed),
-                "Direct MFT traversal finished; results remain provisional",
-            ),
             DirectLiveEvent::Invalidated { .. } => (
                 RefreshPhase::Queued,
                 0,

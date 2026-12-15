@@ -247,30 +247,42 @@ impl SharedDirectCursor {
         if self.entries.is_empty() && !self.directories.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        if self.entries.is_empty() && !self.finished {
-            match self.feed.next().await?.as_ref() {
-                DirectLiveEvent::Batch {
-                    entries,
-                    directories,
-                    ..
-                } => {
-                    if entries.len() > super::direct_live::MAX_BATCH_ITEMS
-                        || directories.len() > super::direct_live::MAX_DIRECTORY_UPDATES
-                    {
+        if self.entries.is_empty() && self.directories.is_empty() {
+            let event = if self.finished {
+                match tokio::time::timeout(std::time::Duration::from_millis(100), self.feed.next())
+                    .await
+                {
+                    Ok(result) => Some(result?),
+                    Err(_) => None,
+                }
+            } else {
+                Some(self.feed.next().await?)
+            };
+            if let Some(event) = event {
+                match event.as_ref() {
+                    DirectLiveEvent::Batch {
+                        entries,
+                        directories,
+                        ..
+                    } => {
+                        if entries.len() > super::direct_live::MAX_BATCH_ITEMS
+                            || directories.len() > super::direct_live::MAX_DIRECTORY_UPDATES
+                        {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "direct feed batch exceeds its bound",
+                            ));
+                        }
+                        self.entries.extend(entries.iter().cloned());
+                        self.directories.extend(directories.iter().cloned());
+                    }
+                    DirectLiveEvent::Finished { .. } => self.finished = true,
+                    DirectLiveEvent::Invalidated { .. } => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "direct feed batch exceeds its bound",
+                            "direct feed invalidated",
                         ));
                     }
-                    self.entries.extend(entries.iter().cloned());
-                    self.directories.extend(directories.iter().cloned());
-                }
-                DirectLiveEvent::Finished { .. } => self.finished = true,
-                DirectLiveEvent::Invalidated { .. } => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "direct feed invalidated",
-                    ));
                 }
             }
         }
@@ -2717,7 +2729,17 @@ mod tests {
         assert_eq!(cursor.updates(4).unwrap().len(), 1);
         terminal.send_replace(Some(Arc::new(DirectLiveEvent::Finished { sequence: 1 })));
         assert!(cursor.scan(2).await.unwrap().is_none());
-        terminal.send_replace(Some(Arc::new(DirectLiveEvent::Invalidated { sequence: 1 })));
+        events
+            .send(Arc::new(DirectLiveEvent::Batch {
+                sequence: 2,
+                entries: vec![entry(2)],
+                directories: Vec::new(),
+            }))
+            .unwrap();
+        let follow = cursor.scan(2).await.unwrap().unwrap();
+        assert_eq!(follow.len(), 1);
+        assert_eq!(follow[0].entry.id, EntryId(2));
+        terminal.send_replace(Some(Arc::new(DirectLiveEvent::Invalidated { sequence: 2 })));
         assert_eq!(
             cursor.updates(4).unwrap_err().kind(),
             io::ErrorKind::InvalidData

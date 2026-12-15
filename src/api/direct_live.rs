@@ -17,6 +17,7 @@ pub(super) const MAX_DIRECTORY_UPDATES: usize = 512;
 const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_WORK: usize = 256;
 const MAX_CHILDREN: usize = 64;
+const MAX_FOLLOW_CHILDREN: usize = 1024;
 const INTERVAL: Duration = Duration::from_millis(500);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -253,15 +254,51 @@ async fn run(
                 break;
             }
             tokio::time::sleep(INTERVAL).await;
-            if !matches!(
-                tokio::time::timeout(
-                    Duration::from_secs(5),
-                    request_when_ready(|| source.verify())
-                )
-                .await,
-                Ok(Ok(()))
-            ) {
-                break;
+            let follow = tokio::time::timeout(Duration::from_secs(5), async {
+                let entries =
+                    request_when_ready(|| source.follow_next(MAX_FOLLOW_CHILDREN)).await?;
+                let Some(entries) = entries else {
+                    return request_when_ready(|| source.verify()).await.map(|_| None);
+                };
+                if entries.len() > MAX_FOLLOW_CHILDREN || validate_entry_bytes(&entries).is_err() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "direct MFT follow batch exceeds its limit",
+                    ));
+                }
+                let directories =
+                    request_when_ready(|| source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
+                if directories.len() > MAX_DIRECTORY_UPDATES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "direct MFT follow directory limit exceeded",
+                    ));
+                }
+                request_when_ready(|| source.verify()).await?;
+                Ok(Some((entries, directories)))
+            })
+            .await;
+            match follow {
+                Ok(Ok(Some((entries, directories))))
+                    if !entries.is_empty() || !directories.is_empty() =>
+                {
+                    let Some(next) = sequence.checked_add(1) else {
+                        break;
+                    };
+                    sequence = next;
+                    let event = Arc::new(DirectLiveEvent::Batch {
+                        sequence,
+                        entries,
+                        directories,
+                    });
+                    if let Some(observer) = &observer {
+                        observer(&event);
+                    }
+                    let _ = events.send(event);
+                    terminal.send_replace(Some(Arc::new(DirectLiveEvent::Finished { sequence })));
+                }
+                Ok(Ok(_)) => {}
+                _ => break,
             }
         }
     }
@@ -535,6 +572,98 @@ mod tests {
                 },
             }])
         }
+    }
+
+    #[tokio::test]
+    async fn completed_live_stream_publishes_later_follow_batches() {
+        struct Following {
+            source: Stub,
+            sent: bool,
+        }
+        impl DirectQuery for Following {
+            fn verify(&self) -> io::Result<()> {
+                self.source.verify()
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                work: usize,
+                limit: usize,
+                cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                self.source.scan_next(work, limit, cancelled)
+            }
+            fn follow_next(
+                &mut self,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                if std::mem::replace(&mut self.sent, true) {
+                    Ok(None)
+                } else {
+                    Ok(Some(vec![entry(2)]))
+                }
+            }
+            fn lookup(&self, _: u64) -> io::Result<Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(
+                &mut self,
+                limit: usize,
+            ) -> io::Result<Vec<DirectoryProgress>> {
+                self.source.take_directory_updates(limit)
+            }
+        }
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut Following {
+                    source: Stub {
+                        valid: Arc::new(AtomicBool::new(true)),
+                        scanned: false,
+                        updates_sent: false,
+                    },
+                    sent: false,
+                },
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut receiver) = DirectLiveHub::start(source.clone());
+        let first = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            first.as_ref(),
+            DirectLiveEvent::Batch { sequence: 1, .. }
+        ));
+        let finished = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            finished.as_ref(),
+            DirectLiveEvent::Finished { sequence: 1 }
+        ));
+        let next = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(next.as_ref(), DirectLiveEvent::Batch { sequence: 2, entries, .. } if entries.len() == 1 && entries[0].entry.id == EntryId(2))
+        );
+        source.shutdown();
+        worker.join().unwrap().unwrap();
     }
 
     #[tokio::test]
