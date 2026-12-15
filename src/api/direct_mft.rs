@@ -3751,6 +3751,19 @@ pub trait DirectQuery {
 }
 
 impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
+    fn ensure_active(&self) -> io::Result<()> {
+        if let Some(message) = &self.storage_failure {
+            return Err(io::Error::new(io::ErrorKind::StorageFull, message.clone()));
+        }
+        if self.totals.failed || self.traversal.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MFT query generation must be restarted",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(
         source: S,
         root: DirectoryNode,
@@ -3798,6 +3811,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         max_children: usize,
         cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
+        self.ensure_active()?;
         let result = self.traversal.next_batch_with_totals(
             &self.source,
             &mut self.identities,
@@ -3832,6 +3846,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         max_children: usize,
         cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<QueryPage> {
+        self.ensure_active()?;
         let result = (|| {
             let cursor = continuation
                 .map(|token| self.cursors.resolve(&self.source, token))
@@ -3871,6 +3886,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
     }
 
     pub fn lookup(&self, id: u64) -> io::Result<crate::scan::Observation> {
+        self.ensure_active()?;
         self.traversal
             .lookup_entry(&self.source, &self.identities, id)
     }
@@ -3884,6 +3900,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         limit: usize,
         now: std::time::Instant,
     ) -> io::Result<Vec<DirectoryProgress>> {
+        self.ensure_active()?;
         if !(1..=MAX_CHILDREN).contains(&limit) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -3921,9 +3938,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
 
 impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q> {
     fn verify(&self) -> io::Result<()> {
-        if let Some(message) = &self.storage_failure {
-            return Err(io::Error::new(io::ErrorKind::StorageFull, message.clone()));
-        }
+        self.ensure_active()?;
         self.traversal
             .lookup_directory(&self.source, 1)?
             .ok_or_else(|| {
@@ -8572,6 +8587,49 @@ mod tests {
         let error = DirectQuery::verify(&session).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         assert!(error.to_string().contains("temporary storage exhaustion"));
+    }
+
+    #[test]
+    fn failed_query_generation_rejects_every_read_path() {
+        for fail_totals in [false, true] {
+            let source = WithMetadata::new(
+                source(),
+                |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> {
+                    unreachable!()
+                },
+                |_, _: &Path| Ok(()),
+            );
+            let mut session = QuerySession::new(
+                source,
+                DirectoryNode {
+                    reference: 1_u64 << 48,
+                    id: 1,
+                    path: std::env::temp_dir(),
+                },
+                MemoryFrontier::new(4).unwrap(),
+                4,
+            )
+            .unwrap();
+            assert!(DirectQuery::verify(&session).is_ok());
+            if fail_totals {
+                session.totals.failed = true;
+            } else {
+                session.traversal.failed = true;
+            }
+            assert!(DirectQuery::verify(&session).is_err());
+            assert!(
+                session
+                    .page(1, None, 3, 1, || ControlFlow::Continue(()))
+                    .is_err()
+            );
+            assert!(session.lookup(1).is_err());
+            assert!(
+                session
+                    .scan_next(3, 1, || ControlFlow::Continue(()))
+                    .is_err()
+            );
+            assert!(session.take_directory_updates(1).is_err());
+        }
     }
 
     #[test]
