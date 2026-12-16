@@ -548,6 +548,16 @@ def main():
                         raise AssertionError(
                             "initial view requested an extra forced scan"
                         )
+                    if scan_method == "mft":
+                        with urllib.request.urlopen(
+                            endpoint + "/v2/mft/roots", timeout=2
+                        ) as response:
+                            direct_roots = json.load(response)
+                        if direct_roots:
+                            raise AssertionError(
+                                f"expected walk fallback, but direct MFT roots remain: {direct_roots}"
+                            )
+                        print("PASS: requested MFT mode fell back to the walk indexer")
                     if disconnect_stream and (
                         not disconnected.is_set()
                         or sum(
