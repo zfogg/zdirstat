@@ -9188,6 +9188,79 @@ fn provisional_index_never_authorizes_native_actions_or_cleanup() {
 }
 
 #[test]
+fn existing_local_index_paged_handoff_reaches_terminal_without_rescan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("indexed"), b"old").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let database = temp.path().join("index.sqlite");
+    let index = crate::index::Index::open(&database).unwrap();
+    let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    let revision = index.commit_revision(&[scan]).unwrap().unwrap();
+    fs::write(root.join("not-indexed"), b"new").unwrap();
+    let feed = LocalScanFeed::start_index_with_limit(root.clone(), database, 1).unwrap();
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let state = output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("local paged index did not reach terminal");
+        if !state.page_loading
+            && state.paged_connected
+            && state.snapshot_children.contains("indexed")
+        {
+            assert!(!state.snapshot_children.contains("not-indexed"));
+            break;
+        }
+    }
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    result
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    ui.join().unwrap();
+    assert_eq!(index.read().unwrap().watermark(), revision);
+}
+
+#[test]
 fn fresh_local_scan_reaches_indexed_terminal_with_cleanup_authority() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");

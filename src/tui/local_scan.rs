@@ -3111,7 +3111,7 @@ impl LocalScanFeed {
         Self::start_index_with_limit(root, database, crate::index::MAX_SNAPSHOT_ENTRIES)
     }
 
-    fn start_index_with_limit(
+    pub(super) fn start_index_with_limit(
         root: PathBuf,
         database: PathBuf,
         snapshot_limit: u32,
