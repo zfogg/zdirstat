@@ -938,7 +938,7 @@ async fn standalone_server_forwards_reconciliation_to_indexer() {
 
 #[tokio::test]
 async fn standalone_indexer_and_server_share_a_custom_database() {
-    check_standalone_indexer_and_server("walk", 700).await;
+    check_standalone_indexer_and_server("walk", 80).await;
 }
 
 #[cfg(windows)]
@@ -952,7 +952,7 @@ async fn check_standalone_indexer_and_server(method: &str, count: usize) {
     let root = fixture.path().join("source");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("initial"), b"one").unwrap();
-    // The scan must run long enough for a client to receive a live frame.
+    // Pacing keeps this bounded fixture active long enough for a live frame.
     fs::create_dir(root.join("bulk")).unwrap();
     for number in 0..count {
         fs::write(root.join("bulk").join(format!("fixture-{number:04}")), b"x").unwrap();
@@ -962,9 +962,7 @@ async fn check_standalone_indexer_and_server(method: &str, count: usize) {
     let data = fixture.path().join("state");
     let database = fixture.path().join("custom").join("index.sqlite3");
     let mut indexer = binary(fixture.path());
-    if method == "mft" {
-        indexer.env("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND", "40");
-    }
+    indexer.env("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND", "40");
     let _indexer = Server(
         indexer
             .args(["index", "--scan-method", method, "--root"])
