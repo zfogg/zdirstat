@@ -17,16 +17,23 @@ fn cancellation_discards_the_dust_snapshot() {
 
 #[test]
 fn reporting_walk_updates_shared_file_progress() {
-    use std::sync::Mutex;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
     use zdirstat::loading::{LoadingKind, LoadingSource, LoadingTracker, ScanCounts};
     let tree = tempfile::tempdir().unwrap();
     fs::write(tree.path().join("first"), b"one").unwrap();
     fs::write(tree.path().join("second"), b"two").unwrap();
     let counts = Mutex::new(ScanCounts::default());
     let tracker = LoadingTracker::new(LoadingKind::Files);
+    let saw_files_during_walk = AtomicBool::new(false);
     let snapshot = DustSnapshotProvider
         .dust_open_reporting(tree.path(), false, &|event| {
             if let Some(progress) = counts.lock().unwrap().observe(&event) {
+                if progress.completed > 0 {
+                    saw_files_during_walk.store(true, Ordering::Relaxed);
+                }
                 tracker.update(progress.kind, progress.completed, progress.total);
             }
         })
@@ -36,6 +43,7 @@ fn reporting_walk_updates_shared_file_progress() {
     assert_eq!(progress.completed, snapshot.root().descendants.files);
     assert_eq!(progress.total, Some(snapshot.root().descendants.files));
     assert_eq!(progress.completed, 2);
+    assert!(saw_files_during_walk.load(Ordering::Relaxed));
     let apparent = DustSnapshotProvider
         .dust_open_reporting(tree.path(), true, &|_| {})
         .unwrap();
