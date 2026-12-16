@@ -3448,6 +3448,8 @@ mod tests {
             direct_live::DirectLiveEvent,
             direct_mft::{LinkIdentity, ObservedLink},
         };
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("file");
         let item = ObservedLink {
@@ -3476,26 +3478,58 @@ mod tests {
             },
         }
         .into_provisional_indexed();
-        let events =
-            futures_util::stream::unfold((1_u64, item), |(sequence, mut item)| async move {
-                let event = if sequence <= 120 {
-                    tokio::time::sleep(Duration::from_millis(8)).await;
-                    item.entry.observed_bytes.apparent = Bytes::Known(sequence);
-                    item.entry.subtree_bytes.apparent = Bytes::Partial(sequence);
-                    Ok(DirectLiveEvent::Batch {
-                        sequence,
-                        entries: vec![item.clone()],
-                        directories: Vec::new(),
-                    })
-                } else if sequence == 121 {
-                    Ok(DirectLiveEvent::Finished { sequence })
-                } else if sequence == 122 {
-                    Err(Error::Disconnected)
-                } else {
-                    return None;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let instance = "a".repeat(32);
+        let server_instance = instance.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            assert!(matches!(socket.next().await, Some(Ok(Message::Text(_)))));
+            let ready = serde_json::json!({"type":"ready", "instance":server_instance,
+                "resnapshot":true, "provisional":true, "continuity":"observed"});
+            socket
+                .send(Message::Text(ready.to_string().into()))
+                .await
+                .unwrap();
+            let mut item = item;
+            for sequence in 1..=120 {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                item.entry.observed_bytes.apparent = Bytes::Known(sequence);
+                item.entry.subtree_bytes.apparent = Bytes::Partial(sequence);
+                let event = DirectLiveEvent::Batch {
+                    sequence,
+                    entries: vec![item.clone()],
+                    directories: Vec::new(),
                 };
-                Some((event, (sequence + 1, item)))
-            });
+                let frame = serde_json::json!({"instance":server_instance, "event":event});
+                socket
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+            let frame = serde_json::json!({"instance":server_instance, "event":DirectLiveEvent::Finished { sequence: 120 }});
+            socket
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+            socket.close(None).await.unwrap();
+        });
+        let client = crate::api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let subscription = client
+            .subscribe_direct_mft(temp.path(), &instance)
+            .await
+            .unwrap();
+        let events = futures_util::stream::unfold(Some(subscription), |subscription| async move {
+            let mut subscription = subscription?;
+            let result = subscription.recv().await;
+            let next = if result.is_ok() {
+                Some(subscription)
+            } else {
+                None
+            };
+            Some((result, next))
+        });
         let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
         let invalid = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(forward_direct_live(events, sender, invalid.clone()));
@@ -3584,6 +3618,7 @@ mod tests {
             }
         }
         task.await.unwrap();
+        server.await.unwrap();
         assert!(!invalid.load(Ordering::Acquire));
         assert!(finished);
         assert!(batches < 120, "events were not coalesced");
