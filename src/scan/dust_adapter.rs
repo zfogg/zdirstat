@@ -13,6 +13,66 @@ use super::*;
 pub struct DustSnapshotProvider;
 
 impl DustSnapshotProvider {
+    /// Report scoped file discovery and observations while the walk runs.
+    /// A native fallback starts a fresh progress generation.
+    pub fn dust_open_reporting(
+        &self,
+        root: &Path,
+        apparent_only: bool,
+        report: &(dyn Fn(ScanEvent<'_>) + Send + Sync),
+    ) -> io::Result<Snapshot> {
+        let started = Instant::now();
+        let operation = telemetry::enabled().then(|| telemetry::operation("scan"));
+        let attached = operation.as_ref().map(|operation| operation.attach());
+        report(ScanEvent::Started(root));
+        let observe = |observation: &Observation| {
+            if observation.kind == EntryKind::File {
+                report(ScanEvent::FileFound);
+            }
+            report(ScanEvent::Observed(observation));
+        };
+        let result = match dust_try_open_inner(root, !apparent_only, None, Some(&observe)) {
+            Ok(Some(snapshot)) => {
+                report(ScanEvent::DiscoveryFinished);
+                Ok(snapshot)
+            }
+            Ok(None) | Err(_) => {
+                report(ScanEvent::Fallback);
+                NativeSnapshotProvider.scan(root, None, |event| {
+                    report(event);
+                    ControlFlow::Continue(())
+                })
+            }
+        };
+        if let Some(operation) = &operation {
+            let mut counts = [0; 4];
+            if let Ok(snapshot) = &result {
+                for entry in snapshot.entries() {
+                    counts[dust_kind_index(entry.kind)] += 1;
+                }
+            }
+            record_scan_metrics(
+                operation,
+                "root",
+                counts,
+                result
+                    .as_ref()
+                    .map_or(0, |snapshot| snapshot.issues().len() as u64),
+                started.elapsed(),
+                result.as_ref().ok(),
+            );
+        }
+        drop(attached);
+        if let Some(operation) = operation {
+            operation.finish(if result.is_ok() {
+                Outcome::Success
+            } else {
+                Outcome::Error
+            });
+        }
+        result
+    }
+
     /// Try a complete Dust-backed scan that can be stopped by its caller.
     /// A cancelled walk is discarded and reported as interrupted.
     pub fn dust_try_open_cancellable(

@@ -15,6 +15,44 @@ fn cancellation_discards_the_dust_snapshot() {
     assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
 }
 
+#[test]
+fn reporting_walk_updates_shared_file_progress() {
+    use std::sync::Mutex;
+    use zdirstat::loading::{LoadingKind, LoadingSource, LoadingTracker, ScanCounts};
+    let tree = tempfile::tempdir().unwrap();
+    fs::write(tree.path().join("first"), b"one").unwrap();
+    fs::write(tree.path().join("second"), b"two").unwrap();
+    let counts = Mutex::new(ScanCounts::default());
+    let tracker = LoadingTracker::new(LoadingKind::Files);
+    let snapshot = DustSnapshotProvider
+        .dust_open_reporting(tree.path(), false, &|event| {
+            if let Some(progress) = counts.lock().unwrap().observe(&event) {
+                tracker.update(progress.kind, progress.completed, progress.total);
+            }
+        })
+        .unwrap();
+    let progress = tracker.progress();
+    assert_eq!(progress.kind, LoadingKind::Files);
+    assert_eq!(progress.completed, snapshot.root().descendants.files);
+    assert_eq!(progress.total, Some(snapshot.root().descendants.files));
+    assert_eq!(progress.completed, 2);
+    let apparent = DustSnapshotProvider
+        .dust_open_reporting(tree.path(), true, &|_| {})
+        .unwrap();
+    let expected = DustSnapshotProvider
+        .dust_open_apparent(tree.path())
+        .unwrap();
+    let actual_entries: BTreeMap<_, _> = apparent
+        .entries()
+        .map(|entry| (&entry.path, comparable(entry)))
+        .collect();
+    let expected_entries: BTreeMap<_, _> = expected
+        .entries()
+        .map(|entry| (&entry.path, comparable(entry)))
+        .collect();
+    assert_eq!(actual_entries, expected_entries);
+}
+
 fn comparable(entry: &Entry) -> Entry {
     let mut entry = entry.clone();
     entry.observed_at = None;
@@ -74,6 +112,15 @@ fn dust_snapshot_matches_native_metadata_and_hard_link_accounting() {
         .collect();
     assert_eq!(dust_entries, native_entries);
     assert_eq!(dust.issues(), native.issues());
+    let reporting = DustSnapshotProvider
+        .dust_open_reporting(tree.path(), false, &|_| {})
+        .unwrap();
+    let reporting_entries: BTreeMap<_, _> = reporting
+        .entries()
+        .map(|entry| (&entry.path, comparable(entry)))
+        .collect();
+    assert_eq!(reporting_entries, native_entries);
+    assert_eq!(reporting.issues(), native.issues());
 }
 
 #[cfg(windows)]

@@ -98,7 +98,18 @@ fn open_input(
             if !observed && !ntfs_mft {
                 let provider = DustSnapshotProvider;
                 let snapshot = if progress.enabled {
-                    provider.dust_open_with_progress(&path, apparent_only, || {})?
+                    use zdirstat::loading::LoadingProgressReporter;
+                    let counts = std::sync::Mutex::new(zdirstat::loading::ScanCounts::default());
+                    let tracker = progress.tracker.clone();
+                    provider.dust_open_reporting(&path, apparent_only, &|event| {
+                        if let Some(update) = counts
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .observe(&event)
+                        {
+                            tracker.report(update);
+                        }
+                    })?
                 } else if apparent_only {
                     provider.dust_open_apparent(&path)?
                 } else {
