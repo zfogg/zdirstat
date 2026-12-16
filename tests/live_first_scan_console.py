@@ -109,6 +109,7 @@ def main():
             (root / "outside-only.bin").write_bytes(b"x" * (2 * 1024 * 1024))
         (selected / "a-leader.bin").write_bytes(b"x" * (1024 * 1024))
         small = "--small" in sys.argv[2:]
+        scan_method = "mft" if "--mft-fallback" in sys.argv[2:] else "walk"
         for number in range(96 if small else 250):
             size = 64 * 1024 if number < 16 else 1
             (selected / f"file-{number:04}.txt").write_bytes(b"x" * size)
@@ -131,7 +132,7 @@ def main():
             str(binary),
             "index",
             "--scan-method",
-            "walk",
+            scan_method,
             "--root",
             str(root),
             "--index-file",
@@ -173,7 +174,7 @@ def main():
                 "server",
                 "--index",
                 "--scan-method",
-                "walk",
+                scan_method,
                 "--port",
                 "0",
                 "--root",

@@ -417,7 +417,9 @@ async fn follow(
                     }
                 }
                 Ok(StreamEvent::Progress { roots }) => {
-                    state.progress = roots.into_iter().find(|progress| progress.root == root);
+                    state.progress = roots.into_iter().find(|progress| {
+                        dunce::simplified(&progress.root) == dunce::simplified(&root)
+                    });
                     if state
                         .progress
                         .as_ref()

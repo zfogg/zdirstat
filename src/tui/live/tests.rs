@@ -548,6 +548,50 @@ async fn initial_live_feed_renders_paged_scan_updates_and_clears_them() {
     server.abort();
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn initial_feed_accepts_equivalent_windows_progress_root() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let simplified = dunce::simplified(&root).to_path_buf();
+    assert_ne!(root, simplified);
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let api = Api::new(index, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut feed =
+        LiveFeed::start_initial(client, root.clone(), root, Duration::from_millis(50)).unwrap();
+    until(&mut feed, |view| view.connected).await;
+    api.progress(Progress {
+        root: simplified,
+        phase: RefreshPhase::Scanning,
+        observed: 3,
+        issues: 0,
+        message: None,
+        loading: None,
+    });
+    until(&mut feed, |view| {
+        view.progress
+            .as_ref()
+            .is_some_and(|progress| progress.observed == 3)
+    })
+    .await;
+    drop(feed);
+    server.abort();
+}
+
 #[tokio::test]
 async fn websocket_progress_preserves_file_and_mft_counts() {
     use crate::loading::{LoadingKind, LoadingProgress, LoadingSource};
