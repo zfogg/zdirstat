@@ -1,9 +1,16 @@
 //! Direct, read-only snapshots from an existing index.
 use crate::{
+    flow::{InputFlowThrottle, TimedGate},
     loading::{LoadingReporter, SnapshotSource},
+    scan::preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
     snapshot::{EntryKind, Snapshot},
 };
-use std::{ops::ControlFlow, path::PathBuf};
+use std::{
+    cell::{Cell, RefCell},
+    ops::ControlFlow,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 
 pub struct LocalIndexSource {
     pub database: PathBuf,
@@ -13,20 +20,64 @@ impl SnapshotSource for LocalIndexSource {
     fn load(
         &mut self,
         progress: &dyn LoadingReporter,
-        _publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
+        publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
     ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
-        self.load_cancellable(progress, &|| false)
+        self.load_cancellable_with_preview(progress, &|| false, publish)
     }
 }
 
 impl LocalIndexSource {
     /// Stop reading a pinned index snapshot when its consumer closes.
+    #[cfg(test)]
     pub(crate) fn load_cancellable(
         &mut self,
         progress: &dyn LoadingReporter,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
         self.load_cancellable_with_entries(progress, cancelled, &mut |_| {})
+    }
+
+    /// Publish bounded provisional views from the same pinned read as the final snapshot.
+    pub(crate) fn load_cancellable_with_preview(
+        &mut self,
+        progress: &dyn LoadingReporter,
+        cancelled: &dyn Fn() -> bool,
+        publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
+    ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        let mut preview = ProgressiveSnapshot::new(super::storage::MAX_ENTRIES as usize);
+        let mut gate = TimedGate::new(Duration::from_millis(500), Instant::now());
+        let stopped = Cell::new(false);
+        let preview_error = RefCell::new(None);
+        let result = self.load_cancellable_with_entries(
+            progress,
+            &|| cancelled() || stopped.get(),
+            &mut |entry| {
+                let result = preview.accept_indexed(entry).and_then(|()| {
+                    gate.changed();
+                    if gate.take_ready(Instant::now()) {
+                        preview.snapshot()
+                    } else {
+                        Ok(None)
+                    }
+                });
+                match result {
+                    Ok(Some(snapshot)) => {
+                        if publish(snapshot).is_break() {
+                            stopped.set(true);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        *preview_error.borrow_mut() = Some(error);
+                        stopped.set(true);
+                    }
+                }
+            },
+        );
+        if let Some(error) = preview_error.into_inner() {
+            return Err(error.into());
+        }
+        result
     }
 
     pub(crate) fn load_cancellable_with_entries(
@@ -136,6 +187,26 @@ mod tests {
                     .any(|item| item.path == entry.path && item.id == entry.id)
             );
         }
+        let mut publications = Vec::new();
+        let loaded = source
+            .load(&tracker, &mut |snapshot| {
+                publications.push(snapshot);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(!publications.is_empty());
+        assert_eq!(publications[0].root().id, loaded.root().id);
+        let mut called = false;
+        let error = source
+            .load(&tracker, &mut |_| {
+                called = true;
+                ControlFlow::Break(())
+            })
+            .unwrap_err();
+        assert!(called);
+        assert!(
+            matches!(error.downcast_ref::<super::super::Error>(), Some(super::super::Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
     }
 
     #[test]
