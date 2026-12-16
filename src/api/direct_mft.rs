@@ -4392,6 +4392,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         self.ensure_consistent()?;
         let mut pending_position = None;
         let mut pending_token = None;
+        let mut hardlink_mismatch = false;
         let result = (|| {
             let cursor = continuation
                 .map(|token| self.cursors.resolve(&*self.source, token))
@@ -4420,13 +4421,15 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                         .hardlink_owner(object)
                         .map_err(hardlink_stage_error)?
                 {
-                    self.hardlinks
-                        .verify_link_entry(&entry.entry)
-                        .map_err(hardlink_stage_error)?;
+                    if let Err(error) = self.hardlinks.verify_link_entry(&entry.entry) {
+                        hardlink_mismatch = matches!(error, super::Error::DirectResnapshot);
+                        return Err(hardlink_stage_error(error));
+                    }
                     if entry.links == Some(1)
                         || (owner.links.is_some() && owner.links != entry.links)
                         || (owner.consistent && entry.entry.observed_bytes != owner.bytes)
                     {
+                        hardlink_mismatch = true;
                         return Err(io::Error::other("MFT hard-link metadata changed"));
                     }
                     if owner.consistent && entry.entry.path == owner.path {
@@ -4460,6 +4463,10 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             }
             if let Some(token) = pending_token.as_deref() {
                 self.cursors.discard(token);
+            }
+            if hardlink_mismatch {
+                self.totals.failed = true;
+                self.traversal.failed = true;
             }
         }
         if let Err(error) = &result
@@ -7823,54 +7830,61 @@ mod tests {
     #[test]
     fn settled_hardlink_page_rejects_changed_links_and_metadata() {
         use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
-        let changed = std::rc::Rc::new(Cell::new(0_u8));
-        let read_changed = changed.clone();
-        let source = WithMetadata::new(
-            source(),
-            move |parent: &Path, link: &LinkIdentity| {
-                Ok(crate::scan::Observation {
-                    path: parent.join(&link.name),
-                    kind: EntryKind::File,
-                    object: Some(ObjectId {
-                        volume: 1,
-                        file: 42,
-                    }),
-                    links: Some(if read_changed.get() == 1 { 1 } else { 2 }),
-                    bytes: ByteSizes {
-                        apparent: Bytes::Known(100),
-                        allocated: Bytes::Known(64),
-                    },
-                    observed_at: std::time::SystemTime::UNIX_EPOCH,
-                    modified_at: (read_changed.get() == 2)
-                        .then_some(std::time::SystemTime::UNIX_EPOCH),
-                    created_at: None,
-                })
-            },
-            |_, _: &Path| Ok(()),
-        );
-        let mut query = QuerySession::new(
-            source,
-            DirectoryNode {
-                reference: 1_u64 << 48,
-                id: 1,
-                path: std::env::temp_dir().join("direct-changed-links"),
-            },
-            MemoryFrontier::new(4).unwrap(),
-            4,
-        )
-        .unwrap();
-        while query
-            .scan_next(3, 2, || ControlFlow::Continue(()))
-            .unwrap()
-            .is_some()
-        {}
-        assert!(
-            query
-                .page(1, None, 3, 2, || ControlFlow::Continue(()))
-                .is_ok()
-        );
         for change in [1, 2] {
+            let changed = std::rc::Rc::new(Cell::new(0_u8));
+            let read_changed = changed.clone();
+            let source = WithMetadata::new(
+                source(),
+                move |parent: &Path, link: &LinkIdentity| {
+                    Ok(crate::scan::Observation {
+                        path: parent.join(&link.name),
+                        kind: EntryKind::File,
+                        object: Some(ObjectId {
+                            volume: 1,
+                            file: 42,
+                        }),
+                        links: Some(if read_changed.get() == 1 { 1 } else { 2 }),
+                        bytes: ByteSizes {
+                            apparent: Bytes::Known(100),
+                            allocated: Bytes::Known(64),
+                        },
+                        observed_at: std::time::SystemTime::UNIX_EPOCH,
+                        modified_at: (read_changed.get() == 2)
+                            .then_some(std::time::SystemTime::UNIX_EPOCH),
+                        created_at: None,
+                    })
+                },
+                |_, _: &Path| Ok(()),
+            );
+            let mut query = QuerySession::new(
+                source,
+                DirectoryNode {
+                    reference: 1_u64 << 48,
+                    id: 1,
+                    path: std::env::temp_dir().join("direct-changed-links"),
+                },
+                MemoryFrontier::new(4).unwrap(),
+                4,
+            )
+            .unwrap();
+            while query
+                .scan_next(3, 2, || ControlFlow::Continue(()))
+                .unwrap()
+                .is_some()
+            {}
+            assert!(
+                query
+                    .page(1, None, 3, 2, || ControlFlow::Continue(()))
+                    .is_ok()
+            );
             changed.set(change);
+            assert!(
+                query
+                    .page(1, None, 3, 2, || ControlFlow::Continue(()))
+                    .is_err()
+            );
+            assert!(DirectQuery::verify(&query).is_err());
+            changed.set(0);
             assert!(
                 query
                     .page(1, None, 3, 2, || ControlFlow::Continue(()))
