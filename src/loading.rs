@@ -49,6 +49,9 @@ pub enum LoadingKind {
     /// A client-side display phase; this is never sent over the wire.
     #[serde(skip)]
     RecheckingFiles,
+    /// The indexer is committing; completed counts observed entries, not writes.
+    #[serde(skip)]
+    SavingIndex,
     Mft,
     LocalIndex,
     IndexMigration,
@@ -67,6 +70,7 @@ impl LoadingKind {
         match self {
             Self::Files => "Scanning files",
             Self::RecheckingFiles => "Rechecking files",
+            Self::SavingIndex => "Saving index",
             Self::Mft => "Scanning MFT",
             Self::LocalIndex => "Loading index",
             Self::IndexMigration => "Copying index",
@@ -153,6 +157,13 @@ pub(crate) fn animation_icon(frame: usize, unicode: bool) -> &'static str {
 
 /// Render one bounded animation frame for CLI and TUI progress surfaces.
 pub fn progress_line(progress: LoadingProgress, frame: usize, unicode: bool) -> String {
+    if progress.kind == LoadingKind::SavingIndex {
+        return format!(
+            "Saving index | {} observed  {}",
+            progress.completed,
+            animation_icon(frame, unicode)
+        );
+    }
     let total = progress
         .total
         .map_or_else(|| "?".to_owned(), |total| total.to_string());
@@ -201,9 +212,23 @@ pub fn progress_line_for_width(
     if full.width() <= width {
         return full;
     }
+    if progress.kind == LoadingKind::SavingIndex {
+        let short = format!("Saving | {} observed", progress.completed);
+        if short.width() <= width {
+            return short;
+        }
+        return short
+            .graphemes(true)
+            .scan(0, |used, grapheme| {
+                *used += grapheme.width();
+                (*used <= width).then_some(grapheme)
+            })
+            .collect();
+    }
     let label = match progress.kind {
         LoadingKind::Files => "Scanning",
         LoadingKind::RecheckingFiles => "Rechecking",
+        LoadingKind::SavingIndex => unreachable!("handled above"),
         LoadingKind::Mft => "MFT",
         LoadingKind::LocalIndex | LoadingKind::RemoteIndex => "Loading",
         LoadingKind::RemoteIndexBytes => "Downloading bytes",
@@ -240,6 +265,28 @@ pub fn progress_line_for_width(
             true
         })
         .collect()
+}
+
+#[cfg(test)]
+mod saving_tests {
+    use super::*;
+    use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn saving_animation_reports_observed_entries_without_commit_percentage() {
+        let progress = LoadingProgress {
+            kind: LoadingKind::SavingIndex,
+            completed: 42,
+            total: None,
+        };
+        let first = progress_line(progress, 0, true);
+        assert!(first.contains("Saving index | 42 observed"));
+        assert!(!first.contains("42/?"));
+        assert_ne!(first, progress_line(progress, 1, true));
+        for width in 0..40 {
+            assert!(progress_line_for_width(progress, 0, true, width).width() <= width);
+        }
+    }
 }
 
 /// Implemented by every producer that can report work in progress.

@@ -1158,13 +1158,21 @@ async fn first_snapshot(
                             {
                                 deadline = Instant::now() + idle_timeout;
                                 if let Some(tracker) = tracker {
-                                    let loading = progress.display_loading().unwrap_or(
+                                    let loading = if progress.phase == RefreshPhase::Committing {
                                         zdirstat::loading::LoadingProgress {
-                                            kind: zdirstat::loading::LoadingKind::RemoteIndex,
+                                            kind: zdirstat::loading::LoadingKind::SavingIndex,
                                             completed: progress.observed,
                                             total: None,
-                                        },
-                                    );
+                                        }
+                                    } else {
+                                        progress.display_loading().unwrap_or(
+                                            zdirstat::loading::LoadingProgress {
+                                                kind: zdirstat::loading::LoadingKind::RemoteIndex,
+                                                completed: progress.observed,
+                                                total: None,
+                                            },
+                                        )
+                                    };
                                     tracker.update(loading.kind, loading.completed, loading.total);
                                 }
                                 last_progress = Some(progress);
