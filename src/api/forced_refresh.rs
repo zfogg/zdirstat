@@ -618,9 +618,11 @@ async fn stream_forced_refresh_attempt(
                     && let Some(latest) = latest_preview.as_ref()
                     && matches_browse_request(directory.as_deref(), browse)
                 {
-                    if let Err(super::Error::Protocol(message)) = &page {
+                    if let Err(error) = &page
+                        && let Some(message) = fatal_preview_page_error(error)
+                    {
                         publish(ForcedRefreshUpdate::Clear);
-                        return Err(message.clone());
+                        return Err(message);
                     }
                     if let Some(page) = page.ok().flatten().filter(|page| super::bridge::proxy::valid_preview_page(&request, page)) {
                         if page.ancestors.iter().chain(&page.page.children).any(|entry| entry.entry.stale) {
@@ -842,6 +844,16 @@ async fn stream_forced_refresh_attempt(
                 }
             }
         }
+    }
+}
+
+fn fatal_preview_page_error(error: &super::Error) -> Option<String> {
+    match error {
+        super::Error::Protocol(message) => Some(message.clone()),
+        super::Error::Response {
+            status: 401 | 403, ..
+        } => Some(format!("scan preview access denied: {error}")),
+        _ => None,
     }
 }
 
@@ -1163,6 +1175,22 @@ async fn verify_fresh_pinned(
 mod tests {
     use super::*;
     use std::{ops::ControlFlow, path::PathBuf, sync::Arc, time::SystemTime};
+
+    #[test]
+    fn forced_preview_surfaces_denied_access_but_retries_expired_pages() {
+        let response = |status, code: &str| super::super::Error::Response {
+            status,
+            code: code.into(),
+            message: "server message".into(),
+        };
+        for status in [401, 403] {
+            let message = fatal_preview_page_error(&response(status, "denied")).unwrap();
+            assert!(message.contains("scan preview access denied"));
+            assert!(message.contains("server message"));
+        }
+        assert!(fatal_preview_page_error(&response(409, "watermark_changed")).is_none());
+        assert!(fatal_preview_page_error(&super::super::Error::Timeout).is_none());
+    }
     struct NoRefresh;
     impl super::super::Refresh for NoRefresh {
         fn roots(&self) -> Vec<PathBuf> {
