@@ -4290,6 +4290,12 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                     .pending_hardlinks(512)
                     .map_err(hardlink_stage_error)?;
                 if charges.is_empty() {
+                    check_request_cancelled(&mut cancelled)?;
+                    if self.source.checkpoint()? != self.traversal.checkpoint {
+                        return Err(io::Error::other(
+                            "MFT changed while finishing hard-link settlement",
+                        ));
+                    }
                     self.traversal_complete = true;
                     return Ok(None);
                 }
@@ -7772,6 +7778,39 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_before_empty_settlement_completion_invalidates_session() {
+        let source = WithMetadata::new(
+            source(),
+            |_: &Path, _: &LinkIdentity| -> io::Result<crate::scan::Observation> { unreachable!() },
+            |_, _: &Path| Ok(()),
+        );
+        let mut session = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        session.scan_exhausted = true;
+        let calls = Cell::new(0);
+        let result = session.scan_next(3, 1, || {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        assert!(!session.traversal_complete);
+        assert!(DirectQuery::verify(&session).is_err());
+    }
+
+    #[test]
     fn query_session_settles_hardlinks_before_completion() {
         use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
         let root = std::env::temp_dir().join("direct-settled-links");
@@ -10634,6 +10673,86 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
         assert!(observed.get());
         assert!(DirectQuery::verify(&session).is_err());
+    }
+
+    #[test]
+    fn file_update_in_hardlink_directory_invalidates_settled_totals() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+        let changed = std::rc::Rc::new(Cell::new(false));
+        let read_changed = changed.clone();
+        let source = WithMetadata::new(
+            source(),
+            move |parent: &Path, link: &LinkIdentity| {
+                let number = link.reference & 0xffff;
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: Some(ObjectId {
+                        volume: 1,
+                        file: number as u128,
+                    }),
+                    links: Some(if number == 1 { 1 } else { 2 }),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(if number == 1 && read_changed.get() {
+                            9
+                        } else {
+                            1
+                        }),
+                        allocated: Bytes::Unknown,
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let root = std::env::temp_dir().join("direct-hardlink-refresh");
+        let mut session = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        while session
+            .scan_next(3, 1, || ControlFlow::Continue(()))
+            .unwrap()
+            .is_some()
+        {}
+        assert_eq!(
+            session
+                .totals
+                .get(&*session.source, 1)
+                .unwrap()
+                .unwrap()
+                .1
+                .apparent,
+            Bytes::Partial(2)
+        );
+        changed.set(true);
+        let hints = super::super::direct_changes::ChangeHints {
+            directories: HashSet::new(),
+            paths: [root.join("file-1")].into_iter().collect(),
+            file_updates_only: true,
+        };
+        session
+            .begin_fenced_file_batch(&root, &hints, Box::new(|| Ok(())))
+            .unwrap();
+        let error = loop {
+            match session.step_file_batch(3, 1, || ControlFlow::Continue(())) {
+                Ok(None) => continue,
+                Err(error) => break error,
+                Ok(Some(_)) => panic!("hard-link directory must not publish a partial update"),
+            }
+        };
+        assert!(error.to_string().contains("full traversal"));
+        assert!(DirectQuery::verify(&session).is_err());
+        assert!(session.totals.get(&*session.source, 1).is_err());
     }
 
     #[test]
