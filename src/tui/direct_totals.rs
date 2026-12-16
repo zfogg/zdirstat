@@ -1179,6 +1179,7 @@ mod tests {
         })
         .unwrap();
         sender.mark_test_observed();
+        let service = sender.clone();
         api.attach_direct(root.clone(), sender).unwrap();
         let client = api::Client::in_process(api.clone())
             .with_direct_stage_directory(stage.path().to_owned());
@@ -1187,6 +1188,34 @@ mod tests {
             .build()
             .unwrap();
         runtime.block_on(async {
+            while service.scan_next(4096, 64).await.unwrap().is_some() {}
+            let service_page = service.page(1, None, 4096, 64).await.unwrap();
+            let service_hello = service_page
+                .entries
+                .iter()
+                .find(|entry| entry.entry.path.ends_with("hello.txt"))
+                .unwrap();
+            assert_eq!(
+                service_hello.entry.subtree_bytes.apparent,
+                Bytes::Partial(5)
+            );
+            let service_sub = service_page
+                .entries
+                .iter()
+                .find(|entry| entry.entry.path.ends_with("sub"))
+                .unwrap();
+            assert_eq!(service_sub.entry.subtree_bytes.apparent, Bytes::Unknown);
+            let service_child = service
+                .page(service_sub.entry.id.0, None, 4096, 64)
+                .await
+                .unwrap();
+            let service_alias = service_child
+                .entries
+                .iter()
+                .find(|entry| entry.entry.path.ends_with("hardlink.txt"))
+                .unwrap();
+            assert_eq!(service_alias.entry.object, service_hello.entry.object);
+            assert_eq!(service_alias.entry.subtree_bytes.apparent, Bytes::Unknown);
             let handle = client
                 .resolve_direct_mft_directory(&root, 128)
                 .await
