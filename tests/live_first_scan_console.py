@@ -218,6 +218,7 @@ def main():
             injected = threading.Event()
             disconnect_stream = "--disconnect-stream" in sys.argv[2:]
             disconnected = threading.Event()
+            preview_reconnected = threading.Event()
             indexer_restarted = threading.Event()
             release_preview = threading.Event()
             hide_snapshot = threading.Event()
@@ -257,7 +258,10 @@ def main():
                             with injection_lock:
                                 should_inject = (
                                     (inject_conflict and not injected.is_set())
-                                    or (disconnect_stream and not disconnected.is_set())
+                                    or (
+                                        disconnect_stream
+                                        and not preview_reconnected.is_set()
+                                    )
                                     or (
                                         restart_indexer
                                         and not indexer_restarted.is_set()
@@ -285,6 +289,13 @@ def main():
                                 )
                                 if should_disconnect:
                                     disconnected.set()
+                                elif (
+                                    disconnect_stream
+                                    and disconnected.is_set()
+                                    and line.startswith(b"GET /v1/stream?")
+                                    and b"preview=true" in line
+                                ):
+                                    preview_reconnected.set()
                             peers = (self.request, upstream)
                             while True:
                                 readable, _, _ = select.select(peers, [], [], 10)
