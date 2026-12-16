@@ -3120,6 +3120,7 @@ impl LocalScanFeed {
                             if cancelled.load(Ordering::Acquire) {
                                 break;
                             }
+                            let loaded = result.is_ok();
                             updates.send_modify(|state| {
                                 state.active = false;
                                 state.progress = tracker.progress();
@@ -3131,10 +3132,13 @@ impl LocalScanFeed {
                                     Err(error) => state.problem = Some(error.to_string()),
                                 }
                             });
-                            last = Some(revision);
+                            if loaded {
+                                last = Some(revision);
+                            }
                         }
                         Ok(_) => {}
                         Err(error) => {
+                            last = None;
                             updates.send_modify(|state| {
                                 state.active = false;
                                 state.problem = Some(error.to_string());
@@ -5874,6 +5878,51 @@ mod tests {
             }
             assert!(state.problem.is_none(), "{:?}", state.problem);
             assert!(Instant::now() < deadline, "local index did not load");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_index_feed_retries_a_failed_load_at_the_same_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"indexed").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let database = dir.path().join("index.sqlite3");
+        let index = crate::index::Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        drop(index);
+
+        let alias = dir.path().join("alias");
+        let feed = LocalScanFeed::start_index(alias.clone(), database).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while feed.view.borrow().problem.is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "missing root did not report an error"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        loop {
+            let state = feed.view.borrow().clone();
+            if let Some(snapshot) = state.snapshot {
+                assert!(state.problem.is_none());
+                assert!(
+                    snapshot
+                        .entries()
+                        .any(|entry| entry.path == root.join("file"))
+                );
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "index did not recover: {:?}",
+                state.problem
+            );
             thread::sleep(Duration::from_millis(10));
         }
     }
