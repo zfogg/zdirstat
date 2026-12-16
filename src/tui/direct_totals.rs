@@ -1284,9 +1284,13 @@ mod tests {
         let (hello_id, sub_id) = loop {
             let state = paged.view.borrow().clone();
             assert!(state.problem.is_none(), "{:?}", state.problem);
-            if !state.active && paged.has_remote_page() {
-                let snapshot = state.snapshot.unwrap();
+            if !state.active
+                && paged.has_remote_page()
+                && let Some(snapshot) = state.snapshot
+                && let Some(focus) = paged.take_handoff_focus(&snapshot)
+            {
                 assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(5));
+                assert_eq!(focus, snapshot.root().id);
                 let hello = snapshot
                     .entries()
                     .find(|entry| entry.path.ends_with("hello.txt"))
@@ -1305,6 +1309,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         };
         paged.browse_remote_directory(Some(sub_id));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
         loop {
             let state = paged.view.borrow().clone();
             assert!(state.problem.is_none(), "{:?}", state.problem);
