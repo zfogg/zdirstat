@@ -119,6 +119,56 @@ fn system_install_requires_elevation_before_installing() {
 
 #[cfg(unix)]
 #[test]
+fn unsearchable_user_root_is_rejected_before_installation() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().join("unsearchable");
+    let config = temporary.path().join("config");
+    let state = temporary.path().join("state");
+    fs::create_dir(&root).unwrap();
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _restore = Restore(root.clone());
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(fs::read_dir(&root).unwrap().next().is_none());
+    assert_eq!(
+        fs::metadata(root.join(".")).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .args(["service", "install", "--user", "--start=false", "--root"])
+        .arg(&root)
+        .env("XDG_CONFIG_HOME", &config)
+        .env("XDG_STATE_HOME", &state)
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("traverse scan root") && error.contains("permission denied"),
+        "{error}"
+    );
+    assert!(
+        !config.exists(),
+        "installer wrote configuration for an unsearchable root"
+    );
+    assert!(
+        !state.join("zdirstat/zdirstat").exists(),
+        "installer created service state for an unsearchable root"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn unreadable_user_root_is_rejected_before_installation() {
     use std::{fs, os::unix::fs::PermissionsExt};
 
