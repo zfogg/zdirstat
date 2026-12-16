@@ -181,7 +181,7 @@ impl DirectTraversalStage {
         connection.execute_batch(
             "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
              CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
-             CREATE TABLE objects (identity BLOB PRIMARY KEY, singleton INTEGER NOT NULL, links BLOB) WITHOUT ROWID;\
+             CREATE TABLE objects (identity BLOB PRIMARY KEY, singleton INTEGER NOT NULL, links BLOB, observed INTEGER NOT NULL) WITHOUT ROWID;\
              CREATE TABLE hardlinks (identity BLOB PRIMARY KEY, owner BLOB NOT NULL, parent BLOB NOT NULL, metadata BLOB NOT NULL, consistent INTEGER NOT NULL, settled INTEGER NOT NULL) WITHOUT ROWID;\
              CREATE INDEX pending_hardlinks ON hardlinks(identity) WHERE settled = 0;\
              CREATE TABLE directory_totals (id BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID;\
@@ -235,8 +235,11 @@ impl DirectTraversalStage {
                 )
                 .map_err(storage)?;
             let mut insert_object = transaction.prepare_cached(
-            "INSERT INTO objects(identity, singleton, links) VALUES (?1, ?2, ?3) ON CONFLICT(identity) DO UPDATE SET links = COALESCE(objects.links, excluded.links) WHERE objects.singleton = 0 AND excluded.singleton = 0 AND (objects.links IS NULL OR excluded.links IS NULL OR objects.links = excluded.links)"
+            "INSERT INTO objects(identity, singleton, links, observed) VALUES (?1, ?2, ?3, 1) ON CONFLICT(identity) DO UPDATE SET links = COALESCE(objects.links, excluded.links), observed = objects.observed + 1 WHERE objects.singleton = 0 AND excluded.singleton = 0 AND (objects.links IS NULL OR excluded.links IS NULL OR objects.links = excluded.links)"
         ).map_err(storage)?;
+            let mut object_count = transaction
+                .prepare_cached("SELECT links, observed FROM objects WHERE identity = ?1")
+                .map_err(storage)?;
             let mut insert_queue = transaction
                 .prepare_cached("INSERT INTO queue(id, path, position) VALUES (?1, ?2, ?3)")
                 .map_err(storage)?;
@@ -283,6 +286,20 @@ impl DirectTraversalStage {
                         != 1
                     {
                         return Err(Error::DirectResnapshot);
+                    }
+                    let (reported, observed): (Option<Vec<u8>>, i64) = object_count
+                        .query_row(params![identity.as_slice()], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .map_err(storage)?;
+                    if let Some(reported) = reported {
+                        let reported: [u8; 8] =
+                            reported.try_into().map_err(|_| Error::DirectResnapshot)?;
+                        if u64::try_from(observed).map_err(|_| Error::DirectResnapshot)?
+                            > u64::from_be_bytes(reported)
+                        {
+                            return Err(Error::DirectResnapshot);
+                        }
                     }
                     if !singleton {
                         record_hardlink(&transaction, &identity, entry, parent)?;
@@ -532,6 +549,44 @@ mod tests {
             },
         }
         .into_provisional_indexed()
+    }
+
+    #[test]
+    fn rejects_more_observed_links_than_reported_and_rolls_back_page() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let mut stage = DirectTraversalStage::new(EntryId(1), root, protected.path()).unwrap();
+        let object = ObjectId {
+            volume: 1,
+            file: 42,
+        };
+        let make = |id, name: &str, links| {
+            let mut item = entry(id, 1, root.join(name), EntryKind::File);
+            item.entry.object = Some(object);
+            item.links = links;
+            item
+        };
+        stage.append(EntryId(1), &[make(2, "a", None)], 0).unwrap();
+        stage
+            .append(EntryId(1), &[make(3, "b", Some(2))], 1)
+            .unwrap();
+        assert!(matches!(
+            stage.append(EntryId(1), &[make(4, "c", Some(2))], 2),
+            Err(Error::DirectResnapshot)
+        ));
+        let charges = stage.pending_hardlinks(10).unwrap();
+        assert_eq!(charges.len(), 1);
+        assert!(charges[0].consistent);
+        stage.mark_hardlinks_settled(&charges).unwrap();
+        assert_eq!(
+            stage.hardlink_owner(object).unwrap().unwrap().path,
+            root.join("a")
+        );
+        assert!(matches!(
+            stage.append(EntryId(1), &[make(4, "c", Some(2))], 2),
+            Err(Error::DirectResnapshot)
+        ));
     }
 
     #[test]
