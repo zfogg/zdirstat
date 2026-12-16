@@ -6,11 +6,12 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use super::{Client, DirectDirectoryPager, Error, direct_live::DirectLiveEvent};
 use crate::{
+    flow::{InputFlowThrottle, TimedGate},
     loading::{LoadingKind, LoadingProgress, LoadingReporter},
     snapshot::{
         ByteAttribution, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind, Snapshot,
@@ -253,7 +254,7 @@ pub async fn load(
     progress: &dyn LoadingReporter,
 ) -> Result<Snapshot, Error> {
     retry_resnapshot(progress, SNAPSHOT_RETRY_DELAY, || {
-        load_mode(client, requested, progress, true)
+        load_mode(client, requested, progress, true, None)
     })
     .await
 }
@@ -265,9 +266,50 @@ pub async fn load_existing(
     progress: &dyn LoadingReporter,
 ) -> Result<Snapshot, Error> {
     retry_resnapshot(progress, SNAPSHOT_RETRY_DELAY, || {
-        load_mode(client, requested, progress, false)
+        load_mode(client, requested, progress, false, None)
     })
     .await
+}
+
+/// Display provisional pages while reading an existing direct-MFT scope.
+/// A restart clears the preceding generation before another frame is shown.
+pub async fn load_existing_with_preview(
+    client: &Client,
+    requested: &Path,
+    progress: &dyn LoadingReporter,
+    publish: &mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>,
+) -> Result<Snapshot, Error> {
+    let observer = super::direct_preview::ReadPreview::default();
+    let mut gate = TimedGate::new(Duration::from_millis(500), Instant::now());
+    for number in 0..SNAPSHOT_ATTEMPTS {
+        let result = load_mode(
+            client,
+            requested,
+            progress,
+            false,
+            Some((&observer, &mut *publish, &mut gate)),
+        )
+        .await;
+        match result {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(error) => {
+                observer.invalidate();
+                if publish(None).is_break() {
+                    return Err(Error::Protocol("direct MFT preview cancelled".into()));
+                }
+                if !matches!(error, Error::DirectResnapshot) || number + 1 == SNAPSHOT_ATTEMPTS {
+                    return Err(error);
+                }
+                progress.set_progress(LoadingProgress {
+                    kind: LoadingKind::RemoteMftDirectory,
+                    completed: 0,
+                    total: None,
+                });
+                tokio::time::sleep(SNAPSHOT_RETRY_DELAY.saturating_mul((number + 1) as u32)).await;
+            }
+        }
+    }
+    unreachable!("snapshot attempts is nonzero")
 }
 
 /// Receives validated, bounded pages from one read-only traversal attempt.
@@ -467,17 +509,28 @@ where
     Ok(handle)
 }
 
+type PreviewSink<'a> = (
+    &'a super::direct_preview::ReadPreview,
+    &'a mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>,
+    &'a mut TimedGate,
+);
+
 async fn load_mode(
     client: &Client,
     requested: &Path,
     progress: &dyn LoadingReporter,
     live: bool,
+    mut preview: Option<PreviewSink<'_>>,
 ) -> Result<Snapshot, Error> {
     let handle = wait_for_directory(
         || client.resolve_direct_mft_directory(requested, 1_000_000),
         progress,
     )
     .await?;
+    let mut shown = None;
+    if let Some((observer, _, _)) = preview.as_mut() {
+        observer.begin(&handle)?;
+    }
     let pending = Arc::new(Mutex::new(PendingUpdates::new(handle.path.clone())));
     let mut stream = if live {
         let subscription = client
@@ -572,6 +625,27 @@ async fn load_mode(
                     return Err(Error::Protocol(
                         "direct MFT snapshot exceeds its memory limits".into(),
                     ));
+                }
+            }
+            if let Some((observer, publish, gate)) = preview.as_mut() {
+                observer.page(&page.entries)?;
+                if !page.entries.is_empty() {
+                    gate.changed();
+                }
+                if gate.take_ready(Instant::now())
+                    && let Some((generation, revision, handle, snapshot)) =
+                        observer.snapshot_since(shown)?
+                {
+                    client
+                        .verify_direct_mft_root(&handle.root, &handle.instance)
+                        .await?;
+                    if observer.generation() != generation {
+                        return Err(Error::DirectResnapshot);
+                    }
+                    if publish(Some(snapshot)).is_break() {
+                        return Err(Error::Protocol("direct MFT preview cancelled".into()));
+                    }
+                    shown = Some((generation, revision));
                 }
             }
             for indexed in page.entries {

@@ -740,6 +740,16 @@ pub(super) fn open_existing(
     };
     if let Some(direct_root) = direct_root {
         tracker.update(zdirstat::loading::LoadingKind::RemoteMftDirectory, 0, None);
+        if let Some(publish) = preview.as_deref_mut() {
+            return runtime()?
+                .block_on(api::direct_snapshot::load_existing_with_preview(
+                    &client,
+                    &direct_root,
+                    tracker.as_ref(),
+                    publish,
+                ))
+                .map_err(|error| connect_error(&client, error).into());
+        }
         return runtime()?
             .block_on(api::direct_snapshot::load_existing(
                 &client,

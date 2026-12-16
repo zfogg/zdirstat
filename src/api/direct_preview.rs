@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     io,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::SystemTime,
 };
 
@@ -31,6 +31,122 @@ pub(crate) struct DirectPreview {
     files: u64,
     poisoned: bool,
     started: SystemTime,
+}
+
+/// A read-only traversal's private, disk-backed preview. Each restart changes
+/// the generation, so a consumer can clear frames from the previous attempt.
+#[derive(Default)]
+pub(crate) struct ReadPreview {
+    state: Mutex<ReadPreviewState>,
+}
+
+#[derive(Default)]
+struct ReadPreviewState {
+    generation: u64,
+    revision: u64,
+    handle: Option<super::DirectDirectoryHandle>,
+    preview: Option<DirectPreview>,
+}
+
+impl ReadPreview {
+    pub(crate) fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .generation
+    }
+
+    /// Return only a changed generation/revision. The caller must verify the
+    /// handle before displaying it and discard it when the generation changes.
+    pub(crate) fn snapshot_since(
+        &self,
+        previous: Option<(u64, u64)>,
+    ) -> Result<Option<(u64, u64, super::DirectDirectoryHandle, Snapshot)>, super::Error> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| super::Error::DirectResnapshot)?;
+        let key = (state.generation, state.revision);
+        if previous == Some(key) {
+            return Ok(None);
+        }
+        let Some(handle) = state.handle.clone() else {
+            return Ok(None);
+        };
+        let preview = state
+            .preview
+            .as_mut()
+            .ok_or(super::Error::DirectResnapshot)?;
+        let snapshot = preview
+            .snapshot()
+            .map_err(|error| super::Error::Protocol(format!("direct MFT preview: {error}")))?;
+        Ok(Some((key.0, key.1, handle, snapshot)))
+    }
+}
+
+impl super::direct_snapshot::DirectReadObserver for ReadPreview {
+    fn begin(&self, handle: &super::DirectDirectoryHandle) -> Result<(), super::Error> {
+        let preview = DirectPreview::new_at(handle.path.clone(), handle.path.clone(), handle.id)
+            .map_err(|error| super::Error::Protocol(format!("direct MFT preview: {error}")))?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| super::Error::DirectResnapshot)?;
+        state.generation = state.generation.wrapping_add(1);
+        state.revision = 0;
+        state.handle = Some(handle.clone());
+        state.preview = Some(preview);
+        Ok(())
+    }
+
+    fn page(&self, entries: &[IndexedEntry]) -> Result<(), super::Error> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| super::Error::DirectResnapshot)?;
+        let preview = state
+            .preview
+            .as_mut()
+            .ok_or(super::Error::DirectResnapshot)?;
+        let mut start = 0;
+        let mut bytes = 0usize;
+        for (index, entry) in entries.iter().enumerate() {
+            let size = super::direct_live::encoded_entry_bytes(std::slice::from_ref(entry))
+                .map_err(|error| super::Error::Protocol(format!("direct MFT preview: {error}")))?;
+            if size > super::direct_live::MAX_BATCH_BYTES {
+                return Err(super::Error::Protocol(
+                    "direct MFT preview entry exceeds its limit".into(),
+                ));
+            }
+            if index - start == super::direct_live::MAX_BATCH_ITEMS
+                || size > super::direct_live::MAX_BATCH_BYTES - bytes
+            {
+                preview
+                    .ingest(&entries[start..index], &[])
+                    .map_err(|error| {
+                        super::Error::Protocol(format!("direct MFT preview: {error}"))
+                    })?;
+                start = index;
+                bytes = 0;
+            }
+            bytes += size;
+        }
+        if start < entries.len() {
+            preview
+                .ingest(&entries[start..], &[])
+                .map_err(|error| super::Error::Protocol(format!("direct MFT preview: {error}")))?;
+            state.revision = state.revision.wrapping_add(1);
+        }
+        Ok(())
+    }
+
+    fn invalidate(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.revision = 0;
+        state.handle = None;
+        state.preview = None;
+    }
 }
 
 /// Load a fresh direct stream without consulting a previous snapshot. The
@@ -462,6 +578,49 @@ impl DirectPreview {
 mod tests {
     use super::*;
     use crate::api::direct_mft::{LinkIdentity, ObservedLink};
+    use crate::api::direct_snapshot::DirectReadObserver;
+
+    #[test]
+    fn read_preview_advances_and_invalidates_its_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let handle = super::super::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root.clone(),
+            instance: "instance".into(),
+            id: EntryId(42),
+            continuity: super::super::direct_mft::DirectContinuity::Observed,
+        };
+        let preview = ReadPreview::default();
+        preview.begin(&handle).unwrap();
+        preview
+            .page(&[entry(2, 42, root.join("first"), EntryKind::File)])
+            .unwrap();
+        let (generation, revision, _, snapshot) = preview.snapshot_since(None).unwrap().unwrap();
+        assert_eq!(snapshot.entries().count(), 2);
+        assert_ne!(snapshot.root().coverage, Coverage::Complete);
+        assert!(
+            preview
+                .snapshot_since(Some((generation, revision)))
+                .unwrap()
+                .is_none()
+        );
+        preview
+            .page(&[entry(3, 42, root.join("second"), EntryKind::File)])
+            .unwrap();
+        let (_, next, _, snapshot) = preview
+            .snapshot_since(Some((generation, revision)))
+            .unwrap()
+            .unwrap();
+        assert_ne!(revision, next);
+        assert_eq!(snapshot.entries().count(), 3);
+        preview.invalidate();
+        assert_ne!(generation, preview.generation());
+        assert!(preview.snapshot_since(None).unwrap().is_none());
+        preview.begin(&handle).unwrap();
+        let (_, _, _, snapshot) = preview.snapshot_since(None).unwrap().unwrap();
+        assert_eq!(snapshot.entries().count(), 1);
+    }
 
     #[test]
     fn selected_directory_with_nonroot_identity_can_be_a_preview_root() {
