@@ -1119,6 +1119,23 @@ fn connect_error(client: &Client, error: api::Error) -> String {
     }
 }
 
+fn first_scan_loading(progress: &api::Progress) -> zdirstat::loading::LoadingProgress {
+    use zdirstat::loading::{LoadingKind, LoadingProgress};
+    if progress.phase == RefreshPhase::Committing {
+        LoadingProgress {
+            kind: LoadingKind::SavingIndex,
+            completed: progress.observed,
+            total: None,
+        }
+    } else {
+        progress.display_loading().unwrap_or(LoadingProgress {
+            kind: LoadingKind::RemoteIndex,
+            completed: progress.observed,
+            total: None,
+        })
+    }
+}
+
 async fn first_snapshot(
     client: &Client,
     root: &Path,
@@ -1158,21 +1175,7 @@ async fn first_snapshot(
                             {
                                 deadline = Instant::now() + idle_timeout;
                                 if let Some(tracker) = tracker {
-                                    let loading = if progress.phase == RefreshPhase::Committing {
-                                        zdirstat::loading::LoadingProgress {
-                                            kind: zdirstat::loading::LoadingKind::SavingIndex,
-                                            completed: progress.observed,
-                                            total: None,
-                                        }
-                                    } else {
-                                        progress.display_loading().unwrap_or(
-                                            zdirstat::loading::LoadingProgress {
-                                                kind: zdirstat::loading::LoadingKind::RemoteIndex,
-                                                completed: progress.observed,
-                                                total: None,
-                                            },
-                                        )
-                                    };
+                                    let loading = first_scan_loading(&progress);
                                     tracker.update(loading.kind, loading.completed, loading.total);
                                 }
                                 last_progress = Some(progress);
@@ -1220,14 +1223,13 @@ async fn first_snapshot(
                 }
                 after = latest.watermark;
                 if let Some(tracker) = tracker {
-                    let loading = last_progress
-                        .as_ref()
-                        .and_then(|progress| progress.display_loading())
-                        .unwrap_or(zdirstat::loading::LoadingProgress {
+                    let loading = last_progress.as_ref().map(first_scan_loading).unwrap_or(
+                        zdirstat::loading::LoadingProgress {
                             kind: zdirstat::loading::LoadingKind::RemoteIndex,
                             completed: 0,
                             total: None,
-                        });
+                        },
+                    );
                     tracker.update(loading.kind, loading.completed, loading.total);
                 }
             }
@@ -1272,6 +1274,78 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use zdirstat::api::{Progress, SnapshotResponse};
+
+    #[tokio::test]
+    async fn reconnect_restores_commit_loading_after_snapshot_probe() {
+        use zdirstat::loading::{LoadingKind, LoadingProgress, LoadingSource, LoadingTracker};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let progress = serde_json::to_string(&StreamEvent::Progress {
+            roots: vec![Progress {
+                root: root.clone(),
+                phase: RefreshPhase::Committing,
+                observed: 42,
+                issues: 0,
+                message: None,
+                loading: Some(LoadingProgress {
+                    kind: LoadingKind::Files,
+                    completed: 10,
+                    total: Some(42),
+                }),
+            }],
+        })
+        .unwrap();
+        let routes = Router::new()
+            .route(
+                "/v1/snapshot",
+                post(|| async {
+                    Json(SnapshotResponse {
+                        watermark: Revision(0),
+                        snapshot: None,
+                    })
+                }),
+            )
+            .route(
+                "/v1/stream",
+                get(move |ws: WebSocketUpgrade| {
+                    let progress = progress.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let _ = socket.send(Message::Text(progress.into())).await;
+                        })
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let tracker = LoadingTracker::new(LoadingKind::RemoteIndex);
+        let result = first_snapshot(
+            &client,
+            &root,
+            Revision(0),
+            Duration::from_millis(500),
+            Some(&tracker),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            tracker.progress(),
+            LoadingProgress {
+                kind: LoadingKind::SavingIndex,
+                completed: 42,
+                total: None
+            }
+        );
+        server.abort();
+    }
 
     #[tokio::test]
     async fn repeated_disconnects_and_repeated_progress_do_not_extend_first_scan_deadline() {
