@@ -1627,13 +1627,14 @@ impl RuntimeWriter {
         &mut self,
         publication: &Publication,
         cancelled: Option<Arc<AtomicBool>>,
+        activity: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> crate::index::WriterResult<service::RunError> {
         match (self, publication) {
             (Self::Full(writer), Publication::Full(publish)) => {
-                writer.drive_with_cancel(Instant::now, publish, cancelled)
+                writer.drive_with_activity(Instant::now, publish, cancelled, activity)
             }
             (Self::Revisions(writer), Publication::Revisions(publish)) => {
-                writer.drive_with_cancel(Instant::now, publish, cancelled)
+                writer.drive_with_activity(Instant::now, publish, cancelled, activity)
             }
             _ => unreachable!("writer and publication modes match"),
         }
@@ -1706,7 +1707,7 @@ fn work(
                     .map(|revision| Update::changes(request.root, revision, request.changes))
                     .map_err(|error| error.to_string())
                     .and_then(|update| {
-                        submit(&mut writer, update, shared, &publish)
+                        submit(&mut writer, update, shared, &publish, None)
                             .map_err(|error| error.to_string())
                     });
                 let _ = request.reply.send(result);
@@ -1963,7 +1964,7 @@ fn process_retirement(
 fn drain_writer(writer: &mut RuntimeWriter, publish: &Publication) -> RunResult {
     writer.close();
     while !writer.is_finished() {
-        drive(writer, publish, None)?;
+        drive(writer, publish, None, None)?;
     }
     Ok(())
 }
@@ -2012,7 +2013,7 @@ fn finish_scan(
     shared: &Shared,
     writer: &mut RuntimeWriter,
     publish: &Publication,
-    progress: &impl Fn(Progress),
+    progress: &(impl Fn(Progress) + Sync),
 ) -> Outcome {
     let ScanOutcome {
         mut status,
@@ -2024,7 +2025,33 @@ fn finish_scan(
     let result = update.map_err(service::RunError::from).and_then(|update| {
         status.committing = true;
         progress(status.clone());
-        submit(writer, update, shared, publish)
+        let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        thread::scope(|scope| {
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let counter = Arc::clone(&activity);
+            let mut report = status.clone();
+            scope.spawn(move || {
+                let mut last = 0;
+                while matches!(
+                    stopped.recv_timeout(Duration::from_millis(500)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let current = counter.load(Ordering::Relaxed);
+                    if current != last {
+                        last = current;
+                        report.loading = Some(crate::loading::LoadingProgress {
+                            kind: crate::loading::LoadingKind::SavingIndex,
+                            completed: current,
+                            total: None,
+                        });
+                        progress(report.clone());
+                    }
+                }
+            });
+            let result = submit(writer, update, shared, publish, Some(activity));
+            let _ = stop.send(());
+            result
+        })
     });
     status.active = false;
     status.committing = false;
@@ -2806,11 +2833,12 @@ fn drive(
     writer: &mut RuntimeWriter,
     publish: &Publication,
     cancelled: Option<Arc<AtomicBool>>,
+    activity: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> RunResult {
     if let Some(deadline) = writer.next_deadline() {
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
-    let result = writer.drive(publish, cancelled);
+    let result = writer.drive(publish, cancelled, activity);
     if let Some(result) = result.stages.commit {
         result?;
     }
@@ -2828,6 +2856,7 @@ fn submit(
     update: crate::index::Update,
     shared: &Shared,
     publish: &Publication,
+    activity: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> RunResult {
     if writer
         .try_push(Submission { ticket: 0, update }, Instant::now())
@@ -2839,7 +2868,12 @@ fn submit(
     // backoff, leaving the previous snapshot visible throughout.
     let mut delay = Duration::from_millis(200);
     while writer.next_deadline().is_some() {
-        match drive(writer, publish, Some(Arc::clone(&shared.stop))) {
+        match drive(
+            writer,
+            publish,
+            Some(Arc::clone(&shared.stop)),
+            activity.clone(),
+        ) {
             Ok(()) => {}
             Err(error) if writer.next_deadline().is_some() && !shared.stopping() => {
                 eprintln!("index commit failed, retrying: {error}");
@@ -2888,7 +2922,7 @@ mod tests {
             };
             let mut writer = RuntimeWriter::new(index.clone(), &publication);
             handle.0.stop.store(true, Ordering::Release);
-            let error = submit(&mut writer, update, &handle.0, &publication).unwrap_err();
+            let error = submit(&mut writer, update, &handle.0, &publication, None).unwrap_err();
             assert!(
                 matches!(error.downcast_ref::<crate::index::Error>(), Some(crate::index::Error::Scan(cause)) if cause.kind() == io::ErrorKind::Interrupted)
             );

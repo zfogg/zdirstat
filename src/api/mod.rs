@@ -223,6 +223,18 @@ impl From<crate::daemon::Progress> for Progress {
             }
             (error, examples) => error.or(examples),
         };
+        let mut loading = progress.loading;
+        if progress.committing
+            && let Some(activity) =
+                loading.filter(|loading| loading.kind == crate::loading::LoadingKind::SavingIndex)
+        {
+            let detail = format!("Database work: {}", activity.completed);
+            message = Some(match message {
+                Some(message) => format!("{message}. {detail}"),
+                None => detail,
+            });
+            loading = None;
+        }
         if progress.active && progress.catch_up {
             message = Some(match message {
                 Some(message) => format!("{CATCH_UP_MESSAGE}. {message}"),
@@ -235,7 +247,7 @@ impl From<crate::daemon::Progress> for Progress {
             observed: progress.observed,
             issues: progress.issues,
             message,
-            loading: progress.loading,
+            loading,
         }
     }
 }
@@ -721,5 +733,42 @@ mod root_status_tests {
         );
         assert_eq!(seen.lock().unwrap().len(), 2);
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod commit_activity_tests {
+    #[test]
+    fn daemon_commit_activity_preserves_wire_compatibility() {
+        let root = std::path::PathBuf::from("root");
+        let progress = crate::daemon::Progress {
+            root: root.clone(),
+            path: root,
+            active: true,
+            committing: true,
+            observed: 42,
+            issues: 1,
+            last_completed: None,
+            error: None,
+            issue_examples: Some("Scan issues: unavailable".into()),
+            catch_up: false,
+            loading: Some(crate::loading::LoadingProgress {
+                kind: crate::loading::LoadingKind::SavingIndex,
+                completed: 5,
+                total: None,
+            }),
+        };
+        let progress = super::Progress::from(progress);
+        assert_eq!(progress.phase, super::RefreshPhase::Committing);
+        assert_eq!(progress.observed, 42);
+        assert!(progress.loading.is_none());
+        assert!(
+            progress
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Database work: 5")
+        );
+        assert!(serde_json::to_string(&progress).is_ok());
     }
 }

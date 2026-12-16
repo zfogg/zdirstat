@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::{BufReader, BufWriter, Write};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<(), Error> {
@@ -332,12 +332,23 @@ pub(super) fn commit_with_cancel<'a>(
     isolate_rejections: bool,
     cancelled: Option<Arc<AtomicBool>>,
 ) -> CommitResult {
+    commit_with_activity(database, updates, isolate_rejections, cancelled, None)
+}
+
+pub(super) fn commit_with_activity<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+    cancelled: Option<Arc<AtomicBool>>,
+    activity: Option<Arc<AtomicU64>>,
+) -> CommitResult {
     let result = commit_inner(
         database,
         updates,
         isolate_rejections,
         true,
         cancelled.clone(),
+        activity,
     );
     if result.is_err() {
         check_cancelled(cancelled.as_deref())?;
@@ -367,12 +378,23 @@ pub(super) fn commit_revision_with_cancel<'a>(
     isolate_rejections: bool,
     cancelled: Option<Arc<AtomicBool>>,
 ) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
+    commit_revision_with_activity(database, updates, isolate_rejections, cancelled, None)
+}
+
+pub(super) fn commit_revision_with_activity<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+    cancelled: Option<Arc<AtomicBool>>,
+    activity: Option<Arc<AtomicU64>>,
+) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
     let result = commit_inner(
         database,
         updates,
         isolate_rejections,
         false,
         cancelled.clone(),
+        activity,
     );
     if result.is_err() {
         check_cancelled(cancelled.as_deref())?;
@@ -392,6 +414,7 @@ pub(super) fn commit_revision_cancellable<'a>(
         false,
         false,
         Some(Arc::clone(&cancelled)),
+        None,
     );
     if result.is_err() && cancelled.load(Ordering::Acquire) {
         check_cancelled(Some(&cancelled))?;
@@ -405,6 +428,7 @@ fn commit_inner<'a>(
     isolate_rejections: bool,
     materialize: bool,
     cancelled: Option<Arc<AtomicBool>>,
+    activity: Option<Arc<AtomicU64>>,
 ) -> InternalCommitResult {
     measured("sqlite.commit", || {
         check_cancelled(cancelled.as_deref())?;
@@ -426,8 +450,19 @@ fn commit_inner<'a>(
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 !busy_flag.load(Ordering::Acquire)
             }))?;
-            let flag = Arc::clone(flag);
-            connection.progress_handler(1000, Some(move || flag.load(Ordering::Acquire)))?;
+        }
+        if cancelled.is_some() || activity.is_some() {
+            let flag = cancelled.clone();
+            connection.progress_handler(
+                1000,
+                Some(move || {
+                    if let Some(activity) = &activity {
+                        activity.fetch_add(1, Ordering::Relaxed);
+                    }
+                    flag.as_ref()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire))
+                }),
+            )?;
         }
         queries::batch(
             &connection,

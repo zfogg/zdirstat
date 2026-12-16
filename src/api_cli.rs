@@ -1276,6 +1276,79 @@ mod tests {
     use zdirstat::api::{Progress, SnapshotResponse};
 
     #[tokio::test]
+    async fn commit_work_extends_deadline_only_when_it_advances() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let event_root = root.clone();
+        let routes = Router::new()
+            .route(
+                "/v1/snapshot",
+                post(|| async {
+                    Json(SnapshotResponse {
+                        watermark: Revision(0),
+                        snapshot: None,
+                    })
+                }),
+            )
+            .route(
+                "/v1/stream",
+                get(move |ws: WebSocketUpgrade| {
+                    let root = event_root.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            for n in 1..=4 {
+                                let event = StreamEvent::Progress {
+                                    roots: vec![Progress {
+                                        root: root.clone(),
+                                        phase: RefreshPhase::Committing,
+                                        observed: 42,
+                                        issues: 0,
+                                        message: Some(format!("Database work: {n}")),
+                                        loading: None,
+                                    }],
+                                };
+                                if socket
+                                    .send(Message::Text(
+                                        serde_json::to_string(&event).unwrap().into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                            }
+                            // Keep the connection open with no further work: it must eventually time out.
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        })
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let started = tokio::time::Instant::now();
+        let result = first_snapshot(
+            &client,
+            &root,
+            Revision(0),
+            Duration::from_millis(300),
+            None,
+        )
+        .await;
+        assert!(result.unwrap_err().contains("timed out waiting"));
+        assert!(started.elapsed() >= Duration::from_millis(600));
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn reconnect_restores_commit_loading_after_snapshot_probe() {
         use zdirstat::loading::{LoadingKind, LoadingProgress, LoadingSource, LoadingTracker};
         let temp = tempfile::tempdir().unwrap();

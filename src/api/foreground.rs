@@ -123,11 +123,13 @@ impl ForegroundWorker {
         &self,
         writer: &mut RevisionIndexWriter,
         api: &Api,
+        activity: Option<Arc<std::sync::atomic::AtomicU64>>,
     ) -> crate::index::WriterResult<super::PublishError> {
-        writer.drive_with_cancel(
+        writer.drive_with_activity(
             Instant::now,
             |commits| api.publish_revisions(commits),
             Some(Arc::clone(&self.runtime.stop)),
+            activity,
         )
     }
 
@@ -275,7 +277,29 @@ impl ForegroundWorker {
         // after the durable write without a second full collection window.
         while let Some(deadline) = writer.next_deadline() {
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            let result = self.drive_writer(writer, api);
+            let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let result = thread::scope(|scope| {
+                let (stop, stopped) = mpsc::channel::<()>();
+                let counter = activity.clone();
+                let mut report = progress.clone();
+                scope.spawn(move || {
+                    let mut last = 0;
+                    while matches!(
+                        stopped.recv_timeout(Duration::from_millis(500)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        let current = counter.load(Ordering::Relaxed);
+                        if current != last {
+                            last = current;
+                            report.message = Some(format!("Database work: {current}"));
+                            api.progress(report.clone());
+                        }
+                    }
+                });
+                let result = self.drive_writer(writer, api, Some(activity));
+                let _ = stop.send(());
+                result
+            });
             if let Some(rejected) = result.rejected.into_iter().next() {
                 return Err(rejected.error);
             }
@@ -317,7 +341,7 @@ mod tests {
             .unwrap();
         foreground.stop();
         std::thread::sleep(crate::utils::batcher::MIN_BATCH_INTERVAL);
-        let result = worker.drive_writer(&mut writer, &api);
+        let result = worker.drive_writer(&mut writer, &api, None);
         assert!(
             matches!(result.stages.commit, Some(Err(index::Error::Scan(error))) if error.kind() == io::ErrorKind::Interrupted)
         );

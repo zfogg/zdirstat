@@ -319,12 +319,28 @@ impl IndexWriter {
         publish: impl FnOnce(&[Commit]) -> Result<(), PublishError>,
         cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> WriterResult<PublishError> {
+        self.drive_with_activity(clock, publish, cancelled, None)
+    }
+
+    pub(crate) fn drive_with_activity<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Commit]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> WriterResult<PublishError> {
         let mut rejected = Vec::new();
         let stages = self.pipeline.drive(
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit_with_cancel(&self.index.database, updates, true, cancelled) {
+                match writer::commit_with_activity(
+                    &self.index.database,
+                    updates,
+                    true,
+                    cancelled,
+                    activity,
+                ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
                         Ok(commit)
@@ -410,16 +426,27 @@ impl RevisionIndexWriter {
         publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
         cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     ) -> WriterResult<PublishError> {
+        self.drive_with_activity(clock, publish, cancelled, None)
+    }
+
+    pub(crate) fn drive_with_activity<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> WriterResult<PublishError> {
         let mut rejected = Vec::new();
         let stages = self.pipeline.drive(
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit_revision_with_cancel(
+                match writer::commit_revision_with_activity(
                     &self.index.database,
                     updates,
                     true,
                     cancelled,
+                    activity,
                 ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
@@ -1243,6 +1270,39 @@ mod staged_scan_tests {
             matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
         );
         assert!(read.snapshot(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn commit_activity_counts_sqlite_work_and_preserves_commit() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for n in 0..30 {
+            fs::write(root.join(format!("file-{n}")), b"data").unwrap();
+        }
+        let root = fs::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let activity = Arc::new(AtomicU64::new(0));
+        let (revision, rejected) = writer::commit_revision_with_activity(
+            &database,
+            [(0, &update)],
+            true,
+            None,
+            Some(activity.clone()),
+        )
+        .unwrap();
+        assert!(activity.load(Ordering::Relaxed) > 0);
+        assert!(revision.is_some());
+        assert!(rejected.is_empty());
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_some());
     }
 
     #[test]
