@@ -2954,10 +2954,11 @@ async fn freshness_start(
             if read.root_revision(&root)? == Revision(0) {
                 return Err(Failure::MissingRoot);
             }
-            super::freshness_session::FreshnessSession::new(read, root, watermark)
+            super::freshness_session::FreshnessSession::new(read, root, watermark, request.scope)
                 .map_err(freshness_failure)
         })
         .await?;
+    let scope = verifier.scope().map(std::path::Path::to_path_buf);
     let session = api
         .inner
         .freshness_sessions
@@ -2966,6 +2967,7 @@ async fn freshness_start(
     Ok(Json(super::freshness_session::Started {
         session,
         watermark,
+        scope,
     }))
 }
 

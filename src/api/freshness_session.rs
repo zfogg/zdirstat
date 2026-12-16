@@ -41,6 +41,12 @@ impl From<crate::index::Error> for VerifyError {
 pub(super) struct Start {
     #[serde(with = "super::codec::path")]
     pub root: PathBuf,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::codec::optional_path"
+    )]
+    pub scope: Option<PathBuf>,
     pub watermark: Revision,
 }
 
@@ -48,6 +54,12 @@ pub(super) struct Start {
 pub(super) struct Started {
     pub session: String,
     pub watermark: Revision,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::codec::optional_path"
+    )]
+    pub scope: Option<PathBuf>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -212,6 +224,7 @@ pub(super) struct FreshnessSession {
     read: Option<Read>,
     watermark: Revision,
     root: PathBuf,
+    scope: Option<PathBuf>,
     after: Option<EntryId>,
     checked: u64,
     saw_root: bool,
@@ -226,7 +239,12 @@ pub(super) struct FreshnessProgress {
 }
 
 impl FreshnessSession {
-    pub fn new(read: Read, root: PathBuf, expected: Revision) -> io::Result<Self> {
+    pub fn new(
+        read: Read,
+        root: PathBuf,
+        expected: Revision,
+        scope: Option<PathBuf>,
+    ) -> io::Result<Self> {
         if read.watermark() != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -246,15 +264,44 @@ impl FreshnessSession {
                 "invalid indexed root",
             ));
         }
+        let scope = scope
+            .map(|scope| {
+                crate::query::scope_in_root(&scope, &root).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "freshness scope is outside the indexed root",
+                    )
+                })
+            })
+            .transpose()?;
+        if let Some(scope) = &scope {
+            let entry = read
+                .by_path(&root, scope)
+                .map_err(io::Error::other)?
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "freshness scope is missing")
+                })?;
+            if entry.entry.kind != EntryKind::Directory || entry.entry.path != *scope {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "freshness scope is not a directory",
+                ));
+            }
+        }
         Ok(Self {
             read: Some(read),
             watermark: expected,
             root,
+            scope,
             after: None,
             checked: 0,
             saw_root: false,
             finished: false,
         })
+    }
+
+    pub fn scope(&self) -> Option<&std::path::Path> {
+        self.scope.as_deref()
     }
 
     pub fn step(&mut self, cancelled: &AtomicBool) -> io::Result<FreshnessProgress> {
@@ -279,7 +326,11 @@ impl FreshnessSession {
                     return Err(VerifyError::Cancelled);
                 }
                 let entry = &indexed.entry;
-                if entry.stale {
+                if entry.stale
+                    && self.scope.as_ref().is_none_or(|scope| {
+                        entry.path.starts_with(scope) || scope.starts_with(&entry.path)
+                    })
+                {
                     return Err(VerifyError::Stale);
                 }
                 if !entry.path.starts_with(&self.root) || after.is_some_and(|id| entry.id <= id) {
@@ -353,7 +404,7 @@ mod tests {
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let revision = index.commit_revision(&[scan]).unwrap().unwrap();
         let mut verifier =
-            FreshnessSession::new(index.read().unwrap(), root.clone(), revision).unwrap();
+            FreshnessSession::new(index.read().unwrap(), root.clone(), revision, None).unwrap();
         let cancelled = AtomicBool::new(true);
         assert_eq!(
             verifier.step(&cancelled).unwrap_err().kind(),
@@ -406,7 +457,8 @@ mod tests {
             }],
         );
         let revision = index.commit_revision(&[update]).unwrap().unwrap();
-        let mut verifier = FreshnessSession::new(index.read().unwrap(), root, revision).unwrap();
+        let mut verifier =
+            FreshnessSession::new(index.read().unwrap(), root, revision, None).unwrap();
         let cancelled = AtomicBool::new(false);
         for _ in 0..2 {
             assert_eq!(

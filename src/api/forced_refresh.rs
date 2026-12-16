@@ -91,9 +91,45 @@ fn ensure_fresh_scope(snapshot: &Snapshot, scope: Option<&Path>) -> Result<(), S
     Ok(())
 }
 
+fn freshness_scope_ack(
+    root: &Path,
+    requested: Option<&Path>,
+    reported: Option<&Path>,
+) -> Result<bool, String> {
+    match requested {
+        None if reported.is_none() => Ok(true),
+        None => Err("server verified a different freshness scope".into()),
+        Some(scope) => {
+            let expected = crate::query::scope_in_root(scope, root)
+                .ok_or("requested scope is outside the refreshed root")?;
+            match reported {
+                None => Ok(false),
+                Some(actual) if actual == expected => Ok(true),
+                Some(_) => Err("server verified a different freshness scope".into()),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod preview_throttle_tests {
     use super::*;
+
+    #[test]
+    fn freshness_scope_requires_matching_server_acknowledgement() {
+        let root = if cfg!(windows) {
+            Path::new(r"C:\fixture")
+        } else {
+            Path::new("/fixture")
+        };
+        let selected = root.join("selected");
+        assert!(freshness_scope_ack(root, None, None).unwrap());
+        assert!(freshness_scope_ack(root, Some(&selected), Some(&selected)).unwrap());
+        assert!(!freshness_scope_ack(root, Some(&selected), None).unwrap());
+        assert!(freshness_scope_ack(root, None, Some(&selected)).is_err());
+        assert!(freshness_scope_ack(root, Some(&selected), Some(root)).is_err());
+        assert!(freshness_scope_ack(root, Some(root.parent().unwrap()), None).is_err());
+    }
 
     #[test]
     fn page_reads_are_throttled_but_new_attempts_start_immediately() {
@@ -667,7 +703,7 @@ async fn stream_forced_refresh_attempt(
                             let counts = page.directory.entry.descendants;
                             let count = counts.files.saturating_add(counts.directories).saturating_add(1);
                             if count > u64::from(crate::index::MAX_SNAPSHOT_ENTRIES) {
-                                if let Err(error) = verify_fresh_pages(client, &status.root, watermark, &mut publish).await {
+                                if let Err(error) = verify_fresh_pages(client, &status.root, scope, watermark, &mut publish).await {
                                     publish(ForcedRefreshUpdate::Clear);
                                     return Err(error);
                                 }
@@ -677,7 +713,7 @@ async fn stream_forced_refresh_attempt(
                         let response = match client.snapshot(&status.root).await {
                             Ok(response) => response,
                             Err(super::Error::Response { ref code, .. }) if allow_paged && code == "index_limit" => {
-                                if let Err(error) = verify_fresh_pages(client, &status.root, watermark, &mut publish).await {
+                                if let Err(error) = verify_fresh_pages(client, &status.root, scope, watermark, &mut publish).await {
                                     publish(ForcedRefreshUpdate::Clear);
                                     return Err(error);
                                 }
@@ -844,12 +880,23 @@ pub(super) async fn scoped_preview_page(
 async fn verify_fresh_pages(
     client: &Client,
     root: &Path,
+    scope: Option<&Path>,
     watermark: Revision,
     publish: &mut impl FnMut(ForcedRefreshUpdate),
 ) -> Result<(), String> {
-    if verify_fresh_pinned(client, root, watermark, publish).await? {
+    if verify_fresh_pinned(client, root, scope, watermark, publish).await? {
         return Ok(());
     }
+    verify_fresh_revision_pages(client, root, scope, watermark, publish).await
+}
+
+async fn verify_fresh_revision_pages(
+    client: &Client,
+    root: &Path,
+    scope: Option<&Path>,
+    watermark: Revision,
+    publish: &mut impl FnMut(ForcedRefreshUpdate),
+) -> Result<(), String> {
     let root_page = client
         .directory(&super::DirectoryRequest {
             root: root.to_owned(),
@@ -870,8 +917,14 @@ async fn verify_fresh_pages(
         return Err("refreshed index returned a different root or revision".into());
     }
     let root = indexed_root.path.as_path();
+    let visible = match scope {
+        Some(scope) => crate::query::scope_in_root(scope, root)
+            .ok_or("requested scope is outside the refreshed root")?,
+        None => root.to_owned(),
+    };
     let mut after = None;
     let mut saw_root = false;
+    let mut saw_scope = false;
     let mut checked = 0u64;
     let mut last_report = std::time::Instant::now();
     loop {
@@ -903,7 +956,8 @@ async fn verify_fresh_pages(
         }
         for indexed in &page.entries {
             let entry = &indexed.entry;
-            if entry.stale {
+            if entry.stale && (entry.path.starts_with(&visible) || visible.starts_with(&entry.path))
+            {
                 return Err(
                     "refresh retained stale entries; a refreshed-only view is unavailable".into(),
                 );
@@ -913,6 +967,9 @@ async fn verify_fresh_pages(
             }
             if entry.parent.is_none() && dunce::simplified(&entry.path) == dunce::simplified(root) {
                 saw_root = true;
+            }
+            if entry.path == visible && entry.kind == crate::snapshot::EntryKind::Directory {
+                saw_scope = true;
             }
         }
         checked = checked.saturating_add(page.entries.len() as u64);
@@ -933,8 +990,8 @@ async fn verify_fresh_pages(
         }
         after = Some(next);
     }
-    if !saw_root {
-        return Err("completed refresh has no committed root".into());
+    if !saw_root || !saw_scope {
+        return Err("completed refresh has no committed root or requested directory".into());
     }
     Ok(())
 }
@@ -944,6 +1001,7 @@ async fn verify_fresh_pages(
 async fn verify_fresh_pinned(
     client: &Client,
     root: &Path,
+    scope: Option<&Path>,
     watermark: Revision,
     publish: &mut impl FnMut(ForcedRefreshUpdate),
 ) -> Result<bool, String> {
@@ -951,6 +1009,7 @@ async fn verify_fresh_pinned(
     let started = match client
         .freshness_start(&Start {
             root: root.to_owned(),
+            scope: scope.map(Path::to_owned),
             watermark,
         })
         .await
@@ -972,6 +1031,19 @@ async fn verify_fresh_pinned(
         || !started.session.bytes().all(|byte| byte.is_ascii_hexdigit())
     {
         return Err("server returned an invalid freshness session".into());
+    }
+    let acknowledged = freshness_scope_ack(root, scope, started.scope.as_deref());
+    if !matches!(acknowledged, Ok(true)) {
+        // Older servers ignore unknown request fields. Close their unscoped
+        // session and fall back to revision-fenced pages.
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            client.freshness_close(&Close {
+                session: started.session,
+            }),
+        )
+        .await;
+        return acknowledged;
     }
     let result = async {
         let mut ordinal = 0u64;
@@ -1291,6 +1363,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("selected")).unwrap();
+        std::fs::write(root.join("selected").join("fresh"), b"fresh").unwrap();
         std::fs::write(root.join("file"), b"data").unwrap();
         let root = std::fs::canonicalize(root).unwrap();
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
@@ -1298,7 +1372,7 @@ mod tests {
         let first = index.commit_revision(&[scan]).unwrap().unwrap();
         let client =
             Client::in_process(super::super::Api::new(index.clone(), Arc::new(NoRefresh)).unwrap());
-        verify_fresh_pages(&client, &root, first, &mut |_| {})
+        verify_fresh_pages(&client, &root, None, first, &mut |_| {})
             .await
             .unwrap();
         let root_revision = index.read().unwrap().root_revision(&root).unwrap();
@@ -1312,12 +1386,52 @@ mod tests {
         );
         let second = index.commit_revision(&[stale]).unwrap().unwrap();
         assert!(
-            verify_fresh_pages(&client, &root, first, &mut |_| {})
+            verify_fresh_pages(&client, &root, None, first, &mut |_| {})
                 .await
                 .is_err()
         );
         assert!(
-            verify_fresh_pages(&client, &root, second, &mut |_| {})
+            verify_fresh_pages(&client, &root, None, second, &mut |_| {})
+                .await
+                .unwrap_err()
+                .contains("stale")
+        );
+        let selected = root.join("selected");
+        verify_fresh_pages(&client, &root, Some(&selected), second, &mut |_| {})
+            .await
+            .unwrap();
+        verify_fresh_revision_pages(&client, &root, Some(&selected), second, &mut |_| {})
+            .await
+            .unwrap();
+        assert!(
+            verify_fresh_pages(
+                &client,
+                &root,
+                Some(&temp.path().join("outside")),
+                second,
+                &mut |_| {}
+            )
+            .await
+            .is_err()
+        );
+        let root_revision = index.read().unwrap().root_revision(&root).unwrap();
+        let stale_selected = crate::index::Update::changes(
+            root.clone(),
+            root_revision,
+            vec![crate::index::Change::MarkStale {
+                path: selected.clone(),
+                at: SystemTime::now(),
+            }],
+        );
+        let third = index.commit_revision(&[stale_selected]).unwrap().unwrap();
+        assert!(
+            verify_fresh_pages(&client, &root, Some(&selected), third, &mut |_| {})
+                .await
+                .unwrap_err()
+                .contains("stale")
+        );
+        assert!(
+            verify_fresh_revision_pages(&client, &root, Some(&selected), third, &mut |_| {})
                 .await
                 .unwrap_err()
                 .contains("stale")
