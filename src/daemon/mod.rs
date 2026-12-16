@@ -4309,6 +4309,15 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn resumed_managed_preview_reaches_a_websocket_client_before_commit() {
+        managed_preview_reaches_a_websocket_client_before_commit(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_managed_preview_reaches_a_websocket_client_before_commit() {
+        managed_preview_reaches_a_websocket_client_before_commit(false).await;
+    }
+
+    async fn managed_preview_reaches_a_websocket_client_before_commit(resumed: bool) {
         use crate::api::{self, StreamEvent};
         struct NoRoots;
         impl api::Refresh for NoRoots {
@@ -4322,13 +4331,17 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
-        std::fs::write(root.join("old.txt"), b"old").unwrap();
+        if resumed {
+            std::fs::write(root.join("old.txt"), b"old").unwrap();
+        }
         let handle = RefreshHandle::new(vec![root]).unwrap();
         let root = handle.roots()[0].clone();
         let private = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
         let index = Index::open(private.database().parent().unwrap().join("index.sqlite")).unwrap();
-        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
-        index.commit_revision(&[scan]).unwrap();
+        if resumed {
+            let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            index.commit_revision(&[scan]).unwrap();
+        }
         let base = index.read().unwrap().watermark();
         std::fs::write(root.join("new.txt"), b"new").unwrap();
         let api = api::Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
@@ -4422,14 +4435,15 @@ mod tests {
             }
         })
         .await
-        .expect("resumed preview did not reach the WebSocket client");
-        assert!(
+        .expect("managed preview did not reach the WebSocket client");
+        assert_eq!(
             request
                 .1
                 .page
                 .children
                 .iter()
-                .any(|entry| entry.entry.path == root.join("old.txt"))
+                .any(|entry| entry.entry.path == root.join("old.txt")),
+            resumed
         );
         assert!(
             index
