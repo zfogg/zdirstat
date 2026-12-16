@@ -724,6 +724,7 @@ pub(super) fn open_existing(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
+    preview: Option<&mut dyn FnMut(Snapshot) -> std::ops::ControlFlow<()>>,
 ) -> Result<Snapshot, FrameError> {
     let (tracker, _animation) = loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
     let client = client(config, args)?;
@@ -746,6 +747,26 @@ pub(super) fn open_existing(
                 tracker.as_ref(),
             ))
             .map_err(|error| connect_error(&client, error).into());
+    }
+    if let Some(preview) = preview {
+        use zdirstat::loading::SnapshotSource;
+        let mut source = api::source::RemoteIndexSource {
+            client: client.clone(),
+            requested: root.clone(),
+            canonical: canonical.clone(),
+        };
+        let mut published = false;
+        let result = source.load(tracker.as_ref(), &mut |snapshot| {
+            published = true;
+            preview(snapshot)
+        });
+        match result {
+            Ok(snapshot) => return Ok(snapshot),
+            // A server may not support the paged protocol. Before displaying
+            // any preview, retain the existing snapshot compatibility path.
+            Err(_) if !published => {}
+            Err(error) => return Err(error),
+        }
     }
     let runtime = runtime()?;
     let download = |completed, total| {

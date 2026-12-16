@@ -32,6 +32,7 @@ use zdirstat::{
 mod api_cli;
 mod candidate_cli;
 mod cleanup_cli;
+mod cli_preview;
 mod config_cli;
 mod daemon_cli;
 mod index_cli;
@@ -1090,13 +1091,57 @@ fn dispatch(
     } else {
         None
     };
+    let show_cli_preview = matches!(output, Some(Output::Stdout))
+        && matches!(mode, ScanMode::ServerExisting)
+        && io::stdout().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+    let appearance = if show_cli_preview {
+        Appearance {
+            theme: Some(appearance.resolve_cli()),
+            ..appearance
+        }
+    } else {
+        appearance
+    };
     let snapshot = match mode {
         ScanMode::ServerLive => {
             api_cli::open(config.as_ref().expect("indexed config"), options, root)
         }
         ScanMode::ServerExisting => {
-            api_cli::open_existing(config.as_ref().expect("indexed config"), options, root)
-                .map(|snapshot| (snapshot, None))
+            let preview = show_cli_preview
+                .then(|| cli_preview::CliPreview::new(metric, age_source, glyphs, appearance))
+                .flatten();
+            let result = if let Some(mut preview) = preview {
+                let mut preview_error = None;
+                let result = {
+                    let mut publish = |snapshot: Snapshot| match preview.draw(&snapshot) {
+                        Ok(()) => std::ops::ControlFlow::Continue(()),
+                        Err(error) => {
+                            preview_error = Some(error);
+                            std::ops::ControlFlow::Break(())
+                        }
+                    };
+                    api_cli::open_existing(
+                        config.as_ref().expect("indexed config"),
+                        options,
+                        root,
+                        Some(&mut publish),
+                    )
+                };
+                drop(preview);
+                match preview_error {
+                    Some(error) => Err(error),
+                    None => result,
+                }
+            } else {
+                api_cli::open_existing(
+                    config.as_ref().expect("indexed config"),
+                    options,
+                    root,
+                    None,
+                )
+            };
+            result.map(|snapshot| (snapshot, None))
         }
         ScanMode::LocalExisting => {
             api_cli::open_local_existing(options, root).map(|snapshot| (snapshot, None))

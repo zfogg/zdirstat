@@ -59,9 +59,11 @@ paged reader instead of materializing the entire scoped snapshot. Smaller
 indexes continue to show incremental loading progress.
 While a server sends a scoped or full-root snapshot, the CLI switches to
 received-byte progress, using the response length when available. This also
-applies to live server reads and older servers using the full-root fallback. The snapshot is still
-buffered and decoded as a whole; file entries are not displayed incrementally
-during that download.
+applies to live server reads and older servers using the full-root fallback.
+For an interactive existing-index read of a root on a compatible server, the
+CLI first displays bounded, revision-checked paged map previews. It restores
+the normal screen before printing the final result. Scoped reads, redirected
+output, and older-server fallbacks still buffer the snapshot before rendering.
 
 ## Install and configure
 

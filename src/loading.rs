@@ -8,6 +8,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+// CLI map previews and the loading animation share the same terminal even
+// though they write to different streams. Serialize whole terminal updates.
+static TERMINAL_OUTPUT: Mutex<()> = Mutex::new(());
+
+pub fn terminal_output_guard() -> std::sync::MutexGuard<'static, ()> {
+    TERMINAL_OUTPUT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InactivityTimeout;
 
@@ -408,6 +418,7 @@ impl TerminalLoading {
                             view = source.progress();
                         }
                         if now.duration_since(start) >= Duration::from_millis(150) {
+                            let _guard = terminal_output_guard();
                             let mut stderr = io::stderr().lock();
                             // Reserve the final column: some terminals wrap as
                             // soon as it is filled, leaving an uncleared row.
@@ -425,6 +436,7 @@ impl TerminalLoading {
                         }
                     }
                     if shown {
+                        let _guard = terminal_output_guard();
                         let mut stderr = io::stderr().lock();
                         let _ = write!(stderr, "\r\x1b[2K");
                         let _ = stderr.flush();

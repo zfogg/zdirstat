@@ -6,6 +6,7 @@
 
 import http.server
 import json
+import os
 import pathlib
 import queue
 import re
@@ -293,6 +294,7 @@ def main():
                 ),
                 dimensions=(35, 100),
                 backend=Backend.ConPTY,
+                env={**os.environ, "TERM": "xterm-256color"},
             )
             events = queue.Queue()
             threading.Thread(
@@ -331,6 +333,76 @@ def main():
                 )
             print("PASS: remote CLI loading animates before its indexed output")
             print("PASS: remote CLI reports intermediate download-byte progress")
+            if not race and not live_cli and not no_directory:
+                preview = output.find("sample")
+                download = output.find("Downloading index bytes")
+                if (
+                    "\x1b[?1049h" not in output
+                    or "\x1b[?1049l" not in output
+                    or preview < 0
+                    or download < 0
+                    or preview >= download
+                ):
+                    raise RuntimeError(
+                        "remote CLI did not show and restore a map preview before downloading: "
+                        + repr(output)
+                    )
+                print(
+                    "PASS: remote CLI previews the map before the final snapshot download"
+                )
+                terminal = PtyProcess.spawn(
+                    subprocess.list2cmdline(
+                        [
+                            str(binary),
+                            "--indexed",
+                            "--server",
+                            address,
+                            "--metric",
+                            "apparent",
+                            "--glyphs",
+                            "utf8",
+                            str(selected),
+                        ]
+                    ),
+                    dimensions=(35, 100),
+                    backend=Backend.ConPTY,
+                    env={**os.environ, "TERM": "xterm-256color"},
+                )
+                interrupted = queue.Queue()
+                threading.Thread(
+                    target=read_terminal, args=(terminal, interrupted), daemon=True
+                ).start()
+                captured = ""
+                deadline = time.monotonic() + 10
+                while "\x1b[?1049h" not in captured and time.monotonic() < deadline:
+                    try:
+                        chunk = interrupted.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if chunk is None:
+                        raise RuntimeError(
+                            "remote CLI exited before its interrupt test"
+                        )
+                    captured += chunk
+                if "\x1b[?1049h" not in captured:
+                    raise TimeoutError(
+                        "remote CLI did not open its preview before interrupt"
+                    )
+                terminal.sendintr()
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    try:
+                        chunk = interrupted.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if chunk is None:
+                        break
+                    captured += chunk
+                if terminal.isalive() or "\x1b[?1049l" not in captured:
+                    raise RuntimeError(
+                        "remote CLI did not restore its screen on interrupt"
+                    )
+                print("PASS: interrupt restores the remote CLI preview screen")
             if race and (
                 len(scoped_statuses) < 2
                 or ("--revision-race" in sys.argv[2:] and 409 not in scoped_statuses)

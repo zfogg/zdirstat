@@ -1,0 +1,147 @@
+//! Temporary, throttled map frames for an interactive one-shot CLI read.
+use std::{
+    io::{self, IsTerminal, Write},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use crossterm::{
+    cursor::{Hide, MoveTo, MoveToColumn, Show},
+    execute,
+    terminal::{Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use zdirstat::{
+    appearance::Appearance,
+    map::{
+        AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, TerminalFrame, TerminalMetrics,
+        TerminalText, TerminalViewport,
+    },
+    snapshot::{ByteMetric, Snapshot},
+    tui::FrameError,
+};
+
+pub struct CliPreview {
+    active: Arc<AtomicBool>,
+    metric: ByteMetric,
+    age: AgeSource,
+    glyphs: Glyphs,
+    appearance: Appearance,
+    frame: usize,
+}
+
+impl CliPreview {
+    pub fn new(
+        metric: ByteMetric,
+        age: AgeSource,
+        glyphs: Glyphs,
+        appearance: Appearance,
+    ) -> Option<Self> {
+        let active = Arc::new(AtomicBool::new(false));
+        let on_interrupt = Arc::clone(&active);
+        // This one-shot CLI owns its process. Restore the user's screen even
+        // when Ctrl+C terminates it while a network request is in flight.
+        ctrlc::set_handler(move || {
+            let _guard = zdirstat::loading::terminal_output_guard();
+            if on_interrupt.swap(false, Ordering::AcqRel) {
+                let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+            }
+            std::process::exit(130);
+        })
+        .ok()?;
+        Some(Self {
+            active,
+            metric,
+            age,
+            glyphs,
+            appearance,
+            frame: 0,
+        })
+    }
+
+    pub fn draw(&mut self, snapshot: &Snapshot) -> Result<(), FrameError> {
+        let _guard = zdirstat::loading::terminal_output_guard();
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        if !self.active.load(Ordering::Acquire) {
+            // The status line may already be visible on the normal screen.
+            // Clear it before switching so the final output starts cleanly.
+            if io::stderr().is_terminal() {
+                execute!(io::stderr(), MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+            }
+            self.active.store(true, Ordering::Release);
+            execute!(out, EnterAlternateScreen)?;
+            execute!(out, Hide)?;
+        }
+        let ((width, height), pixels) = crate::terminal_viewport();
+        let map_height = height.saturating_sub(1);
+        if width == 0 || map_height == 0 {
+            return Ok(());
+        }
+        let metrics = TerminalMetrics::from_viewport(width, height, pixels);
+        let clip = CellRect {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: map_height,
+        };
+        let layout = metrics.treemap().with_age_source(self.age).layout(
+            snapshot,
+            LayoutRequest {
+                root: snapshot.root().id,
+                metric: self.metric,
+                bounds: metrics.bounds(width, map_height),
+            },
+        )?;
+        let frame = TerminalFrame::quantize(&layout, metrics, TerminalViewport::new(clip));
+        let palette = self.appearance.palette(&stdout);
+        let content = TerminalText {
+            glyphs: self.glyphs,
+        }
+        .render_styled(
+            snapshot,
+            &layout,
+            &frame,
+            clip,
+            self.metric,
+            (
+                |role| palette.anstyle(role),
+                |color| palette.size_anstyle(color),
+            ),
+        );
+        execute!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+        {
+            let mut stream = palette.stream(&mut out, self.appearance.color);
+            stream.write_all(content.as_bytes())?;
+            stream.flush()?;
+        }
+        // The shared loading animation updates this reserved line between frames.
+        let progress = zdirstat::loading::LoadingProgress {
+            kind: zdirstat::loading::LoadingKind::RemoteIndex,
+            completed: snapshot.root().descendants.files,
+            total: None,
+        };
+        let line = zdirstat::loading::progress_line_for_width(
+            progress,
+            self.frame,
+            matches!(self.glyphs, Glyphs::Utf8),
+            usize::from(width.saturating_sub(1)),
+        );
+        self.frame = self.frame.wrapping_add(1);
+        execute!(out, MoveTo(0, map_height), Clear(ClearType::CurrentLine))?;
+        out.write_all(line.as_bytes())?;
+        execute!(out, MoveTo(0, map_height))?;
+        out.flush()?;
+        Ok(())
+    }
+}
+
+impl Drop for CliPreview {
+    fn drop(&mut self) {
+        let _guard = zdirstat::loading::terminal_output_guard();
+        if self.active.swap(false, Ordering::AcqRel) {
+            let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
+        }
+    }
+}
