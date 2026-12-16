@@ -235,11 +235,8 @@ impl DirectTraversalStage {
                 )
                 .map_err(storage)?;
             let mut insert_object = transaction.prepare_cached(
-            "INSERT INTO objects(identity, singleton, links, observed) VALUES (?1, ?2, ?3, 1) ON CONFLICT(identity) DO UPDATE SET links = COALESCE(objects.links, excluded.links), observed = objects.observed + 1 WHERE objects.singleton = 0 AND excluded.singleton = 0 AND (objects.links IS NULL OR excluded.links IS NULL OR objects.links = excluded.links)"
+            "INSERT INTO objects(identity, singleton, links, observed) VALUES (?1, ?2, ?3, 1) ON CONFLICT(identity) DO UPDATE SET links = COALESCE(objects.links, excluded.links), observed = objects.observed + 1 WHERE objects.singleton = 0 AND excluded.singleton = 0 AND (objects.links IS NULL OR excluded.links IS NULL OR objects.links = excluded.links) RETURNING links, observed"
         ).map_err(storage)?;
-            let mut object_count = transaction
-                .prepare_cached("SELECT links, observed FROM objects WHERE identity = ?1")
-                .map_err(storage)?;
             let mut insert_queue = transaction
                 .prepare_cached("INSERT INTO queue(id, path, position) VALUES (?1, ?2, ?3)")
                 .map_err(storage)?;
@@ -276,22 +273,18 @@ impl DirectTraversalStage {
                     let identity = object_key(object);
                     let singleton = indexed.links == Some(1);
                     let links = indexed.links.map(u64::to_be_bytes);
-                    if insert_object
-                        .execute(params![
-                            identity.as_slice(),
-                            singleton,
-                            links.as_ref().map(|value| value.as_slice())
-                        ])
+                    let (reported, observed): (Option<Vec<u8>>, i64) = insert_object
+                        .query_row(
+                            params![
+                                identity.as_slice(),
+                                singleton,
+                                links.as_ref().map(|value| value.as_slice())
+                            ],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()
                         .map_err(storage)?
-                        != 1
-                    {
-                        return Err(Error::DirectResnapshot);
-                    }
-                    let (reported, observed): (Option<Vec<u8>>, i64) = object_count
-                        .query_row(params![identity.as_slice()], |row| {
-                            Ok((row.get(0)?, row.get(1)?))
-                        })
-                        .map_err(storage)?;
+                        .ok_or(Error::DirectResnapshot)?;
                     if let Some(reported) = reported {
                         let reported: [u8; 8] =
                             reported.try_into().map_err(|_| Error::DirectResnapshot)?;
@@ -549,6 +542,38 @@ mod tests {
             },
         }
         .into_provisional_indexed()
+    }
+
+    #[test]
+    fn rejects_zero_link_count_and_late_contradictory_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let mut stage = DirectTraversalStage::new(EntryId(1), root, protected.path()).unwrap();
+        let object = ObjectId {
+            volume: 1,
+            file: 42,
+        };
+        let make = |id, name: &str, links| {
+            let mut item = entry(id, 1, root.join(name), EntryKind::File);
+            item.entry.object = Some(object);
+            item.links = links;
+            item
+        };
+        assert!(matches!(
+            stage.append(EntryId(1), &[make(2, "a", Some(0))], 0),
+            Err(Error::DirectResnapshot)
+        ));
+        stage
+            .append(EntryId(1), &[make(2, "a", None), make(3, "b", None)], 0)
+            .unwrap();
+        assert!(matches!(
+            stage.append(EntryId(1), &[make(4, "c", Some(2))], 2),
+            Err(Error::DirectResnapshot)
+        ));
+        stage
+            .append(EntryId(1), &[make(4, "c", Some(3))], 2)
+            .unwrap();
     }
 
     #[test]
