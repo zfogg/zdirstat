@@ -1,0 +1,115 @@
+"""Exercise the Windows installer with an in-memory SCM, never a real service."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "service/windows/service.ps1"
+INJECT = r"""
+function Test-Elevated { return $true }
+function Assert-AdminOnlyInstallPath { param($Path, $File) if ($Path -eq $env:TEST_DENY_DIR) { throw 'injected destination ACL denial' } }
+function Find-Service { return $script:fakeService }
+function Get-CimInstance { return $null }
+function Stop-Instance {
+    if ($executable -cne $env:TEST_OLD_EXE -or $commandLine -cne $script:fakeService.PathName) { throw 'Old registration was not retained until stop' }
+    [IO.File]::WriteAllText($env:TEST_STOPPED, 'stopped')
+}
+function Run-Control { return $true }
+function Invoke-CimMethod {
+    param($InputObject, $MethodName, $Arguments)
+    if ($MethodName -ne 'Change' -or !(Test-Path -LiteralPath $env:TEST_STOPPED)) { throw 'Unexpected SCM operation' }
+    if ($env:TEST_FAIL_CHANGE -eq '1') { return [pscustomobject]@{ ReturnValue = 5 } }
+    $script:fakeService.PathName = $Arguments.PathName
+    [IO.File]::WriteAllText($env:TEST_REGISTRATION, $Arguments.PathName)
+    return [pscustomobject]@{ ReturnValue = 0 }
+}
+$oldArgs = @('service', '--service-manager', 'windows', '--service-scope', 'system', '--service-name', 'zdirstat', '--config', $env:TEST_CONFIG, '--data-dir', $env:TEST_DATA, '--log-dir', $env:TEST_LOG)
+$oldLine = (Quote-Argument $env:TEST_OLD_EXE) + ' ' + (($oldArgs | ForEach-Object { Quote-Argument $_ }) -join ' ')
+$script:fakeService = [pscustomobject]@{ PathName = $oldLine; StartName = 'LocalSystem' }
+"""
+
+
+def run_case(base: Path, fail: bool, deny: bool = False):
+    base.mkdir()
+    old_dir, new_dir, data, logs = (
+        base / name for name in ("old", "new", "data", "logs")
+    )
+    for directory in (old_dir, data, logs):
+        directory.mkdir()
+    old = old_dir / "zdirstat.exe"
+    old.write_bytes(b"old binary")
+    source = base / "source.exe"
+    source.write_bytes(b"replacement binary")
+    config = base / "config.toml"
+    config.write_text("[daemon]\nroots = []\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.update(
+        TEST_OLD_EXE=str(old),
+        TEST_CONFIG=str(config),
+        TEST_DATA=str(data),
+        TEST_LOG=str(logs),
+        TEST_STOPPED=str(base / "stopped"),
+        TEST_REGISTRATION=str(base / "registration"),
+        TEST_FAIL_CHANGE="1" if fail else "0",
+        TEST_DENY_DIR=str(new_dir) if deny else "",
+    )
+    text = SCRIPT.read_text(encoding="utf-8")
+    marker = "try {\n    $options = @{}"
+    assert text.count(marker) == 1
+    text = (
+        "function Assert-AdminOnlyInstallPath { param($Path, $File) }\n"
+        + text.replace(marker, INJECT + "\n" + marker)
+    )
+    harness = base / "installer.ps1"
+    harness.write_text(text, encoding="utf-8")
+    result = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(harness),
+            "-Install=system",
+            "-Binary",
+            str(source),
+            "-InstallDir",
+            str(new_dir),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert old.read_bytes() == b"old binary"
+    assert config.read_text(encoding="utf-8") == "[daemon]\nroots = []\n"
+    if deny:
+        assert (
+            result.returncode != 0
+            and "injected destination ACL denial" in result.stderr
+        )
+        assert not (base / "stopped").exists()
+        assert not (base / "registration").exists()
+        assert not (new_dir / "zdirstat.exe").exists()
+        return
+    assert (base / "stopped").read_text() == "stopped", result.stderr
+    assert (new_dir / "zdirstat.exe").read_bytes() == b"replacement binary"
+    if fail:
+        assert result.returncode != 0 and "failed with code 5" in result.stderr, (
+            result.stderr
+        )
+        assert not (base / "registration").exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert str(new_dir / "zdirstat.exe") in (base / "registration").read_text()
+
+
+if __name__ == "__main__":
+    if os.name != "nt":
+        raise SystemExit("Windows only")
+    with tempfile.TemporaryDirectory(prefix="zdirstat-relocation-") as temp:
+        run_case(Path(temp) / "success", False)
+        run_case(Path(temp) / "failure", True)
+        run_case(Path(temp) / "denied", False, True)
+    print("PASS: explicit relocation preserves the old binary and fences SCM changes")

@@ -371,6 +371,7 @@ try {
     # The OS registration retains custom paths and the approved config hash.
     $registration = if (!$stage -and $scope -eq 'system') { Find-Service } else { $null }
     $task = if (!$stage -and $scope -eq 'user') { Find-Task } else { $null }
+    $relocateProgram = $null
     if ($registration -or $task) {
         $registeredLine = if ($registration) { $registration.PathName } else { (Quote-Argument $task.Actions[0].Execute) + ' ' + $task.Actions[0].Arguments }
         $parts = Split-CommandLine $registeredLine
@@ -380,9 +381,11 @@ try {
         if ($values['--service-manager'] -ne 'windows' -or $values['--service-scope'] -ne $scope -or $values['--service-name'] -ne $backendName) { throw "Existing registration does not match $backendName." }
         $executable = Absolute-Path $parts[0]
         $program = Split-Path -Parent $executable
-        if ($action -eq 'Install' -and $options.ContainsKey('InstallDir') -and
-            !( [StringComparer]::OrdinalIgnoreCase.Equals((Absolute-Path $options['InstallDir']).TrimEnd('\'), $program.TrimEnd('\')) )) {
-            throw 'The existing service uses a different installation directory. Uninstall it before selecting a new directory.'
+        if ($action -eq 'Install' -and $options.ContainsKey('InstallDir')) {
+            $requestedProgram = Absolute-Path $options['InstallDir']
+            if (!( [StringComparer]::OrdinalIgnoreCase.Equals($requestedProgram.TrimEnd('\'), $program.TrimEnd('\')) )) {
+                $relocateProgram = $requestedProgram
+            }
         }
         $config = Absolute-Path $values['--config']
         $configDirectory = Split-Path -Parent $config
@@ -426,6 +429,13 @@ try {
                 if (Test-Path -LiteralPath $data) { Assert-AdminOnlyInstallPath $data }
             }
             Assert-WritableDirectory $program
+            if ($relocateProgram) {
+                Assert-WritableDirectory $relocateProgram
+                Assert-AdminOnlyInstallPath $relocateProgram
+                $relocatedExecutable = Join-Path $relocateProgram 'zdirstat.exe'
+                Assert-RegularFile $relocatedExecutable
+                if (Test-Path -LiteralPath $relocatedExecutable -PathType Leaf) { Assert-AdminOnlyInstallPath $relocatedExecutable $true }
+            }
             if ($scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))) {
                 Assert-AdminOnlyInstallPath $program
                 if (Test-Path -LiteralPath $executable -PathType Leaf) { Assert-AdminOnlyInstallPath $executable $true }
@@ -488,6 +498,12 @@ try {
                 }
             }
             if ($registration -or $task) { Stop-Instance }
+            if ($relocateProgram) {
+                # Keep the original executable and registration intact until
+                # the replacement is copied and the SCM update is fenced.
+                $program = $relocateProgram
+                $executable = Join-Path $program 'zdirstat.exe'
+            }
             if ($scope -eq 'system') {
                 $hash = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $config))).Replace('-', '')
                 $approvedHash = $hash
