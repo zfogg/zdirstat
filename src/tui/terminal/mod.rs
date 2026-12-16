@@ -8680,7 +8680,7 @@ fn draw_paged_preview<R: FrameSource>(
         .iter()
         .any(|issue| issue.message == super::local_scan::PREVIEW_PAGE_LIMIT_MESSAGE)
     {
-        "Scanning preview: one page (read-only)"
+        "Scanning preview: partial directory (read-only)"
     } else {
         "Scanning preview (read-only)"
     };

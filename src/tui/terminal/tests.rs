@@ -85,7 +85,7 @@ fn paged_scan_preview_renders_separately_from_the_interactive_map() {
         .map(|x| terminal.backend().buffer()[(x, label.y)].symbol())
         .collect();
     assert!(text.contains("Scanning preview"));
-    assert!(text.contains("one page"));
+    assert!(text.contains("partial directory"));
     for y in right.bottom() - 2..right.bottom() {
         assert!(
             (right.x..right.right()).all(|x| terminal.backend().buffer()[(x, y)].symbol() == " ")

@@ -23,6 +23,72 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(12);
 
+#[tokio::test]
+async fn bounded_live_preview_collects_multiple_protocol_pages() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let api = Api::new(index, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let mut preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    let (directory, _) = crate::scan::observe_file(&root).unwrap();
+    preview
+        .accept(crate::scan::ScanEvent::Observed(&directory))
+        .unwrap();
+    for number in 0..520 {
+        let mut file = directory.clone();
+        file.path = root.join(format!("file-{number:04}"));
+        file.kind = crate::snapshot::EntryKind::File;
+        file.object = None;
+        file.links = None;
+        preview
+            .accept(crate::scan::ScanEvent::Observed(&file))
+            .unwrap();
+    }
+    let handle = preview.publish(1, Revision(0)).unwrap();
+    let mut stream = client.subscribe_preview(Revision(0)).await.unwrap();
+    api.preview(crate::daemon::Preview::Paged(handle.clone()));
+    let instance = tokio::time::timeout(WAIT, async {
+        loop {
+            if let StreamEvent::Preview { instance, .. } = stream.recv().await.unwrap() {
+                break instance;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let request = crate::api::PreviewDirectoryRequest {
+        instance,
+        root,
+        generation: handle.generation,
+        epoch: handle.epoch,
+        revision: handle.revision,
+        directory: None,
+        after: None,
+        before: None,
+        limit: crate::api::MAX_QUERY_PAGE,
+    };
+    let (request, result) = crate::api::bounded_preview_page(&client, request, None).await;
+    let page = result.unwrap().unwrap();
+    assert!(crate::api::valid_preview_batch(&request, &page));
+    assert_eq!(page.page.children.len(), 520);
+    assert!(page.page.next.is_none());
+    server.abort();
+}
+
 #[test]
 fn limited_live_preview_status_discloses_the_directory_page() {
     use crate::snapshot::LocalSnapshotProvider;
@@ -42,7 +108,7 @@ fn limited_live_preview_status_discloses_the_directory_page() {
     };
     assert!(
         view.status_with_loading(None, 0, true)
-            .contains("one directory page")
+            .contains("partial directory")
     );
 }
 

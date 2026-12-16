@@ -2049,7 +2049,7 @@ pub(super) async fn follow(
                     #[cfg(test)]
                     let fetch_gate = Arc::clone(proof_gate);
                     preview_task = Some(tokio::spawn(async move {
-                        let (request, result) = crate::api::scoped_preview_page(&client, request, Some(&scope)).await;
+                        let (request, result) = crate::api::bounded_preview_page(&client, request, Some(&scope)).await;
                         #[cfg(test)]
                         fetch_gate.wait_preview_for_test(request.revision).await;
                         (request, scope, result)
@@ -2079,7 +2079,7 @@ pub(super) async fn follow(
                             continue;
                         }
                         match result {
-                            Ok(Some(page)) if crate::api::bridge::proxy::valid_preview_page(&request, &page)
+                            Ok(Some(page)) if crate::api::valid_preview_batch(&request, &page)
                                 && page.page.directory.entry.path == scope => {
                                 let directory = page.page.directory.entry.id;
                                 if let Ok(snapshot) = super::local_scan::provisional_page_snapshot(page)

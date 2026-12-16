@@ -322,8 +322,8 @@ async fn follow(
                             let (request, base) = pending_page.take().expect("pending page");
                             let client = client.clone();
                             paged_tasks.spawn(async move {
-                                let result = time::timeout(Duration::from_secs(5), client.preview_directory(&request))
-                                    .await.unwrap_or(Err(Error::Timeout));
+                                let (_, result) = crate::api::bounded_preview_page(&client, request.clone(), None).await;
+                                let result = result.and_then(|page| page.ok_or_else(|| Error::Protocol("preview root is unavailable".into())));
                                 (request, base, result)
                             });
                             next_page = time::Instant::now() + interval;
@@ -338,7 +338,7 @@ async fn follow(
                                 && preview_batch.accepts(request.generation)
                             {
                                 match result {
-                                    Ok(page) if crate::api::bridge::proxy::valid_preview_page(&request, &page) => {
+                                    Ok(page) if crate::api::valid_preview_batch(&request, &page) => {
                                         match super::local_scan::provisional_page_snapshot(page) {
                                             Ok(snapshot) if dunce::simplified(&snapshot.root().path) == dunce::simplified(&root) => {
                                                 state.preview = Some((request.generation, Arc::new(snapshot)));
@@ -825,7 +825,7 @@ impl LiveView {
                         "First scan"
                     };
                     let stage = if preview_page_limited {
-                        format!("{stage} | one directory page")
+                        format!("{stage} | partial directory")
                     } else {
                         stage.to_owned()
                     };
@@ -883,7 +883,7 @@ impl LiveView {
                 "Scanning - provisional"
             };
             return if preview_page_limited {
-                format!("{} | one directory page", caption(status))
+                format!("{} | partial directory", caption(status))
             } else {
                 caption(status)
             };

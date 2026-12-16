@@ -877,6 +877,74 @@ pub(crate) async fn scoped_preview_page(
     (request, page)
 }
 
+/// Keep a preview bounded while allowing a small directory to span several
+/// protocol pages. The first page remains usable if later pages become stale
+/// or the extra time budget expires.
+const PREVIEW_DISPLAY_LIMIT: usize = 2048;
+const PREVIEW_EXTRA_PAGE_BUDGET: Duration = Duration::from_millis(250);
+
+pub(crate) fn valid_preview_batch(
+    request: &super::PreviewDirectoryRequest,
+    page: &super::PreviewDirectoryPage,
+) -> bool {
+    let mut bounded = request.clone();
+    bounded.limit = PREVIEW_DISPLAY_LIMIT as u32;
+    super::bridge::proxy::valid_preview_page(&bounded, page)
+}
+
+pub(crate) async fn bounded_preview_page(
+    client: &Client,
+    request: super::PreviewDirectoryRequest,
+    scope: Option<&Path>,
+) -> (
+    super::PreviewDirectoryRequest,
+    Result<Option<super::PreviewDirectoryPage>, super::Error>,
+) {
+    let (request, result) = scoped_preview_page(client, request, scope).await;
+    let mut page = match result {
+        Ok(Some(page)) if super::bridge::proxy::valid_preview_page(&request, &page) => page,
+        Ok(Some(_)) => {
+            return (
+                request,
+                Err(super::Error::Protocol("invalid preview page".into())),
+            );
+        }
+        other => return (request, other),
+    };
+    let extra = tokio::time::timeout(PREVIEW_EXTRA_PAGE_BUDGET, async {
+        while page.page.children.len() < PREVIEW_DISPLAY_LIMIT {
+            let Some(after) = page.page.next else { break };
+            let mut next = request.clone();
+            next.directory = Some(page.page.directory.entry.id);
+            next.after = Some(after);
+            next.before = None;
+            next.limit = super::MAX_QUERY_PAGE
+                .min((PREVIEW_DISPLAY_LIMIT - page.page.children.len()) as u32);
+            let incoming = match client.preview_directory(&next).await {
+                Ok(incoming) => incoming,
+                // A revision may expire during a live scan. Retain the
+                // already verified page and report its remaining cursor.
+                Err(_) => break,
+            };
+            if !super::bridge::proxy::valid_preview_page(&next, &incoming)
+                || incoming.page.directory != page.page.directory
+                || incoming.ancestors != page.ancestors
+                || incoming.page.reference_at != page.page.reference_at
+            {
+                return Err(super::Error::Protocol("inconsistent preview pages".into()));
+            }
+            page.page.next = incoming.page.next;
+            page.page.children.extend(incoming.page.children);
+        }
+        Ok(())
+    })
+    .await;
+    if let Ok(Err(error)) = extra {
+        return (request, Err(error));
+    }
+    (request, Ok(Some(page)))
+}
+
 async fn verify_fresh_pages(
     client: &Client,
     root: &Path,
