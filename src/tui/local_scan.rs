@@ -2893,8 +2893,7 @@ impl LocalScanFeed {
                         crate::api::WriterLease::acquire_for_index(parent, &database)?;
                     let index = crate::index::Index::open(&database)?;
                     let mut builder = crate::index::preview::PreviewIndex::new(root.clone())?;
-                    let mut found = 0_u64;
-                    let mut sized = 0_u64;
+                    let mut counts = crate::loading::ScanCounts::default();
                     let mut denied = None;
                     let mut preview_failure = None;
                     let mut next = Instant::now();
@@ -2902,44 +2901,11 @@ impl LocalScanFeed {
                         if cancelled.load(Ordering::Acquire) {
                             return ControlFlow::Break(());
                         }
+                        if let Some(progress) = counts.observe(&event) {
+                            state.progress = progress;
+                        }
                         match &event {
-                            ScanEvent::MftProgress {
-                                processed, total, ..
-                            } => {
-                                state.progress = LoadingProgress {
-                                    kind: LoadingKind::Mft,
-                                    completed: *processed,
-                                    total: Some(*total),
-                                };
-                            }
-                            ScanEvent::Started(_) => {
-                                state.progress = LoadingProgress {
-                                    kind: LoadingKind::Files,
-                                    completed: sized,
-                                    total: Some(found.max(sized)),
-                                };
-                            }
-                            ScanEvent::FileFound => {
-                                found += 1;
-                                state.progress = LoadingProgress {
-                                    kind: LoadingKind::Files,
-                                    completed: sized,
-                                    total: Some(found.max(sized)),
-                                };
-                            }
-                            ScanEvent::Observed(observation)
-                                if observation.kind == EntryKind::File =>
-                            {
-                                sized += 1;
-                                state.progress = LoadingProgress {
-                                    kind: LoadingKind::Files,
-                                    completed: sized,
-                                    total: Some(found.max(sized)),
-                                };
-                            }
                             ScanEvent::Fallback => {
-                                found = 0;
-                                sized = 0;
                                 match crate::index::preview::PreviewIndex::new(root.clone()) {
                                     Ok(next) => builder = next,
                                     Err(error) => {
@@ -2949,11 +2915,6 @@ impl LocalScanFeed {
                                 }
                                 state.snapshot = Some(placeholder.clone());
                                 state.paged_ready = None;
-                                state.progress = LoadingProgress {
-                                    kind: LoadingKind::Files,
-                                    completed: 0,
-                                    total: Some(0),
-                                };
                                 state.problem = None;
                                 updates.send_replace(state.clone());
                             }
