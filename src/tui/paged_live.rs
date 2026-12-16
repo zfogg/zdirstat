@@ -47,6 +47,16 @@ static RECEIVED_REVISION: Level =
     Level::new("zdirstat.tui.live.page.revision.received", "{revision}");
 static DISPLAY_LAG: Level = Level::new("zdirstat.tui.live.page.revision.lag", "{revision}");
 
+type PreviewKey = (u64, Revision, u64, Revision);
+
+fn same_preview_epoch(left: PreviewKey, right: PreviewKey) -> bool {
+    (left.0, left.1, left.2) == (right.0, right.1, right.2)
+}
+
+fn preview_result_eligible(latest: Option<PreviewKey>, request: PreviewKey) -> bool {
+    latest.is_some_and(|latest| same_preview_epoch(latest, request) && request.3 <= latest.3)
+}
+
 pub(super) fn validate_paged_commit(
     previous: Revision,
     root: &std::path::Path,
@@ -2010,7 +2020,7 @@ pub(super) async fn follow(
         let mut reconnect_after_frame = false;
         let mut restart_after_frame = false;
         let mut replay_interests = false;
-        let mut preview_latest = None::<(u64, Revision, u64, Revision)>;
+        let mut preview_latest = None::<PreviewKey>;
         let mut preview_generation_seen = None::<u64>;
         let mut preview_closed = None::<u64>;
         let mut preview_template = None::<crate::api::PreviewDirectoryRequest>;
@@ -2051,12 +2061,19 @@ pub(super) async fn follow(
                 } => {
                     preview_task = None;
                     if let Some(Ok((request, scope, result))) = result
-                        && preview_latest == Some((request.generation, observed, request.epoch, request.revision))
+                        && preview_result_eligible(preview_latest, (request.generation, observed, request.epoch, request.revision))
                         && !dirty
                         && !requests.has_changed().unwrap_or(true)
                         && !interests.has_changed().unwrap_or(true)
                         && view.frame.as_ref().is_some_and(|frame| crate::query::scope_in_root(&frame.page.directory.entry.path, &request.root).as_ref() == Some(&scope))
                     {
+                        // An older in-flight request may finish after a newer
+                        // frame arrived. Its successful page is still useful,
+                        // but its failure says nothing about the newest page.
+                        let latest_result = preview_latest == Some((request.generation, observed, request.epoch, request.revision));
+                        if !latest_result && !matches!(&result, Ok(Some(_))) {
+                            continue;
+                        }
                         match result {
                             Ok(Some(page)) if crate::api::bridge::proxy::valid_preview_page(&request, &page)
                                 && page.page.directory.entry.path == scope => {
@@ -2281,7 +2298,9 @@ pub(super) async fn follow(
                             descriptor.revision,
                         );
                         if preview_latest != Some(key) {
-                            if let Some(task) = preview_task.take() {
+                            if preview_latest.is_none_or(|old| !same_preview_epoch(old, key))
+                                && let Some(task) = preview_task.take()
+                            {
                                 task.abort();
                             }
                             if preview_latest.is_none_or(|(old, old_base, epoch, _)| {
@@ -2728,6 +2747,27 @@ pub(super) fn projection(
 #[cfg(test)]
 mod semantic_fragment_tests {
     use super::{IssueFragment, valid_fragment_length};
+
+    #[test]
+    fn slow_preview_page_survives_newer_frames_but_not_a_new_epoch() {
+        use super::{preview_result_eligible, same_preview_epoch};
+        use crate::index::Revision;
+
+        let in_flight = (7, Revision(12), 3, Revision(20));
+        let latest = (7, Revision(12), 3, Revision(25));
+        assert!(same_preview_epoch(in_flight, latest));
+        assert!(preview_result_eligible(Some(latest), in_flight));
+        assert!(!preview_result_eligible(Some(in_flight), latest));
+        for replacement in [
+            (8, Revision(12), 3, Revision(25)),
+            (7, Revision(13), 3, Revision(25)),
+            (7, Revision(12), 4, Revision(25)),
+        ] {
+            assert!(!same_preview_epoch(in_flight, replacement));
+            assert!(!preview_result_eligible(Some(replacement), in_flight));
+        }
+        assert!(!preview_result_eligible(None, in_flight));
+    }
 
     #[test]
     fn received_revision_invalidates_before_view_publication() {
