@@ -572,6 +572,9 @@ async fn stream_forced_refresh_attempt(
                         return Err(message.clone());
                     }
                     if let Some(page) = page.ok().flatten().filter(|page| super::bridge::proxy::valid_preview_page(&request, page)) {
+                        if page.ancestors.iter().chain(&page.page.children).any(|entry| entry.entry.stale) {
+                            return Err("forced refresh preview contains stale entries".into());
+                        }
                         let mut descriptor = latest.clone();
                         descriptor.revision = request.revision;
                         publish(ForcedRefreshUpdate::Paged {
@@ -1111,6 +1114,85 @@ mod tests {
                 .is_err()
         );
         assert_eq!(recv.recv().await, Some("clear"));
+    }
+
+    #[tokio::test]
+    async fn forced_paged_preview_rejects_stale_entries() {
+        use crate::{daemon::Preview, scan::ScanEvent};
+        use std::sync::Mutex;
+        struct Held {
+            root: PathBuf,
+            completion: Mutex<Option<super::super::ReconcileCompletion>>,
+        }
+        impl super::super::Refresh for Held {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn request(&self, _: &Path) -> super::super::RefreshReply {
+                super::super::RefreshReply::Fresh
+            }
+            fn force(
+                &self,
+                _: &Path,
+                completion: super::super::ReconcileCompletion,
+            ) -> Option<u64> {
+                *self.completion.lock().unwrap() = Some(completion);
+                Some(1)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("file");
+        std::fs::write(&file, b"data").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let file = root.join("file");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let refresh = Arc::new(Held {
+            root: root.clone(),
+            completion: Mutex::new(None),
+        });
+        let api = super::super::Api::new(index, refresh.clone()).unwrap();
+        let client = Client::in_process(api.clone());
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let requested = root.clone();
+        let task = tokio::spawn(async move {
+            stream_forced_refresh_paged(&client, &requested, |update| match update {
+                ForcedRefreshUpdate::Paged { page: Some(_), .. } => {
+                    let _ = send.send("page");
+                }
+                ForcedRefreshUpdate::Clear => {
+                    let _ = send.send("clear");
+                }
+                _ => {}
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while refresh.completion.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        for path in [&root, &file] {
+            let (observation, issues) = crate::scan::observe_file(path).unwrap();
+            assert!(issues.is_empty());
+            preview.accept(ScanEvent::Observed(&observation)).unwrap();
+        }
+        preview.mark_stale(&file).unwrap();
+        api.preview(Preview::Paged(preview.publish(1, Revision(0)).unwrap()));
+        let result = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        let Err(error) = result else {
+            panic!("stale preview was accepted");
+        };
+        assert!(error.contains("stale"), "{error}");
+        assert_eq!(recv.recv().await, Some("clear"));
+        assert!(recv.try_recv().is_err());
     }
 
     #[tokio::test]
