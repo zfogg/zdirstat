@@ -25,6 +25,20 @@ const WAIT: Duration = Duration::from_secs(12);
 
 #[tokio::test]
 async fn initial_feed_retries_transient_paged_preview_failure_without_new_events() {
+    initial_feed_retries_preview(false, false).await;
+}
+
+#[tokio::test]
+async fn initial_feed_keeps_preview_after_committed_snapshot_exists() {
+    initial_feed_retries_preview(true, false).await;
+}
+
+#[tokio::test]
+async fn initial_feed_keeps_preview_when_snapshot_exceeds_limit() {
+    initial_feed_retries_preview(false, true).await;
+}
+
+async fn initial_feed_retries_preview(committed: bool, limited: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
@@ -70,17 +84,34 @@ async fn initial_feed_retries_transient_paged_preview_failure_without_new_events
     })
     .unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
+    let initial = if committed {
+        response(
+            &super::super::local_scan::provisional_page_snapshot(page.clone()).unwrap(),
+            0,
+        )
+    } else {
+        SnapshotResponse {
+            watermark: Revision(0),
+            snapshot: None,
+        }
+    };
     let page_json = serde_json::to_value(page).unwrap();
+    let initial_json = serde_json::to_value(initial).unwrap();
     let routes = Router::new()
         .route(
             "/v1/snapshot",
-            post(|| async {
-                Json(SnapshotResponse {
-                    watermark: Revision(0),
-                    snapshot: None,
-                })
+            post(move || {
+                let initial_json = initial_json.clone();
+                async move {
+                    if limited {
+                        (axum::http::StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"code":"index_limit", "message":"fixture limit"})))
+                    } else {
+                        (axum::http::StatusCode::OK, Json(initial_json))
+                    }
+                }
             }),
         )
+        .route("/v1/status", get(|| async { Json(crate::api::Status { pid: 1, watermark: Revision(0), roots: Vec::new(), progress: Vec::new() }) }))
         .route(
             "/v2/preview/directory",
             post({

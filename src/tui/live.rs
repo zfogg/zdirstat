@@ -209,22 +209,34 @@ async fn follow(
     'connect: loop {
         if needs_snapshot {
             let operation = telemetry::operation("tui.live.snapshot");
-            let response = fetch_snapshot(&client, &mut root, &canonical)
+            let mut response = fetch_snapshot(&client, &mut root, &canonical)
                 .with_context(operation.context().clone())
                 .await;
             if matches!(&response, Err(Error::Response { code, .. }) if code == "index_limit") {
-                operation.finish_result(&response);
                 if initial_only {
+                    // The paged view can handle a root too large for a full
+                    // snapshot. Subscribe from the current watermark while it
+                    // loads so an active scan can still show its preview.
+                    response = client.status().await.map(|status| SnapshotResponse {
+                        watermark: status.watermark,
+                        snapshot: None,
+                    });
+                } else {
+                    operation.finish_result(&response);
+                    state.snapshot_limit = true;
+                    updates.send_replace(state);
                     return std::future::pending().await;
                 }
-                state.snapshot_limit = true;
-                updates.send_replace(state);
-                return std::future::pending().await;
             }
-            if initial_only && matches!(&response, Ok(response) if response.snapshot.is_some()) {
-                operation.finish_result(&response);
-                return std::future::pending().await;
-            }
+            // A committed snapshot can coexist with an active initial scan.
+            // Keep the preview subscription alive until the paged view has
+            // actually taken over, without retaining a second full snapshot.
+            let response = response.map(|mut response| {
+                if initial_only {
+                    response.snapshot = None;
+                }
+                response
+            });
             let result = response
                 .map_err(FrameError::from)
                 .and_then(|response| replica.reset(&root, response));
