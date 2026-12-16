@@ -39,7 +39,7 @@ use crate::{
 mod hint_gate;
 mod initial;
 #[cfg(windows)]
-mod ntfs_journal;
+pub(crate) mod ntfs_journal;
 pub mod service;
 use service::RunResult;
 

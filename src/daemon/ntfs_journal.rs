@@ -44,7 +44,7 @@ fn external_object_event(root: &Path, outside: &Path, volume: u64, id: u128, lin
         .set_info(&format!("{OBJECT_HINT}{volume:x}:{id:x}:{links}"))
 }
 
-pub(super) struct JournalWatch {
+pub(crate) struct JournalWatch {
     journal: Journal,
     device: PathBuf,
     mount: PathBuf,
@@ -236,7 +236,7 @@ impl Events {
 }
 
 impl JournalWatch {
-    pub(super) fn open(root: &Path) -> io::Result<Self> {
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
         let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
         let mut mount = vec![0u16; 32768];
         // SAFETY: both buffers are valid and the input is NUL terminated.
@@ -321,7 +321,7 @@ impl JournalWatch {
     }
 
     /// Visits up to four pages without blocking; unresolved changes request a rescan.
-    pub(super) fn poll(
+    pub(crate) fn poll(
         &mut self,
         excluded: impl Fn(&Path) -> bool,
         mut visit: impl FnMut(Event),

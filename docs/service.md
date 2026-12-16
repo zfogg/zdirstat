@@ -257,7 +257,10 @@ While a direct-MFT source starts, CLI loading reports the number of root entries
 checked; it switches to directory-entry counts once the source is ready. The
 root-entry total is unknown until the service can establish the scope.
 Direct results remain provisional, including after reconnect: notifications alone do
-not prove that every filesystem change was observed. A matching Windows USN
+not prove that every filesystem change was observed. On Windows, an accessible
+USN journal supplies additional best-effort change hints; if it cannot be opened,
+the notification watcher remains in use. A journal read failure invalidates the
+provisional generation. A matching Windows USN
 journal position by itself also cannot prove an unchanged live snapshot,
 because repeated writes through an open handle may be coalesced. If the root
 or its backing device cannot be accessed, the indexer reports the reason and

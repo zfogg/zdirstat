@@ -179,6 +179,8 @@ impl PendingChanges {
 /// Best-effort observation that remains alive across worker replacement.
 /// It improves invalidation and ordering but does not prove journal continuity.
 pub(super) struct ContinuousHints {
+    #[cfg(windows)]
+    _journal: Option<JournalHints>,
     _watch: Mutex<ProvisionalChangeWatch>,
     signal: ProvisionalChangeSignal,
     pending: Arc<PendingChanges>,
@@ -195,7 +197,11 @@ impl ContinuousHints {
         let watch =
             ProvisionalChangeWatch::open_with_change_flag(root, None, Some(pending.clone()))?;
         let signal = watch.signal();
+        #[cfg(windows)]
+        let journal = JournalHints::open(root, signal.0.clone()).ok();
         Ok(Self {
+            #[cfg(windows)]
+            _journal: journal,
             _watch: Mutex::new(watch),
             signal,
             pending,
@@ -223,6 +229,79 @@ impl ContinuousHints {
         let baseline = signal.generation()?;
         let hints = self.drain();
         Ok((signal, baseline, hints))
+    }
+}
+
+// The journal is a second source of invalidation hints, not a continuity
+// proof. Its reader is created and used on its own thread. If access is not
+// available, the notification watcher remains in use; after a successful open,
+// a read failure invalidates the generation instead of silently losing hints.
+#[cfg(windows)]
+struct JournalHints {
+    stop: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+trait JournalHintSource {
+    fn poll(&mut self, emit: &mut dyn FnMut(Event)) -> io::Result<()>;
+}
+
+#[cfg(windows)]
+impl JournalHintSource for crate::daemon::ntfs_journal::JournalWatch {
+    fn poll(&mut self, emit: &mut dyn FnMut(Event)) -> io::Result<()> {
+        self.poll(crate::scan::internal_paths::contains, emit)
+    }
+}
+
+#[cfg(windows)]
+impl JournalHints {
+    fn open(root: &Path, state: Arc<State>) -> io::Result<Self> {
+        let root = root.to_owned();
+        Self::start(state, move || {
+            Ok(Box::new(crate::daemon::ntfs_journal::JournalWatch::open(
+                &root,
+            )?))
+        })
+    }
+
+    fn start(
+        state: Arc<State>,
+        open: impl FnOnce() -> io::Result<Box<dyn JournalHintSource>> + Send + 'static,
+    ) -> io::Result<Self> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let worker = std::thread::Builder::new()
+            .name("zdirstat-mft-journal-hints".into())
+            .spawn(move || {
+                let Ok(mut journal) = open() else {
+                    return;
+                };
+                while !stopped.load(Ordering::Acquire) {
+                    if journal.poll(&mut |event| state.record(Ok(event))).is_err() {
+                        state.record(Err(notify::Error::generic(
+                            "NTFS journal hints unavailable",
+                        )));
+                        break;
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_millis(500));
+                }
+            })?;
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JournalHints {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
+            let _ = worker.join();
+        }
     }
 }
 
@@ -426,6 +505,54 @@ impl ProvisionalChangeWatch {
 mod tests {
     use super::*;
     use notify::event::CreateKind;
+
+    #[cfg(windows)]
+    #[test]
+    fn journal_hints_report_changes_and_invalidate_on_read_failure() {
+        struct FakeJournal {
+            path: PathBuf,
+            emitted: bool,
+        }
+        impl JournalHintSource for FakeJournal {
+            fn poll(&mut self, emit: &mut dyn FnMut(Event)) -> io::Result<()> {
+                if self.emitted {
+                    return Err(io::Error::other("journal gap"));
+                }
+                self.emitted = true;
+                emit(Event::new(EventKind::Create(CreateKind::File)).add_path(self.path.clone()));
+                Ok(())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(State::default());
+        let path = temp.path().join("file");
+        let worker = JournalHints::start(state.clone(), move || {
+            Ok(Box::new(FakeJournal {
+                path,
+                emitted: false,
+            }))
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !state.failed.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(state.generation.load(Ordering::Acquire), 1);
+        assert!(state.generation().is_err());
+        drop(worker);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unavailable_journal_keeps_notification_signal_usable() {
+        let state = Arc::new(State::default());
+        let worker = JournalHints::start(state.clone(), || {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap();
+        drop(worker);
+        assert_eq!(state.generation().unwrap(), 0);
+    }
 
     #[test]
     fn file_change_candidates_never_hide_topology_or_ambiguous_events() {
