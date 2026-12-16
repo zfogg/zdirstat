@@ -356,12 +356,13 @@ impl JournalWatch {
         map_volume_path(&self.device, &self.mount, &path)
     }
 
-    /// Visits up to four pages without blocking; unresolved changes request a rescan.
+    /// Visits up to four pages without blocking; returns whether the journal
+    /// was caught up. Unresolved changes request a rescan.
     pub(crate) fn poll(
         &mut self,
         excluded: impl Fn(&Path) -> bool,
         mut visit: impl FnMut(Event),
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         for _ in 0..MAX_PAGES {
             let page = self
                 .journal
@@ -399,10 +400,10 @@ impl JournalWatch {
                 }
             }
             if page.caught_up {
-                break;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 

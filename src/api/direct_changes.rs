@@ -277,12 +277,12 @@ impl Drop for JournalWorkerSlot {
 
 #[cfg(windows)]
 trait JournalHintSource {
-    fn poll(&mut self, emit: &mut dyn FnMut(Event)) -> io::Result<()>;
+    fn poll(&mut self, emit: &mut dyn FnMut(Event)) -> io::Result<bool>;
 }
 
 #[cfg(windows)]
 impl JournalHintSource for crate::daemon::ntfs_journal::JournalWatch {
-    fn poll(&mut self, emit: &mut dyn FnMut(Event)) -> io::Result<()> {
+    fn poll(&mut self, emit: &mut dyn FnMut(Event)) -> io::Result<bool> {
         self.poll(crate::scan::internal_paths::contains, emit)
     }
 }
@@ -316,22 +316,10 @@ impl JournalHints {
                     return;
                 };
                 while !stopped.load(Ordering::Acquire) {
-                    if journal
-                        .poll(&mut |event| {
-                            if !stopped.load(Ordering::Acquire) {
-                                state.record(Ok(event));
-                            }
-                        })
-                        .is_err()
-                    {
-                        if !stopped.load(Ordering::Acquire) {
-                            state.record(Err(notify::Error::generic(
-                                "NTFS journal hints unavailable",
-                            )));
-                        }
+                    let Some(delay) = journal_poll_once(&mut *journal, &state, &stopped) else {
                         break;
-                    }
-                    std::thread::park_timeout(std::time::Duration::from_millis(500));
+                    };
+                    std::thread::park_timeout(delay);
                 }
             })?;
         Ok(Self {
@@ -339,6 +327,34 @@ impl JournalHints {
             worker: Some(worker),
         })
     }
+}
+
+#[cfg(windows)]
+fn journal_poll_once(
+    journal: &mut dyn JournalHintSource,
+    state: &State,
+    stopped: &AtomicBool,
+) -> Option<std::time::Duration> {
+    let caught_up = match journal.poll(&mut |event| {
+        if !stopped.load(Ordering::Acquire) {
+            state.record(Ok(event));
+        }
+    }) {
+        Ok(caught_up) => caught_up,
+        Err(_) => {
+            if !stopped.load(Ordering::Acquire) {
+                state.record(Err(notify::Error::generic(
+                    "NTFS journal hints unavailable",
+                )));
+            }
+            return None;
+        }
+    };
+    Some(std::time::Duration::from_millis(if caught_up {
+        500
+    } else {
+        100
+    }))
 }
 
 #[cfg(windows)]
@@ -562,13 +578,13 @@ mod tests {
             emitted: bool,
         }
         impl JournalHintSource for FakeJournal {
-            fn poll(&mut self, emit: &mut dyn FnMut(Event)) -> io::Result<()> {
+            fn poll(&mut self, emit: &mut dyn FnMut(Event)) -> io::Result<bool> {
                 if self.emitted {
                     return Err(io::Error::other("journal gap"));
                 }
                 self.emitted = true;
                 emit(Event::new(EventKind::Create(CreateKind::File)).add_path(self.path.clone()));
-                Ok(())
+                Ok(true)
             }
         }
         let temp = tempfile::tempdir().unwrap();
@@ -588,6 +604,35 @@ mod tests {
         assert_eq!(state.generation.load(Ordering::Acquire), 1);
         assert!(state.generation().is_err());
         drop(worker);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn journal_backlog_is_polled_earlier_without_busy_looping() {
+        struct Backlog(u8);
+        impl JournalHintSource for Backlog {
+            fn poll(&mut self, _: &mut dyn FnMut(Event)) -> io::Result<bool> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Ok(false),
+                    2 => Ok(true),
+                    _ => Err(io::Error::other("journal gap")),
+                }
+            }
+        }
+        let state = State::default();
+        let stopped = AtomicBool::new(false);
+        let mut source = Backlog(0);
+        assert_eq!(
+            journal_poll_once(&mut source, &state, &stopped),
+            Some(std::time::Duration::from_millis(100))
+        );
+        assert_eq!(
+            journal_poll_once(&mut source, &state, &stopped),
+            Some(std::time::Duration::from_millis(500))
+        );
+        assert_eq!(journal_poll_once(&mut source, &state, &stopped), None);
+        assert!(state.generation().is_err());
     }
 
     #[cfg(windows)]

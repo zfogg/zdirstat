@@ -262,7 +262,8 @@ USN journal supplies additional best-effort change hints; if it cannot be opened
 the notification watcher remains in use. Journal hint readers are limited to
 64 per process; a stalled volume operation does not block service shutdown, and
 holds its worker slot until it exits. A journal read failure invalidates the
-provisional generation. A matching Windows USN
+provisional generation. A reader polls sooner when its bounded batch leaves
+journal pages pending; this does not raise the client rendering rate. A matching Windows USN
 journal position by itself also cannot prove an unchanged live snapshot,
 because repeated writes through an open handle may be coalesced. If the root
 or its backing device cannot be accessed, the indexer reports the reason and
