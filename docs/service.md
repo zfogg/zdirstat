@@ -39,6 +39,8 @@ incomplete and follow the normal retry policy.
 On Windows, a resumable initial walk retries a denied directory enumeration
 using the effective token's backup privilege when available. Failures that
 remain after that retry are reported and retained as incomplete coverage.
+On Unix, a directory must also be searchable; an empty directory that can be
+listed but not searched is reported as incomplete.
 Before the first complete scan report exists, snapshots describe committed
 stale directories as unverified without guessing the original error. Consult
 service status for the detailed error; a successful retry clears that gap.

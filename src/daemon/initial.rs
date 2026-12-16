@@ -1651,6 +1651,70 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn empty_listable_but_unsearchable_directory_remains_incomplete() {
+        use std::os::unix::fs::PermissionsExt;
+        // SAFETY: geteuid reads the effective process identity.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let blocked = root.join("blocked");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let handle = super::super::RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let blocked = root.join("blocked");
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _restore = Restore(blocked.clone());
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(std::fs::read_dir(&blocked).unwrap().next().is_none());
+        assert_eq!(
+            crate::scan::directory_paths(&blocked).err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let runtime = super::super::Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                ntfs_mft: false,
+                resumable_initial_walk: true,
+                observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+                ..Settings::default()
+            },
+            handle,
+            |_| Ok(()),
+            move |status| {
+                if !status.active {
+                    let _ = sender.send(status);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        let status = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("initial scan did not finish");
+        assert!(status.error.is_some());
+        assert!(status.issues > 0);
+        let entry = index
+            .read()
+            .unwrap()
+            .by_path(&root, &blocked)
+            .unwrap()
+            .unwrap();
+        assert_ne!(entry.entry.coverage, Coverage::Complete);
+        drop(runtime);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unreadable_directory_retries_do_not_toggle_stale_state() {
         use std::os::unix::fs::PermissionsExt;
         // SAFETY: geteuid only reads the process identity.

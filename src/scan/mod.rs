@@ -801,6 +801,10 @@ impl DirectoryChild {
 pub(crate) fn directory_paths(
     path: &Path,
 ) -> io::Result<Box<dyn Iterator<Item = io::Result<PathBuf>>>> {
+    // Listing an empty directory can succeed with read permission alone on
+    // Unix. Require search permission before treating it as fully observed.
+    #[cfg(unix)]
+    fs::metadata(path.join("."))?;
     match fs::read_dir(path) {
         Ok(entries) => Ok(Box::new(
             entries.map(|entry| entry.map(|entry| entry.path())),
