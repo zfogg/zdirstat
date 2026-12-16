@@ -163,15 +163,6 @@ async fn stream_remote_index(
     let mut gate = TimedGate::new(Duration::from_millis(500), Instant::now());
     seen.insert(root_entry.id);
     preview.accept_indexed(&first.directory)?;
-    gate.changed();
-    if gate.take_ready(Instant::now())
-        && let Some(snapshot) = preview.snapshot()?
-        && publish(snapshot).is_break()
-    {
-        return Err(
-            io::Error::new(io::ErrorKind::Interrupted, "remote index loading cancelled").into(),
-        );
-    }
     let mut page = first;
     loop {
         let directory = page.directory.entry.clone();
@@ -214,16 +205,16 @@ async fn stream_remote_index(
                     progress.advance(1);
                 }
                 gate.changed();
-                if gate.take_ready(Instant::now())
-                    && let Some(snapshot) = preview.snapshot()?
-                    && publish(snapshot).is_break()
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "remote index loading cancelled",
-                    )
-                    .into());
-                }
+            }
+            if gate.take_ready(Instant::now())
+                && let Some(snapshot) = preview.snapshot()?
+                && publish(snapshot).is_break()
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "remote index loading cancelled",
+                )
+                .into());
             }
             let Some(next) = page.next else { break };
             if after.is_some_and(|old| next <= old) {
@@ -1205,6 +1196,7 @@ mod direct_page_tests {
         let root = temp.path().join("root");
         std::fs::create_dir_all(root.join("nested")).unwrap();
         std::fs::write(root.join("nested/file"), b"old").unwrap();
+        std::fs::write(root.join("sibling"), b"data").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -1263,6 +1255,10 @@ mod direct_page_tests {
             .unwrap();
         assert!(!previews.is_empty());
         assert_eq!(previews[0].root().path, root);
+        assert!(
+            previews[0].entries().count() >= 3,
+            "the first preview should include the first page of discovered children"
+        );
         assert!(
             snapshot
                 .entries()
