@@ -113,9 +113,8 @@ function Find-ConfigRoot([string[]] $Candidates, [string] $Scope, [string] $Name
         if ((Test-Path -LiteralPath (Join-Path $candidate 'config.toml') -PathType Leaf) -or
             (Test-Path -LiteralPath $serviceConfig -PathType Leaf)) { return $candidate }
     }
-    foreach ($candidate in $Candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Container) { return $candidate }
-    }
+    # Empty legacy directories are not configuration and must not override
+    # the preferred AppData location for a new service.
     return $Candidates[0]
 }
 

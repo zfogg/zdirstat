@@ -369,9 +369,9 @@ function Expect-Root($expected) {
 }
 Expect-Root $app
 New-Item -ItemType Directory -Path $legacy | Out-Null
-Expect-Root $legacy
+Expect-Root $app
 New-Item -ItemType Directory -Path $config | Out-Null
-Expect-Root $config
+Expect-Root $app
 $legacyService = Join-Path $legacy 'service\system\zdirstat'
 New-Item -ItemType Directory -Path $legacyService -Force | Out-Null
 Set-Content -LiteralPath (Join-Path $legacyService 'config.toml') -Value 'legacy'
