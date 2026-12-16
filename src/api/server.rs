@@ -672,12 +672,15 @@ impl Api {
     }
 
     /// Replace provisional progress for a configured root without changing the index.
-    pub fn progress(&self, progress: Progress) {
+    pub fn progress(&self, mut progress: Progress) {
         let finished = matches!(
             progress.phase,
             super::RefreshPhase::Complete | super::RefreshPhase::Failed
         );
         let finished_root = finished.then(|| progress.root.clone());
+        if let Ok(Some(configured)) = matching_root(&self.inner.refresh.roots(), &progress.root) {
+            progress.root = configured;
+        }
         self.inner.progress.send_modify(|roots| {
             roots.insert(progress.root.clone(), Arc::new(progress));
         });
@@ -1517,9 +1520,26 @@ async fn status(State(api): State<Api>) -> Result<Json<Status>, Failure> {
         .collect();
     let status = api
         .read(move |read| {
-            let configured: BTreeSet<_> = configured.into_iter().collect();
-            let paths: BTreeSet<_> = read
-                .roots()?
+            let indexed = read.roots()?;
+            let configured: BTreeSet<_> = configured
+                .iter()
+                .map(|root| {
+                    let unique = configured
+                        .iter()
+                        .filter(|candidate| dunce::simplified(candidate) == dunce::simplified(root))
+                        .count()
+                        == 1;
+                    if unique {
+                        matching_root(&indexed, root)
+                            .ok()
+                            .flatten()
+                            .unwrap_or_else(|| root.clone())
+                    } else {
+                        root.clone()
+                    }
+                })
+                .collect();
+            let paths: BTreeSet<_> = indexed
                 .into_iter()
                 .chain(configured.iter().cloned())
                 .collect();
@@ -4056,6 +4076,50 @@ mod tests {
     use super::*;
     use std::{path::Path, thread};
     use tokio::sync::{Notify, oneshot};
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn status_coalesces_equivalent_configured_and_indexed_roots() {
+        use std::ops::ControlFlow;
+        struct OneRoot(PathBuf);
+        impl Refresh for OneRoot {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("root");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("file"), b"data").unwrap();
+        let configured = std::fs::canonicalize(&path).unwrap();
+        let indexed = dunce::simplified(&configured).to_path_buf();
+        assert_ne!(configured, indexed);
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&indexed, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        let api = Api::new(index, Arc::new(OneRoot(configured.clone()))).unwrap();
+        for (root, observed) in [(configured.clone(), 0), (indexed.clone(), 3)] {
+            api.progress(Progress {
+                root,
+                phase: super::super::RefreshPhase::Scanning,
+                observed,
+                issues: 0,
+                message: None,
+                loading: None,
+            });
+        }
+        let Json(result) = status(State(api)).await.unwrap();
+        assert_eq!(result.roots.len(), 1);
+        assert_eq!(result.roots[0].root, indexed);
+        assert_eq!(result.roots[0].configured, Some(true));
+        assert!(result.roots[0].revision.0 > 0);
+        assert_eq!(result.progress.len(), 1);
+        assert_eq!(result.progress[0].root, configured);
+        assert_eq!(result.progress[0].observed, 3);
+    }
 
     #[cfg(windows)]
     #[tokio::test]

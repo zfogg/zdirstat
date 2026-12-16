@@ -2101,9 +2101,9 @@ pub(super) async fn follow(
                     proof_gate.publish(&updates, view.clone());
                 }
                 Ok(StreamEvent::Progress { roots }) => {
-                    view.progress = roots
-                        .into_iter()
-                        .find(|progress| progress.root == refresh_root);
+                    view.progress = roots.into_iter().find(|progress| {
+                        dunce::simplified(&progress.root) == dunce::simplified(&refresh_root)
+                    });
                     proof_gate.publish(&updates, view.clone());
                 }
                 // Paged views and cleanup proofs consume committed revisions only.

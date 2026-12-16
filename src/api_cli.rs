@@ -1106,9 +1106,9 @@ async fn first_snapshot(
                     .map_err(|_| expired())?
                 {
                     Ok(StreamEvent::Progress { roots }) => {
-                        if let Some(progress) =
-                            roots.into_iter().find(|progress| progress.root == root)
-                        {
+                        if let Some(progress) = roots.into_iter().find(|progress| {
+                            dunce::simplified(&progress.root) == dunce::simplified(root)
+                        }) {
                             if progress.phase == RefreshPhase::Failed {
                                 return Err(format!(
                                     "indexed refresh failed for {root:?}: {}",
