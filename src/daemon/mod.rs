@@ -2465,24 +2465,6 @@ fn refresh(
         .into());
     }
     let base = read.watermark();
-    let preview_previous = if preview_enabled
-        && forced_generation.is_none()
-        && subtree.is_none()
-        && previous.as_ref().is_some_and(|entry| {
-            entry
-                .entry
-                .descendants
-                .files
-                .saturating_add(entry.entry.descendants.directories)
-                < preview_limit as u64
-        }) {
-        read.snapshot(&status.root)
-            .ok()
-            .flatten()
-            .filter(|snapshot| snapshot.entries().len() <= preview_limit)
-    } else {
-        None
-    };
     drop(read);
     status.path = scanned_path;
     let mut last_report = Instant::now();
@@ -2492,24 +2474,6 @@ fn refresh(
     let mut changed = false;
     let generation =
         forced_generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
-    let new_builder = |paged_available: bool| {
-        if !preview_enabled || subtree.is_some() {
-            None
-        } else if (forced_generation.is_some() || first_scan) && paged_available {
-            // Fresh scans can stream without first building a large in-memory
-            // frame that can exceed the bridge message limit.
-            None
-        } else if forced_generation.is_some() {
-            Some(ProgressiveSnapshot::new(preview_limit))
-        } else if let Some(previous) = &preview_previous {
-            Some(ProgressiveSnapshot::with_previous(
-                preview_limit,
-                previous.clone(),
-            ))
-        } else {
-            first_scan.then(|| ProgressiveSnapshot::new(preview_limit))
-        }
-    };
     let new_paged = || {
         if preview_enabled && subtree.is_none() {
             match crate::index::preview::PreviewIndex::new_in(
@@ -2527,6 +2491,47 @@ fn refresh(
         }
     };
     let mut paged_builder = new_paged();
+    let preview_previous = if paged_builder.is_none()
+        && preview_enabled
+        && forced_generation.is_none()
+        && subtree.is_none()
+        && previous.as_ref().is_some_and(|entry| {
+            entry
+                .entry
+                .descendants
+                .files
+                .saturating_add(entry.entry.descendants.directories)
+                < preview_limit as u64
+        }) {
+        let read = index.read()?;
+        if read.watermark() == base {
+            read.snapshot(&root)
+                .ok()
+                .flatten()
+                .filter(|snapshot| snapshot.entries().len() <= preview_limit)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let new_builder = |paged_available: bool| {
+        if !preview_enabled || subtree.is_some() || paged_available {
+            // Every full-root scan uses bounded disk-backed pages when
+            // available, including ordinary refreshes. A full snapshot can
+            // otherwise outgrow the bridge or WebSocket before its entry cap.
+            None
+        } else if forced_generation.is_some() {
+            Some(ProgressiveSnapshot::new(preview_limit))
+        } else if let Some(previous) = &preview_previous {
+            Some(ProgressiveSnapshot::with_previous(
+                preview_limit,
+                previous.clone(),
+            ))
+        } else {
+            first_scan.then(|| ProgressiveSnapshot::new(preview_limit))
+        }
+    };
     let mut builder = new_builder(paged_builder.is_some());
     let mut paged_published = false;
     let mut paged_root_observed = false;
@@ -4815,6 +4820,15 @@ mod tests {
 
     #[test]
     fn forced_refresh_starts_with_paged_preview_without_old_entries() {
+        refresh_starts_with_paged_preview_without_old_entries(Some(42));
+    }
+
+    #[test]
+    fn ordinary_refresh_starts_with_paged_preview_without_old_entries() {
+        refresh_starts_with_paged_preview_without_old_entries(None);
+    }
+
+    fn refresh_starts_with_paged_preview_without_old_entries(forced: Option<u64>) {
         let fixture = tempfile::tempdir().unwrap();
         let root = fixture.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -4876,7 +4890,7 @@ mod tests {
             &|_| {},
             &preview,
             false,
-            (inspect_root, false, true, Some(42), 3),
+            (inspect_root, false, true, forced, 3),
         )
         .unwrap();
         let events = events.lock().unwrap();

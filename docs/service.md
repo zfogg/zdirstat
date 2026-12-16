@@ -249,10 +249,12 @@ Walk previews retain the latest state independently for up to 64 roots; if
 their estimated retained size exceeds the bridge's 63 MiB budget, the affected
 preview reports a memory-limit error while indexing continues. A preview that
 exceeds the 16 MiB bridge message limit reports an error without disconnecting
-the indexer and server. Initial walk scans and forced walk refreshes use
+the indexer and server. Initial scans and full-root walk refreshes use
 disk-backed paged previews from their first root observation when temporary
 storage is available, avoiding a large in-memory snapshot frame and exposing
-only newly scanned results.
+only newly scanned results. The committed index remains available until the
+refresh commits; incomplete or inaccessible paths retain their previous
+coverage and staleness in the final committed result.
 While a direct-MFT source starts, CLI loading reports the number of root entries
 checked; it switches to directory-entry counts once the source is ready. The
 root-entry total is unknown until the service can establish the scope.
