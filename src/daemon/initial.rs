@@ -20,10 +20,43 @@ const BATCH: usize = 64;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_ISSUE_EXAMPLES: usize = 3;
 const MAX_ISSUE_PATH_CHARS: usize = 192;
+const MAX_ISSUE_REASON_CHARS: usize = 192;
 const MAX_CHANGED_DIRECTORY_RETRIES: usize = 64;
 
 #[derive(Default)]
 pub(super) struct IssueExamples(Vec<String>);
+
+fn bounded_reason(reason: impl std::fmt::Display) -> String {
+    use std::fmt::Write;
+    struct Limited {
+        text: String,
+        count: usize,
+        truncated: bool,
+    }
+    impl Write for Limited {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            for ch in text.chars().flat_map(char::escape_debug) {
+                if self.count == MAX_ISSUE_REASON_CHARS {
+                    self.truncated = true;
+                    return Err(std::fmt::Error);
+                }
+                self.text.push(ch);
+                self.count += 1;
+            }
+            Ok(())
+        }
+    }
+    let mut limited = Limited {
+        text: String::new(),
+        count: 0,
+        truncated: false,
+    };
+    let _ = write!(&mut limited, "{reason}");
+    if limited.truncated {
+        limited.text.push('…');
+    }
+    limited.text
+}
 
 impl IssueExamples {
     fn add(&mut self, path: &Path, reason: impl std::fmt::Display) {
@@ -47,6 +80,7 @@ impl IssueExamples {
         } else {
             path
         };
+        let reason = bounded_reason(reason);
         let example = format!("{shortened}: {reason}");
         if !self.0.contains(&example) {
             self.0.push(example);
@@ -1157,6 +1191,17 @@ mod tests {
         assert!(message.contains("remain incomplete"));
         assert!(message.contains("changed during scan"));
         assert!(!message.contains("unreadable"));
+
+        let mut hostile_reason = IssueExamples::default();
+        hostile_reason.add(
+            Path::new("problem"),
+            format!("bad\n\u{1b}[2J{}", "z".repeat(1000)),
+        );
+        let message = hostile_reason.failure().to_string();
+        assert!(message.contains("bad\\n\\u{1b}"));
+        assert!(!message.contains('\n'));
+        assert!(!message.contains('\u{1b}'));
+        assert!(message.len() < 512);
     }
 
     #[test]
