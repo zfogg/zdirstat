@@ -795,7 +795,7 @@ fn run_with_observer(
                 status.issues += 1;
                 examples.observe(
                     &directory,
-                    format_args!("{:?}", error.kind()),
+                    format_args!("{:?}: {}", error.kind(), error),
                     status,
                     report,
                 );
@@ -815,7 +815,7 @@ fn run_with_observer(
             if let Some(issue) = errors.first() {
                 examples.observe(
                     &directory,
-                    format_args!("{:?}", issue.kind()),
+                    format_args!("{:?}: {}", issue.kind(), issue),
                     status,
                     report,
                 );
@@ -866,7 +866,7 @@ fn run_with_observer(
                 status.issues += 1;
                 examples.observe(
                     &directory,
-                    format_args!("{:?}", error.kind()),
+                    format_args!("{:?}: {}", error.kind(), error),
                     status,
                     report,
                 );
@@ -898,7 +898,7 @@ fn run_with_observer(
                     status.issues += 1;
                     examples.observe(
                         &directory,
-                        format_args!("{:?}", error.kind()),
+                        format_args!("{:?}: {}", error.kind(), error),
                         status,
                         report,
                     );
@@ -917,7 +917,12 @@ fn run_with_observer(
                 Err(error) => {
                     failed = true;
                     status.issues += 1;
-                    examples.observe(&path, format_args!("{:?}", error.kind()), status, report);
+                    examples.observe(
+                        &path,
+                        format_args!("{:?}: {}", error.kind(), error),
+                        status,
+                        report,
+                    );
                     continue;
                 }
             };
@@ -942,7 +947,7 @@ fn run_with_observer(
                 status.issues += issues.len() as u64;
                 examples.observe(
                     &path,
-                    format_args!("{:?}", issues[0].kind()),
+                    format_args!("{:?}: {}", issues[0].kind(), issues[0]),
                     status,
                     report,
                 );
@@ -1549,7 +1554,10 @@ mod tests {
                     apparent: crate::snapshot::Bytes::Unknown,
                     allocated: crate::snapshot::Bytes::Unknown,
                 };
-                issues.push(io::Error::from(io::ErrorKind::PermissionDenied));
+                issues.push(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "device refused access\nretry",
+                ));
             }
             Ok((observation, issues))
         };
@@ -1605,6 +1613,12 @@ mod tests {
                 )
             };
             assert!(run_once(&mut status).is_err());
+            let detail = status.issue_examples.as_deref().unwrap();
+            assert!(
+                detail.contains("PermissionDenied: device refused access\\nretry"),
+                "{detail}"
+            );
+            assert!(!detail.contains('\n'));
             assert_eq!(
                 status.loading,
                 Some(crate::loading::LoadingProgress {

@@ -2593,7 +2593,7 @@ fn refresh(
             status.issues += 1;
             issue_examples.observe(
                 &issue.path,
-                format_args!("{:?}", issue.kind),
+                format_args!("{:?}: {}", issue.kind, issue.message),
                 status,
                 report,
             );
