@@ -938,22 +938,36 @@ async fn standalone_server_forwards_reconciliation_to_indexer() {
 
 #[tokio::test]
 async fn standalone_indexer_and_server_share_a_custom_database() {
+    check_standalone_indexer_and_server("walk", 700).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn standalone_mft_fallback_forwards_fresh_preview() {
+    check_standalone_indexer_and_server("mft", 80).await;
+}
+
+async fn check_standalone_indexer_and_server(method: &str, count: usize) {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("initial"), b"one").unwrap();
     // The scan must run long enough for a client to receive a live frame.
     fs::create_dir(root.join("bulk")).unwrap();
-    for number in 0..700 {
+    for number in 0..count {
         fs::write(root.join("bulk").join(format!("fixture-{number:04}")), b"x").unwrap();
     }
     let root = fs::canonicalize(root).unwrap();
     let stored_root = dunce::canonicalize(&root).unwrap();
     let data = fixture.path().join("state");
     let database = fixture.path().join("custom").join("index.sqlite3");
+    let mut indexer = binary(fixture.path());
+    if method == "mft" {
+        indexer.env("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND", "40");
+    }
     let _indexer = Server(
-        binary(fixture.path())
-            .args(["index", "--scan-method", "walk", "--root"])
+        indexer
+            .args(["index", "--scan-method", method, "--root"])
             .arg(&root)
             .arg("--data-dir")
             .arg(&data)
@@ -974,7 +988,12 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
                     .unwrap()
                     .is_some()
                 && read
-                    .by_path(&stored_root, &stored_root.join("bulk").join("fixture-0699"))
+                    .by_path(
+                        &stored_root,
+                        &stored_root
+                            .join("bulk")
+                            .join(format!("fixture-{:04}", count - 1)),
+                    )
                     .unwrap()
                     .is_some()
             {
@@ -1051,6 +1070,12 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
             .entries()
             .any(|entry| entry.path == stored_root.join("new"))
     );
+    assert!(
+        snapshot
+            .entries()
+            .any(|entry| entry.path == stored_root.join("initial"))
+    );
+    fs::remove_file(root.join("initial")).unwrap();
 
     // An independently started server must be able to ask the active writer
     // for a new scan and forward that scan's provisional frames.
@@ -1089,12 +1114,52 @@ async fn standalone_indexer_and_server_share_a_custom_database() {
                     page.page.children.iter().all(|entry| !entry.entry.stale),
                     "a fresh cross-process preview must not relabel stale entries as current"
                 );
+                assert!(
+                    page.page
+                        .children
+                        .iter()
+                        .all(|entry| entry.entry.path != stored_root.join("initial")),
+                    "a fresh cross-process preview must not contain a deleted entry"
+                );
                 break;
             }
         }
     })
     .await
     .expect("standalone indexer did not publish the requested preview");
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match client.force_refresh_status(&ticket).await.unwrap().state {
+                zdirstat::api::ForceRefreshState::Pending => {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                zdirstat::api::ForceRefreshState::Complete { .. } => break,
+                zdirstat::api::ForceRefreshState::Failed { message } => {
+                    panic!("forced scan failed: {message}")
+                }
+            }
+        }
+    })
+    .await
+    .expect("standalone forced refresh did not complete");
+    let refreshed = client
+        .snapshot(&root)
+        .await
+        .unwrap()
+        .snapshot
+        .unwrap()
+        .into_snapshot()
+        .unwrap();
+    assert!(
+        !refreshed
+            .entries()
+            .any(|entry| entry.path == stored_root.join("initial"))
+    );
+    assert!(
+        refreshed
+            .entries()
+            .any(|entry| entry.path == stored_root.join("new"))
+    );
 }
 
 #[tokio::test]
