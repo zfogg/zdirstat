@@ -148,8 +148,7 @@ fn open_input(
 pub(super) struct ScanProgress {
     tracker: std::sync::Arc<zdirstat::loading::LoadingTracker>,
     animation: Option<zdirstat::loading::TerminalLoading>,
-    found: u64,
-    sized: u64,
+    counts: zdirstat::loading::ScanCounts,
     used_mft: bool,
     enabled: bool,
 }
@@ -164,49 +163,19 @@ impl ScanProgress {
         Self {
             tracker,
             animation: Some(animation),
-            found: 0,
-            sized: 0,
+            counts: zdirstat::loading::ScanCounts::default(),
             used_mft: false,
             enabled,
         }
     }
 
     pub(super) fn observe(&mut self, event: &ScanEvent<'_>) {
-        use zdirstat::loading::LoadingKind;
-        match event {
-            ScanEvent::MftProgress {
-                processed, total, ..
-            } => self
-                .tracker
-                .update(LoadingKind::Mft, *processed, Some(*total)),
-            ScanEvent::Started(_) => self.tracker.update(
-                LoadingKind::Files,
-                self.sized,
-                Some(self.found.max(self.sized)),
-            ),
-            ScanEvent::Provider("ntfs-mft") => self.used_mft = true,
-            ScanEvent::FileFound => {
-                self.found += 1;
-                self.tracker.update(
-                    LoadingKind::Files,
-                    self.sized,
-                    Some(self.found.max(self.sized)),
-                );
-            }
-            ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
-                self.sized += 1;
-                self.tracker.update(
-                    LoadingKind::Files,
-                    self.sized,
-                    Some(self.found.max(self.sized)),
-                );
-            }
-            ScanEvent::Fallback => {
-                self.found = 0;
-                self.sized = 0;
-                self.tracker.update(LoadingKind::Files, 0, Some(0));
-            }
-            _ => {}
+        if matches!(event, ScanEvent::Provider("ntfs-mft")) {
+            self.used_mft = true;
+        }
+        if let Some(progress) = self.counts.observe(event) {
+            self.tracker
+                .update(progress.kind, progress.completed, progress.total);
         }
     }
 }
@@ -367,7 +336,25 @@ mod tests {
         progress.observe(&ScanEvent::Fallback);
         assert_eq!(progress.tracker.progress().total, Some(0));
         // A provider may publish observations before discovery catches up.
-        progress.sized = 3;
+        let mut observation = zdirstat::scan::Observation {
+            path: PathBuf::from("file"),
+            kind: EntryKind::File,
+            object: None,
+            links: None,
+            bytes: zdirstat::snapshot::ByteSizes {
+                apparent: zdirstat::snapshot::Bytes::Unknown,
+                allocated: zdirstat::snapshot::Bytes::Unknown,
+            },
+            observed_at: std::time::SystemTime::UNIX_EPOCH,
+            modified_at: None,
+            created_at: None,
+        };
+        progress.observe(&ScanEvent::Observed(&observation));
+        assert_eq!(progress.tracker.progress().completed, 0);
+        observation.bytes.apparent = zdirstat::snapshot::Bytes::Known(4);
+        for _ in 0..3 {
+            progress.observe(&ScanEvent::Observed(&observation));
+        }
         progress.observe(&ScanEvent::FileFound);
         let files = progress.tracker.progress();
         assert_eq!((files.completed, files.total), (3, Some(3)));
