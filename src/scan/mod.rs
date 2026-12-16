@@ -44,6 +44,7 @@ mod parallel;
 pub use dust_adapter::DustSnapshotProvider;
 pub mod preview;
 pub mod progressive;
+mod root_preview;
 #[cfg(windows)]
 mod windows_dirinfo;
 #[cfg(windows)]

@@ -71,10 +71,15 @@ staging and the CLI's existing snapshot memory limits. Redirected output and
 older-server fallbacks still buffer the snapshot before rendering.
 Interactive local filesystem scans also show provisional root pages as files
 are discovered. The page is bounded and labeled if the root has more children
-than fit; the final result still comes from the completed scan. If the private
-temporary preview database would be inside the scanned root, the CLI uses its
-normal progress display without a map preview so its own staging files cannot
-alter the scan result. This currently includes filesystem-root scans.
+than fit; the final result still comes from the completed scan. If temporary
+staging would be inside the scanned root, the preview uses a bounded in-memory
+projection instead. It attributes each identified object to its
+lexicographically smallest observed path and adjusts that attribution if an
+earlier hard link appears.
+Provisional totals omit unknown identities and objects beyond the 250,000-object
+or 64 MiB path budgets; affected frames are labeled partial. If more than 64
+unavailable paths or 1 MiB of their paths need to be tracked, the provisional
+map clears while the scan and progress display continue.
 Interactive server `--refresh-index` reads show only the new scan's provisional
 results, including bounded directory-page previews for large scans. A refresh
 whose final result exceeds the CLI snapshot limit still needs the TUI's paged

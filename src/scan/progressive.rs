@@ -69,8 +69,8 @@ pub struct LoadingScan {
     worker: Option<JoinHandle<()>>,
 }
 
-/// A filesystem scan that stages its provisional tree on disk and publishes
-/// bounded root pages. The final snapshot comes from the scanner itself.
+/// A filesystem scan that publishes bounded root pages. The final snapshot
+/// comes from the scanner itself.
 pub struct LoadingScanSource {
     pub root: PathBuf,
     pub ntfs_mft: bool,
@@ -78,8 +78,48 @@ pub struct LoadingScanSource {
     pub apparent_only: bool,
 }
 
-/// Signals that disk staging would become part of the scan itself.
-pub const PREVIEW_INSIDE_ROOT: &str = "temporary scan preview is inside the scanned root";
+/// A memory-only preview omits file sizes when identity or its budget is unavailable.
+pub const MEMORY_PREVIEW_PARTIAL_MESSAGE: &str = super::root_preview::PARTIAL_MESSAGE;
+
+enum ScanPreview {
+    Disk(Box<crate::index::preview::PreviewIndex>),
+    Memory(Box<super::root_preview::RootPreview>),
+}
+
+impl ScanPreview {
+    fn new(root: &std::path::Path) -> io::Result<Self> {
+        let parent = crate::index::preview::PreviewIndex::default_staging_parent()?;
+        if preview_is_inside_root(root, &parent)? {
+            return Ok(Self::Memory(Box::new(
+                super::root_preview::RootPreview::new(root.to_owned()),
+            )));
+        }
+        let preview = crate::index::preview::PreviewIndex::new(root.to_owned())?;
+        if preview_is_inside_root(root, &preview.database())? {
+            return Ok(Self::Memory(Box::new(
+                super::root_preview::RootPreview::new(root.to_owned()),
+            )));
+        }
+        Ok(Self::Disk(Box::new(preview)))
+    }
+
+    fn accept(&mut self, event: ScanEvent<'_>) -> io::Result<bool> {
+        match self {
+            Self::Disk(preview) => {
+                preview.accept(event)?;
+                Ok(true)
+            }
+            Self::Memory(preview) => preview.accept(event),
+        }
+    }
+
+    fn snapshot(&mut self, generation: u64) -> io::Result<Option<Snapshot>> {
+        match self {
+            Self::Disk(preview) => preview.root_snapshot(generation),
+            Self::Memory(preview) => preview.snapshot(),
+        }
+    }
+}
 
 fn preview_is_inside_root(root: &std::path::Path, database: &std::path::Path) -> io::Result<bool> {
     let root = std::fs::canonicalize(root)?;
@@ -132,20 +172,7 @@ impl LoadingScanSource {
             flow::{InputFlowThrottle, TimedGate},
             loading::{LoadingKind, LoadingProgress},
         };
-        let parent = crate::index::preview::PreviewIndex::default_staging_parent()?;
-        if preview_is_inside_root(&self.root, &parent)? {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                PREVIEW_INSIDE_ROOT,
-            ));
-        }
-        let mut preview = crate::index::preview::PreviewIndex::new(self.root.clone())?;
-        if preview_is_inside_root(&self.root, &preview.database())? {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                PREVIEW_INSIDE_ROOT,
-            ));
-        }
+        let mut preview = ScanPreview::new(&self.root)?;
         let scan = LoadingScan::start_with_apparent(
             self.root.clone(),
             self.ntfs_mft,
@@ -156,10 +183,20 @@ impl LoadingScanSource {
         let mut generation = 0;
         let mut found = 0u64;
         let mut sized = 0u64;
+        let mut invalid = false;
         loop {
             let event = match scan.try_recv() {
                 Ok(event) => event,
                 Err(mpsc::TryRecvError::Empty) => {
+                    if gate.take_ready(std::time::Instant::now())
+                        && let Some(snapshot) = preview.snapshot(generation)?
+                        && publish(Some(snapshot)).is_break()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "scan preview cancelled",
+                        ));
+                    }
                     thread::sleep(Duration::from_millis(5));
                     continue;
                 }
@@ -172,7 +209,8 @@ impl LoadingScanSource {
                     generation = *next;
                     found = 0;
                     sized = 0;
-                    preview = crate::index::preview::PreviewIndex::new(self.root.clone())?;
+                    preview = ScanPreview::new(&self.root)?;
+                    invalid = false;
                     if publish(None).is_break() {
                         return Err(io::Error::new(
                             io::ErrorKind::Interrupted,
@@ -254,14 +292,25 @@ impl LoadingScanSource {
             if let Some(event) = borrowed {
                 let changed = matches!(
                     event,
-                    ScanEvent::Observed(_) | ScanEvent::DirectoryFinished { .. }
+                    ScanEvent::Observed(_)
+                        | ScanEvent::DirectoryFinished { .. }
+                        | ScanEvent::Issue(_)
                 );
-                preview.accept(event)?;
+                let valid = preview.accept(event)?;
+                if !valid && !invalid {
+                    invalid = true;
+                    if publish(None).is_break() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "scan preview cancelled",
+                        ));
+                    }
+                }
                 if changed {
                     gate.changed();
                 }
                 if gate.take_ready(std::time::Instant::now())
-                    && let Some(snapshot) = preview.root_snapshot(generation)?
+                    && let Some(snapshot) = preview.snapshot(generation)?
                     && publish(Some(snapshot)).is_break()
                 {
                     return Err(io::Error::new(

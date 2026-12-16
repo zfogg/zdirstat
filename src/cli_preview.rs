@@ -93,7 +93,21 @@ impl CliPreview {
             execute!(out, Hide)?;
         }
         let ((width, height), pixels) = crate::terminal_viewport();
-        let map_height = height.saturating_sub(1);
+        let limited = snapshot.issues().iter().any(|issue| {
+            issue.message == zdirstat::index::preview::ROOT_PAGE_LIMIT_MESSAGE
+                || issue.message == zdirstat::tui::PREVIEW_PAGE_LIMIT_MESSAGE
+        });
+        let incomplete = snapshot.issues().iter().any(|issue| {
+            issue.message == zdirstat::scan::progressive::MEMORY_PREVIEW_PARTIAL_MESSAGE
+        });
+        let label = match (limited, incomplete) {
+            (true, true) => "[partial,page] ",
+            (true, false) => "[page] ",
+            (false, true) => "[partial] ",
+            (false, false) => "",
+        };
+        let warning_row = !label.is_empty() && height >= 3;
+        let map_height = height.saturating_sub(1 + u16::from(warning_row));
         if width == 0 || map_height == 0 {
             return Ok(());
         }
@@ -140,26 +154,23 @@ impl CliPreview {
             completed: snapshot.root().descendants.files,
             total: None,
         };
-        let limited = snapshot.issues().iter().any(|issue| {
-            issue.message == zdirstat::index::preview::ROOT_PAGE_LIMIT_MESSAGE
-                || issue.message == zdirstat::tui::PREVIEW_PAGE_LIMIT_MESSAGE
-        });
-        let prefix = if limited {
-            &"[page] "[..usize::from(width.saturating_sub(1)).min(7)]
-        } else {
-            ""
-        };
+        let prefix = &label[..usize::from(width.saturating_sub(1)).min(label.len())];
+        if warning_row {
+            execute!(out, MoveTo(0, map_height), Clear(ClearType::CurrentLine))?;
+            out.write_all(prefix.as_bytes())?;
+        }
+        let inline_prefix = if warning_row { "" } else { prefix };
         let line = zdirstat::loading::progress_line_for_width(
             progress,
             self.frame,
             matches!(self.glyphs, Glyphs::Utf8),
-            usize::from(width.saturating_sub(1)).saturating_sub(prefix.len()),
+            usize::from(width.saturating_sub(1)).saturating_sub(inline_prefix.len()),
         );
         self.frame = self.frame.wrapping_add(1);
-        execute!(out, MoveTo(0, map_height), Clear(ClearType::CurrentLine))?;
-        out.write_all(prefix.as_bytes())?;
+        execute!(out, MoveTo(0, height - 1), Clear(ClearType::CurrentLine))?;
+        out.write_all(inline_prefix.as_bytes())?;
         out.write_all(line.as_bytes())?;
-        execute!(out, MoveTo(0, map_height))?;
+        execute!(out, MoveTo(0, height - 1))?;
         out.flush()?;
         Ok(())
     }

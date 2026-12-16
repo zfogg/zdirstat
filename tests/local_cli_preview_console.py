@@ -95,18 +95,19 @@ def main():
             raise TimeoutError("contained-staging scan did not finish")
         if (
             contained.exitstatus != 0
-            or "\x1b[?1049h" in contained_output
+            or "\x1b[?1049h" not in contained_output
+            or "\x1b[?1049l" not in contained_output
             or "zdirstat-preview" in contained_output
         ):
             raise RuntimeError(
-                f"contained staging did not fall back: {contained_output!r}"
+                f"contained staging preview failed: {contained_output!r}"
             )
         if any("zdirstat-preview" in entry.name for entry in root.iterdir()):
             raise RuntimeError(
                 "temporary preview directory remained inside the scanned root"
             )
         print(
-            "PASS: local CLI preview, terminal restoration, redirected output and staging guard"
+            "PASS: local CLI previews, terminal restoration, redirected output and memory staging"
         )
 
 

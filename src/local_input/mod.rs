@@ -81,12 +81,6 @@ pub(super) fn open_with_preview(
     match result {
         Ok(snapshot) => Ok(snapshot),
         Err(error) => match error.downcast::<io::Error>() {
-            Ok(error)
-                if error.kind() == io::ErrorKind::Unsupported
-                    && error.to_string() == zdirstat::scan::progressive::PREVIEW_INSIDE_ROOT =>
-            {
-                open_with_options(requested, ntfs_mft, unicode, apparent_only)
-            }
             Ok(error) => Err(path_error("scan", &path, *error)),
             Err(error) => Err(format!("scan {path:?}: {error}").into()),
         },
