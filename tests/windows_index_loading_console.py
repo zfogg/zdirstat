@@ -28,14 +28,16 @@ def main():
         temp = pathlib.Path(temporary)
         root = temp / "root"
         root.mkdir()
-        sample = root / "sample.txt"
-        sample.write_bytes(b"x" * 32)
         busy = "--busy-race" in sys.argv[2:]
         no_directory = "--legacy-no-directory" in sys.argv[2:]
         live_cli = "--live-cli" in sys.argv[2:]
         race = (
             busy or "--revision-race" in sys.argv[2:] or "--legacy-race" in sys.argv[2:]
         )
+        selected = root / "selected" if race else root
+        selected.mkdir(exist_ok=True)
+        sample = selected / "sample.txt"
+        sample.write_bytes(b"x" * 32)
         expected_size = "66 B" if busy else "64 B" if race else "32 B"
         race_enabled = threading.Event()
         race_done = threading.Event()
@@ -225,7 +227,7 @@ def main():
                         "apparent",
                         "--glyphs",
                         "utf8",
-                        str(root),
+                        str(selected),
                     ]
                 ),
                 dimensions=(35, 100),
@@ -286,7 +288,7 @@ def main():
                         "apparent",
                         "--glyphs",
                         "utf8",
-                        str(root),
+                        str(selected),
                     ]
                 ),
                 dimensions=(35, 100),
