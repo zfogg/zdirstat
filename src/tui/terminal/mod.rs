@@ -5089,6 +5089,10 @@ where
         None => (None, None, None),
     };
     let mut live_state = LiveView::default();
+    // The preview has its own renderer and state: its IDs must never become
+    // the committed map's navigation or cleanup evidence.
+    let mut paged_preview_app: Option<MapApp<'static, TerminalMapSource>> = None;
+    let mut paged_preview_palette = None::<TerminalPalette>;
     let mut local_scan_state: Option<LocalScanView> = workspace
         .as_ref()
         .and_then(|workspace| workspace.local_scan.as_ref())
@@ -7039,6 +7043,34 @@ where
             redraw_gate.changed();
         }
         if dirty && redraw_gate.take_ready(now) {
+            let paged_preview = workspace.as_ref().and_then(|workspace| {
+                workspace
+                    .paged_view
+                    .preview
+                    .as_ref()
+                    .map(|(_, snapshot)| Arc::clone(snapshot))
+            });
+            match (paged_preview, palette) {
+                (Some(snapshot), Some(current_palette)) => {
+                    if paged_preview_palette != Some(current_palette) || paged_preview_app.is_none()
+                    {
+                        let mut preview_options = options;
+                        preview_options.read_only = true;
+                        paged_preview_app = Some(MapApp::shared(
+                            snapshot,
+                            preview_options,
+                            TerminalMapSource::new(current_palette),
+                        ));
+                        paged_preview_palette = Some(current_palette);
+                    } else if let Some(preview) = &mut paged_preview_app {
+                        preview.replace_snapshot(snapshot);
+                    }
+                }
+                _ => {
+                    paged_preview_app = None;
+                    paged_preview_palette = None;
+                }
+            }
             if let (Some(snapshot), Some(app)) = (
                 local_scan_state
                     .as_ref()
@@ -7283,7 +7315,14 @@ where
                         }
                         Ok(())
                     } else if let Some(app) = &mut app {
-                        app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
+                        if let Some(preview) = &mut paged_preview_app
+                            && let Some((committed, label, preview_area)) = paged_preview_layout(body)
+                        {
+                            body = committed;
+                            draw_paged_preview(frame, app, preview, committed, label, preview_area, aspect)?;
+                        } else {
+                            app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
+                        }
                         if let Some(scan) = local_scan_state.as_ref().filter(|scan| scan.active || scan.problem.is_some())
                             && body.height > 0
                         {
@@ -8590,6 +8629,53 @@ fn draw_candidate_message(
             Paragraph::new(crate::map::escape_label(message.as_ref(), glyphs)),
             row,
         );
+    }
+}
+
+/// Keep the interactive committed map visible while showing provisional data.
+fn draw_paged_preview<R: FrameSource>(
+    frame: &mut ratatui::Frame<'_>,
+    committed_app: &mut MapApp<'_, R>,
+    preview_app: &mut MapApp<'_, TerminalMapSource>,
+    committed: Rect,
+    label: Rect,
+    preview: Rect,
+    aspect: f64,
+) -> io::Result<()> {
+    committed_app
+        .draw_in(frame, committed, aspect)
+        .map_err(io::Error::other)?;
+    frame.render_widget(Paragraph::new("Scanning preview (read-only)"), label);
+    preview_app
+        .draw_in(frame, preview, aspect)
+        .map_err(io::Error::other)
+}
+
+fn paged_preview_layout(area: Rect) -> Option<(Rect, Rect, Rect)> {
+    if area.width >= 80 && area.height >= 4 {
+        let width = area.width / 2;
+        let committed = Rect::new(area.x, area.y, width, area.height);
+        let label = Rect::new(area.x.saturating_add(width), area.y, area.width - width, 1);
+        let preview = Rect::new(
+            label.x,
+            area.y.saturating_add(1),
+            label.width,
+            area.height - 1,
+        );
+        Some((committed, label, preview))
+    } else if area.width > 0 && area.height >= 6 {
+        let height = area.height / 2;
+        let committed = Rect::new(area.x, area.y, area.width, height);
+        let label = Rect::new(area.x, area.y.saturating_add(height), area.width, 1);
+        let preview = Rect::new(
+            area.x,
+            label.y.saturating_add(1),
+            area.width,
+            area.height - height - 1,
+        );
+        Some((committed, label, preview))
+    } else {
+        None
     }
 }
 

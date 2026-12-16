@@ -12,6 +12,73 @@ use crate::{
 };
 
 #[test]
+fn paged_scan_preview_renders_separately_from_the_interactive_map() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let temp = tempfile::tempdir().unwrap();
+    let committed_root = temp.path().join("committed");
+    let preview_root = temp.path().join("preview");
+    fs::create_dir(&committed_root).unwrap();
+    fs::create_dir(&preview_root).unwrap();
+    fs::write(committed_root.join("existing"), b"old").unwrap();
+    fs::write(preview_root.join("discovered"), b"new").unwrap();
+    let committed = Arc::new(NativeSnapshotProvider.open(&committed_root).unwrap());
+    let preview = Arc::new(NativeSnapshotProvider.open(&preview_root).unwrap());
+    let palette = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::Monochrome,
+    };
+    let mut committed_app = MapApp::shared(
+        committed.clone(),
+        Options::default(),
+        TerminalMapSource::new(palette),
+    );
+    let mut options = Options::default();
+    options.read_only = true;
+    let mut preview_app = MapApp::shared(preview, options, TerminalMapSource::new(palette));
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let (left, label, right) = paged_preview_layout(Rect::new(0, 0, 100, 30)).unwrap();
+    terminal
+        .draw(|frame| {
+            draw_paged_preview(
+                frame,
+                &mut committed_app,
+                &mut preview_app,
+                left,
+                label,
+                right,
+                2.0,
+            )
+            .unwrap()
+        })
+        .unwrap();
+    assert_eq!(committed_app.painted.area, Some(left));
+    assert_eq!(preview_app.painted.area, Some(right));
+    assert_eq!(committed_app.snapshot.root().path, committed.root().path);
+    let selected = committed_app.state.selection();
+    committed_app
+        .event(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: right.x + right.width / 2,
+                row: right.y + right.height / 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            left,
+            2.0,
+        )
+        .unwrap();
+    assert_eq!(committed_app.state.selection(), selected);
+    assert!(committed_app.drag.is_none());
+    let text: String = (label.x..label.right())
+        .map(|x| terminal.backend().buffer()[(x, label.y)].symbol())
+        .collect();
+    assert!(text.contains("Scanning preview"));
+    let (top, title, bottom) = paged_preview_layout(Rect::new(0, 0, 35, 14)).unwrap();
+    assert!(top.bottom() <= title.y && title.bottom() <= bottom.y);
+    assert!(paged_preview_layout(Rect::new(0, 0, 20, 5)).is_none());
+}
+
+#[test]
 fn stale_local_view_revokes_cleanup_authority_and_quarantines_marks() {
     use crate::snapshot::LocalSnapshotProvider;
     let temp = tempfile::tempdir().unwrap();
@@ -340,6 +407,43 @@ mod paged_host_races {
         let map = app.unwrap();
         assert_eq!(map.state.root(), EntryId(2));
         assert_eq!(map.revision, Some(Revision(7)));
+    }
+
+    #[test]
+    fn paged_preview_does_not_replace_committed_identity_or_selection() {
+        let committed = snapshot(true);
+        let provisional = snapshot(true);
+        let page = frame(&committed, EntryId(1), 1);
+        let mut map = app(committed.clone());
+        map.state.select(crate::map::TileId::Entry(EntryId(2)));
+        let mut app = Some(map);
+        let mut workspace = Workspace {
+            paged_view: view(page.clone()),
+            ..Workspace::default()
+        };
+        let mut next = view(page);
+        next.preview = Some((5, provisional));
+        let mut live = LiveView::default();
+        let mut dirty = false;
+        assert!(
+            !accept_paged_view(
+                &mut workspace,
+                &mut app,
+                &mut live,
+                next,
+                "test",
+                &mut dirty
+            )
+            .unwrap()
+        );
+        let map = app.unwrap();
+        assert_eq!(map.revision, Some(Revision(1)));
+        assert_eq!(
+            map.state.selection(),
+            Some(crate::map::TileId::Entry(EntryId(2)))
+        );
+        assert!(workspace.paged_view.preview.is_some());
+        assert!(dirty);
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
