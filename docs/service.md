@@ -101,6 +101,9 @@ On Windows the system executable defaults to
 `%ProgramFiles%\zdirstat\bin\zdirstat.exe`; `service install
 --system-install-dir PATH` chooses another protected directory. The installer
 checks its ownership and write permissions before copying the executable.
+On reinstall, pass `--system-install-dir` again to retain a custom directory;
+omitting it selects the default and relocates the existing installation. The
+previous executable is retained.
 System state is under the protected LocalSystem profile at
 `%WINDIR%\System32\config\systemprofile\AppData\Local\zdirstat`.
 When reinstalling an older Windows system service, the installer checks the
