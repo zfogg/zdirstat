@@ -2611,6 +2611,80 @@ impl TotalsStore {
 }
 
 impl ProvisionalTotals {
+    /// Apply a bounded set of newly settled hard-link owners to the existing
+    /// directory contributions. The caller must ensure each owner is settled
+    /// only once and invalidate the generation if settlement cannot commit.
+    #[allow(dead_code)]
+    fn settle_hardlinks(
+        &mut self,
+        source: &impl FencedMft,
+        charges: &[super::direct_traversal_stage::LinkCharge],
+        allow_observed: bool,
+        cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+    ) -> io::Result<()> {
+        use crate::snapshot::Bytes;
+        if charges.is_empty() || charges.len() > 512 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid MFT settlement batch",
+            ));
+        }
+        let mut replacements = std::collections::BTreeMap::new();
+        let mut identities = HashSet::new();
+        for charge in charges {
+            check_request_cancelled(cancelled)?;
+            if !identities.insert(charge.identity) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate MFT settlement identity",
+                ));
+            }
+            if !charge.consistent {
+                continue;
+            }
+            let id = charge.parent.0;
+            if let std::collections::btree_map::Entry::Vacant(entry) = replacements.entry(id) {
+                entry.insert(
+                    self.store
+                        .get(id)?
+                        .ok_or_else(|| io::Error::other("MFT settlement parent missing"))?
+                        .direct_files,
+                );
+            }
+            let totals = replacements.get_mut(&id).expect("parent was inserted");
+            for (bytes, sum, known) in [
+                (
+                    charge.bytes.apparent,
+                    &mut totals.apparent,
+                    &mut totals.apparent_known,
+                ),
+                (
+                    charge.bytes.allocated,
+                    &mut totals.allocated,
+                    &mut totals.allocated_known,
+                ),
+            ] {
+                if let Bytes::Known(value) | Bytes::Partial(value) = bytes {
+                    *sum = sum
+                        .checked_add(value)
+                        .ok_or_else(|| io::Error::other("MFT settlement byte overflow"))?;
+                    *known = known
+                        .checked_add(1)
+                        .ok_or_else(|| io::Error::other("MFT settlement count overflow"))?;
+                }
+            }
+        }
+        if replacements.is_empty() {
+            return Ok(());
+        }
+        self.replace_direct_files_checked(
+            source,
+            &replacements.into_iter().collect::<Vec<_>>(),
+            allow_observed,
+            cancelled,
+        )
+    }
+
     /// Replace the direct-file contribution of a completely re-enumerated
     /// directory. The caller must verify directory identity and completeness;
     /// a matching checkpoint alone does not establish journal continuity.
@@ -9731,6 +9805,78 @@ mod tests {
             raw.page(2, None, 1, 1, &mut || ControlFlow::Continue(()))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn hardlink_settlement_updates_owner_ancestors_once() {
+        use super::super::direct_traversal_stage::LinkCharge;
+        use crate::snapshot::{ByteSizes, Bytes, EntryId, EntryKind};
+        let source = source();
+        for temporary in [false, true] {
+            let checkpoint = source.checkpoint().unwrap();
+            let mut totals = if temporary {
+                ProvisionalTotals::temporary(checkpoint).unwrap()
+            } else {
+                ProvisionalTotals::new(checkpoint, 4).unwrap()
+            };
+            let make = |id, parent, kind, links| ObservedLink {
+                id,
+                parent_id: parent,
+                link: LinkIdentity {
+                    parent,
+                    reference: id,
+                    name: format!("entry-{id}").into(),
+                },
+                observation: crate::scan::Observation {
+                    path: std::env::temp_dir().join(format!("entry-{id}")),
+                    kind,
+                    object: None,
+                    links,
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(100),
+                        allocated: Bytes::Known(64),
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                },
+            };
+            for (sequence, item) in [
+                make(2, 1, EntryKind::Directory, None),
+                make(3, 1, EntryKind::Directory, None),
+                make(4, 2, EntryKind::File, Some(2)),
+                make(5, 3, EntryKind::File, Some(2)),
+            ]
+            .iter()
+            .enumerate()
+            {
+                totals.apply(sequence as u64 + 1, item).unwrap();
+            }
+            let charge = LinkCharge {
+                identity: [1; 24],
+                parent: EntryId(2),
+                bytes: ByteSizes {
+                    apparent: Bytes::Known(100),
+                    allocated: Bytes::Known(64),
+                },
+                consistent: true,
+            };
+            totals
+                .settle_hardlinks(&source, &[charge], false, &mut || ControlFlow::Continue(()))
+                .unwrap();
+            assert_eq!(
+                totals.get(&source, 1).unwrap().unwrap().1.apparent,
+                Bytes::Partial(100)
+            );
+            assert_eq!(
+                totals.get(&source, 2).unwrap().unwrap().1.allocated,
+                Bytes::Partial(64)
+            );
+            assert_eq!(
+                totals.get(&source, 3).unwrap().unwrap().1.apparent,
+                Bytes::Unknown
+            );
+        }
     }
 
     #[test]
