@@ -2943,7 +2943,11 @@ fn submit_reporting(
         });
         let on_retry = |error: &service::RunError| {
             let mut retry = retry_error.lock().unwrap();
-            let detail = format!("Index commit retrying: {}", initial::bounded_reason(error));
+            let retry_detail = format!("Index commit retrying: {}", initial::bounded_reason(error));
+            let detail = status.error.as_ref().map_or_else(
+                || retry_detail.clone(),
+                |previous| format!("{previous}. {retry_detail}"),
+            );
             *retry = Some(detail.clone());
             let mut report = status.clone();
             report.error = Some(detail);
@@ -2994,7 +2998,7 @@ mod tests {
                 observed: 1,
                 issues: 0,
                 last_completed: None,
-                error: None,
+                error: Some("earlier scan failure".into()),
                 issue_examples: None,
                 catch_up: false,
                 loading: None,
@@ -3015,12 +3019,17 @@ mod tests {
             let status = received
                 .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .expect("retry was not reported");
-            if status.error.is_some() {
+            if status
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("Index commit retrying:"))
+            {
                 break status;
             }
         };
         let message = reported.error.as_ref().expect("retry detail was missing");
-        assert!(message.starts_with("Index commit retrying:"), "{message}");
+        assert!(message.contains("earlier scan failure"), "{message}");
+        assert!(message.contains("Index commit retrying:"), "{message}");
         assert_eq!(
             crate::api::Progress::from(reported).phase,
             crate::api::RefreshPhase::Committing
