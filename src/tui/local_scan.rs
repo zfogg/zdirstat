@@ -384,17 +384,31 @@ async fn forward_direct_live<S>(
     futures_util::pin_mut!(events);
     let mut finished = false;
     let mut pending = PendingDirectFollow::default();
+    let mut received_since_yield = 0;
     let mut tick = tokio::time::interval(PREVIEW_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tick.tick().await;
     loop {
         tokio::select! {
             biased;
+            // A continuously ready stream must not starve the publication
+            // deadline and overflow the bounded pending batch.
+            _ = tick.tick(), if !pending.batches.is_empty() => {
+                if flush_direct_live(&mut pending, &sender).is_err() {
+                    invalid.store(true, Ordering::Release);
+                    return;
+                }
+            }
             event = events.next() => match event {
                 Some(Ok(DirectLiveEvent::Batch { entries, directories, .. })) => {
                     if pending.push(entries, directories).is_err() {
                         invalid.store(true, Ordering::Release);
                         return;
+                    }
+                    received_since_yield += 1;
+                    if received_since_yield == 64 {
+                        received_since_yield = 0;
+                        tokio::task::yield_now().await;
                     }
                 }
                 Some(Ok(DirectLiveEvent::Finished { .. })) => {
@@ -429,12 +443,6 @@ async fn forward_direct_live<S>(
                     return;
                 }
             },
-            _ = tick.tick(), if !pending.batches.is_empty() => {
-                if flush_direct_live(&mut pending, &sender).is_err() {
-                    invalid.store(true, Ordering::Release);
-                    return;
-                }
-            }
         }
     }
 }
@@ -3510,6 +3518,54 @@ mod tests {
         assert!(finished);
         assert!(batches < 120, "events were not coalesced");
         assert_eq!(latest, Some(Bytes::Known(120)));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_live_drains_when_input_is_continuously_ready() {
+        use super::*;
+        use crate::api::{Error, direct_live::DirectLiveEvent};
+
+        // Every poll is ready, including after the timer is due. The short
+        // delay lets the timer expire before the bounded directory queue fills.
+        let events = futures_util::stream::unfold(0_u64, |sequence| async move {
+            let event = if sequence < 600 {
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(DirectLiveEvent::Batch {
+                    sequence,
+                    entries: Vec::new(),
+                    directories: vec![crate::api::direct_mft::DirectoryProgress {
+                        id: EntryId(1),
+                        descendants: Counts::default(),
+                        subtree_bytes: ByteSizes {
+                            apparent: Bytes::Partial(0),
+                            allocated: Bytes::Partial(0),
+                        },
+                    }],
+                })
+            } else if sequence == 600 {
+                Ok(DirectLiveEvent::Finished { sequence })
+            } else if sequence == 601 {
+                Err(Error::Disconnected)
+            } else {
+                return None;
+            };
+            Some((event, sequence + 1))
+        });
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let invalid = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(forward_direct_live(events, sender, invalid.clone()));
+        let mut count = 0;
+        while let Some(event) = receiver.recv().await {
+            match event {
+                Ok(ForwardedDirectEvent::Batches(pending)) => count += pending.directories,
+                Ok(ForwardedDirectEvent::Finished) => {}
+                Err(Error::Disconnected) => break,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        task.await.unwrap();
+        assert!(!invalid.load(Ordering::Acquire));
+        assert_eq!(count, 600);
     }
 
     #[tokio::test]
