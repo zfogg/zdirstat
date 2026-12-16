@@ -4919,6 +4919,7 @@ impl DirectRequestSender {
             use std::sync::atomic::Ordering;
             stopped.load(Ordering::Acquire)
                 || startup.phase.load(Ordering::Acquire) != DIRECT_READY
+                || startup.migration_incomplete.load(Ordering::Acquire)
                 || fence
                     .as_ref()
                     .is_some_and(|(signal, baseline)| signal.ensure_unchanged(*baseline).is_err())

@@ -274,6 +274,12 @@ async fn run(
                         "direct MFT follow batch exceeds its limit",
                     ));
                 }
+                if entries
+                    .iter()
+                    .any(|entry| !metadata_complete_for_migration(entry))
+                {
+                    source.mark_migration_incomplete();
+                }
                 // Keep the already-read file entries while a concurrent
                 // request temporarily occupies the directory-update queue.
                 let directories =
@@ -699,7 +705,22 @@ mod tests {
                 limit: usize,
                 cancelled: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<IndexedEntry>>> {
-                self.source.scan_next(work, limit, cancelled)
+                let mut entries = self.source.scan_next(work, limit, cancelled)?;
+                if let Some(entries) = &mut entries {
+                    for entry in entries {
+                        entry.entry.object = Some(crate::snapshot::ObjectId {
+                            volume: 1,
+                            file: u128::from(entry.entry.id.0),
+                        });
+                        entry.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+                        entry.entry.observed_bytes = ByteSizes {
+                            apparent: Bytes::Known(2),
+                            allocated: Bytes::Known(4),
+                        };
+                        entry.links = Some(1);
+                    }
+                }
+                Ok(entries)
             }
             fn follow_next(
                 &mut self,
@@ -712,7 +733,15 @@ mod tests {
                 if std::mem::replace(&mut self.sent, true) {
                     Ok(None)
                 } else {
-                    Ok(Some(vec![entry(2)]))
+                    let mut linked = entry(2);
+                    linked.entry.object = Some(crate::snapshot::ObjectId { volume: 1, file: 2 });
+                    linked.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+                    linked.entry.observed_bytes = ByteSizes {
+                        apparent: Bytes::Known(2),
+                        allocated: Bytes::Known(4),
+                    };
+                    linked.links = Some(2);
+                    Ok(Some(vec![linked]))
                 }
             }
             fn lookup(&self, _: u64) -> io::Result<Observation> {
@@ -762,6 +791,10 @@ mod tests {
             finished.as_ref(),
             DirectLiveEvent::Finished { sequence: 1 }
         ));
+        assert!(source.migration_metadata_complete());
+        source.mark_test_fenced();
+        let retirement_guard = source.retirement_guard().unwrap();
+        assert!(!retirement_guard());
         let next = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
             .await
             .unwrap()
@@ -769,6 +802,8 @@ mod tests {
         assert!(
             matches!(next.as_ref(), DirectLiveEvent::Batch { sequence: 2, entries, .. } if entries.len() == 1 && entries[0].entry.id == EntryId(2))
         );
+        assert!(!source.migration_metadata_complete());
+        assert!(retirement_guard());
         source.shutdown();
         worker.join().unwrap().unwrap();
     }

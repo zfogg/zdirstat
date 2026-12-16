@@ -684,12 +684,16 @@ async fn retire_legacy_for_direct(
     if sender.startup_status().continuity != api::direct_mft::DirectContinuity::Fenced {
         return Err("direct MFT continuity is not established".into());
     }
+    if !sender.migration_metadata_complete() {
+        return Err("direct MFT metadata is incomplete".into());
+    }
     let observed = sender
         .retirement_guard()
         .map_err(|error| error.to_string())?;
     let fenced = sender.clone();
     let source_guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
         fenced.startup_status().continuity != api::direct_mft::DirectContinuity::Fenced
+            || !fenced.migration_metadata_complete()
             || observed()
     });
     retire_legacy_verified(walk, root, expected, sender, stop, source_guard).await
