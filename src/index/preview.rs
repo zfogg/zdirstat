@@ -868,6 +868,21 @@ impl PreviewIndex {
         self.revision
     }
 
+    /// Start a new progress pass without discarding the provisional tree.
+    /// A new epoch prevents clients from comparing its reset counters with
+    /// the preceding discovery pass.
+    pub(crate) fn reset_progress(&mut self) -> io::Result<()> {
+        self.epoch = NEXT_EPOCH
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| io::Error::other("preview epoch exhausted"))?;
+        self.files_found = 0;
+        self.files_sized = 0;
+        self.discovery_complete = false;
+        Ok(())
+    }
+
     pub fn accept(&mut self, event: ScanEvent<'_>) -> io::Result<()> {
         match event {
             ScanEvent::FileFound => {
@@ -1355,6 +1370,25 @@ mod tests {
         let registry = PreviewRegistry::default();
         registry.publish(first.clone()).unwrap();
         registry.publish(complete).unwrap();
+        assert!(registry.publish(first.clone()).is_err());
+        preview.reset_progress().unwrap();
+        let recheck = preview.publish(7, Revision(0)).unwrap();
+        assert_ne!(recheck.epoch, first.epoch);
+        assert_eq!(
+            (
+                recheck.files_sized,
+                recheck.files_found,
+                recheck.discovery_complete
+            ),
+            (0, 0, false)
+        );
+        let page = recheck.directory(None, None, None, 10).unwrap().unwrap();
+        assert!(
+            page.children
+                .iter()
+                .any(|entry| entry.entry.path == root.join("one"))
+        );
+        registry.publish(recheck).unwrap();
         assert!(registry.publish(first.clone()).is_err());
         let mut replacement = PreviewIndex::new(root).unwrap();
         let fresh = replacement.publish(7, Revision(0)).unwrap();

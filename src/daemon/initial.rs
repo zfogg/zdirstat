@@ -184,6 +184,16 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
         }
     }
 
+    fn begin_recheck(&mut self) {
+        if let Some(builder) = &mut self.builder
+            && let Err(error) = builder.reset_progress()
+        {
+            self.fail(error);
+        }
+        self.next = Instant::now();
+        self.publish_if_due();
+    }
+
     fn publish_if_due(&mut self) {
         if !self.root_observed || Instant::now() < self.next {
             return;
@@ -715,6 +725,7 @@ fn run_with_observer(
             if checkpoint.begin_catch_up()? {
                 // Catch-up revisits the same files. Report this pass on its
                 // own rather than counting those files twice as new finds.
+                live.begin_recheck();
                 found = 0;
                 sized = 0;
                 status.catch_up = true;
@@ -1388,6 +1399,7 @@ mod tests {
             panic!("expected paged preview")
         };
         assert_eq!((page.files_sized, page.files_found), (1, 2));
+        let old_epoch = page.epoch;
         let page = page.directory(None, None, None, 10).unwrap().unwrap();
         let entry = page
             .children
@@ -1395,6 +1407,18 @@ mod tests {
             .find(|entry| entry.entry.path == incomplete)
             .unwrap();
         assert_eq!(entry.direct_coverage, Coverage::Partial);
+        live.begin_recheck();
+        let Preview::Paged(recheck) = receiver.recv().unwrap() else {
+            panic!("expected recheck preview")
+        };
+        assert_ne!(recheck.epoch, old_epoch);
+        assert_eq!((recheck.files_sized, recheck.files_found), (0, 0));
+        let page = recheck.directory(None, None, None, 10).unwrap().unwrap();
+        assert!(
+            page.children
+                .iter()
+                .any(|entry| entry.entry.path == incomplete)
+        );
     }
 
     #[test]
