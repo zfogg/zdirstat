@@ -11,10 +11,16 @@ HARNESS = r"""
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SCRIPT, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-$definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-UserStateDirectory' }, $true)
-if (!$definition) { throw 'path selector missing' }
-. ([scriptblock]::Create($definition.Extent.Text))
-Get-UserStateDirectory $env:ZDIRSTAT_PROFILE $env:ZDIRSTAT_NAME $env:ZDIRSTAT_LEGACY
+foreach ($name in @('Get-UserStateDirectory', 'Test-LegacyStateMigration')) {
+    $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    if (!$definition) { throw "function $name missing" }
+    . ([scriptblock]::Create($definition.Extent.Text))
+}
+if ($env:ZDIRSTAT_ACTION -eq 'migration') {
+    Test-LegacyStateMigration $env:ZDIRSTAT_LEGACY $env:ZDIRSTAT_PROFILE
+} else {
+    Get-UserStateDirectory $env:ZDIRSTAT_PROFILE $env:ZDIRSTAT_NAME $env:ZDIRSTAT_LEGACY
+}
 """
 
 
@@ -69,6 +75,48 @@ def main():
         assert invalid.returncode != 0 and "not a regular file" in invalid.stderr
         environment["ZDIRSTAT_NAME"] = "other"
         select(profile / "service/user/other/state")
+
+        old = root / "old-state"
+        destination = root / "new-state"
+        environment["ZDIRSTAT_ACTION"] = "migration"
+        environment["ZDIRSTAT_LEGACY"] = str(old)
+        environment["ZDIRSTAT_PROFILE"] = str(destination)
+
+        def migration(expected):
+            result = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    HARNESS,
+                ],
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            assert result.stdout.strip() == str(expected), result.stdout
+
+        migration(False)
+        old.mkdir()
+        (old / "index.sqlite3").write_bytes(b"old")
+        migration(True)
+        destination.mkdir()
+        migration(True)
+        (destination / "unrelated").write_bytes(b"keep")
+        conflict = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", HARNESS],
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        assert conflict.returncode != 0 and "preserving both" in conflict.stderr
+        assert (destination / "unrelated").read_bytes() == b"keep"
+        (destination / "unrelated").unlink()
+        (destination / "index.sqlite3").write_bytes(b"new")
+        migration(False)
+        assert (old / "index.sqlite3").read_bytes() == b"old"
 
 
 if __name__ == "__main__":

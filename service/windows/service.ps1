@@ -57,6 +57,18 @@ function Get-UserStateDirectory([string] $ProfileData, [string] $Name, [string] 
     return $ProfileData
 }
 
+function Test-LegacyStateMigration([string] $LegacyData, [string] $Data) {
+    if (!(Test-Path -LiteralPath $LegacyData -PathType Container)) { return $false }
+    if (Test-Path -LiteralPath (Join-Path $Data 'index.sqlite3') -PathType Leaf) { return $false }
+    if (Test-Path -LiteralPath $Data) {
+        if (!(Test-Path -LiteralPath $Data -PathType Container) -or
+            (Get-ChildItem -LiteralPath $Data -Force | Select-Object -First 1)) {
+            throw "The new state directory '$Data' is not empty; preserving both locations."
+        }
+    }
+    return $true
+}
+
 function Test-Elevated {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -485,12 +497,9 @@ try {
                 Assert-AdminOnlyInstallPath $data
                 $profileCandidate = if ($name -eq 'zdirstat') { $profileData } else { '' }
                 if (!$registration) { Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $config $legacyData (Join-Path $legacyConfigDirectory 'config.toml') }
-            } elseif (!$stage -and (Test-Path -LiteralPath $legacyData -PathType Container) -and !(Test-Path -LiteralPath $data)) {
+            } elseif (!$stage -and !$registration -and !$task -and (Test-LegacyStateMigration $legacyData $data)) {
                 if (($scope -eq 'system' -and (Find-Service)) -or ($scope -eq 'user' -and (Find-Task))) {
                     throw 'Uninstall the existing service before migrating its state to the new locations.'
-                }
-                if ((Test-Path -LiteralPath $data) -and (Get-ChildItem -LiteralPath $data -Force | Select-Object -First 1)) {
-                    throw "The new state directory '$data' is not empty; preserving both locations."
                 }
                 if (Test-Path -LiteralPath $legacyExecutable -PathType Leaf) {
                     & $legacyExecutable daemon stopped --data-dir $legacyData 2>$null | Out-Null
