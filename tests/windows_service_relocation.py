@@ -12,6 +12,7 @@ function Test-Elevated { return $true }
 function Assert-AdminOnlyInstallPath { param($Path, $File) if ($Path -eq $env:TEST_DENY_DIR) { throw 'injected destination ACL denial' } }
 function Find-Service { return $script:fakeService }
 function Get-CimInstance { return $null }
+function Get-ProgramDirectory { param($Base, $Name) return $env:TEST_DEFAULT_DIR }
 function Get-Service { param($Name) return [pscustomobject]@{ Status = $script:fakeStatus } }
 function Start-Service {
     param($Name)
@@ -49,6 +50,7 @@ def run_case(
     deny: bool = False,
     initially_running: bool = True,
     race: bool = False,
+    use_default: bool = False,
 ):
     base.mkdir()
     old_dir, new_dir, data, logs = (
@@ -75,6 +77,7 @@ def run_case(
         TEST_RACE="1" if race else "0",
         TEST_FAIL_CHANGE="1" if fail else "0",
         TEST_DENY_DIR=str(new_dir) if deny else "",
+        TEST_DEFAULT_DIR=str(new_dir),
     )
     text = SCRIPT.read_text(encoding="utf-8")
     marker = "try {\n    $options = @{}"
@@ -85,19 +88,20 @@ def run_case(
     )
     harness = base / "installer.ps1"
     harness.write_text(text, encoding="utf-8")
+    command = [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-File",
+        str(harness),
+        "-Install=system",
+        "-Binary",
+        str(source),
+    ]
+    if not use_default:
+        command.extend(["-InstallDir", str(new_dir)])
     result = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-File",
-            str(harness),
-            "-Install=system",
-            "-Binary",
-            str(source),
-            "-InstallDir",
-            str(new_dir),
-        ],
+        command,
         env=env,
         capture_output=True,
         text=True,
@@ -135,8 +139,10 @@ if __name__ == "__main__":
         raise SystemExit("Windows only")
     with tempfile.TemporaryDirectory(prefix="zdirstat-relocation-") as temp:
         run_case(Path(temp) / "success", False)
+        run_case(Path(temp) / "default", False, use_default=True)
         run_case(Path(temp) / "failure", True)
         run_case(Path(temp) / "failure-stopped", True, initially_running=False)
         run_case(Path(temp) / "failure-race", True, race=True)
+        run_case(Path(temp) / "default-failure", True, use_default=True)
         run_case(Path(temp) / "denied", False, True)
     print("PASS: explicit relocation preserves the old binary and fences SCM changes")

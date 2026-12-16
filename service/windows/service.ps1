@@ -347,6 +347,7 @@ try {
         if ($scope -ne 'system') { throw '-InstallDir applies only to system scope.' }
         $program = Absolute-Path $options['InstallDir']
     }
+    $requestedProgram = $program
     $executable = Join-Path $program 'zdirstat.exe'
     $configDirectory = if ($stage) { Join-Path (Absolute-Path $stage) 'config' } else { '' }
     $data = if ($stage) { Join-Path (Absolute-Path $stage) 'state' } else { '' }
@@ -369,7 +370,7 @@ try {
     }
     $config = Join-Path $configDirectory 'config.toml'
     $approvedHash = ''
-    # The OS registration retains custom paths and the approved config hash.
+    # Preserve the registered state paths and approved config hash.
     $registration = if (!$stage -and $scope -eq 'system') { Find-Service } else { $null }
     $task = if (!$stage -and $scope -eq 'user') { Find-Task } else { $null }
     $relocateProgram = $null
@@ -382,8 +383,7 @@ try {
         if ($values['--service-manager'] -ne 'windows' -or $values['--service-scope'] -ne $scope -or $values['--service-name'] -ne $backendName) { throw "Existing registration does not match $backendName." }
         $executable = Absolute-Path $parts[0]
         $program = Split-Path -Parent $executable
-        if ($action -eq 'Install' -and $options.ContainsKey('InstallDir')) {
-            $requestedProgram = Absolute-Path $options['InstallDir']
+        if ($action -eq 'Install' -and $scope -eq 'system') {
             if (!( [StringComparer]::OrdinalIgnoreCase.Equals($requestedProgram.TrimEnd('\'), $program.TrimEnd('\')) )) {
                 $relocateProgram = $requestedProgram
             }
