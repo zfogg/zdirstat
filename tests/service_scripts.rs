@@ -792,7 +792,7 @@ fn validated_reinstall_preserves_equivalent_and_custom_toml() {
     )
     .unwrap();
     let binary = std::path::Path::new(env!("CARGO_BIN_EXE_zdirstat"));
-    let run = |check_root: bool, check_method: bool| {
+    let run = |check_root: bool, check_method: bool, check_port: bool| {
         let mut command = script();
         if cfg!(windows) {
             command
@@ -809,6 +809,9 @@ fn validated_reinstall_preserves_equivalent_and_custom_toml() {
             if check_method {
                 command.arg("-CheckMethod");
             }
+            if check_port {
+                command.arg("-CheckPort");
+            }
         } else {
             command
                 .arg("--install=system")
@@ -822,25 +825,39 @@ fn validated_reinstall_preserves_equivalent_and_custom_toml() {
             if check_method {
                 command.arg("--check-method");
             }
+            if check_port {
+                command.arg("--check-port");
+            }
         }
         command.env("OTEL_SDK_DISABLED", "true").output().unwrap()
     };
-    let equivalent = run(true, true);
+    let equivalent = run(true, true, false);
     assert!(
         equivalent.status.success(),
         "{}",
         String::from_utf8_lossy(&equivalent.stderr)
     );
     assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    assert!(!run(true, true, true).status.success());
+    assert_eq!(fs::read_to_string(&config).unwrap(), original);
+    fs::write(
+        &candidate,
+        format!(
+            "[daemon]\nroots = [{}]\nntfs_mft = false\n[api]\nport = 8222\n",
+            encode(&root)
+        ),
+    )
+    .unwrap();
+    assert!(run(true, true, true).status.success());
     fs::write(
         &candidate,
         format!("[daemon]\nroots = [{}]\nntfs_mft = true\n", encode(&other)),
     )
     .unwrap();
-    assert!(run(false, false).status.success());
+    assert!(run(false, false, false).status.success());
     assert_eq!(fs::read_to_string(&config).unwrap(), original);
-    assert!(!run(true, false).status.success());
-    assert!(!run(false, true).status.success());
+    assert!(!run(true, false, false).status.success());
+    assert!(!run(false, true, false).status.success());
     assert_eq!(fs::read_to_string(&config).unwrap(), original);
     let installed = stage.join("bin").join(if cfg!(windows) {
         "zdirstat.exe"
@@ -849,7 +866,7 @@ fn validated_reinstall_preserves_equivalent_and_custom_toml() {
     });
     fs::write(&installed, b"unchanged executable").unwrap();
     fs::write(&config, "[daemon\n").unwrap();
-    assert!(!run(false, false).status.success());
+    assert!(!run(false, false, false).status.success());
     assert_eq!(fs::read(&installed).unwrap(), b"unchanged executable");
     assert_eq!(fs::read_to_string(&config).unwrap(), "[daemon\n");
 }

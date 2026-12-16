@@ -61,6 +61,9 @@ pub fn command() -> Command {
     let install = scope(Command::new("install").about("Install the managed index and API"))
         .arg(crate::ntfs_flag(false))
         .arg(boolean("start").default_value("true").help("Start after installation"))
+        .arg(Arg::new("port").long("port").value_name("PORT")
+            .value_parser(clap_builder::value_parser!(std::num::NonZeroU16))
+            .help("API port [default: 8118]"))
         .arg(Arg::new("root").long("root").value_parser(PathBufValueParser::new())
             .help("Directory to index (defaults to the filesystem root for system scope, or home for user scope)"));
     #[cfg(windows)]
@@ -109,6 +112,11 @@ pub fn command() -> Command {
                 Arg::new("check-method")
                     .long("check-method")
                     .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("check-port")
+                    .long("check-port")
+                    .action(ArgAction::SetTrue),
             ),
     );
     command = command.subcommand(
@@ -149,6 +157,13 @@ fn scope(matches: &ArgMatches) -> &'static str {
 #[serde(default)]
 struct InstallConfig {
     daemon: InstallDaemon,
+    api: InstallApi,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct InstallApi {
+    port: Option<u16>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -315,6 +330,12 @@ fn validate_install_config(options: &ArgMatches) -> RunResult {
             return Err("Existing service scan method differs from the explicitly requested method; update the configuration before reinstalling.".into());
         }
     }
+    if options.get_flag("check-port") {
+        let requested = candidate.api.port.ok_or("requested API port is missing")?;
+        if existing.api.port.unwrap_or(zdirstat::api::DEFAULT_PORT) != requested {
+            return Err("Existing service API port differs from the explicitly requested port; update the configuration before reinstalling.".into());
+        }
+    }
     Ok(())
 }
 
@@ -392,7 +413,10 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         if let Some(method) = options.get_one::<String>("scan-method") {
             document["daemon"]["ntfs_mft"] = toml_edit::value(method == "mft");
         }
-        document["api"]["port"] = toml_edit::value(8118);
+        let port = options
+            .get_one::<std::num::NonZeroU16>("port")
+            .map_or(zdirstat::api::DEFAULT_PORT, |port| port.get());
+        document["api"]["port"] = toml_edit::value(i64::from(port));
         write!(file, "{document}")?;
         file.flush()?;
         config = Some(file.into_temp_path());
@@ -439,6 +463,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
             if options.get_one::<String>("scan-method").is_some() {
                 child.arg("-CheckMethod");
             }
+            if options.get_one::<std::num::NonZeroU16>("port").is_some() {
+                child.arg("-CheckPort");
+            }
             if let Some(directory) = options.get_one::<PathBuf>("system-install-dir") {
                 child.arg("-InstallDir").arg(directory);
             }
@@ -473,6 +500,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
             }
             if options.get_one::<String>("scan-method").is_some() {
                 child.arg("--check-method");
+            }
+            if options.get_one::<std::num::NonZeroU16>("port").is_some() {
+                child.arg("--check-port");
             }
             if scope == "system" {
                 child.arg("--run-as=root");

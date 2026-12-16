@@ -275,7 +275,7 @@ try {
     $options = @{}
     for ($index = 0; $index -lt $args.Count; $index++) {
         $argument = [string] $args[$index]
-        if ($argument -notmatch '^-(Help|Install|Start|Stop|Restart|Status|Remove|Scope|Name|Binary|ControlBinary|Config|Stage|InstallDir|ValidateConfig|CheckRoot|CheckMethod)(?:=(.*))?$') {
+        if ($argument -notmatch '^-(Help|Install|Start|Stop|Restart|Status|Remove|Scope|Name|Binary|ControlBinary|Config|Stage|InstallDir|ValidateConfig|CheckRoot|CheckMethod|CheckPort)(?:=(.*))?$') {
             throw "Unknown option '$argument'. See -Help."
         }
         $key = $Matches[1]
@@ -307,11 +307,11 @@ try {
     if ($action -eq 'Install') {
         if ($options.ContainsKey('Scope') -and $scope -ne $options['Install']) { throw '-Scope disagrees with -Install.' }
         $scope = $options['Install']
-    } elseif ($options.ContainsKey('Binary') -or $options.ContainsKey('Config') -or $options.ContainsKey('Stage') -or $options.ContainsKey('InstallDir') -or $options.ContainsKey('ValidateConfig') -or $options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod')) {
+    } elseif ($options.ContainsKey('Binary') -or $options.ContainsKey('Config') -or $options.ContainsKey('Stage') -or $options.ContainsKey('InstallDir') -or $options.ContainsKey('ValidateConfig') -or $options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) {
         throw 'Install options require -Install.'
     }
     if ($scope -notin @('system', 'user')) { throw "Invalid service scope '$scope'." }
-    if (($options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod')) -and !$options.ContainsKey('ValidateConfig')) { throw 'Config checks require -ValidateConfig.' }
+    if (($options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) -and !$options.ContainsKey('ValidateConfig')) { throw 'Config checks require -ValidateConfig.' }
     if ($options.ContainsKey('ValidateConfig') -and !$options.ContainsKey('Config')) { throw 'Config validation requires -Config.' }
     $scope = $scope.ToLowerInvariant()
     $stage = $options['Stage']
@@ -473,6 +473,7 @@ try {
                     $validationArgs = @('service', '__validate-install-config', '--existing', $config, '--candidate', (Absolute-Path $options['Config']), '--scope', $scope)
                     if ($options.ContainsKey('CheckRoot')) { $validationArgs += '--check-root' }
                     if ($options.ContainsKey('CheckMethod')) { $validationArgs += '--check-method' }
+                    if ($options.ContainsKey('CheckPort')) { $validationArgs += '--check-port' }
                     & $source @validationArgs
                     if ($LASTEXITCODE -ne 0) { throw "Existing configuration at '$config' cannot be used for this install." }
                 } elseif ((Get-BinaryHash (Absolute-Path $options['Config'])) -cne (Get-BinaryHash $config)) {

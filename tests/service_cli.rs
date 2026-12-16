@@ -26,12 +26,29 @@ fn service_help_lists_lifecycle_and_install_defaults() {
     assert!(
         text.contains("--root")
             && text.contains("--start")
+            && text.contains("--port")
             && text.contains("default: true")
             && text.contains("--name"),
         "{text}"
     );
     #[cfg(windows)]
     assert!(text.contains("--system-install-dir"), "{text}");
+}
+
+#[test]
+fn service_install_rejects_invalid_port_before_installation() {
+    for port in ["0", "65536", "not-a-port"] {
+        let output = run(&[
+            "service",
+            "install",
+            "--user",
+            "--port",
+            port,
+            "--start=false",
+        ]);
+        assert!(!output.status.success());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("State installed"));
+    }
 }
 
 #[test]
@@ -399,10 +416,15 @@ fn user_install_without_start_registers_and_preserves_existing_config() {
         std::iter::once(commands).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
     )
     .unwrap();
-    let install = |selected_root: &std::path::Path, fail_stop: bool| {
-        Command::new(&binary)
+    let install = |selected_root: &std::path::Path, fail_stop: bool, port: Option<&str>| {
+        let mut command = Command::new(&binary);
+        command
             .args(["service", "install", "--user", "--start=false", "--root"])
-            .arg(selected_root)
+            .arg(selected_root);
+        if let Some(port) = port {
+            command.args(["--port", port]);
+        }
+        command
             .env("XDG_CONFIG_HOME", &config_home)
             .env("XDG_DATA_HOME", &data_home)
             .env("XDG_STATE_HOME", &state_home)
@@ -414,7 +436,7 @@ fn user_install_without_start_registers_and_preserves_existing_config() {
             .output()
             .unwrap()
     };
-    let first = install(&root, false);
+    let first = install(&root, false, Some("28119"));
     assert!(
         first.status.success(),
         "{}",
@@ -422,25 +444,30 @@ fn user_install_without_start_registers_and_preserves_existing_config() {
     );
     let config = config_home.join("zdirstat/zdirstat/config.toml");
     let original = fs::read_to_string(&config).unwrap();
+    assert!(original.contains("28119"), "{original}");
     let custom = format!("{original}\n# User settings survive reinstall.\n");
     fs::write(&config, &custom).unwrap();
-    let second = install(&root, false);
+    let second = install(&root, false, None);
     assert!(
         second.status.success(),
         "{}",
         String::from_utf8_lossy(&second.stderr)
     );
-    assert_eq!(fs::read_to_string(config).unwrap(), custom);
+    assert_eq!(fs::read_to_string(&config).unwrap(), custom);
+    let wrong_port = install(&root, false, Some("28120"));
+    assert!(!wrong_port.status.success());
+    assert!(String::from_utf8_lossy(&wrong_port.stderr).contains("API port differs"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), custom);
     assert!(data_home.join("zdirstat/zdirstat/bin/zdirstat").is_file());
     assert!(config_home.join("systemd/user/zdirstat.service").is_file());
     let other_root = temporary.path().join("other-root");
     fs::create_dir(&other_root).unwrap();
-    let rejected = install(&other_root, false);
+    let rejected = install(&other_root, false, None);
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("roots differ"));
     let executable = data_home.join("zdirstat/zdirstat/bin/zdirstat");
     fs::write(&executable, b"old executable").unwrap();
-    let failed_stop = install(&root, true);
+    let failed_stop = install(&root, true, None);
     assert!(!failed_stop.status.success());
     assert_eq!(fs::read(executable).unwrap(), b"old executable");
     let calls = fs::read_to_string(calls).unwrap();

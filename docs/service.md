@@ -69,7 +69,10 @@ installed service's config must exist; missing files are reported as errors.
 
 `zdirstat service install` installs the combined indexer and API and starts it.
 Use `--start=false` to install without starting, and `--root PATH` to choose a
-root. The default system scope runs elevated and scans `C:\` on Windows or `/`
+root. Use `--port PORT` to select the API port when another instance already
+uses the default 8118. On reinstall, an explicitly supplied port must match the
+existing configuration; an omitted port preserves it. The default system scope
+runs elevated and scans `C:\` on Windows or `/`
 on Unix; `--user` selects a user service and defaults to the user's home.
 Manage either scope with `service start`, `stop`, `restart`, and `uninstall`,
 using `--user` or `--system` consistently. System operations require an
