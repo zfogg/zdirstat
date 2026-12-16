@@ -7876,6 +7876,85 @@ mod tests {
         assert_eq!(page.entries[1].entry.subtree_bytes.apparent, Bytes::Unknown);
     }
 
+    #[tokio::test]
+    async fn live_query_publishes_settled_hardlink_total_before_finished() {
+        use crate::api::direct_live::{DirectLiveEvent, DirectLiveHub};
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+        let (sender, worker) = spawn_direct_worker(4, move |requests| {
+            let source = WithMetadata::new(
+                source(),
+                |parent: &Path, link: &LinkIdentity| {
+                    Ok(crate::scan::Observation {
+                        path: parent.join(&link.name),
+                        kind: EntryKind::File,
+                        object: Some(ObjectId {
+                            volume: 1,
+                            file: 42,
+                        }),
+                        links: Some(2),
+                        bytes: ByteSizes {
+                            apparent: Bytes::Known(100),
+                            allocated: Bytes::Known(64),
+                        },
+                        observed_at: std::time::SystemTime::UNIX_EPOCH,
+                        modified_at: None,
+                        created_at: None,
+                    })
+                },
+                |_, _: &Path| Ok(()),
+            );
+            let mut query = QuerySession::new(
+                source,
+                DirectoryNode {
+                    reference: 1_u64 << 48,
+                    id: 1,
+                    path: std::env::temp_dir().join("direct-live-links"),
+                },
+                MemoryFrontier::new(4)?,
+                4,
+            )?;
+            serve_direct_requests(&mut query, requests);
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut events) = DirectLiveHub::start(sender.clone());
+        let mut entries = 0;
+        let mut final_total = None;
+        let mut sequence = 0;
+        loop {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event.as_ref() {
+                DirectLiveEvent::Batch {
+                    sequence: next,
+                    entries: found,
+                    directories,
+                } => {
+                    assert_eq!(*next, sequence + 1);
+                    sequence = *next;
+                    entries += found.len();
+                    for directory in directories {
+                        if directory.id.0 == 1 {
+                            final_total = Some(directory.subtree_bytes.apparent);
+                        }
+                    }
+                }
+                DirectLiveEvent::Finished { sequence: last } => {
+                    assert_eq!(*last, sequence);
+                    break;
+                }
+                DirectLiveEvent::Invalidated { .. } => panic!("MFT query was invalidated"),
+            }
+        }
+        assert_eq!(entries, 2);
+        assert_eq!(final_total, Some(Bytes::Partial(100)));
+        assert!(!sender.migration_metadata_complete());
+        sender.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
     #[test]
     fn query_session_rejects_unknown_continuity() {
         let base = source();
