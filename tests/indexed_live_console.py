@@ -74,7 +74,7 @@ def main():
             "server",
             "--index",
             "--scan-method",
-            "walk",
+            "mft" if "--mft-fallback" in sys.argv[2:] else "walk",
             "--port",
             "0",
             "--root",

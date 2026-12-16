@@ -1224,6 +1224,16 @@ async fn websocket_preview_coalesces_bursts_and_delivers_latest_frame() {
 
 #[tokio::test]
 async fn foreground_index_streams_a_fresh_forced_refresh() {
+    check_foreground_index_streams_a_fresh_forced_refresh("walk").await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn foreground_mft_fallback_streams_a_fresh_forced_refresh() {
+    check_foreground_index_streams_a_fresh_forced_refresh("mft").await;
+}
+
+async fn check_foreground_index_streams_a_fresh_forced_refresh(method: &str) {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("source");
     fs::create_dir(&root).unwrap();
@@ -1237,7 +1247,7 @@ async fn foreground_index_streams_a_fresh_forced_refresh() {
                 "server",
                 "--index",
                 "--scan-method",
-                "walk",
+                method,
                 "--port",
                 "0",
                 "--data-dir",
@@ -1291,7 +1301,7 @@ async fn foreground_index_streams_a_fresh_forced_refresh() {
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let status = client.force_refresh_status(&ticket).await.unwrap();
-            assert_eq!(status.root, root);
+            assert_eq!(dunce::simplified(&status.root), dunce::simplified(&root));
             match status.state {
                 zdirstat::api::ForceRefreshState::Pending => {
                     tokio::time::sleep(Duration::from_millis(50)).await
