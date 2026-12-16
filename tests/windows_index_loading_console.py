@@ -10,6 +10,7 @@ import os
 import pathlib
 import queue
 import re
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -31,11 +32,12 @@ def main():
         root.mkdir()
         busy = "--busy-race" in sys.argv[2:]
         no_directory = "--legacy-no-directory" in sys.argv[2:]
+        no_scoped = "--legacy-no-scoped" in sys.argv[2:]
         live_cli = "--live-cli" in sys.argv[2:]
         race = (
             busy or "--revision-race" in sys.argv[2:] or "--legacy-race" in sys.argv[2:]
         )
-        selected = root / "selected" if race else root
+        selected = root / "selected" if race or no_scoped else root
         selected.mkdir(exist_ok=True)
         sample = selected / "sample.txt"
         sample.write_bytes(b"x" * 32)
@@ -144,6 +146,18 @@ def main():
                         self.wfile.write(data)
                         return
                     if (
+                        no_scoped
+                        and race_enabled.is_set()
+                        and self.path == "/v1/scoped-snapshot"
+                    ):
+                        data = b'{"code":"not_found","message":"unsupported"}'
+                        self.send_response(404)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                        return
+                    if (
                         race
                         and self.path == "/v1/scoped-snapshot"
                         and race_enabled.is_set()
@@ -202,6 +216,9 @@ def main():
                             self.path in ("/v1/scoped-snapshot", "/v1/snapshot")
                             and response.status == 200
                         ):
+                            self.connection.setsockopt(
+                                socket.IPPROTO_TCP, socket.TCP_NODELAY, 1
+                            )
                             step = max(1, (len(data) + 7) // 8)
                             for start in range(0, len(data), step):
                                 self.wfile.write(data[start : start + step])
@@ -276,7 +293,7 @@ def main():
                     f"remote loading frames={frames}:\n" + "\n".join(screen.display)
                 )
             terminal.terminate(force=True)
-            if race or no_directory:
+            if race or no_directory or no_scoped:
                 race_enabled.set()
             terminal = PtyProcess.spawn(
                 subprocess.list2cmdline(
@@ -329,11 +346,14 @@ def main():
                 or (not any(0 < loaded < total for loaded, total in downloads))
             ):
                 raise RuntimeError(
-                    f"remote CLI loading failed: exit={terminal.exitstatus}, frames={frames}, output={output!r}"
+                    f"remote CLI loading failed: exit={terminal.exitstatus}, frames={frames}, "
+                    f"expected_size_present={expected_size in output}, downloads={downloads}, "
+                    f"scoped_statuses={scoped_statuses}, "
+                    f"output_tail={output[-1200:]!r}"
                 )
             print("PASS: remote CLI loading animates before its indexed output")
             print("PASS: remote CLI reports intermediate download-byte progress")
-            if not race and not live_cli and not no_directory:
+            if not race and not live_cli and not no_directory and not no_scoped:
                 preview = output.find("sample")
                 download = output.find("Downloading index bytes")
                 if (
@@ -403,6 +423,14 @@ def main():
                         "remote CLI did not restore its screen on interrupt"
                     )
                 print("PASS: interrupt restores the remote CLI preview screen")
+            if no_scoped:
+                if "\x1b[?1049h" not in output or "\x1b[?1049l" not in output:
+                    raise RuntimeError(
+                        "scoped preview did not restore the screen before legacy fallback"
+                    )
+                print(
+                    "PASS: scoped CLI preview falls back when scoped snapshots are unavailable"
+                )
             if race and (
                 len(scoped_statuses) < 2
                 or ("--revision-race" in sys.argv[2:] and 409 not in scoped_statuses)

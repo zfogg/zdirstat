@@ -407,7 +407,10 @@ impl TerminalLoading {
                 .name("zdirstat-loading".into())
                 .spawn(move || {
                     let start = Instant::now();
-                    let mut data_gate = TimedGate::new(Duration::from_millis(500), start);
+                    // The animation is capped at ten frames per second. A
+                    // matching status sample keeps short byte-progress phases
+                    // visible without increasing map materialization frequency.
+                    let mut data_gate = TimedGate::new(Duration::from_millis(100), start);
                     let mut view = source.progress();
                     let mut frame = 0usize;
                     let mut shown = false;

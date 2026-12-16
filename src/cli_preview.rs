@@ -5,6 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use crossterm::{
@@ -14,6 +15,7 @@ use crossterm::{
 };
 use zdirstat::{
     appearance::Appearance,
+    flow::{InputFlowThrottle, TimedGate},
     map::{
         AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, TerminalFrame, TerminalMetrics,
         TerminalText, TerminalViewport,
@@ -29,6 +31,7 @@ pub struct CliPreview {
     glyphs: Glyphs,
     appearance: Appearance,
     frame: usize,
+    gate: TimedGate,
 }
 
 impl CliPreview {
@@ -57,10 +60,22 @@ impl CliPreview {
             glyphs,
             appearance,
             frame: 0,
+            gate: TimedGate::new(Duration::from_millis(500), Instant::now()),
         })
     }
 
     pub fn draw(&mut self, snapshot: &Snapshot) -> Result<(), FrameError> {
+        // Source generations each have their own gate; keep a single limit
+        // across retries so a revision change cannot cause a redraw burst.
+        self.gate.changed();
+        while let Some(delay) = self.gate.delay(Instant::now()) {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            if self.gate.take_ready(Instant::now()) {
+                break;
+            }
+        }
         let _guard = zdirstat::loading::terminal_output_guard();
         let stdout = io::stdout();
         let mut out = stdout.lock();
@@ -133,6 +148,21 @@ impl CliPreview {
         out.write_all(line.as_bytes())?;
         execute!(out, MoveTo(0, map_height))?;
         out.flush()?;
+        Ok(())
+    }
+
+    /// Discard a provisional frame when its pinned revision changes.
+    pub fn clear(&mut self) -> Result<(), FrameError> {
+        let _guard = zdirstat::loading::terminal_output_guard();
+        if self.active.load(Ordering::Acquire) {
+            let ((_, height), _) = crate::terminal_viewport();
+            execute!(
+                io::stdout(),
+                MoveTo(0, 0),
+                Clear(ClearType::All),
+                MoveTo(0, height.saturating_sub(1))
+            )?;
+        }
         Ok(())
     }
 }

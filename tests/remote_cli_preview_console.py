@@ -45,6 +45,7 @@ def read_until(events, text, needle, deadline):
 
 def main():
     binary = Path(sys.argv[1]).resolve(strict=True)
+    scoped = "--scoped" in sys.argv[2:]
     with tempfile.TemporaryDirectory(prefix="zdirstat-cli-preview-") as temporary:
         base = Path(temporary)
         root = base / "root"
@@ -52,6 +53,12 @@ def main():
         (root / "sample.txt").write_bytes(b"x" * 32)
         (root / "nested").mkdir()
         (root / "nested" / "late.txt").write_bytes(b"z")
+        if scoped:
+            (root / "outside-only.bin").write_bytes(b"outside")
+            (root / "nested" / "sample.txt").write_bytes(b"x" * 32)
+            (root / "nested" / "inner").mkdir()
+            (root / "nested" / "inner" / "leaf.txt").write_bytes(b"z")
+        selected = root / "nested" if scoped else root
         server = subprocess.Popen(
             [
                 str(binary),
@@ -113,17 +120,29 @@ def main():
                 def log_message(self, *_args):
                     pass
 
+                def handle(self):
+                    try:
+                        super().handle()
+                    except (
+                        ConnectionResetError,
+                        ConnectionAbortedError,
+                        BrokenPipeError,
+                    ):
+                        pass  # The interruption case can close an idle keep-alive socket.
+
                 def forward(self):
                     body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-                    if self.path == "/v1/snapshot":
+                    if self.path in ("/v1/snapshot", "/v1/scoped-snapshot"):
                         time.sleep(1)
-                        if change_on_snapshot.is_set():
+                        if change_on_snapshot.is_set() and self.path == (
+                            "/v1/scoped-snapshot" if scoped else "/v1/snapshot"
+                        ):
                             change_on_snapshot.clear()
                             with urllib.request.urlopen(
                                 endpoint + "/v1/status", timeout=2
                             ) as response:
                                 before = json.load(response)["watermark"]
-                            (root / "sample.txt").write_bytes(b"y" * 64)
+                            (selected / "sample.txt").write_bytes(b"y" * 64)
                             deadline = time.monotonic() + 10
                             while time.monotonic() < deadline:
                                 with urllib.request.urlopen(
@@ -176,7 +195,7 @@ def main():
                 "apparent",
                 "--glyphs",
                 "utf8",
-                str(root),
+                str(selected),
             ]
             environment = {**os.environ, "TERM": "xterm-256color"}
             for interrupt in (False, True):
@@ -213,6 +232,10 @@ def main():
                     raise RuntimeError(
                         f"the partial map did not show multiple pages: {output!r}"
                     )
+                if scoped and "outside-only" in output:
+                    raise RuntimeError(
+                        "scoped preview included an entry outside the selected directory"
+                    )
                 terminal = None
             change_on_snapshot.set()
             terminal = spawn_terminal(command, environment)
@@ -232,7 +255,18 @@ def main():
                 if chunk is None:
                     break
                 output += chunk
-            if (
+            if scoped:
+                if (
+                    terminal.isalive()
+                    or terminal.exitstatus != 0
+                    or "66 B" not in output
+                    or output.count("\x1b[2J") < 3
+                    or "\x1b[?1049l" not in output
+                ):
+                    raise RuntimeError(
+                        f"changed scoped revision was not retried cleanly: {output!r}"
+                    )
+            elif (
                 terminal.isalive()
                 or terminal.exitstatus == 0
                 or "\x1b[?1049h" not in output
@@ -248,7 +282,7 @@ def main():
             )
             if (
                 redirected.returncode != 0
-                or "65 B" not in redirected.stdout
+                or ("66 B" if scoped else "65 B") not in redirected.stdout
                 or "\x1b" in redirected.stdout
             ):
                 raise RuntimeError(f"redirected output changed: {redirected!r}")

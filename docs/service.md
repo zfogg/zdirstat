@@ -60,10 +60,12 @@ indexes continue to show incremental loading progress.
 While a server sends a scoped or full-root snapshot, the CLI switches to
 received-byte progress, using the response length when available. This also
 applies to live server reads and older servers using the full-root fallback.
-For an interactive existing-index read of a root on a compatible server, the
-CLI first displays bounded, revision-checked paged map previews. It restores
-the normal screen before printing the final result. Scoped reads, redirected
-output, and older-server fallbacks still buffer the snapshot before rendering.
+For an interactive existing-index read of a root or indexed directory on a
+compatible persistent-index server, the CLI first displays bounded,
+revision-checked paged map previews. It restores the normal screen before
+printing the final result. Direct-MFT CLI reads wait for the completed view;
+redirected output and older-server fallbacks still buffer the snapshot before
+rendering.
 
 ## Install and configure
 

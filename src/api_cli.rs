@@ -724,7 +724,7 @@ pub(super) fn open_existing(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
-    preview: Option<&mut dyn FnMut(Snapshot) -> std::ops::ControlFlow<()>>,
+    mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
 ) -> Result<Snapshot, FrameError> {
     let (tracker, _animation) = loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
     let client = client(config, args)?;
@@ -748,7 +748,7 @@ pub(super) fn open_existing(
             ))
             .map_err(|error| connect_error(&client, error).into());
     }
-    if let Some(preview) = preview {
+    if let Some(preview) = preview.as_deref_mut() {
         use zdirstat::loading::SnapshotSource;
         let mut source = api::source::RemoteIndexSource {
             client: client.clone(),
@@ -758,7 +758,7 @@ pub(super) fn open_existing(
         let mut published = false;
         let result = source.load(tracker.as_ref(), &mut |snapshot| {
             published = true;
-            preview(snapshot)
+            preview(Some(snapshot))
         });
         match result {
             Ok(snapshot) => return Ok(snapshot),
@@ -815,6 +815,62 @@ pub(super) fn open_existing(
         Err(api::Error::Response { status: 404, .. }) => None,
         Err(error) => return Err(error.into()),
     };
+    if let Some(preview) = preview {
+        for attempt in 0..3 {
+            let Some(selected) = &initial else { break };
+            let mut source = api::source::RemoteIndexSource {
+                client: client.clone(),
+                requested: root.clone(),
+                canonical: canonical.clone(),
+            };
+            let mut published = false;
+            let result = source.load_scoped(selected, tracker.as_ref(), &mut |snapshot| {
+                published = true;
+                preview(Some(snapshot))
+            });
+            match result {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(_) if !published => break,
+                Err(error)
+                    if error
+                        .downcast_ref::<api::Error>()
+                        .is_some_and(api::Error::watermark_changed) =>
+                {
+                    tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
+                    if preview(None).is_break() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "remote index loading cancelled",
+                        )
+                        .into());
+                    }
+                    initial = resolve()?;
+                    if attempt == 2 {
+                        // Keep the existing bounded snapshot fallback for a
+                        // busy service after discarding every stale preview.
+                        break;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<api::Error>(),
+                        Some(api::Error::Response { status: 404, .. })
+                    ) =>
+                {
+                    tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
+                    if preview(None).is_break() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "remote index loading cancelled",
+                        )
+                        .into());
+                    }
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
     for attempt in 0..3 {
         let Some(selected) = &initial else { break };
         tracker.update(

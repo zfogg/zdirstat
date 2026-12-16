@@ -1114,7 +1114,10 @@ fn dispatch(
             let result = if let Some(mut preview) = preview {
                 let mut preview_error = None;
                 let result = {
-                    let mut publish = |snapshot: Snapshot| match preview.draw(&snapshot) {
+                    let mut publish = |snapshot: Option<Snapshot>| match match snapshot {
+                        Some(snapshot) => preview.draw(&snapshot),
+                        None => preview.clear(),
+                    } {
                         Ok(()) => std::ops::ControlFlow::Continue(()),
                         Err(error) => {
                             preview_error = Some(error);

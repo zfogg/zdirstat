@@ -84,6 +84,8 @@ impl RemoteIndexSource {
                 Ok(page) => Some(runtime.block_on(stream_remote_index(
                     &self.client,
                     &selected,
+                    &selected,
+                    None,
                     page,
                     progress,
                     publish,
@@ -136,20 +138,103 @@ impl RemoteIndexSource {
         progress.finish();
         Ok(snapshot)
     }
+
+    /// Publish a selected directory from the same indexed revision as the
+    /// final scoped snapshot, without fetching entries outside that scope.
+    pub fn load_scoped(
+        &mut self,
+        selected: &super::LocalDirectory,
+        progress: &dyn LoadingReporter,
+        publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
+    ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        let root = &selected.source.path;
+        let scope = &selected.directory.path;
+        if !root.is_absolute()
+            || !scope.starts_with(root)
+            || scope
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+            || selected.directory.kind != EntryKind::Directory
+        {
+            return Err(Error::Protocol("invalid remote index scope".into()).into());
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let request = super::DirectoryRequest {
+            root: root.clone(),
+            directory: Some(selected.directory.id),
+            after: None,
+            before: None,
+            limit: super::MAX_QUERY_PAGE,
+            watermark: Some(selected.revision),
+        };
+        let first = runtime.block_on(self.client.directory(&request))?;
+        if first.watermark != selected.revision {
+            return Err(io::Error::other("remote index changed while loading; retry").into());
+        }
+        let revision = runtime.block_on(stream_remote_index(
+            &self.client,
+            root,
+            scope,
+            Some(selected.directory.id),
+            first,
+            progress,
+            publish,
+        ))?;
+        let download = |completed, total| {
+            progress.set_progress(LoadingProgress {
+                kind: LoadingKind::RemoteIndexBytes,
+                completed,
+                total,
+            });
+        };
+        let response = runtime.block_on(self.client.scoped_snapshot_at_with_progress(
+            root,
+            scope,
+            Some(revision),
+            &download,
+        ))?;
+        if response.watermark != revision {
+            return Err(io::Error::other("remote index changed while loading; retry").into());
+        }
+        let snapshot = response
+            .snapshot
+            .ok_or("requested indexed directory is unavailable")?
+            .into_snapshot()?;
+        if snapshot.root().id != selected.directory.id || snapshot.root().path != *scope {
+            return Err(
+                Error::Protocol("remote index returned a different directory".into()).into(),
+            );
+        }
+        progress.set_progress(LoadingProgress {
+            kind: LoadingKind::RemoteIndex,
+            completed: snapshot
+                .entries()
+                .filter(|entry| entry.kind == EntryKind::File)
+                .count() as u64,
+            total: None,
+        });
+        progress.finish();
+        Ok(snapshot)
+    }
 }
 
 async fn stream_remote_index(
     client: &Client,
     root: &Path,
+    scope: &Path,
+    expected_id: Option<crate::snapshot::EntryId>,
     first: super::DirectoryPage,
     progress: &dyn LoadingReporter,
     publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
 ) -> Result<crate::index::Revision, Box<dyn std::error::Error + Send + Sync>> {
     let revision = first.watermark;
     let root_entry = &first.directory.entry;
-    if root_entry.parent.is_some()
+    if (scope == root && root_entry.parent.is_some())
+        || expected_id.is_some_and(|id| root_entry.id != id)
         || root_entry.kind != EntryKind::Directory
-        || dunce::simplified(&root_entry.path) != dunce::simplified(root)
+        || dunce::simplified(&root_entry.path) != dunce::simplified(scope)
     {
         return Err(Error::Protocol("remote index returned a different root".into()).into());
     }
@@ -1305,6 +1390,37 @@ mod direct_page_tests {
                 .any(|entry| entry.path == root.join("nested/file"))
         );
         assert_eq!(index.read().unwrap().watermark(), revision);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let nested = root.join("nested");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let selected = runtime
+            .block_on(
+                source
+                    .client
+                    .existing_index_directory(&nested, &nested, true, true),
+            )
+            .unwrap()
+            .unwrap();
+        let mut scoped_previews = Vec::new();
+        let scoped = source
+            .load_scoped(&selected, &tracker, &mut |view| {
+                scoped_previews.push(view);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert_eq!(scoped.root().path, nested);
+        assert!(scoped_previews.iter().any(|view| {
+            view.entries()
+                .any(|entry| entry.path == root.join("nested/file"))
+        }));
+        assert!(
+            !scoped
+                .entries()
+                .any(|entry| entry.path == root.join("sibling"))
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         // A server can reject a noncanonical spelling before finding the
         // configured root. Both progressive and final reads must retry it.
