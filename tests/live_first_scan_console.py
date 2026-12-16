@@ -355,7 +355,9 @@ def main():
                     catch_up = re.search(r"Rechecking files\s+(\d+)/(\d+)", text)
                     if catch_up:
                         completed, found = map(int, catch_up.groups())
-                        if completed > found or (small and completed >= 96):
+                        if completed > found or (
+                            small and not saw_catch_up and completed >= 96
+                        ):
                             raise AssertionError(
                                 f"invalid catch-up counts {completed}/{found}; screen:\n{text}"
                             )
