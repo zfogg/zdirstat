@@ -15,6 +15,7 @@ use notify::{
     event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
 };
 use ntfs_reader::{Journal, JournalOptions, Reason, Volume};
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW,
@@ -108,6 +109,18 @@ impl Events {
         // conservative outside-file reconciliation below.
         if !Self::relevant(reason) || path.as_deref().is_some_and(excluded) {
             return Ok(None);
+        }
+        if let Some(path) = path.as_deref()
+            && !path.starts_with(root)
+            && possibly_inside_case_insensitive(root, path)?
+        {
+            // Preserve scope when a journal path uses different casing. Do
+            // not rewrite its spelling or assume the directory is case-insensitive.
+            self.old_names.clear();
+            return Ok(Some(
+                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                    .add_path(root.to_owned()),
+            ));
         }
         if self.outside_scope(root, path.as_deref(), reason, id) {
             if attributes & 0x10 == 0
@@ -233,6 +246,29 @@ impl Events {
             ))
         }
     }
+}
+
+fn possibly_inside_case_insensitive(root: &Path, path: &Path) -> io::Result<bool> {
+    let mut parts = dunce::simplified(path).components();
+    for root_part in dunce::simplified(root).components() {
+        let Some(path_part) = parts.next() else {
+            return Ok(false);
+        };
+        let left: Vec<_> = root_part.as_os_str().encode_wide().collect();
+        let right: Vec<_> = path_part.as_os_str().encode_wide().collect();
+        let left_len = i32::try_from(left.len()).map_err(io::Error::other)?;
+        let right_len = i32::try_from(right.len()).map_err(io::Error::other)?;
+        // SAFETY: both UTF-16 slices remain valid for the supplied lengths.
+        let result =
+            unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) };
+        if result == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if result != CSTR_EQUAL {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl JournalWatch {
@@ -577,6 +613,45 @@ mod tests {
             .translate(Reason::RENAME_OLD_NAME, 1, 0, Some(inside))
             .unwrap();
         assert!(!events.outside_scope(root, Some(&outside), Reason::RENAME_NEW_NAME, 1));
+    }
+
+    #[test]
+    fn case_equivalent_journal_paths_reconcile_the_configured_root() {
+        let root = Path::new(r"C:\Watched\Ärea");
+        let changed = PathBuf::from(r"c:\watched\ärea\subdir");
+        let sibling = PathBuf::from(r"C:\Watched\Ärea-other\subdir");
+        let mut events = Events::default();
+        let translated = events
+            .translate_scoped(
+                root,
+                Reason::FILE_DELETE,
+                7,
+                0x10,
+                Some(changed),
+                &|_| false,
+                &|_, _| None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(translated.paths, vec![root.to_path_buf()]);
+        assert!(matches!(
+            translated.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        ));
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::FILE_DELETE,
+                    8,
+                    0x10,
+                    Some(sibling),
+                    &|_| false,
+                    &|_, _| None,
+                )
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

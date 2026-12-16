@@ -115,6 +115,7 @@ plist = "1"
 windows-service = "0.8"
 clipboard-win = "5.5.0"
 windows-sys = { version = "0.61", features = [
+  "Win32_Globalization",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
