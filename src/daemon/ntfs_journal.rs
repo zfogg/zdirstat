@@ -107,7 +107,19 @@ impl Events {
     ) -> io::Result<Option<Event>> {
         // Keep internal database and log writes from triggering the
         // conservative outside-file reconciliation below.
-        if !Self::relevant(reason) || path.as_deref().is_some_and(excluded) {
+        if !Self::relevant(reason) {
+            return Ok(None);
+        }
+        if path.as_deref().is_some_and(excluded) {
+            // The new name may be internal even though the old name was a
+            // visible entry. Do not discard the removal from the watched root.
+            if reason.contains(Reason::RENAME_NEW_NAME)
+                && let Some(old) = self.old_names.remove(&id)
+            {
+                return Ok(Some(
+                    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any))).add_path(old),
+                ));
+            }
             return Ok(None);
         }
         if let Some(path) = path.as_deref()
@@ -649,6 +661,61 @@ mod tests {
                     Some(sibling),
                     &|_| false,
                     &|_, _| None,
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rename_into_excluded_path_invalidates_visible_old_name() {
+        let root = Path::new(r"C:\watched");
+        let old = root.join("visible");
+        let internal = PathBuf::from(r"C:\state\internal");
+        let excluded = |path: &Path| path.starts_with(&internal);
+        let mut events = Events::default();
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::RENAME_OLD_NAME,
+                    42,
+                    0,
+                    Some(old.clone()),
+                    &excluded,
+                    &|_, _| None
+                )
+                .unwrap()
+                .is_none()
+        );
+        let moved = events
+            .translate_scoped(
+                root,
+                Reason::RENAME_NEW_NAME,
+                42,
+                0,
+                Some(internal.join("file")),
+                &excluded,
+                &|_, _| None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            moved.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        );
+        assert_eq!(moved.paths, [old]);
+        assert!(events.old_names.is_empty());
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::RENAME_NEW_NAME,
+                    43,
+                    0,
+                    Some(internal.join("other")),
+                    &excluded,
+                    &|_, _| None
                 )
                 .unwrap()
                 .is_none()
