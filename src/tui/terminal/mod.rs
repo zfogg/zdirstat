@@ -8659,7 +8659,14 @@ fn draw_paged_preview<R: FrameSource>(
     frame.render_widget(Paragraph::new("Scanning preview (read-only)"), label);
     preview_app
         .draw_in(frame, preview, aspect)
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+    // Input always belongs to the committed pane. Do not display shortcuts
+    // in the read-only preview that suggest it can receive keyboard input.
+    if preview.height > 8 {
+        let footer = Rect::new(preview.x, preview.bottom() - 2, preview.width, 2);
+        frame.render_widget(ratatui::widgets::Clear, footer);
+    }
+    Ok(())
 }
 
 fn paged_preview_layout(area: Rect) -> Option<(Rect, Rect, Rect)> {
