@@ -2016,15 +2016,44 @@ pub(super) async fn follow(
                     }
                 } => {
                     preview_task = None;
-                    if let Some(Ok((request, Ok(page)))) = result
+                    if let Some(Ok((request, result))) = result
                         && preview_latest == Some((request.generation, observed, request.epoch, request.revision))
                         && !dirty
-                        && crate::api::bridge::proxy::valid_preview_page(&request, &page)
-                        && let Ok(snapshot) = super::local_scan::provisional_page_snapshot(page)
-                        && dunce::simplified(&snapshot.root().path) == dunce::simplified(&refresh_root)
                     {
-                        view.preview = Some((request.generation, Arc::new(snapshot)));
-                        proof_gate.publish(&updates, view.clone());
+                        match result {
+                            Ok(page) if crate::api::bridge::proxy::valid_preview_page(&request, &page) => {
+                                if let Ok(snapshot) = super::local_scan::provisional_page_snapshot(page)
+                                    && dunce::simplified(&snapshot.root().path) == dunce::simplified(&refresh_root)
+                                {
+                                    view.preview = Some((request.generation, Arc::new(snapshot)));
+                                    view.refresh_problem = None;
+                                    proof_gate.publish(&updates, view.clone());
+                                } else {
+                                    preview_closed = Some(request.generation);
+                                    preview_latest = None;
+                                    preview_pending = None;
+                                    view.preview = None;
+                                    view.refresh_problem = Some("Invalid scan preview page".into());
+                                    proof_gate.publish(&updates, view.clone());
+                                }
+                            }
+                            Err(error) if super::live::retry_preview_page(&error) => {
+                                if preview_pending.is_none() {
+                                    preview_pending = Some(request);
+                                    preview_next = preview_next.max(time::Instant::now() + Duration::from_millis(500));
+                                }
+                                view.refresh_problem = Some(format!("Scan preview unavailable: {error}"));
+                                proof_gate.publish(&updates, view.clone());
+                            }
+                            _ => {
+                                preview_closed = Some(request.generation);
+                                preview_latest = None;
+                                preview_pending = None;
+                                view.preview = None;
+                                view.refresh_problem = Some("Scan preview unavailable or invalid".into());
+                                proof_gate.publish(&updates, view.clone());
+                            }
+                        }
                     }
                     continue;
                 }

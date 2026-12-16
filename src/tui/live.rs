@@ -27,7 +27,7 @@ mod metrics;
 
 const RETRY: Duration = Duration::from_millis(500);
 
-fn retry_preview_page(error: &Error) -> bool {
+pub(super) fn retry_preview_page(error: &Error) -> bool {
     matches!(
         error,
         Error::Transport(_) | Error::Timeout | Error::Disconnected
