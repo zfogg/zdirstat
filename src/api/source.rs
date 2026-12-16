@@ -1,14 +1,18 @@
 //! Snapshot-source adapter for a read-only indexed API.
 use std::{
+    collections::{HashSet, VecDeque},
     future::Future,
+    io,
     ops::ControlFlow,
-    path::PathBuf,
-    time::{Duration, SystemTime},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime},
 };
 
 use super::{Client, Error};
 use crate::{
+    flow::{InputFlowThrottle, TimedGate},
     loading::{LoadingKind, LoadingProgress, LoadingReporter, SnapshotSource},
+    scan::preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
     snapshot::{EntryKind, Snapshot},
 };
 
@@ -23,7 +27,26 @@ impl SnapshotSource for RemoteIndexSource {
     fn load(
         &mut self,
         progress: &dyn LoadingReporter,
-        _publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
+        publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
+    ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        self.load_mode(progress, Some(publish))
+    }
+}
+
+impl RemoteIndexSource {
+    /// A caller that only needs the final snapshot can avoid walking all
+    /// directory pages before the bounded snapshot download.
+    pub fn load_without_preview(
+        &mut self,
+        progress: &dyn LoadingReporter,
+    ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        self.load_mode(progress, None)
+    }
+
+    fn load_mode(
+        &mut self,
+        progress: &dyn LoadingReporter,
+        publish: Option<&mut dyn FnMut(Snapshot) -> ControlFlow<()>>,
     ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -34,6 +57,39 @@ impl SnapshotSource for RemoteIndexSource {
                 completed,
                 total,
             })
+        };
+        let expected = if let Some(publish) = publish {
+            let first = |root: &Path| super::DirectoryRequest {
+                root: root.to_owned(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: super::MAX_QUERY_PAGE,
+                watermark: None,
+            };
+            let mut selected = self.requested.clone();
+            let mut first_page = runtime.block_on(self.client.directory(&first(&selected)));
+            if matches!(&first_page, Err(Error::Response { status: 404, .. }))
+                && self.canonical != self.requested
+            {
+                selected = self.canonical.clone();
+                first_page = runtime.block_on(self.client.directory(&first(&selected)));
+            }
+            match first_page {
+                Ok(page) => Some(runtime.block_on(stream_remote_index(
+                    &self.client,
+                    &selected,
+                    page,
+                    progress,
+                    publish,
+                ))?),
+                // Older servers may not implement directory paging. Preserve the
+                // existing bounded snapshot download for that compatibility path.
+                Err(Error::Response { status: 404, .. }) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
         };
         let response = runtime.block_on(async {
             match self
@@ -52,10 +108,18 @@ impl SnapshotSource for RemoteIndexSource {
                 result => result,
             }
         })?;
+        if expected.is_some_and(|revision| revision != response.watermark) {
+            return Err(io::Error::other("remote index changed while loading; retry").into());
+        }
         let snapshot = response
             .snapshot
             .ok_or_else(|| format!("no committed index exists for {}", self.requested.display()))?
             .into_snapshot()?;
+        if dunce::simplified(&snapshot.root().path) != dunce::simplified(&self.requested)
+            && dunce::simplified(&snapshot.root().path) != dunce::simplified(&self.canonical)
+        {
+            return Err(Error::Protocol("remote index returned a different root".into()).into());
+        }
         progress.set_progress(LoadingProgress {
             kind: LoadingKind::RemoteIndex,
             completed: 0,
@@ -70,6 +134,131 @@ impl SnapshotSource for RemoteIndexSource {
         progress.finish();
         Ok(snapshot)
     }
+}
+
+async fn stream_remote_index(
+    client: &Client,
+    root: &Path,
+    first: super::DirectoryPage,
+    progress: &dyn LoadingReporter,
+    publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
+) -> Result<crate::index::Revision, Box<dyn std::error::Error + Send + Sync>> {
+    let revision = first.watermark;
+    let root_entry = &first.directory.entry;
+    if root_entry.parent.is_some()
+        || root_entry.kind != EntryKind::Directory
+        || dunce::simplified(&root_entry.path) != dunce::simplified(root)
+    {
+        return Err(Error::Protocol("remote index returned a different root".into()).into());
+    }
+    progress.set_progress(LoadingProgress {
+        kind: LoadingKind::RemoteIndex,
+        completed: 0,
+        total: Some(root_entry.descendants.files),
+    });
+    let mut preview = ProgressiveSnapshot::new(crate::index::MAX_SNAPSHOT_ENTRIES as usize);
+    let mut seen = HashSet::new();
+    let mut bytes = 0_u64;
+    let mut queue = VecDeque::new();
+    let mut gate = TimedGate::new(Duration::from_millis(500), Instant::now());
+    seen.insert(root_entry.id);
+    preview.accept_indexed(&first.directory)?;
+    gate.changed();
+    if gate.take_ready(Instant::now())
+        && let Some(snapshot) = preview.snapshot()?
+        && publish(snapshot).is_break()
+    {
+        return Err(
+            io::Error::new(io::ErrorKind::Interrupted, "remote index loading cancelled").into(),
+        );
+    }
+    let mut page = first;
+    loop {
+        let directory = page.directory.entry.clone();
+        let mut after = None;
+        loop {
+            if page.watermark != revision
+                || page.directory.entry != directory
+                || page.children.len() > super::MAX_QUERY_PAGE as usize
+                || page
+                    .children
+                    .windows(2)
+                    .any(|pair| pair[0].entry.id >= pair[1].entry.id)
+                || page
+                    .next
+                    .is_some_and(|id| page.children.last().map(|entry| entry.entry.id) != Some(id))
+                || page
+                    .previous
+                    .is_some_and(|id| page.children.first().map(|entry| entry.entry.id) != Some(id))
+            {
+                return Err(Error::Protocol("invalid remote index page".into()).into());
+            }
+            for child in &page.children {
+                if child.entry.parent != Some(directory.id)
+                    || child.entry.path.parent() != Some(directory.path.as_path())
+                    || after.is_some_and(|id| child.entry.id <= id)
+                    || !seen.insert(child.entry.id)
+                {
+                    return Err(Error::Protocol("invalid remote index child".into()).into());
+                }
+                bytes = bytes.saturating_add(bincode::serialized_size(child)?);
+                if bytes > 64 * 1024 * 1024 {
+                    return Err(
+                        io::Error::other("remote index preview exceeded its byte limit").into(),
+                    );
+                }
+                preview.accept_indexed(child)?;
+                if child.entry.kind == EntryKind::Directory {
+                    queue.push_back((child.entry.id, child.entry.path.clone()));
+                } else if child.entry.kind == EntryKind::File {
+                    progress.advance(1);
+                }
+                gate.changed();
+                if gate.take_ready(Instant::now())
+                    && let Some(snapshot) = preview.snapshot()?
+                    && publish(snapshot).is_break()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "remote index loading cancelled",
+                    )
+                    .into());
+                }
+            }
+            let Some(next) = page.next else { break };
+            if after.is_some_and(|old| next <= old) {
+                return Err(Error::Protocol("remote index cursor did not advance".into()).into());
+            }
+            after = Some(next);
+            page = client
+                .directory(&super::DirectoryRequest {
+                    root: root.to_owned(),
+                    directory: Some(directory.id),
+                    after,
+                    before: None,
+                    limit: super::MAX_QUERY_PAGE,
+                    watermark: Some(revision),
+                })
+                .await?;
+        }
+        let Some((id, path)) = queue.pop_front() else {
+            break;
+        };
+        page = client
+            .directory(&super::DirectoryRequest {
+                root: root.to_owned(),
+                directory: Some(id),
+                after: None,
+                before: None,
+                limit: super::MAX_QUERY_PAGE,
+                watermark: Some(revision),
+            })
+            .await?;
+        if page.directory.entry.id != id || page.directory.entry.path != path {
+            return Err(Error::Protocol("remote index directory changed".into()).into());
+        }
+    }
+    Ok(revision)
 }
 
 /// One bounded directory-page view. `snapshot` is absent for an empty pending
@@ -992,6 +1181,127 @@ mod direct_page_tests {
         scan::Observation,
         snapshot::{ByteSizes, Bytes, Coverage, EntryId, EntryKind},
     };
+
+    #[test]
+    fn remote_index_source_publishes_and_can_cancel_without_refresh() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        struct ReadOnly {
+            root: PathBuf,
+            calls: Arc<AtomicUsize>,
+        }
+        impl crate::api::Refresh for ReadOnly {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn request(&self, _: &Path) -> crate::api::RefreshReply {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                crate::api::RefreshReply::Busy
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/file"), b"old").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let api = crate::api::Api::new(
+            index.clone(),
+            Arc::new(ReadOnly {
+                root: root.clone(),
+                calls: calls.clone(),
+            }),
+        )
+        .unwrap();
+        let (endpoint_tx, endpoint_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let bound = crate::api::ListenerConfig {
+                    port: 0,
+                    ..Default::default()
+                }
+                .bind(api)
+                .await
+                .unwrap();
+                let address = bound
+                    .addresses()
+                    .iter()
+                    .find(|address| address.is_ipv4())
+                    .unwrap();
+                endpoint_tx.send(format!("http://{address}")).unwrap();
+                bound
+                    .serve(async {
+                        let _ = stop_rx.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+        });
+        let endpoint = endpoint_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let mut source = RemoteIndexSource {
+            client: Client::new(&endpoint, None, None).unwrap(),
+            requested: root.clone(),
+            canonical: root.clone(),
+        };
+        let tracker = crate::loading::LoadingTracker::new(LoadingKind::RemoteIndex);
+        let mut previews = Vec::new();
+        let snapshot = source
+            .load(&tracker, &mut |view| {
+                previews.push(view);
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(!previews.is_empty());
+        assert_eq!(previews[0].root().path, root);
+        assert!(
+            snapshot
+                .entries()
+                .any(|entry| entry.path == root.join("nested/file"))
+        );
+        assert_eq!(index.read().unwrap().watermark(), revision);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let mut called = false;
+        let error = source
+            .load(&tracker, &mut |_| {
+                called = true;
+                ControlFlow::Break(())
+            })
+            .unwrap_err();
+        assert!(called);
+        assert!(
+            matches!(error.downcast_ref::<io::Error>(), Some(error) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let mut changed = false;
+        let result = source.load(&tracker, &mut |_| {
+            if !changed {
+                changed = true;
+                std::fs::write(root.join("new"), b"new").unwrap();
+                let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+                index.commit_revision(&[update]).unwrap();
+            }
+            ControlFlow::Continue(())
+        });
+        assert!(changed);
+        assert!(
+            result.is_err(),
+            "a changed revision must not finish as the old view"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        drop(source);
+        let _ = stop_tx.send(());
+        server.join().unwrap();
+    }
 
     fn child(directory: &std::path::Path) -> crate::index::IndexedEntry {
         ObservedLink {

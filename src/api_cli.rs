@@ -725,7 +725,6 @@ pub(super) fn open_existing(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<Snapshot, FrameError> {
-    use zdirstat::loading::SnapshotSource;
     let (tracker, _animation) = loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
     let client = client(config, args)?;
     let path = crate::local_input::expand_home(requested)?;
@@ -756,6 +755,37 @@ pub(super) fn open_existing(
             total,
         );
     };
+    // An exact indexed root can be read directly, including from older
+    // servers that do not expose a status or directory-discovery endpoint.
+    // Subdirectories and oversized roots continue through scoped lookup.
+    match runtime.block_on(client.snapshot_with_progress(&root, &download)) {
+        Ok(response) if response.snapshot.is_some() => {
+            let snapshot = response.snapshot.unwrap().into_snapshot()?;
+            if dunce::simplified(&snapshot.root().path) != dunce::simplified(&root)
+                && dunce::simplified(&snapshot.root().path) != dunce::simplified(&canonical)
+            {
+                return Err("indexed API returned a different root".into());
+            }
+            tracker.update(
+                zdirstat::loading::LoadingKind::RemoteIndex,
+                0,
+                Some(snapshot.root().descendants.files),
+            );
+            for entry in snapshot.entries() {
+                if entry.kind == zdirstat::snapshot::EntryKind::File {
+                    tracker.advance(1);
+                }
+            }
+            tracker.finish();
+            return Ok(snapshot);
+        }
+        Ok(_)
+        | Err(api::Error::Response {
+            status: 400 | 404 | 422,
+            ..
+        }) => {}
+        Err(error) => return Err(error.into()),
+    }
     let resolve =
         || runtime.block_on(client.existing_index_directory(&root, &canonical, true, true));
     let mut initial = match resolve() {
@@ -814,7 +844,7 @@ pub(super) fn open_existing(
         canonical: source_canonical,
     };
     let snapshot = source
-        .load(tracker.as_ref(), &mut |_| std::ops::ControlFlow::Continue(()))
+        .load_without_preview(tracker.as_ref())
         .map_err(|error| format!("indexed API {}: {error}. Start the service or foreground server and check the endpoint and TLS settings", client.endpoint()))?;
     if let Some(initial) = initial {
         let entry = snapshot
