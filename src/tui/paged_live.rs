@@ -2026,6 +2026,8 @@ pub(super) async fn follow(
                     if let Some(Ok((request, scope, result))) = result
                         && preview_latest == Some((request.generation, observed, request.epoch, request.revision))
                         && !dirty
+                        && !requests.has_changed().unwrap_or(true)
+                        && !interests.has_changed().unwrap_or(true)
                         && view.frame.as_ref().is_some_and(|frame| crate::query::scope_in_root(&frame.page.directory.entry.path, &request.root).as_ref() == Some(&scope))
                     {
                         match result {

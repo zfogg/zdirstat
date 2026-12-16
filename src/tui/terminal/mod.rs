@@ -7048,7 +7048,11 @@ where
                     .paged_view
                     .preview
                     .as_ref()
-                    .map(|(_, snapshot)| Arc::clone(snapshot))
+                    .and_then(|(_, snapshot)| {
+                        app.as_ref()
+                            .filter(|map| preview_matches_displayed_directory(map, snapshot))
+                            .map(|_| Arc::clone(snapshot))
+                    })
             });
             match (paged_preview, palette) {
                 (Some(snapshot), Some(current_palette)) => {
@@ -8630,6 +8634,13 @@ fn draw_candidate_message(
             row,
         );
     }
+}
+
+/// Never show a page from a previously displayed directory after navigation.
+fn preview_matches_displayed_directory<R>(map: &MapApp<'_, R>, preview: &Snapshot) -> bool {
+    map.snapshot.entry(map.state.root()).is_some_and(|entry| {
+        dunce::simplified(&entry.path) == dunce::simplified(&preview.root().path)
+    })
 }
 
 /// Keep the interactive committed map visible while showing provisional data.

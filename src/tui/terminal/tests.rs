@@ -18,6 +18,7 @@ fn paged_scan_preview_renders_separately_from_the_interactive_map() {
     let committed_root = temp.path().join("committed");
     let preview_root = temp.path().join("preview");
     fs::create_dir(&committed_root).unwrap();
+    fs::create_dir(committed_root.join("nested")).unwrap();
     fs::create_dir(&preview_root).unwrap();
     fs::write(committed_root.join("existing"), b"old").unwrap();
     fs::write(preview_root.join("discovered"), b"new").unwrap();
@@ -73,6 +74,29 @@ fn paged_scan_preview_renders_separately_from_the_interactive_map() {
         .map(|x| terminal.backend().buffer()[(x, label.y)].symbol())
         .collect();
     assert!(text.contains("Scanning preview"));
+    assert!(preview_matches_displayed_directory(
+        &committed_app,
+        &committed
+    ));
+    assert!(!preview_matches_displayed_directory(
+        &committed_app,
+        &preview_app.snapshot
+    ));
+    let nested = committed
+        .entries()
+        .find(|entry| entry.path.ends_with("nested"))
+        .unwrap()
+        .id;
+    let nested_preview = committed.subtree(nested).unwrap();
+    assert!(committed_app.state.open_directory(&committed, nested));
+    assert!(!preview_matches_displayed_directory(
+        &committed_app,
+        &committed
+    ));
+    assert!(preview_matches_displayed_directory(
+        &committed_app,
+        &nested_preview
+    ));
     let (top, title, bottom) = paged_preview_layout(Rect::new(0, 0, 35, 14)).unwrap();
     assert!(top.bottom() <= title.y && title.bottom() <= bottom.y);
     assert!(paged_preview_layout(Rect::new(0, 0, 20, 5)).is_none());
