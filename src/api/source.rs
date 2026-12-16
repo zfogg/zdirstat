@@ -251,6 +251,23 @@ async fn stream_remote_index(
             return Err(Error::Protocol("remote index directory changed".into()).into());
         }
     }
+    // Do not leave the last pages hidden while the final snapshot is being
+    // downloaded. Respect the same two-per-second gate as intermediate views.
+    while let Some(delay) = gate.delay(Instant::now()) {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        if gate.take_ready(Instant::now())
+            && let Some(snapshot) = preview.snapshot()?
+            && publish(snapshot).is_break()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "remote index loading cancelled",
+            )
+            .into());
+        }
+    }
     Ok(revision)
 }
 
@@ -1273,6 +1290,14 @@ mod direct_page_tests {
         assert!(
             previews[0].entries().count() >= 3,
             "the first preview should include the first page of discovered children"
+        );
+        assert!(
+            previews
+                .last()
+                .unwrap()
+                .entries()
+                .any(|entry| entry.path == root.join("nested/file")),
+            "the final pending page must be published before the snapshot download"
         );
         assert!(
             snapshot
