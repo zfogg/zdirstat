@@ -2399,6 +2399,8 @@ mod tests {
             fail_at_end: bool,
             follow: Arc<AtomicBool>,
             root: PathBuf,
+            delayed_updates: bool,
+            update_attempts: usize,
         }
         impl DirectQuery for Source {
             fn verify(&self) -> io::Result<()> {
@@ -2471,6 +2473,22 @@ mod tests {
                 ]))
             }
             fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                if self.delayed_updates {
+                    self.update_attempts += 1;
+                    if self.update_attempts <= 2 {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    if self.update_attempts == 3 {
+                        return Ok(vec![DirectoryProgress {
+                            id: crate::snapshot::EntryId(1),
+                            descendants: crate::snapshot::Counts::default(),
+                            subtree_bytes: crate::snapshot::ByteSizes {
+                                apparent: crate::snapshot::Bytes::Partial(5),
+                                allocated: crate::snapshot::Bytes::Unknown,
+                            },
+                        }]);
+                    }
+                }
                 Ok(Vec::new())
             }
         }
@@ -2532,6 +2550,8 @@ mod tests {
                     fail_at_end,
                     follow: source_follow,
                     root: source_root,
+                    delayed_updates: follow && !shared,
+                    update_attempts: 0,
                 },
                 requests,
             );
@@ -2620,6 +2640,15 @@ mod tests {
             sender.shutdown();
             worker.join().unwrap().unwrap();
             return;
+        }
+        if follow && !shared {
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), subscription.recv())
+                    .await.unwrap().unwrap(),
+                crate::api::direct_live::DirectLiveEvent::Batch { entries, directories, .. }
+                    if entries.is_empty() && directories.len() == 1
+                        && directories[0].subtree_bytes.apparent == crate::snapshot::Bytes::Partial(5)
+            ));
         }
         assert!(matches!(
             tokio::time::timeout(Duration::from_secs(5), subscription.recv())
