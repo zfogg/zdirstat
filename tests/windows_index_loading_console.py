@@ -315,16 +315,13 @@ def main():
                     r"Downloading index bytes\s+(\d+)/(\d+)", output
                 )
             ]
+            # An exact-root snapshot can start before a file count is known.
+            # Its bounded download still reports intermediate byte progress.
             if (
                 terminal.isalive()
                 or terminal.exitstatus != 0
                 or len(frames) < 2
                 or expected_size not in output
-                or (
-                    not no_directory
-                    and not live_cli
-                    and not re.search(r"Loading index from server\s+0/1", output)
-                )
                 or (not any(0 < loaded < total for loaded, total in downloads))
             ):
                 raise RuntimeError(
