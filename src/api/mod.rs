@@ -12,6 +12,7 @@ pub mod direct_snapshot;
 pub mod direct_supervisor;
 pub(crate) mod direct_traversal_stage;
 mod forced_refresh;
+pub(crate) use forced_refresh::scoped_preview_page;
 mod foreground;
 mod freshness_session;
 mod listener;

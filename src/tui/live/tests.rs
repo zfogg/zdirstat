@@ -560,11 +560,21 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("nested")).unwrap();
     fs::write(root.join("old"), b"old").unwrap();
     let root = dunce::canonicalize(root).unwrap();
     let index = Index::open(temp.path().join("index.sqlite")).unwrap();
     let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
     let revision = index.commit_revision(&[scan]).unwrap().unwrap();
+    let nested = root.join("nested");
+    let nested_id = index
+        .read()
+        .unwrap()
+        .by_path(&root, &nested)
+        .unwrap()
+        .unwrap()
+        .entry
+        .id;
     let api = Api::new(index, Arc::new(Fresh(vec![root.clone()]))).unwrap();
     let bound = ListenerConfig {
         port: 0,
@@ -588,9 +598,12 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
         limit: 50,
         watermark: None,
     };
-    let mut feed =
-        crate::tui::paged_live::PagedFeed::start(client, request, Duration::from_millis(50))
-            .unwrap();
+    let mut feed = crate::tui::paged_live::PagedFeed::start(
+        client,
+        request.clone(),
+        Duration::from_millis(50),
+    )
+    .unwrap();
     let _terminal = feed.drive_test_terminal();
     tokio::time::timeout(WAIT, async {
         loop {
@@ -606,6 +619,8 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
     let mut preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
     let new = root.join("new");
     fs::write(&new, b"new").unwrap();
+    let nested_new = nested.join("nested-new");
+    fs::write(&nested_new, b"new").unwrap();
     for path in [&root, &new] {
         let (observation, issues) = crate::scan::observe_file(path).unwrap();
         assert!(issues.is_empty());
@@ -634,6 +649,59 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
     })
     .await
     .expect("paged preview was not received");
+    feed.navigate(crate::api::DirectoryRequest {
+        directory: Some(nested_id),
+        ..request
+    });
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view
+                .frame
+                .as_ref()
+                .is_some_and(|frame| frame.page.directory.entry.path == nested)
+                && view.preview.is_none()
+            {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("undiscovered nested preview was not cleared");
+    for path in [&nested, &nested_new] {
+        let (observation, issues) = crate::scan::observe_file(path).unwrap();
+        assert!(issues.is_empty());
+        preview
+            .accept(crate::scan::ScanEvent::Observed(&observation))
+            .unwrap();
+    }
+    api.preview(crate::daemon::Preview::Paged(
+        preview.publish(99, revision).unwrap(),
+    ));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view.preview.as_ref().is_some_and(|(_, snapshot)| {
+                snapshot.root().path == nested
+                    && snapshot.entries().any(|entry| entry.path == nested_new)
+            }) {
+                let frame = view.frame.unwrap();
+                assert_eq!(frame.page.directory.entry.path, nested);
+                assert_eq!(frame.page.watermark, revision);
+                assert!(
+                    frame
+                        .snapshot
+                        .entries()
+                        .all(|entry| entry.path != nested_new)
+                );
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("nested preview did not follow navigation");
     api.preview(crate::daemon::Preview::Clear { generation: 99 });
     tokio::time::timeout(WAIT, async {
         loop {

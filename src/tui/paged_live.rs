@@ -1986,11 +1986,13 @@ pub(super) async fn follow(
         let mut preview_latest = None::<(u64, Revision, u64, Revision)>;
         let mut preview_generation_seen = None::<u64>;
         let mut preview_closed = None::<u64>;
+        let mut preview_template = None::<crate::api::PreviewDirectoryRequest>;
         let mut preview_pending = None::<crate::api::PreviewDirectoryRequest>;
         let mut preview_task = None::<
             tokio::task::JoinHandle<(
                 crate::api::PreviewDirectoryRequest,
-                Result<crate::api::PreviewDirectoryPage, crate::api::Error>,
+                PathBuf,
+                Result<Option<crate::api::PreviewDirectoryPage>, crate::api::Error>,
             )>,
         >;
         let mut preview_next = time::Instant::now();
@@ -1998,13 +2000,18 @@ pub(super) async fn follow(
             #[cfg(test)]
             proof_gate.set_test_phase(if loading.is_some() { 8 } else { 6 });
             let event = tokio::select! {
-                _ = time::sleep_until(preview_next), if preview_pending.is_some() && preview_task.is_none() => {
+                _ = time::sleep_until(preview_next), if preview_pending.is_some() && preview_task.is_none() && !dirty => {
                     let request = preview_pending.take().expect("pending preview");
+                    let Some(scope) = view.frame.as_ref().and_then(|frame| crate::query::scope_in_root(&frame.page.directory.entry.path, &request.root)) else {
+                        view.preview = None;
+                        view.refresh_problem = Some("Scan preview scope is unavailable".into());
+                        proof_gate.publish(&updates, view.clone());
+                        continue;
+                    };
                     let client = client.clone();
                     preview_task = Some(tokio::spawn(async move {
-                        let result = time::timeout(Duration::from_secs(5), client.preview_directory(&request))
-                            .await.unwrap_or(Err(crate::api::Error::Timeout));
-                        (request, result)
+                        let (request, result) = crate::api::scoped_preview_page(&client, request, Some(&scope)).await;
+                        (request, scope, result)
                     }));
                     preview_next = time::Instant::now() + interval;
                     continue;
@@ -2016,14 +2023,17 @@ pub(super) async fn follow(
                     }
                 } => {
                     preview_task = None;
-                    if let Some(Ok((request, result))) = result
+                    if let Some(Ok((request, scope, result))) = result
                         && preview_latest == Some((request.generation, observed, request.epoch, request.revision))
                         && !dirty
+                        && view.frame.as_ref().is_some_and(|frame| crate::query::scope_in_root(&frame.page.directory.entry.path, &request.root).as_ref() == Some(&scope))
                     {
                         match result {
-                            Ok(page) if crate::api::bridge::proxy::valid_preview_page(&request, &page) => {
+                            Ok(Some(page)) if crate::api::bridge::proxy::valid_preview_page(&request, &page)
+                                && page.page.directory.entry.path == scope => {
+                                let directory = page.page.directory.entry.id;
                                 if let Ok(snapshot) = super::local_scan::provisional_page_snapshot(page)
-                                    && dunce::simplified(&snapshot.root().path) == dunce::simplified(&refresh_root)
+                                    && let Some(snapshot) = snapshot.subtree(directory)
                                 {
                                     view.preview = Some((request.generation, Arc::new(snapshot)));
                                     view.refresh_problem = None;
@@ -2031,11 +2041,18 @@ pub(super) async fn follow(
                                 } else {
                                     preview_closed = Some(request.generation);
                                     preview_latest = None;
+                                    preview_template = None;
                                     preview_pending = None;
                                     view.preview = None;
                                     view.refresh_problem = Some("Invalid scan preview page".into());
                                     proof_gate.publish(&updates, view.clone());
                                 }
+                            }
+                            Ok(None) => {
+                                view.preview = None;
+                                preview_pending = preview_template.clone();
+                                preview_next = preview_next.max(time::Instant::now() + Duration::from_millis(500));
+                                proof_gate.publish(&updates, view.clone());
                             }
                             Err(error) if super::live::retry_preview_page(&error) => {
                                 if preview_pending.is_none() {
@@ -2048,6 +2065,7 @@ pub(super) async fn follow(
                             _ => {
                                 preview_closed = Some(request.generation);
                                 preview_latest = None;
+                                preview_template = None;
                                 preview_pending = None;
                                 view.preview = None;
                                 view.refresh_problem = Some("Scan preview unavailable or invalid".into());
@@ -2096,6 +2114,10 @@ pub(super) async fn follow(
                 changed = requests.changed() => {
                     if changed.is_err() { return; }
                     if let Some(task) = loading.take() { task.abort(); }
+                    if let Some(task) = preview_task.take() { task.abort(); }
+                    preview_pending = preview_template.clone();
+                    view.preview = None;
+                    proof_gate.publish(&updates, view.clone());
                     if fresh_root_generation.load(Ordering::SeqCst) != generation {
                         break;
                     }
@@ -2186,6 +2208,7 @@ pub(super) async fn follow(
                         progress.phase == crate::api::RefreshPhase::Complete
                     }) {
                         preview_latest = None;
+                        preview_template = None;
                         preview_pending = None;
                         if let Some(task) = preview_task.take() {
                             task.abort();
@@ -2206,7 +2229,6 @@ pub(super) async fn follow(
                 }) => {
                     if dunce::simplified(&root) != dunce::simplified(&refresh_root)
                         || base != observed
-                        || dirty
                     {
                         continue;
                     }
@@ -2243,7 +2265,7 @@ pub(super) async fn follow(
                             }
                         }
                         preview_latest = Some(key);
-                        preview_pending = Some(crate::api::PreviewDirectoryRequest {
+                        let request = crate::api::PreviewDirectoryRequest {
                             instance,
                             root,
                             generation: preview_generation,
@@ -2253,12 +2275,15 @@ pub(super) async fn follow(
                             after: None,
                             before: None,
                             limit: crate::api::MAX_QUERY_PAGE,
-                        });
+                        };
+                        preview_template = Some(request.clone());
+                        preview_pending = Some(request);
                     } else {
                         if problem.is_some() {
                             preview_closed = Some(preview_generation);
                         }
                         preview_latest = None;
+                        preview_template = None;
                         preview_pending = None;
                         if let Some(task) = preview_task.take() {
                             task.abort();
@@ -2269,6 +2294,7 @@ pub(super) async fn follow(
                 }
                 Ok(event @ (StreamEvent::Commit { .. } | StreamEvent::CommitPaged { .. })) => {
                     preview_latest = None;
+                    preview_template = None;
                     preview_pending = None;
                     if let Some(task) = preview_task.take() {
                         task.abort();

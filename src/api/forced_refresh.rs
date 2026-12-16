@@ -845,7 +845,7 @@ async fn stream_forced_refresh_attempt(
     }
 }
 
-pub(super) async fn scoped_preview_page(
+pub(crate) async fn scoped_preview_page(
     client: &Client,
     mut request: super::PreviewDirectoryRequest,
     scope: Option<&Path>,
