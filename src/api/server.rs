@@ -898,17 +898,18 @@ impl Api {
         let Ok(roots) = self.inner.direct.lock() else {
             return;
         };
-        if let Some(backend) = roots.get(&progress.root) {
+        for (_, backend) in roots
+            .iter()
+            .filter(|(root, _)| dunce::simplified(root) == dunce::simplified(&progress.root))
+        {
             let Ok(live) = backend.live.lock() else {
                 return;
             };
             if live.as_ref().is_some_and(|hub| !hub.is_terminal()) {
                 return;
             }
-            self.progress(progress);
-        } else {
-            self.progress(progress);
         }
+        self.progress(progress);
     }
 
     /// Forget statuses from a disconnected indexer without disturbing an
@@ -920,13 +921,20 @@ impl Api {
         };
         let mut removable = Vec::new();
         let mut live_guards = Vec::new();
-        for root in candidates.iter().collect::<BTreeSet<_>>() {
-            if let Some(backend) = direct.get(root) {
+        let mut visited = BTreeSet::new();
+        'candidate: for root in candidates {
+            if !visited.insert(dunce::simplified(root).to_path_buf()) {
+                continue;
+            }
+            for (_, backend) in direct
+                .iter()
+                .filter(|(candidate, _)| dunce::simplified(candidate) == dunce::simplified(root))
+            {
                 let Ok(live) = backend.live.lock() else {
-                    continue;
+                    continue 'candidate;
                 };
                 if live.as_ref().is_some_and(|hub| !hub.is_terminal()) {
-                    continue;
+                    continue 'candidate;
                 }
                 live_guards.push(live);
             }
@@ -935,7 +943,10 @@ impl Api {
         self.inner.progress.send_if_modified(|roots| {
             let mut changed = false;
             for root in removable {
-                changed |= roots.remove(root).is_some();
+                let keys: Vec<_> = roots.keys().cloned().collect();
+                if let Ok(Some(key)) = matching_root(&keys, root) {
+                    changed |= roots.remove(&key).is_some();
+                }
             }
             changed
         });
@@ -4111,7 +4122,7 @@ mod tests {
                 loading: None,
             });
         }
-        let Json(result) = status(State(api)).await.unwrap();
+        let Json(result) = status(State(api.clone())).await.unwrap();
         assert_eq!(result.roots.len(), 1);
         assert_eq!(result.roots[0].root, indexed);
         assert_eq!(result.roots[0].configured, Some(true));
@@ -4119,6 +4130,9 @@ mod tests {
         assert_eq!(result.progress.len(), 1);
         assert_eq!(result.progress[0].root, configured);
         assert_eq!(result.progress[0].observed, 3);
+        api.clear_bridged_progress(std::slice::from_ref(&indexed));
+        let Json(result) = status(State(api)).await.unwrap();
+        assert!(result.progress.is_empty());
     }
 
     #[cfg(windows)]
@@ -5561,6 +5575,9 @@ mod tests {
             }
         }
         let temp = tempfile::tempdir().unwrap();
+        #[cfg(windows)]
+        let root = std::fs::canonicalize(temp.path()).unwrap().join("root");
+        #[cfg(not(windows))]
         let root = temp.path().join("root");
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
@@ -5577,7 +5594,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(api.attach_direct(root.join(".."), sender.clone()).is_err());
+        assert!(
+            api.attach_direct(dunce::simplified(&root).join(".."), sender.clone())
+                .is_err()
+        );
         let instance = api.attach_direct(root.clone(), sender).unwrap();
         let request = |instance, directory| super::super::direct_mft::DirectDirectoryRequest {
             root: root.clone(),
@@ -5772,6 +5792,15 @@ mod tests {
         };
         api.bridged_progress(old_bridge_progress.clone());
         api.clear_bridged_progress(&[root.clone(), root.clone()]);
+        #[cfg(windows)]
+        {
+            let alias = dunce::simplified(&root).to_path_buf();
+            assert_ne!(alias, root);
+            let mut aliased_progress = old_bridge_progress.clone();
+            aliased_progress.root = alias.clone();
+            api.bridged_progress(aliased_progress);
+            api.clear_bridged_progress(&[alias]);
+        }
         let status = client.status().await.unwrap();
         let progress = status
             .progress
