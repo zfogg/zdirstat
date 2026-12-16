@@ -13,6 +13,14 @@ function Assert-AdminOnlyInstallPath { param($Path, $File) if ($Path -eq $env:TE
 function Find-Service { return $script:fakeService }
 function Get-CimInstance { return $null }
 function Get-ProgramDirectory { param($Base, $Name) return $env:TEST_DEFAULT_DIR }
+function Get-BinaryHash {
+    param($Path)
+    if ($env:TEST_TAMPER -eq '1' -and (Split-Path -Parent $Path) -eq $env:TEST_DEFAULT_DIR -and (Split-Path -Leaf $Path) -ne 'zdirstat.exe') { return 'mismatched-copy' }
+    $file = [IO.File]::OpenRead($Path)
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try { return [Convert]::ToBase64String($algorithm.ComputeHash($file)) }
+    finally { $algorithm.Dispose(); $file.Dispose() }
+}
 function Get-Service { param($Name) return [pscustomobject]@{ Status = $script:fakeStatus } }
 function Start-Service {
     param($Name)
@@ -51,6 +59,7 @@ def run_case(
     initially_running: bool = True,
     race: bool = False,
     use_default: bool = False,
+    tamper: bool = False,
 ):
     base.mkdir()
     old_dir, new_dir, data, logs = (
@@ -58,6 +67,9 @@ def run_case(
     )
     for directory in (old_dir, data, logs):
         directory.mkdir()
+    if tamper:
+        new_dir.mkdir()
+        (new_dir / "zdirstat.exe").write_bytes(b"previous target")
     old = old_dir / "zdirstat.exe"
     old.write_bytes(b"old binary")
     source = base / "source.exe"
@@ -78,6 +90,7 @@ def run_case(
         TEST_FAIL_CHANGE="1" if fail else "0",
         TEST_DENY_DIR=str(new_dir) if deny else "",
         TEST_DEFAULT_DIR=str(new_dir),
+        TEST_TAMPER="1" if tamper else "0",
     )
     text = SCRIPT.read_text(encoding="utf-8")
     marker = "try {\n    $options = @{}"
@@ -119,6 +132,13 @@ def run_case(
         assert not (new_dir / "zdirstat.exe").exists()
         return
     assert (base / "stopped").read_text() == "stopped", result.stderr
+    if tamper:
+        assert result.returncode != 0 and "did not match the source" in result.stderr
+        assert (new_dir / "zdirstat.exe").read_bytes() == b"previous target"
+        assert not (base / "registration").exists()
+        assert (base / "restarted").exists()
+        assert sorted(p.name for p in new_dir.iterdir()) == ["zdirstat.exe"]
+        return
     assert (new_dir / "zdirstat.exe").read_bytes() == b"replacement binary"
     if fail:
         assert result.returncode != 0 and "failed with code 5" in result.stderr, (
@@ -144,5 +164,6 @@ if __name__ == "__main__":
         run_case(Path(temp) / "failure-stopped", True, initially_running=False)
         run_case(Path(temp) / "failure-race", True, race=True)
         run_case(Path(temp) / "default-failure", True, use_default=True)
+        run_case(Path(temp) / "mismatch", False, tamper=True)
         run_case(Path(temp) / "denied", False, True)
     print("PASS: explicit relocation preserves the old binary and fences SCM changes")

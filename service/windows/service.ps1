@@ -514,8 +514,9 @@ try {
                 $approvedHash = $hash
                 Set-CommandLine
             }
+            $sourceHash = Get-BinaryHash $source
             if (!(Test-Path -LiteralPath $executable) -or
-                (Get-BinaryHash $source) -cne (Get-BinaryHash $executable)) {
+                $sourceHash -cne (Get-BinaryHash $executable)) {
                 if (!$stage -and (Test-Path -LiteralPath $executable) -and !(Run-Control 'stopped' -Quiet)) {
                     throw 'Stop the installed instance before replacing its executable.'
                 }
@@ -523,6 +524,9 @@ try {
                 $backup = Join-Path $program ([IO.Path]::GetRandomFileName())
                 try {
                     [IO.File]::Copy($source, $temporary)
+                    if ((Get-BinaryHash $temporary) -cne $sourceHash) {
+                        throw 'The copied service executable did not match the source; the previous executable was retained.'
+                    }
                     if (Test-Path -LiteralPath $executable) {
                         [IO.File]::Replace($temporary, $executable, $backup)
                     } else {
