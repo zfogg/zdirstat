@@ -530,6 +530,7 @@ async fn monitor_managed_direct(
         }
         let current = status.borrow_and_update().clone();
         let ready_for_background = matches!(current, DirectSupervisorStatus::Ready { .. });
+        let recovering = matches!(current, DirectSupervisorStatus::Recovering { .. });
         match current {
             DirectSupervisorStatus::Starting => {
                 deferred_background = None;
@@ -622,6 +623,9 @@ async fn monitor_managed_direct(
                 return Some(format!("direct MFT temporary storage is full: {message}"));
             }
         }
+        let recovery_wait = recovery
+            .since
+            .map_or(limit, |since| limit.saturating_sub(since.elapsed()));
         tokio::select! {
             _ = stop.changed() => { supervisor.shutdown().await; return None; }
             changed = status.changed() => {
@@ -630,6 +634,7 @@ async fn monitor_managed_direct(
                     return Some("direct MFT supervisor stopped".into());
                 }
             }
+            _ = tokio::time::sleep(recovery_wait), if recovering => {}
             _ = tokio::time::sleep(Duration::from_millis(500)), if deferred_background.is_some() => {
                 if let Some(instance) = deferred_background.take() {
                     match api.start_background_direct(root, &instance) {
@@ -1529,6 +1534,52 @@ mod tests {
         assert!(!recovery.failed(start + Duration::from_secs(15), limit));
         assert!(!recovery.failed(start + Duration::from_secs(29), limit));
         assert!(recovery.failed(start + Duration::from_secs(30), limit));
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn direct_recovery_deadline_does_not_wait_for_another_retry() {
+        use std::{
+            io,
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            time::Duration,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let api = zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk))).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let supervisor =
+            zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+                let attempts = attempts.clone();
+                move || {
+                    attempts.fetch_add(1, Ordering::AcqRel);
+                    Err(io::Error::other("device unavailable"))
+                }
+            });
+        let (_stop, mut stopped) = tokio::sync::watch::channel(false);
+        let message = tokio::time::timeout(
+            Duration::from_secs(2),
+            super::monitor_managed_direct(
+                supervisor,
+                &root,
+                &api,
+                &mut stopped,
+                Duration::from_millis(30),
+                false,
+                Duration::from_secs(900),
+            ),
+        )
+        .await
+        .expect("recovery waited for the supervisor's 250 ms retry")
+        .expect("recovery must fall back");
+        assert!(message.contains("recovery did not succeed"));
+        assert_eq!(attempts.load(Ordering::Acquire), 1);
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
