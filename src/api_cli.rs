@@ -1003,10 +1003,12 @@ pub(super) fn use_local_mft(args: &ArgMatches, requested: &Path) -> Result<bool,
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
     for source in read.roots()? {
-        if read.by_path(&source, &root)?.is_some()
-            || (canonical != root && read.by_path(&source, &canonical)?.is_some())
-        {
-            return Ok(false);
+        for candidate in [&root, &canonical] {
+            if let Some(mapped) = zdirstat::query::scope_in_root(candidate, &source)
+                && read.by_path(&source, &mapped)?.is_some()
+            {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -1197,25 +1199,27 @@ pub(super) fn open_server_refreshed(
 
 #[cfg(test)]
 fn open_local_existing(args: &ArgMatches, requested: &Path) -> Result<Snapshot, FrameError> {
-    open_local_existing_with_preview(args, requested, None)
+    open_local_existing_with_preview(args, requested, None, None)
 }
 
 pub(super) fn open_local_existing_with_preview(
     args: &ArgMatches,
     requested: &Path,
     preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Snapshot, FrameError> {
     use zdirstat::loading::{LoadingKind, SnapshotSource};
     let database = local_database(args)?;
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let use_mft = use_local_mft(args, &root)?;
-    let (tracker, _animation) = loading(
+    let (tracker, _animation) = loading_with_cancellation(
         args,
         if use_mft {
             LoadingKind::LocalMftRoot
         } else {
             LoadingKind::LocalIndex
         },
+        cancelled,
     );
     let mut source: Box<dyn SnapshotSource> = if use_mft {
         Box::new(api::LocalDirectMftSource { root })
@@ -1240,7 +1244,21 @@ pub(super) fn loading(
     Arc<zdirstat::loading::LoadingTracker>,
     zdirstat::loading::TerminalLoading,
 ) {
-    let tracker = Arc::new(zdirstat::loading::LoadingTracker::new(kind));
+    loading_with_cancellation(args, kind, None)
+}
+
+fn loading_with_cancellation(
+    args: &ArgMatches,
+    kind: zdirstat::loading::LoadingKind,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> (
+    Arc<zdirstat::loading::LoadingTracker>,
+    zdirstat::loading::TerminalLoading,
+) {
+    let tracker = Arc::new(match cancelled {
+        Some(cancelled) => zdirstat::loading::LoadingTracker::with_cancellation(kind, cancelled),
+        None => zdirstat::loading::LoadingTracker::new(kind),
+    });
     let unicode = args
         .get_one::<String>("glyphs")
         .is_none_or(|glyphs| glyphs != "ascii");
@@ -1769,10 +1787,25 @@ mod automatic_service_tests {
                 }
                 std::ops::ControlFlow::Continue(())
             }),
+            None,
         )
         .unwrap();
         assert!(frames > 0);
         assert_eq!(previewed.entries().count(), existing.entries().count());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut cleared = false;
+        let error = open_local_existing_with_preview(
+            &args,
+            &root,
+            Some(&mut |snapshot| {
+                cleared |= snapshot.is_none();
+                std::ops::ControlFlow::Continue(())
+            }),
+            Some(cancelled),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert!(cleared);
         let original = existing
             .entries()
             .find(|entry| entry.path == root.join("file"))

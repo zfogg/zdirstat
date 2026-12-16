@@ -145,29 +145,22 @@ impl LocalIndex {
         let requested = std::path::absolute(requested).map_err(index::Error::Scan)?;
         let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
         let read = self.index.read()?;
-        let mut roots = read.roots()?;
-        roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
-        for root in roots {
-            let entry = match read.by_path(&root, &requested)? {
-                Some(entry) => Some(entry),
-                None if canonical != requested => read.by_path(&root, &canonical)?,
-                None => None,
-            };
-            if let Some(entry) = entry {
-                if entry.entry.kind != crate::snapshot::EntryKind::Directory {
-                    return Err(index::Error::Invalid("indexed path is not a directory"));
-                }
-                let source = read
-                    .by_path(&root, &root)?
-                    .ok_or(index::Error::Invalid("indexed source root is missing"))?
-                    .entry;
-                return Ok(LocalDirectory {
-                    source,
-                    directory: entry.entry,
-                    revision: read.watermark(),
-                    require_exact_revision: false,
-                });
+        if let Some((root, entry)) =
+            index::source::resolve_local_scope(&read, &requested, &canonical, &|| false)?
+        {
+            if entry.entry.kind != crate::snapshot::EntryKind::Directory {
+                return Err(index::Error::Invalid("indexed path is not a directory"));
             }
+            let source = read
+                .by_path(&root, &root)?
+                .ok_or(index::Error::Invalid("indexed source root is missing"))?
+                .entry;
+            return Ok(LocalDirectory {
+                source,
+                directory: entry.entry,
+                revision: read.watermark(),
+                require_exact_revision: false,
+            });
         }
         Err(index::Error::Invalid(
             "path is not present in the local index",

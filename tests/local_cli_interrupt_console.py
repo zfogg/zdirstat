@@ -5,8 +5,10 @@
 """Interrupt a real local scan and check that its private preview is removed."""
 
 import os
+import hashlib
 import pathlib
 import queue
+import subprocess
 import sys
 import tempfile
 import threading
@@ -61,8 +63,69 @@ def main():
                 )
             if list(base.glob("*zdirstat-preview-*")):
                 raise RuntimeError("interrupted scan left its private preview behind")
+        finally:
+            if terminal.isalive():
+                terminal.terminate(force=True)
+
+        database = base / "index.sqlite3"
+        created = subprocess.run(
+            [
+                str(binary),
+                "--indexed=false",
+                "--index-file",
+                str(database),
+                "--scan-method",
+                "walk",
+                str(root),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+        if created.returncode != 0:
+            raise RuntimeError(
+                f"could not create the disposable index: {created.stderr}"
+            )
+        before = hashlib.sha256(database.read_bytes()).digest()
+        indexed_command = [
+            str(binary),
+            "--indexed",
+            "--index-file",
+            str(database),
+            str(root),
+        ]
+        terminal = spawn_terminal(indexed_command, environment)
+        events = queue.Queue()
+        threading.Thread(
+            target=read_terminal, args=(terminal, events), daemon=True
+        ).start()
+        try:
+            output = read_until(events, "", "\x1b[?1049h", time.monotonic() + 15)
+            if "\x1b[?1049h" not in output or not terminal.isalive():
+                raise RuntimeError(
+                    f"indexed read did not open a live preview: {output!r}"
+                )
+            if os.name == "nt":
+                terminal.sendintr()
+            else:
+                terminal.write("\x03")
+            output = read_until(events, output, "\x1b[?1049l", time.monotonic() + 15)
+            deadline = time.monotonic() + 15
+            while terminal.isalive() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if (
+                terminal.isalive()
+                or terminal.exitstatus != 130
+                or "\x1b[?1049l" not in output
+            ):
+                raise RuntimeError(
+                    f"indexed interruption did not restore and exit: {terminal.exitstatus}, {output!r}"
+                )
+            if hashlib.sha256(database.read_bytes()).digest() != before:
+                raise RuntimeError("interrupted indexed read modified its database")
             print(
-                "PASS: interrupted local scan restores the terminal and removes its preview"
+                "PASS: local scan and indexed-read interrupts restore the terminal and preserve state"
             )
         finally:
             if terminal.isalive():

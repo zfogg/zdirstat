@@ -1118,8 +1118,9 @@ fn dispatch(
         | ScanMode::ServerRefresh
         | ScanMode::LocalScan => {
             let cooperative_cancel = show_cli_preview
-                && mode == ScanMode::LocalScan
-                && local_input::expand_home(root).is_ok_and(|path| path.is_dir());
+                && (mode == ScanMode::LocalExisting
+                    || (mode == ScanMode::LocalScan
+                        && local_input::expand_home(root).is_ok_and(|path| path.is_dir())));
             let preview = show_cli_preview
                 .then(|| {
                     cli_preview::CliPreview::new(
@@ -1165,7 +1166,12 @@ fn dispatch(
                             Some(&mut publish),
                         )
                     } else if mode == ScanMode::LocalExisting {
-                        api_cli::open_local_existing_with_preview(options, root, Some(&mut publish))
+                        api_cli::open_local_existing_with_preview(
+                            options,
+                            root,
+                            Some(&mut publish),
+                            Some(cancellation.clone()),
+                        )
                     } else {
                         local_input::open_with_preview(
                             root,
@@ -1204,7 +1210,7 @@ fn dispatch(
                         None,
                     )
                 } else if mode == ScanMode::LocalExisting {
-                    api_cli::open_local_existing_with_preview(options, root, None)
+                    api_cli::open_local_existing_with_preview(options, root, None, None)
                 } else {
                     local_input::open_with_options(
                         root,

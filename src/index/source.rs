@@ -8,7 +8,7 @@ use crate::{
 use std::{
     cell::{Cell, RefCell},
     ops::ControlFlow,
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -16,27 +16,75 @@ pub struct LocalIndexSource {
     pub database: PathBuf,
     pub requested: PathBuf,
 }
+
+/// Select the deepest matching root from one pinned read. Equivalent root
+/// spellings are rejected if no exact spelling disambiguates them.
+pub(crate) fn resolve_local_scope(
+    read: &super::Read,
+    requested: &Path,
+    canonical: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<(PathBuf, super::IndexedEntry)>, super::Error> {
+    let mut roots = read.roots()?;
+    roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
+    let mut selected: Option<(PathBuf, super::IndexedEntry, usize, bool)> = None;
+    let mut ambiguous = false;
+    for root in roots {
+        if cancelled() {
+            return Err(super::Error::Scan(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "local index loading cancelled",
+            )));
+        }
+        let depth = root.components().count();
+        if selected
+            .as_ref()
+            .is_some_and(|(_, _, best, _)| depth < *best)
+        {
+            break;
+        }
+        let mut entry = None;
+        for path in [requested, canonical] {
+            if let Some(mapped) = crate::query::scope_in_root(path, &root)
+                && let Some(found) = read.by_path(&root, &mapped)?
+            {
+                entry = Some(found);
+                break;
+            }
+        }
+        if let Some(entry) = entry {
+            let exact = requested.starts_with(&root);
+            if let Some((_, _, _, old_exact)) = &selected {
+                if *old_exact && !exact {
+                    continue;
+                }
+                if *old_exact == exact {
+                    ambiguous = true;
+                    continue;
+                }
+            }
+            selected = Some((root, entry, depth, exact));
+            ambiguous = false;
+        }
+    }
+    if ambiguous {
+        return Err(super::Error::Invalid(
+            "ambiguous local indexed root aliases",
+        ));
+    }
+    Ok(selected.map(|(root, entry, _, _)| (root, entry)))
+}
 impl SnapshotSource for LocalIndexSource {
     fn load(
         &mut self,
         progress: &dyn LoadingReporter,
         publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
     ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
-        self.load_cancellable_with_preview(progress, &|| false, publish)
+        self.load_cancellable_with_preview(progress, &|| progress.is_cancelled(), publish)
     }
 }
 
 impl LocalIndexSource {
-    /// Stop reading a pinned index snapshot when its consumer closes.
-    #[cfg(test)]
-    pub(crate) fn load_cancellable(
-        &mut self,
-        progress: &dyn LoadingReporter,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
-        self.load_cancellable_with_entries(progress, cancelled, &mut |_| {})
-    }
-
     /// Publish bounded provisional views from the same pinned read as the final snapshot.
     pub(crate) fn load_cancellable_with_preview(
         &mut self,
@@ -116,38 +164,29 @@ impl LocalIndexSource {
         let requested = std::path::absolute(&self.requested)?;
         let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
         let read = super::Index::read_existing(&self.database).map_err(|error| format!("cannot read local index {:?}: {error}. Start the indexer or use --server HOST --indexed to connect to the service.", self.database))?;
-        let mut roots = read.roots()?;
-        roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
-        for root in roots {
-            check_cancelled(cancelled)?;
-            let entry = match read.by_path(&root, &requested)? {
-                Some(entry) => Some(entry),
-                None if canonical != requested => read.by_path(&root, &canonical)?,
-                None => None,
-            };
-            if let Some(entry) = entry {
-                if entry.entry.kind != EntryKind::Directory {
-                    return Err(
-                        format!("indexed path {:?} is not a directory", entry.entry.path).into(),
-                    );
-                }
-                // This count and the following snapshot come from the same
-                // pinned read. It counts indexed paths, including hard links.
-                progress.set_total(entry.entry.descendants.files);
-                let snapshot = read
-                    .snapshot_scope_with(&root, &entry.entry.path, |entry| {
-                        check_cancelled(cancelled)?;
-                        inspect(entry);
-                        if entry.entry.kind == EntryKind::File {
-                            progress.advance(1);
-                        }
-                        Ok(())
-                    })?
-                    .ok_or("the index has no committed snapshot yet")?;
-                check_cancelled(cancelled)?;
-                progress.finish();
-                return Ok(snapshot);
+        if let Some((root, entry)) = resolve_local_scope(&read, &requested, &canonical, cancelled)?
+        {
+            if entry.entry.kind != EntryKind::Directory {
+                return Err(
+                    format!("indexed path {:?} is not a directory", entry.entry.path).into(),
+                );
             }
+            // This count and the following snapshot come from the same
+            // pinned read. It counts indexed paths, including hard links.
+            progress.set_total(entry.entry.descendants.files);
+            let snapshot = read
+                .snapshot_scope_with(&root, &entry.entry.path, |entry| {
+                    check_cancelled(cancelled)?;
+                    inspect(entry);
+                    if entry.entry.kind == EntryKind::File {
+                        progress.advance(1);
+                    }
+                    Ok(())
+                })?
+                .ok_or("the index has no committed snapshot yet")?;
+            check_cancelled(cancelled)?;
+            progress.finish();
+            return Ok(snapshot);
         }
         Err(format!(
             "path {requested:?} is not in local index {:?}, or its first scan is still pending",
@@ -161,6 +200,64 @@ impl LocalIndexSource {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(windows)]
+    #[test]
+    fn local_index_accepts_nonverbatim_scope_for_verbatim_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/file"), b"data").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite3");
+        let index = super::super::Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let requested = dunce::simplified(&root).join("nested");
+        let tracker = crate::loading::LoadingTracker::new(crate::loading::LoadingKind::LocalIndex);
+        let mut source = LocalIndexSource {
+            database: database.clone(),
+            requested: requested.clone(),
+        };
+        let snapshot = source
+            .load(&tracker, &mut |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert_eq!(snapshot.root().path, root.join("nested"));
+        assert!(
+            snapshot
+                .entries()
+                .any(|entry| entry.path == root.join("nested/file"))
+        );
+        let local = crate::api::LocalIndex::open(&database).unwrap();
+        let resolved = local.resolve_directory(&requested).unwrap();
+        assert_eq!(resolved.source.path, root);
+        assert_eq!(resolved.directory.path, root.join("nested"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_index_root_aliases_require_unambiguous_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let verbatim = std::fs::canonicalize(&root).unwrap();
+        let ordinary = dunce::simplified(&verbatim).to_owned();
+        let index = super::super::Index::open(temp.path().join("index.sqlite3")).unwrap();
+        for path in [&verbatim, &ordinary] {
+            let update = index.scan(path, |_| ControlFlow::Continue(())).unwrap();
+            index.commit_revision(&[update]).unwrap();
+        }
+        let read = index.read().unwrap();
+        let (exact, _) = resolve_local_scope(&read, &ordinary, &ordinary, &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact, ordinary);
+        let unknown_spelling = temp.path().join("different-spelling");
+        let error =
+            resolve_local_scope(&read, &unknown_spelling, &ordinary, &|| false).unwrap_err();
+        assert!(error.to_string().contains("ambiguous"));
+    }
 
     #[test]
     fn local_index_rows_build_a_partial_preview_with_committed_ids() {
@@ -231,6 +328,9 @@ mod tests {
             finished: AtomicBool,
         }
         impl LoadingReporter for CancelAfterFirst {
+            fn is_cancelled(&self) -> bool {
+                self.cancelled.load(Ordering::Acquire)
+            }
             fn advance(&self, _: u64) {
                 self.cancelled.store(true, Ordering::Release);
             }
@@ -256,13 +356,18 @@ mod tests {
             database,
             requested: root,
         };
+        let mut invalidated = false;
         let error = source
-            .load_cancellable(&reporter, &|| reporter.cancelled.load(Ordering::Acquire))
+            .load_with_invalidation(&reporter, &mut |snapshot| {
+                invalidated |= snapshot.is_none();
+                ControlFlow::Continue(())
+            })
             .unwrap_err();
         assert!(
             matches!(error.downcast_ref::<super::super::Error>(), Some(super::super::Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted)
         );
         assert!(!reporter.finished.load(Ordering::Acquire));
+        assert!(invalidated);
         assert_eq!(index.read().unwrap().watermark(), revision);
     }
 }
