@@ -476,6 +476,8 @@ pub mod windows;
 pub struct SequencedPreview {
     pub sequence: u64,
     generation: u64,
+    base: crate::index::Revision,
+    terminal: bool,
     retained_bytes: usize,
     pub preview: crate::daemon::Preview,
     registry: crate::index::preview::PreviewRegistry,
@@ -509,6 +511,39 @@ impl PreviewPublisher {
 
     pub fn publish(&self, preview: crate::daemon::Preview) {
         self.publish_with_limit(preview, 63 * 1024 * 1024);
+    }
+
+    /// Close the current root generation before publishing terminal progress.
+    /// This also fences late callbacks after an indexer/server reconnect.
+    pub fn finish_root(&self, root: &std::path::Path) {
+        let mut state = self.0.lock().expect("preview publisher lock");
+        let prior = state.1.borrow().get(root).cloned();
+        let Some(prior) = prior else { return };
+        if prior.terminal {
+            return;
+        }
+        if let Some((path, epoch)) = state.3.remove(&prior.generation) {
+            let _ = state.2.close(&path, prior.generation, epoch);
+        }
+        let Some(next) = state.0.checked_add(1) else {
+            eprintln!("zdirstat bridge preview sequence exhausted");
+            return;
+        };
+        state.0 = next;
+        let update = std::sync::Arc::new(SequencedPreview {
+            sequence: next,
+            generation: prior.generation,
+            base: prior.base,
+            terminal: true,
+            retained_bytes: 4096,
+            preview: crate::daemon::Preview::Clear {
+                generation: prior.generation,
+            },
+            registry: state.2.clone(),
+        });
+        state.1.send_modify(|current| {
+            current.insert(root.to_owned(), update);
+        });
     }
 
     fn publish_with_limit(&self, mut preview: crate::daemon::Preview, limit: usize) {
@@ -572,6 +607,11 @@ impl PreviewPublisher {
         };
         let (count, bytes, exists) = {
             let current = state.1.borrow();
+            if current.get(&root).is_some_and(|prior| {
+                generation < prior.generation || (generation == prior.generation && prior.terminal)
+            }) {
+                return;
+            }
             (
                 current.len(),
                 current
@@ -643,6 +683,8 @@ impl PreviewPublisher {
         let update = std::sync::Arc::new(SequencedPreview {
             sequence: state.0,
             generation,
+            base,
+            terminal: false,
             retained_bytes: cost,
             preview,
             registry: state.2.clone(),
@@ -2796,6 +2838,75 @@ mod tests {
         let event = read_frame_async::<Response>(&mut client).await.unwrap();
         assert!(
             matches!(event.message, Response::Event { event } if matches!(&*event, StreamEvent::Progress { roots } if roots.len() == 2 && roots.iter().any(|root| root.observed == 7 && root.loading == Some(crate::loading::LoadingProgress { kind: crate::loading::LoadingKind::Files, completed: 2, total: Some(5) })) && roots.iter().any(|root| root.observed == 11)))
+        );
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn completed_root_fences_unseen_indexer_preview_before_progress() {
+        let control = std::sync::Arc::new(FakeIndexer(std::sync::Mutex::new(None)));
+        let (previews, receiver) = PreviewPublisher::channel();
+        let root = std::path::PathBuf::from("/fixture");
+        let failed = |generation| crate::daemon::Preview::Failed {
+            generation,
+            base: crate::index::Revision(1),
+            root: root.clone(),
+            message: "old".into(),
+        };
+        previews.publish(failed(1));
+        previews.finish_root(&root);
+        let closed = receiver.borrow().get(&root).cloned().unwrap();
+        assert!(closed.terminal);
+        assert!(matches!(
+            &closed.preview,
+            crate::daemon::Preview::Clear { generation: 1 }
+        ));
+        previews.publish(failed(1));
+        assert_eq!(
+            receiver.borrow().get(&root).unwrap().sequence,
+            closed.sequence
+        );
+        let (progress, progress_receiver) = tokio::sync::watch::channel(BTreeMap::new());
+        let status = super::super::Progress {
+            root: root.clone(),
+            phase: super::super::RefreshPhase::Complete,
+            observed: 1,
+            issues: 0,
+            message: None,
+            loading: None,
+        };
+        progress.send_modify(|roots| {
+            roots.insert(root.clone(), std::sync::Arc::new(status));
+        });
+        let (mut client, server) = tokio::io::duplex(4096);
+        let worker = tokio::spawn(serve_indexer_with_progress(
+            server,
+            control,
+            "e".repeat(32),
+            receiver,
+            Some(progress_receiver),
+        ));
+        let _ = read_frame_async::<Response>(&mut client).await.unwrap();
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_frame_async::<Response>(&mut client),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(event.message, Response::Event { event } if matches!(*event, StreamEvent::Progress { .. }))
+        );
+        previews.publish(failed(2));
+        let event = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_frame_async::<Response>(&mut client),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            matches!(event.message, Response::Event { event } if matches!(*event, StreamEvent::Preview { generation: 2, problem: Some(_), .. }))
         );
         worker.abort();
     }

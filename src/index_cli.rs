@@ -305,12 +305,16 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         let progress_receiver = direct_api.subscribe_progress();
         let commit_api = direct_api.clone();
         let progress_api = direct_api.clone();
+        let progress_previews = previews.clone();
         let indexer = Runtime::start_revisions_with_preview(
             index,
             settings,
             handle.clone(),
             move |revisions| Ok(commit_api.publish_revisions(revisions)?),
             move |status| {
+                if !status.active {
+                    progress_previews.finish_root(&status.root);
+                }
                 progress_api.progress(status.into());
             },
             move |preview| {
