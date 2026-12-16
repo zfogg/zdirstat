@@ -226,6 +226,7 @@ pub(super) struct FreshnessSession {
     root: PathBuf,
     scope: Option<PathBuf>,
     after: Option<EntryId>,
+    after_path: Option<Vec<u8>>,
     checked: u64,
     saw_root: bool,
     finished: bool,
@@ -287,6 +288,31 @@ impl FreshnessSession {
                     "freshness scope is not a directory",
                 ));
             }
+            let ancestry = read
+                .ancestry(&root, entry.entry.id)
+                .map_err(io::Error::other)?;
+            if ancestry
+                .first()
+                .is_none_or(|item| item.entry.id != entry.entry.id)
+                || ancestry
+                    .last()
+                    .is_none_or(|item| item.entry.path != root || item.entry.parent.is_some())
+                || ancestry.windows(2).any(|pair| {
+                    pair[0].entry.parent != Some(pair[1].entry.id)
+                        || pair[0].entry.path.parent() != Some(pair[1].entry.path.as_path())
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid freshness scope ancestry",
+                ));
+            }
+            if ancestry.iter().any(|item| item.entry.stale) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "refresh retained stale entries",
+                ));
+            }
         }
         Ok(Self {
             read: Some(read),
@@ -294,6 +320,7 @@ impl FreshnessSession {
             root,
             scope,
             after: None,
+            after_path: None,
             checked: 0,
             saw_root: false,
             finished: false,
@@ -305,6 +332,14 @@ impl FreshnessSession {
     }
 
     pub fn step(&mut self, cancelled: &AtomicBool) -> io::Result<FreshnessProgress> {
+        self.step_with_limit(cancelled, BATCH)
+    }
+
+    fn step_with_limit(
+        &mut self,
+        cancelled: &AtomicBool,
+        limit: u32,
+    ) -> io::Result<FreshnessProgress> {
         if cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -315,55 +350,93 @@ impl FreshnessSession {
             return Ok(self.progress());
         }
         let mut after = self.after;
+        let mut after_path = self.after_path.clone();
         let mut checked = self.checked;
-        let mut saw_root = self.saw_root;
+        let mut saw_root = self.saw_root || self.scope.is_some();
         let mut visited = 0u32;
-        self.read
+        let read = self
+            .read
             .as_ref()
-            .expect("unfinished verification has a pinned read")
-            .visit_entries_after(&self.root, self.after, BATCH, &mut |indexed| {
-                if cancelled.load(Ordering::Acquire) {
-                    return Err(VerifyError::Cancelled);
-                }
-                let entry = &indexed.entry;
-                if entry.stale
-                    && self.scope.as_ref().is_none_or(|scope| {
-                        entry.path.starts_with(scope) || scope.starts_with(&entry.path)
-                    })
+            .expect("unfinished verification has a pinned read");
+        let mut visit = |indexed: crate::index::IndexedEntry| {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(VerifyError::Cancelled);
+            }
+            let entry = &indexed.entry;
+            if entry.stale {
+                return Err(VerifyError::Stale);
+            }
+            if !entry
+                .path
+                .starts_with(self.scope.as_ref().unwrap_or(&self.root))
+            {
+                return Err(VerifyError::Invalid);
+            }
+            if self.scope.is_some() {
+                let key = crate::index::NativePath::new(&entry.path).0;
+                if after_path
+                    .as_ref()
+                    .is_some_and(|previous| key.as_slice() < previous.as_slice())
                 {
-                    return Err(VerifyError::Stale);
+                    return Err(VerifyError::Invalid);
                 }
-                if !entry.path.starts_with(&self.root) || after.is_some_and(|id| entry.id <= id) {
+                let mut next = key;
+                next.push(0);
+                after_path = Some(next);
+            } else {
+                if after.is_some_and(|id| entry.id <= id) {
                     return Err(VerifyError::Invalid);
                 }
                 after = Some(entry.id);
-                checked = checked.checked_add(1).ok_or(VerifyError::Overflow)?;
-                visited += 1;
-                if entry.parent.is_none() && entry.path == self.root {
-                    saw_root = true;
-                }
-                Ok(ControlFlow::Continue(()))
+            }
+            checked = checked.checked_add(1).ok_or(VerifyError::Overflow)?;
+            visited += 1;
+            if entry.parent.is_none() && entry.path == self.root {
+                saw_root = true;
+            }
+            Ok(if visited >= limit {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             })
-            .map_err(|error| match error {
-                VerifyError::Index(error) => io::Error::other(error),
-                VerifyError::Stale => {
-                    io::Error::new(io::ErrorKind::InvalidData, "refresh retained stale entries")
+        };
+        let result = if let Some(scope) = &self.scope {
+            read.visit_query_entries(
+                &self.root,
+                Some(scope),
+                self.after_path.as_deref(),
+                &mut visit,
+            )
+            .and_then(|found| {
+                if found {
+                    Ok(())
+                } else {
+                    Err(VerifyError::Invalid)
                 }
-                VerifyError::Invalid => {
-                    io::Error::new(io::ErrorKind::InvalidData, "invalid refreshed index entry")
-                }
-                VerifyError::Overflow => io::Error::other("too many index entries"),
-                VerifyError::Cancelled => {
-                    io::Error::new(io::ErrorKind::Interrupted, "freshness session closed")
-                }
-            })?;
+            })
+        } else {
+            read.visit_entries_after(&self.root, self.after, limit, &mut visit)
+        };
+        result.map_err(|error| match error {
+            VerifyError::Index(error) => io::Error::other(error),
+            VerifyError::Stale => {
+                io::Error::new(io::ErrorKind::InvalidData, "refresh retained stale entries")
+            }
+            VerifyError::Invalid => {
+                io::Error::new(io::ErrorKind::InvalidData, "invalid refreshed index entry")
+            }
+            VerifyError::Overflow => io::Error::other("too many index entries"),
+            VerifyError::Cancelled => {
+                io::Error::new(io::ErrorKind::Interrupted, "freshness session closed")
+            }
+        })?;
         if cancelled.load(Ordering::Acquire) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "freshness session closed",
             ));
         }
-        if visited < BATCH {
+        if visited < limit {
             if !saw_root {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -374,6 +447,7 @@ impl FreshnessSession {
             self.read = None;
         }
         self.after = after;
+        self.after_path = after_path;
         self.checked = checked;
         self.saw_root = saw_root;
         Ok(self.progress())
@@ -468,5 +542,57 @@ mod tests {
             assert_eq!(verifier.checked, 0);
             assert!(verifier.after.is_none());
         }
+    }
+
+    #[test]
+    fn scoped_verification_pages_only_the_selected_subtree() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let selected = root.join("selected");
+        std::fs::create_dir_all(&selected).unwrap();
+        for name in ["a", "b", "c", "d"] {
+            std::fs::write(selected.join(name), b"test").unwrap();
+        }
+        std::fs::write(root.join("sibling"), b"test").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let selected = root.join("selected");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap().unwrap();
+        let update = crate::index::Update::changes(
+            root.clone(),
+            index.read().unwrap().root_revision(&root).unwrap(),
+            vec![crate::index::Change::MarkStale {
+                path: root.join("sibling"),
+                at: std::time::SystemTime::now(),
+            }],
+        );
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let mut verifier = FreshnessSession::new(
+            index.read().unwrap(),
+            root.clone(),
+            revision,
+            Some(selected.clone()),
+        )
+        .unwrap();
+        let cancelled = AtomicBool::new(false);
+        assert_eq!(verifier.step_with_limit(&cancelled, 2).unwrap().checked, 2);
+        assert_eq!(verifier.step_with_limit(&cancelled, 2).unwrap().checked, 4);
+        let last = verifier.step_with_limit(&cancelled, 2).unwrap();
+        assert_eq!(last.checked, 5);
+        assert!(last.finished);
+
+        let update = crate::index::Update::changes(
+            root.clone(),
+            index.read().unwrap().root_revision(&root).unwrap(),
+            vec![crate::index::Change::MarkStale {
+                path: selected.clone(),
+                at: std::time::SystemTime::now(),
+            }],
+        );
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        assert!(
+            FreshnessSession::new(index.read().unwrap(), root, revision, Some(selected)).is_err()
+        );
     }
 }
