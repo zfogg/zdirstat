@@ -4066,10 +4066,11 @@ mod tests {
 
         let handle = RefreshHandle::new(vec![root.clone()]).unwrap();
         let (sender, receiver) = mpsc::channel();
+        let (preview_sender, preview_receiver) = mpsc::channel();
         let resumed = Runtime::start_revisions_with_preview(
             index.clone(),
             Settings {
-                observations_per_second: NonZeroU32::new(100_000).unwrap(),
+                observations_per_second: NonZeroU32::new(30).unwrap(),
                 ..settings
             },
             handle.clone(),
@@ -4079,11 +4080,37 @@ mod tests {
                     let _ = sender.send(progress);
                 }
             },
-            |_| {},
+            move |event| {
+                if let Preview::Paged(page) = event {
+                    let entries = page
+                        .directory(None, None, None, 50)
+                        .unwrap()
+                        .unwrap()
+                        .children
+                        .len();
+                    let _ = preview_sender.send((
+                        page.epoch,
+                        page.files_sized,
+                        page.files_found,
+                        entries,
+                    ));
+                }
+            },
         )
         .unwrap();
         let progress = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(progress.error.is_none(), "{:?}", progress.error);
+        let previews: Vec<_> = preview_receiver.try_iter().collect();
+        assert!(
+            previews.windows(2).any(|pair| {
+                pair[0].2 > 0
+                    && pair[1].0 != pair[0].0
+                    && pair[1].1 == 0
+                    && pair[1].2 == 0
+                    && pair[1].3 > 0
+            }),
+            "catch-up did not reset preview progress while preserving entries: {previews:?}"
+        );
         {
             let states = handle.0.roots.lock().unwrap();
             let state = states.get(&root).unwrap();
