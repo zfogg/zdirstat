@@ -327,6 +327,20 @@ pub trait SnapshotSource: Send {
         progress: &dyn LoadingReporter,
         publish: &mut dyn FnMut(crate::snapshot::Snapshot) -> std::ops::ControlFlow<()>,
     ) -> Result<crate::snapshot::Snapshot, Box<dyn std::error::Error + Send + Sync>>;
+
+    /// Publish a provisional snapshot, or `None` when it must be discarded.
+    /// Sources that retry generations override this to signal each reset.
+    fn load_with_invalidation(
+        &mut self,
+        progress: &dyn LoadingReporter,
+        publish: &mut dyn FnMut(Option<crate::snapshot::Snapshot>) -> std::ops::ControlFlow<()>,
+    ) -> Result<crate::snapshot::Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        let result = self.load(progress, &mut |snapshot| publish(Some(snapshot)));
+        if result.is_err() {
+            let _ = publish(None);
+        }
+        result
+    }
 }
 
 /// A small progress source shared with a worker thread.
@@ -469,6 +483,30 @@ impl Drop for TerminalLoading {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_failure_invalidates_provisional_output() {
+        struct Failing;
+        impl SnapshotSource for Failing {
+            fn load(
+                &mut self,
+                _: &dyn LoadingReporter,
+                _: &mut dyn FnMut(crate::snapshot::Snapshot) -> std::ops::ControlFlow<()>,
+            ) -> Result<crate::snapshot::Snapshot, Box<dyn std::error::Error + Send + Sync>>
+            {
+                Err(std::io::Error::other("failed source").into())
+            }
+        }
+        let tracker = LoadingTracker::new(LoadingKind::LocalIndex);
+        let mut invalidations = 0;
+        let result = Failing.load_with_invalidation(&tracker, &mut |snapshot| {
+            assert!(snapshot.is_none());
+            invalidations += 1;
+            std::ops::ControlFlow::Continue(())
+        });
+        assert!(result.is_err());
+        assert_eq!(invalidations, 1);
+    }
 
     #[test]
     fn narrow_progress_keeps_counts_and_full_width_keeps_the_phase() {

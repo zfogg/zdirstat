@@ -1146,9 +1146,15 @@ pub(super) fn open_server_refreshed(
     require_refreshed_entries(snapshot)
 }
 
-pub(super) fn open_local_existing(
+#[cfg(test)]
+fn open_local_existing(args: &ArgMatches, requested: &Path) -> Result<Snapshot, FrameError> {
+    open_local_existing_with_preview(args, requested, None)
+}
+
+pub(super) fn open_local_existing_with_preview(
     args: &ArgMatches,
     requested: &Path,
+    preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
 ) -> Result<Snapshot, FrameError> {
     use zdirstat::loading::{LoadingKind, SnapshotSource};
     let database = local_database(args)?;
@@ -1162,18 +1168,20 @@ pub(super) fn open_local_existing(
             LoadingKind::LocalIndex
         },
     );
-    if use_mft {
-        return api::LocalDirectMftSource { root }.load(tracker.as_ref(), &mut |_| {
-            std::ops::ControlFlow::Continue(())
-        });
-    }
-    let mut source = zdirstat::index::source::LocalIndexSource {
-        database,
-        requested: root,
+    let mut source: Box<dyn SnapshotSource> = if use_mft {
+        Box::new(api::LocalDirectMftSource { root })
+    } else {
+        Box::new(zdirstat::index::source::LocalIndexSource {
+            database,
+            requested: root,
+        })
     };
-    source.load(tracker.as_ref(), &mut |_| {
-        std::ops::ControlFlow::Continue(())
-    })
+    match preview {
+        Some(publish) => source.load_with_invalidation(tracker.as_ref(), publish),
+        None => source.load(tracker.as_ref(), &mut |_| {
+            std::ops::ControlFlow::Continue(())
+        }),
+    }
 }
 
 pub(super) fn loading(
@@ -1701,6 +1709,21 @@ mod automatic_service_tests {
             ])
             .unwrap();
         let existing = open_local_existing(&args, &root).unwrap();
+        let mut frames = 0;
+        let previewed = open_local_existing_with_preview(
+            &args,
+            &root,
+            Some(&mut |snapshot| {
+                if let Some(snapshot) = snapshot {
+                    assert_eq!(snapshot.root().path, root);
+                    frames += 1;
+                }
+                std::ops::ControlFlow::Continue(())
+            }),
+        )
+        .unwrap();
+        assert!(frames > 0);
+        assert_eq!(previewed.entries().count(), existing.entries().count());
         let original = existing
             .entries()
             .find(|entry| entry.path == root.join("file"))

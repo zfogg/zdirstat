@@ -46,17 +46,48 @@ impl crate::loading::SnapshotSource for LocalDirectMftSource {
         progress: &dyn crate::loading::LoadingReporter,
         _publish: &mut dyn FnMut(crate::snapshot::Snapshot) -> std::ops::ControlFlow<()>,
     ) -> Result<crate::snapshot::Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        self.load_with_preview(progress, None)
+    }
+
+    fn load_with_invalidation(
+        &mut self,
+        progress: &dyn crate::loading::LoadingReporter,
+        publish: &mut dyn FnMut(Option<crate::snapshot::Snapshot>) -> std::ops::ControlFlow<()>,
+    ) -> Result<crate::snapshot::Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        self.load_with_preview(progress, Some(publish))
+    }
+}
+
+impl LocalDirectMftSource {
+    /// Read a socket-free direct view, clearing provisional frames whenever
+    /// an attempt is invalidated before retrying it.
+    pub fn load_with_preview(
+        &mut self,
+        progress: &dyn crate::loading::LoadingReporter,
+        preview: Option<
+            &mut dyn FnMut(Option<crate::snapshot::Snapshot>) -> std::ops::ControlFlow<()>,
+        >,
+    ) -> Result<crate::snapshot::Snapshot, Box<dyn std::error::Error + Send + Sync>> {
         let mut direct = LocalDirectMft::open(&self.root)
             .map_err(|error| format!("cannot open local MFT for {:?}: {error}", self.root))?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let reporter = LocalProgress(progress);
-        let result = runtime.block_on(super::direct_snapshot::load_existing(
-            &direct.client(),
-            direct.root(),
-            &reporter,
-        ));
+        let client = direct.client();
+        let result = match preview {
+            Some(preview) => runtime.block_on(super::direct_snapshot::load_existing_with_preview(
+                &client,
+                direct.root(),
+                &reporter,
+                preview,
+            )),
+            None => runtime.block_on(super::direct_snapshot::load_existing(
+                &client,
+                direct.root(),
+                &reporter,
+            )),
+        };
         result.map_err(|error| {
             let reason = direct.failure().unwrap_or_else(|| error.to_string());
             format!("cannot read local MFT for {:?}: {reason}. If raw volume access requires elevated privileges, use --server HOST --indexed with an elevated service", self.root).into()

@@ -65,10 +65,10 @@ compatible persistent-index server, the CLI first displays bounded,
 revision-checked paged map previews. It restores the normal screen before
 printing the final result. An interactive `--server HOST --indexed` read from a
 direct-MFT source also displays provisional previews while its directory pages
-load. Those previews use temporary disk staging and the CLI's existing snapshot
-memory limits. Redirected output and older-server fallbacks still buffer the
-snapshot before rendering; local direct-MFT CLI reads still wait for the final
-view.
+load. Local `--indexed` reads likewise display provisional previews from either
+the selected index file or direct MFT. Direct-MFT previews use temporary disk
+staging and the CLI's existing snapshot memory limits. Redirected output and
+older-server fallbacks still buffer the snapshot before rendering.
 
 ## Install and configure
 
