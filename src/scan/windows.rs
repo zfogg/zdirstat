@@ -642,6 +642,11 @@ mod tests {
             Err(error) => panic!("unexpected ACL fixture error: {error}"),
         }
         let result = std::panic::catch_unwind(|| {
+            let names = crate::scan::directory_paths(&protected)
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            assert!(names.iter().any(|path| path.ends_with("inside")));
             let snapshot = crate::scan::NativeSnapshotProvider
                 .scan(directory.path(), None, |_| ControlFlow::Continue(()))
                 .unwrap();
@@ -661,6 +666,47 @@ mod tests {
                 "{:?}",
                 snapshot.issues()
             );
+
+            // Exercise the actual resumable service path as well as the
+            // foreground scanner. The database is outside the scanned root.
+            let state = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(directory.path()).unwrap();
+            let index = crate::index::Index::open(state.path().join("index.sqlite")).unwrap();
+            let handle = crate::daemon::RefreshHandle::new(vec![root.clone()]).unwrap();
+            let runtime = crate::daemon::Runtime::start_revisions_with_preview(
+                index.clone(),
+                crate::daemon::Settings {
+                    roots: vec![root.clone()],
+                    ntfs_mft: false,
+                    resumable_initial_walk: true,
+                    observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+                    ..crate::daemon::Settings::default()
+                },
+                handle,
+                |_| Ok(()),
+                |_| {},
+                |_| {},
+            )
+            .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let inside = root.join("protected").join("inside");
+            loop {
+                if index
+                    .read()
+                    .unwrap()
+                    .by_path(&root, &inside)
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "service did not index the protected child"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            drop(runtime);
         });
         acl.restore().unwrap();
         if let Err(panic) = result {

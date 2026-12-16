@@ -795,6 +795,27 @@ impl DirectoryChild {
     }
 }
 
+/// Enumerate paths for resumable scans using the same Windows backup-access
+/// fallback as the foreground scanner. Keep the ordinary path lazy and avoid
+/// prefetching metadata, since the service observes each child separately.
+pub(crate) fn directory_paths(
+    path: &Path,
+) -> io::Result<Box<dyn Iterator<Item = io::Result<PathBuf>>>> {
+    match fs::read_dir(path) {
+        Ok(entries) => Ok(Box::new(
+            entries.map(|entry| entry.map(|entry| entry.path())),
+        )),
+        #[cfg(windows)]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let parent = path.to_owned();
+            Ok(Box::new(native::read_dir(path)?.map(move |child| {
+                child.map(|child| parent.join(child.name))
+            })))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 struct Scan<'a, F> {
     on_event: &'a mut F,
     enclosing: &'a [Entry],

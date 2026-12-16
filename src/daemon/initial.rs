@@ -7,7 +7,7 @@ use crate::{
 };
 use std::{
     collections::{BTreeSet, VecDeque},
-    fs, io,
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -815,7 +815,7 @@ fn run_with_observer(
         let mut observed_child = false;
         let mut failed = false;
         let mut read = index.read()?;
-        let entries = match fs::read_dir(&directory) {
+        let entries = match crate::scan::directory_paths(&directory) {
             Ok(entries) => entries,
             Err(error) => {
                 status.issues += 1;
@@ -846,8 +846,8 @@ fn run_with_observer(
                     io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
                 );
             }
-            let entry = match entry {
-                Ok(entry) => entry,
+            let path = match entry {
+                Ok(path) => path,
                 Err(error) => {
                     failed = true;
                     status.issues += 1;
@@ -860,7 +860,6 @@ fn run_with_observer(
                     continue;
                 }
             };
-            let path = entry.path();
             if is_internal_path(
                 &path,
                 settings.state_directory.as_deref(),

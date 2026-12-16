@@ -36,6 +36,9 @@ If a directory changes while it is being enumerated, the initial walk marks it
 unobserved and can retry it once after other pending directories, with at most
 64 such retries in one pass. Repeated changes or unreadable directories remain
 incomplete and follow the normal retry policy.
+On Windows, a resumable initial walk retries a denied directory enumeration
+using the effective token's backup privilege when available. Failures that
+remain after that retry are reported and retained as incomplete coverage.
 Before the first complete scan report exists, snapshots describe committed
 stale directories as unverified without guessing the original error. Consult
 service status for the detailed error; a successful retry clears that gap.
