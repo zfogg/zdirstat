@@ -56,3 +56,10 @@ pub fn record(message: &str) {
         eprintln!("zdirstat: could not write process log: {error}");
     }
 }
+
+/// Keep foreground diagnostics visible while retaining them in the PID log.
+pub fn diagnostic(message: std::fmt::Arguments<'_>) {
+    let message = message.to_string();
+    record(&format!("diagnostic: {}", crate::escape_controls(&message)));
+    eprintln!("{message}");
+}

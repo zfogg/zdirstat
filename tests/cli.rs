@@ -24,6 +24,50 @@ fn zdirstat() -> Command {
     Command::new(env!("CARGO_BIN_EXE_zdirstat"))
 }
 
+#[test]
+fn foreground_indexer_records_its_startup_diagnostic() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"fixture").unwrap();
+    let mut command = zdirstat();
+    command
+        .args(["index", "--scan-method", "walk", "--root"])
+        .arg(&root)
+        .arg("--data-dir")
+        .arg(temp.path().join("data"))
+        .env("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND", "100")
+        .env("XDG_STATE_HOME", temp.path().join("state"))
+        .env("TEMP", temp.path())
+        .env("TMP", temp.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let pid = child.id();
+    #[cfg(windows)]
+    let log = temp.path().join("zdirstat").join(format!("cli.{pid}.log"));
+    #[cfg(not(windows))]
+    let log = temp
+        .path()
+        .join("state/zdirstat/logs")
+        .join(format!("cli.{pid}.log"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut text = String::new();
+    while std::time::Instant::now() < deadline {
+        text = fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("diagnostic: zdirstat indexing") || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    assert!(text.contains("diagnostic: zdirstat indexing"), "{text}");
+    assert!(text.contains("database"), "{text}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("zdirstat indexing"));
+}
+
 #[cfg(windows)]
 #[test]
 fn local_cli_and_tui_write_pid_named_logs_to_user_temp() {

@@ -405,7 +405,7 @@ pub(super) fn server(
                     let watermark = match index.read() {
                         Ok(read) => read.watermark(),
                         Err(error) => {
-                            eprintln!("zdirstat index follow: {error}");
+                            crate::process_log::diagnostic(format_args!("zdirstat index follow: {error}"));
                             continue;
                         }
                     };
@@ -413,7 +413,7 @@ pub(super) fn server(
                     if end > cursor.0 {
                         let revisions: Vec<_> = ((cursor.0 + 1)..=end).map(Revision).collect();
                         if let Err(error) = api.publish_revisions(&revisions) {
-                            eprintln!("zdirstat index follow: {error}");
+                            crate::process_log::diagnostic(format_args!("zdirstat index follow: {error}"));
                             break;
                         }
                         cursor = Revision(end);
@@ -593,7 +593,9 @@ pub(super) fn open(
         let catch_up = match CatchUp::start(client, root) {
             Ok(worker) => Some(worker),
             Err(error) => {
-                eprintln!("zdirstat cannot start indexed catch-up: {error}");
+                crate::process_log::diagnostic(format_args!(
+                    "zdirstat cannot start indexed catch-up: {error}"
+                ));
                 None
             }
         };
@@ -664,11 +666,15 @@ impl CatchUp {
     pub(super) fn finish(self) {
         let Self { worker, root } = self;
         match worker.join() {
-            Ok(Ok(RefreshReply::Busy)) => {
-                eprintln!("zdirstat indexed refresh is busy for {root:?}")
-            }
-            Ok(Err(error)) => eprintln!("zdirstat indexed refresh for {root:?}: {error}"),
-            Err(_) => eprintln!("zdirstat indexed refresh worker failed for {root:?}"),
+            Ok(Ok(RefreshReply::Busy)) => crate::process_log::diagnostic(format_args!(
+                "zdirstat indexed refresh is busy for {root:?}"
+            )),
+            Ok(Err(error)) => crate::process_log::diagnostic(format_args!(
+                "zdirstat indexed refresh for {root:?}: {error}"
+            )),
+            Err(_) => crate::process_log::diagnostic(format_args!(
+                "zdirstat indexed refresh worker failed for {root:?}"
+            )),
             _ => {}
         }
     }

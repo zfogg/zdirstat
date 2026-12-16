@@ -342,10 +342,10 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                 stopped.clone(),
             )));
         }
-        eprintln!(
+        crate::process_log::diagnostic(format_args!(
             "zdirstat indexing {root:?}; database {}",
             database.display()
-        );
+        ));
         let mut interrupt = crate::api_cli::interrupt_signal()?;
         interrupt.wait().await;
         classification_stop.send_replace(true);
