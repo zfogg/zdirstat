@@ -11,12 +11,20 @@ HARNESS = r"""
 $tokens = $null; $errors = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SCRIPT, [ref]$tokens, [ref]$errors)
 if ($errors.Count) { throw $errors[0] }
-foreach ($name in @('Get-UserStateDirectory', 'Test-LegacyStateMigration')) {
+foreach ($name in @('Get-UserStateDirectory', 'Test-LegacyStateMigration', 'Ensure-Directory', 'Assert-RegularFile', 'Copy-LegacyUserState')) {
     $definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
     if (!$definition) { throw "function $name missing" }
     . ([scriptblock]::Create($definition.Extent.Text))
 }
-if ($env:ZDIRSTAT_ACTION -eq 'migration') {
+if ($env:ZDIRSTAT_ACTION -eq 'copy') {
+    function FakeMigration {
+        if ($env:ZDIRSTAT_FAIL -eq '1') { $global:LASTEXITCODE = 1; return }
+        $global:LASTEXITCODE = 0
+        [IO.File]::WriteAllText($env:ZDIRSTAT_ARGS, ($args -join '|'))
+        [IO.File]::WriteAllText((Join-Path $env:ZDIRSTAT_PROFILE 'index.sqlite3'), 'sqlite-backup')
+    }
+    Copy-LegacyUserState 'FakeMigration' $env:ZDIRSTAT_LEGACY $env:ZDIRSTAT_PROFILE $env:ZDIRSTAT_CONFIG
+} elseif ($env:ZDIRSTAT_ACTION -eq 'migration') {
     Test-LegacyStateMigration $env:ZDIRSTAT_LEGACY $env:ZDIRSTAT_PROFILE
 } else {
     Get-UserStateDirectory $env:ZDIRSTAT_PROFILE $env:ZDIRSTAT_NAME $env:ZDIRSTAT_LEGACY
@@ -117,6 +125,62 @@ def main():
         (destination / "index.sqlite3").write_bytes(b"new")
         migration(False)
         assert (old / "index.sqlite3").read_bytes() == b"old"
+
+        copy_old = root / "copy-old"
+        copy_new = root / "copy-new"
+        copy_old.mkdir()
+        for name in (
+            "index.sqlite3",
+            "index.sqlite3-wal",
+            "index.sqlite3-shm",
+            "writer.lock",
+            "other-state",
+        ):
+            (copy_old / name).write_bytes(name.encode())
+        environment["ZDIRSTAT_ACTION"] = "copy"
+        environment["ZDIRSTAT_LEGACY"] = str(copy_old)
+        environment["ZDIRSTAT_PROFILE"] = str(copy_new)
+        environment["ZDIRSTAT_CONFIG"] = str(root / "missing-config")
+        environment["ZDIRSTAT_ARGS"] = str(root / "migration-args")
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", HARNESS],
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert (copy_new / "index.sqlite3").read_text() == "sqlite-backup"
+        assert (copy_new / "other-state").read_bytes() == b"other-state"
+        assert not (copy_new / "index.sqlite3-wal").exists()
+        assert not (copy_new / "writer.lock").exists()
+        assert "__migrate-index" in (root / "migration-args").read_text()
+        assert (copy_old / "index.sqlite3-wal").exists()
+
+        environment["ZDIRSTAT_PROFILE"] = str(root / "copy-failed")
+        environment["ZDIRSTAT_FAIL"] = "1"
+        failed = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", HARNESS],
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        assert failed.returncode != 0 and "original was retained" in failed.stderr
+        assert (copy_old / "index.sqlite3").exists()
+        assert not (root / "copy-failed/index.sqlite3").exists()
+
+        wal_only = root / "wal-only"
+        wal_only.mkdir()
+        (wal_only / "index.sqlite3-wal").write_bytes(b"wal")
+        environment["ZDIRSTAT_LEGACY"] = str(wal_only)
+        environment["ZDIRSTAT_PROFILE"] = str(root / "wal-destination")
+        missing = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", HARNESS],
+            env=environment,
+            capture_output=True,
+            text=True,
+        )
+        assert missing.returncode != 0 and "WAL but no database" in missing.stderr
+        assert not (root / "wal-destination").exists()
 
 
 if __name__ == "__main__":

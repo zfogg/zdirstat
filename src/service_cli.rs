@@ -617,9 +617,17 @@ mod scope_tests {
         std::fs::write(root.join("file"), b"data").unwrap();
         let database = source.join("index.sqlite3");
         let index = zdirstat::index::Index::open(&database).unwrap();
+        let keeper = rusqlite::Connection::open(&database).unwrap();
+        keeper.execute_batch("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; BEGIN; SELECT count(*) FROM sqlite_master;").unwrap();
         let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         index.commit_revision(&[update]).unwrap();
         drop(index);
+        assert!(
+            std::fs::metadata(source.join("index.sqlite3-wal"))
+                .unwrap()
+                .len()
+                > 32
+        );
         let config = temporary.path().join("config.toml");
         let write_config = |path: &std::path::Path| {
             let mut doc = toml_edit::DocumentMut::new();
@@ -655,7 +663,18 @@ mod scope_tests {
         let matches = options();
         migrate_index(matches.subcommand().unwrap().1).unwrap();
         assert!(database.exists());
-        assert!(target.join("index.sqlite3").exists());
+        let copied = zdirstat::index::Index::open_existing(target.join("index.sqlite3")).unwrap();
+        assert!(
+            copied
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("file"))
+                .unwrap()
+                .is_some()
+        );
+        drop(copied);
+        keeper.execute_batch("ROLLBACK").unwrap();
+        drop(keeper);
     }
 
     #[test]

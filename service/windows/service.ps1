@@ -69,6 +69,30 @@ function Test-LegacyStateMigration([string] $LegacyData, [string] $Data) {
     return $true
 }
 
+function Copy-LegacyUserState([string] $Binary, [string] $LegacyData, [string] $Data, [string] $LegacyConfig) {
+    $database = Join-Path $LegacyData 'index.sqlite3'
+    if (Test-Path -LiteralPath $database) { Assert-RegularFile $database }
+    if (!(Test-Path -LiteralPath $database -PathType Leaf) -and
+        (Test-Path -LiteralPath "$database-wal")) {
+        throw "The legacy index has a WAL but no database; preserving '$LegacyData' for recovery."
+    }
+    Ensure-Directory $Data
+    $sqliteFiles = @('index.sqlite3', 'index.sqlite3-wal', 'index.sqlite3-shm', 'index.sqlite3-journal', 'writer.lock')
+    Get-ChildItem -LiteralPath $LegacyData -Force | Where-Object { $sqliteFiles -notcontains $_.Name } | ForEach-Object {
+        if (Test-Path -LiteralPath (Join-Path $Data $_.Name)) {
+            throw "The destination already contains '$($_.Name)'; preserving both locations."
+        }
+        Copy-Item -LiteralPath $_.FullName -Destination $Data -Recurse -Force
+    }
+    if (Test-Path -LiteralPath $database -PathType Leaf) {
+        Assert-RegularFile $database
+        $migration = @('service', '__migrate-index', '--source-data', $LegacyData, '--target-data', $Data)
+        if (Test-Path -LiteralPath $LegacyConfig -PathType Leaf) { $migration += @('--source-config', $LegacyConfig) }
+        & $Binary @migration
+        if ($LASTEXITCODE -ne 0) { throw "Could not migrate the legacy index at '$LegacyData'; the original was retained." }
+    }
+}
+
 function Test-Elevated {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -501,12 +525,10 @@ try {
                 if (($scope -eq 'system' -and (Find-Service)) -or ($scope -eq 'user' -and (Find-Task))) {
                     throw 'Uninstall the existing service before migrating its state to the new locations.'
                 }
-                if (Test-Path -LiteralPath $legacyExecutable -PathType Leaf) {
-                    & $legacyExecutable daemon stopped --data-dir $legacyData 2>$null | Out-Null
-                    if ($LASTEXITCODE -ne 0) { throw "The old state directory '$legacyData' is still in use." }
-                }
-                Ensure-Directory $data
-                Get-ChildItem -LiteralPath $legacyData -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $data -Recurse -Force }
+                $control = if (Test-Path -LiteralPath $legacyExecutable -PathType Leaf) { $legacyExecutable } else { $source }
+                & $control daemon stopped --data-dir $legacyData 2>$null | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "The old state directory '$legacyData' is still in use." }
+                Copy-LegacyUserState $source $legacyData $data (Join-Path $legacyConfigDirectory 'config.toml')
             } else { Ensure-Directory $data }
             # Creating the log directory also creates its state-directory
             # parent. Do it only after checking for old state to migrate.
