@@ -298,7 +298,7 @@ async fn follow(
         let mut preview_batch = PreviewBatch::new(time::Instant::now());
         let mut paged_tasks = tokio::task::JoinSet::new();
         let mut pending_page: Option<(crate::api::PreviewDirectoryRequest, Revision)> = None;
-        let mut latest_page: Option<(u64, Revision, u64)> = None;
+        let mut latest_page: Option<(u64, Revision, u64, Revision)> = None;
         let mut next_page = time::Instant::now();
         state.refresh_problem = None;
         let refresh = async {
@@ -330,7 +330,10 @@ async fn follow(
                         }
                         result = paged_tasks.join_next(), if !paged_tasks.is_empty() => {
                             if let Some(Ok((request, base, result))) = result
-                                && latest_page == Some((request.generation, base, request.epoch))
+                                && latest_page.is_some_and(|(generation, latest_base, epoch, revision)| {
+                                    (generation, latest_base, epoch) == (request.generation, base, request.epoch)
+                                        && request.revision <= revision
+                                })
                                 && replica.revision == base && !replica.dirty
                                 && preview_batch.accepts(request.generation)
                             {
@@ -352,6 +355,11 @@ async fn follow(
                                     Ok(_) => {
                                         state.refresh_problem = Some("Invalid scan preview page".into());
                                         replica.publish(&mut state, &updates);
+                                    }
+                                    Err(error) if latest_page != Some((request.generation, base, request.epoch, request.revision)) => {
+                                        // A newer descriptor is already queued; an
+                                        // expired older page is not a current error.
+                                        let _ = error;
                                     }
                                     Err(error) => {
                                         if retry_preview_page(&error) && pending_page.is_none() {
@@ -450,17 +458,26 @@ async fn follow(
                             continue;
                         }
                         if let Some(descriptor) = paged {
-                            if latest_page.is_some_and(|(old_generation, old_base, old_epoch)| {
-                                old_generation == generation
-                                    && old_base == base
-                                    && descriptor.epoch < old_epoch
-                            }) {
+                            if latest_page.is_some_and(
+                                |(old_generation, old_base, old_epoch, old_revision)| {
+                                    old_generation == generation
+                                        && old_base == base
+                                        && (descriptor.epoch, descriptor.revision)
+                                            < (old_epoch, old_revision)
+                                },
+                            ) {
                                 continue;
                             }
                             if preview_batch.clear(generation, false) {
-                                let next = (generation, base, descriptor.epoch);
-                                let changed_attempt = latest_page != Some(next);
-                                if latest_page != Some(next) {
+                                let next =
+                                    (generation, base, descriptor.epoch, descriptor.revision);
+                                let changed_attempt = latest_page.is_none_or(
+                                    |(old_generation, old_base, old_epoch, _)| {
+                                        (old_generation, old_base, old_epoch)
+                                            != (generation, base, descriptor.epoch)
+                                    },
+                                );
+                                if changed_attempt {
                                     paged_tasks.abort_all();
                                 }
                                 latest_page = Some(next);

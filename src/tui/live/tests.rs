@@ -25,26 +25,36 @@ const WAIT: Duration = Duration::from_secs(12);
 
 #[tokio::test]
 async fn initial_feed_retries_transient_paged_preview_failure_without_new_events() {
-    initial_feed_retries_preview(false, false, false).await;
+    initial_feed_retries_preview(false, false, false, false).await;
 }
 
 #[tokio::test]
 async fn initial_feed_keeps_preview_after_committed_snapshot_exists() {
-    initial_feed_retries_preview(true, false, false).await;
+    initial_feed_retries_preview(true, false, false, false).await;
 }
 
 #[tokio::test]
 async fn initial_feed_keeps_preview_when_snapshot_exceeds_limit() {
-    initial_feed_retries_preview(false, true, false).await;
+    initial_feed_retries_preview(false, true, false, false).await;
+}
+
+#[tokio::test]
+async fn initial_feed_ignores_regressing_preview_descriptor() {
+    initial_feed_retries_preview(false, false, false, true).await;
 }
 
 #[cfg(windows)]
 #[tokio::test]
 async fn initial_feed_loads_paged_preview_with_equivalent_windows_root() {
-    initial_feed_retries_preview(false, false, true).await;
+    initial_feed_retries_preview(false, false, true, false).await;
 }
 
-async fn initial_feed_retries_preview(committed: bool, limited: bool, verbatim: bool) {
+async fn initial_feed_retries_preview(
+    committed: bool,
+    limited: bool,
+    verbatim: bool,
+    regress: bool,
+) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
@@ -79,6 +89,19 @@ async fn initial_feed_retries_preview(committed: bool, limited: bool, verbatim: 
         files_found: handle.files_found,
         discovery_complete: handle.discovery_complete,
     };
+    let mut stale_descriptor = descriptor.clone();
+    stale_descriptor.revision = Revision(descriptor.revision.0.checked_sub(1).unwrap());
+    let stale_event = serde_json::to_string(&StreamEvent::Preview {
+        generation: 1,
+        instance: "test".into(),
+        base: Revision(0),
+        root: root.clone(),
+        snapshot: None,
+        paged: Some(stale_descriptor),
+        problem: None,
+    })
+    .unwrap();
+    let expected_revision = descriptor.revision;
     let event = serde_json::to_string(&StreamEvent::Preview {
         generation: 1,
         instance: "test".into(),
@@ -131,6 +154,9 @@ async fn initial_feed_retries_preview(committed: bool, limited: bool, verbatim: 
                         if request.root != expected_page_root {
                             return (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({"code":"wrong_root", "message":"wrong preview root"})));
                         }
+                        if request.revision != expected_revision {
+                            return (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({"code":"stale_page", "message":"regressing preview requested"})));
+                        }
                         if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                             (
                                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -155,6 +181,9 @@ async fn initial_feed_retries_preview(committed: bool, limited: bool, verbatim: 
                         .await
                         .unwrap();
                     socket.send(Message::Text(event.into())).await.unwrap();
+                    if regress {
+                        socket.send(Message::Text(stale_event.into())).await.unwrap();
+                    }
                     std::future::pending::<()>().await;
                 })
             }),
