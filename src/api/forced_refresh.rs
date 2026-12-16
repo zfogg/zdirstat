@@ -76,6 +76,21 @@ fn preview_page_current(
     latest_base == Some(page_base) && latest.is_some_and(|view| view.epoch == page_epoch)
 }
 
+fn ensure_fresh_scope(snapshot: &Snapshot, scope: Option<&Path>) -> Result<(), String> {
+    let root = &snapshot.root().path;
+    let visible = match scope {
+        Some(scope) => crate::query::scope_in_root(scope, root)
+            .ok_or("requested scope is outside the refreshed root")?,
+        None => root.clone(),
+    };
+    if snapshot.entries().any(|entry| {
+        entry.stale && (entry.path.starts_with(&visible) || visible.starts_with(&entry.path))
+    }) {
+        return Err("refresh retained stale entries; a refreshed-only view is unavailable".into());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod preview_throttle_tests {
     use super::*;
@@ -680,14 +695,7 @@ async fn stream_forced_refresh_attempt(
                             publish(ForcedRefreshUpdate::Clear);
                             return Err("completed refresh returned a different root".into());
                         }
-                        let visible = match scope {
-                            Some(scope) => crate::query::scope_in_root(scope, &status.root)
-                                .ok_or("requested scope is outside the refreshed root")?,
-                            None => status.root.clone(),
-                        };
-                        if snapshot.entries().any(|entry| entry.stale && entry.path.starts_with(&visible)) {
-                            return Err("refresh retained stale entries; a refreshed-only view is unavailable".into());
-                        }
+                        ensure_fresh_scope(&snapshot, scope)?;
                         return Ok(ForcedRefreshResult::Snapshot { snapshot, watermark: response.watermark });
                     }
                 }
@@ -764,9 +772,7 @@ async fn stream_forced_refresh_attempt(
                                     publish(ForcedRefreshUpdate::Clear);
                                     return Err("forced refresh preview returned a different root".into());
                                 }
-                                if snapshot.entries().any(|entry| entry.stale) {
-                                    return Err("forced refresh preview contains stale entries".into());
-                                }
+                                ensure_fresh_scope(&snapshot, scope)?;
                                 publish(ForcedRefreshUpdate::Preview(snapshot));
                             }
                             None => publish(ForcedRefreshUpdate::Clear),
@@ -1217,6 +1223,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("selected")).unwrap();
+        std::fs::write(root.join("selected").join("fresh"), b"new").unwrap();
         std::fs::write(root.join("file"), b"data").unwrap();
         let root = std::fs::canonicalize(root).unwrap();
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
@@ -1233,7 +1241,7 @@ mod tests {
                 }],
             )])
             .unwrap();
-        let api = super::super::Api::new(index, Arc::new(Completed(root.clone()))).unwrap();
+        let api = super::super::Api::new(index.clone(), Arc::new(Completed(root.clone()))).unwrap();
         let client = Client::in_process(api);
         let mut cleared = false;
         let error = tokio::time::timeout(
@@ -1249,6 +1257,33 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("stale"), "{error}");
         assert!(cleared);
+        let selected = root.join("selected");
+        let scoped = tokio::time::timeout(
+            Duration::from_secs(5),
+            stream_forced_refresh_browsing(
+                &client,
+                &root,
+                Arc::new(std::sync::Mutex::new(PreviewBrowse::default())),
+                &selected,
+                |_| {},
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(scoped, Ok(ForcedRefreshResult::Snapshot { .. })));
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        index
+            .commit_revision(&[crate::index::Update::changes(
+                root.clone(),
+                revision,
+                vec![crate::index::Change::MarkStale {
+                    path: selected.clone(),
+                    at: SystemTime::now(),
+                }],
+            )])
+            .unwrap();
+        let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+        assert!(ensure_fresh_scope(&snapshot, Some(&selected.join("fresh"))).is_err());
     }
 
     #[tokio::test]
