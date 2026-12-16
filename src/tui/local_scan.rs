@@ -3116,6 +3116,20 @@ impl LocalScanFeed {
         database: PathBuf,
         snapshot_limit: u32,
     ) -> io::Result<Self> {
+        Self::start_index_with_limits(
+            root,
+            database,
+            snapshot_limit,
+            crate::index::MAX_SNAPSHOT_ENTRIES as usize,
+        )
+    }
+
+    fn start_index_with_limits(
+        root: PathBuf,
+        database: PathBuf,
+        snapshot_limit: u32,
+        preview_limit: usize,
+    ) -> io::Result<Self> {
         let tracker = Arc::new(LoadingTracker::new(LoadingKind::LocalIndex));
         let initial = LocalScanView {
             snapshot: None,
@@ -3176,7 +3190,7 @@ impl LocalScanFeed {
                                 database: database.clone(),
                                 requested: root.clone(),
                             };
-                            let result = source.load_cancellable_with_preview(
+                            let result = source.load_cancellable_with_preview_limit(
                                 tracker.as_ref(),
                                 &|| cancelled.load(Ordering::Acquire),
                                 &mut |snapshot| {
@@ -3186,6 +3200,7 @@ impl LocalScanFeed {
                                     });
                                     ControlFlow::Continue(())
                                 },
+                                preview_limit,
                             );
                             if cancelled.load(Ordering::Acquire) {
                                 break;
@@ -5982,6 +5997,15 @@ mod tests {
 
     #[test]
     fn local_index_feed_hands_large_snapshots_to_paged_reader() {
+        check_local_index_paged_handoff(false);
+    }
+
+    #[test]
+    fn local_index_feed_falls_back_to_paging_after_preview_limit() {
+        check_local_index_paged_handoff(true);
+    }
+
+    fn check_local_index_paged_handoff(after_preview_limit: bool) {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -5992,7 +6016,12 @@ mod tests {
         let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         let revision = index.commit_revision(&[update]).unwrap().unwrap();
         std::fs::write(root.join("file"), b"changed after indexing").unwrap();
-        let feed = LocalScanFeed::start_index_with_limit(root.clone(), database, 1).unwrap();
+        let feed = if after_preview_limit {
+            LocalScanFeed::start_index_with_limits(root.clone(), database, 100, 1)
+        } else {
+            LocalScanFeed::start_index_with_limit(root.clone(), database, 1)
+        }
+        .unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
         let ready = loop {
             let state = feed.view.borrow().clone();

@@ -44,7 +44,22 @@ impl LocalIndexSource {
         cancelled: &dyn Fn() -> bool,
         publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
     ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
-        let mut preview = ProgressiveSnapshot::new(super::storage::MAX_ENTRIES as usize);
+        self.load_cancellable_with_preview_limit(
+            progress,
+            cancelled,
+            publish,
+            super::storage::MAX_ENTRIES as usize,
+        )
+    }
+
+    pub(crate) fn load_cancellable_with_preview_limit(
+        &mut self,
+        progress: &dyn LoadingReporter,
+        cancelled: &dyn Fn() -> bool,
+        publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
+        preview_limit: usize,
+    ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        let mut preview = ProgressiveSnapshot::new(preview_limit);
         let mut gate = TimedGate::new(Duration::from_millis(500), Instant::now());
         let stopped = Cell::new(false);
         let preview_error = RefCell::new(None);
