@@ -384,6 +384,9 @@ async fn forward_direct_live<S>(
     futures_util::pin_mut!(events);
     let mut finished = false;
     let mut pending = PendingDirectFollow::default();
+    let mut after_finish = PendingDirectFollow::default();
+    let mut finish_pending = false;
+    let mut disconnected = false;
     let mut received_since_yield = 0;
     let mut tick = tokio::time::interval(PREVIEW_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -398,10 +401,28 @@ async fn forward_direct_live<S>(
                     invalid.store(true, Ordering::Release);
                     return;
                 }
+                if finish_pending {
+                    if sender.try_send(Ok(ForwardedDirectEvent::Finished)).is_err() {
+                        invalid.store(true, Ordering::Release);
+                        return;
+                    }
+                    finished = true;
+                    finish_pending = false;
+                    pending = std::mem::take(&mut after_finish);
+                }
+                if disconnected && pending.batches.is_empty() {
+                    let _ = sender.send(Err(Error::Disconnected)).await;
+                    return;
+                }
             }
-            event = events.next() => match event {
+            event = events.next(), if !disconnected => match event {
                 Some(Ok(DirectLiveEvent::Batch { entries, directories, .. })) => {
-                    if pending.push(entries, directories).is_err() {
+                    let target = if finish_pending { &mut after_finish } else { &mut pending };
+                    if target.push(entries, directories).is_err()
+                        || pending.entries.saturating_add(after_finish.entries) > crate::api::direct_live::MAX_BATCH_ITEMS
+                        || pending.directories.saturating_add(after_finish.directories) > crate::api::direct_live::MAX_DIRECTORY_UPDATES
+                        || pending.bytes.saturating_add(after_finish.bytes) > crate::api::direct_live::MAX_BATCH_BYTES
+                    {
                         invalid.store(true, Ordering::Release);
                         return;
                     }
@@ -412,21 +433,26 @@ async fn forward_direct_live<S>(
                     }
                 }
                 Some(Ok(DirectLiveEvent::Finished { .. })) => {
-                    if flush_direct_live(&mut pending, &sender).is_err()
-                        || sender.try_send(Ok(ForwardedDirectEvent::Finished)).is_err()
-                    {
+                    if finished || finish_pending {
                         invalid.store(true, Ordering::Release);
                         return;
                     }
-                    finished = true;
+                    if pending.batches.is_empty() {
+                        if sender.try_send(Ok(ForwardedDirectEvent::Finished)).is_err() {
+                            invalid.store(true, Ordering::Release);
+                            return;
+                        }
+                        finished = true;
+                    } else {
+                        finish_pending = true;
+                    }
                 }
-                Some(Err(Error::Disconnected)) if finished => {
-                    if flush_direct_live(&mut pending, &sender).is_err() {
-                        invalid.store(true, Ordering::Release);
+                Some(Err(Error::Disconnected)) if finished || finish_pending => {
+                    if pending.batches.is_empty() && !finish_pending {
+                        let _ = sender.send(Err(Error::Disconnected)).await;
                         return;
                     }
-                    let _ = sender.send(Err(Error::Disconnected)).await;
-                    return;
+                    disconnected = true;
                 }
                 Some(Err(error)) => {
                     invalid.store(true, Ordering::Release);
@@ -3625,6 +3651,64 @@ mod tests {
         assert_eq!(latest, Some(Bytes::Known(120)));
     }
 
+    #[tokio::test]
+    async fn direct_live_finish_and_disconnect_do_not_bypass_batch_interval() {
+        use crate::api::{Error, direct_live::DirectLiveEvent};
+        let events = futures_util::stream::unfold(0_u8, |step| async move {
+            if step == 1 {
+                tokio::time::sleep(Duration::from_millis(550)).await;
+            }
+            let event = match step {
+                0 | 1 | 3 => Ok(DirectLiveEvent::Batch {
+                    sequence: u64::from(step) + 1,
+                    entries: Vec::new(),
+                    directories: vec![crate::api::direct_mft::DirectoryProgress {
+                        id: EntryId(u64::from(step) + 1),
+                        descendants: Counts::default(),
+                        subtree_bytes: ByteSizes {
+                            apparent: Bytes::Partial(0),
+                            allocated: Bytes::Partial(0),
+                        },
+                    }],
+                }),
+                2 => Ok(DirectLiveEvent::Finished { sequence: 2 }),
+                4 => Err(Error::Disconnected),
+                _ => return None,
+            };
+            Some((event, step + 1))
+        });
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(8);
+        let invalid = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(forward_direct_live(events, sender, invalid.clone()));
+        let mut order = Vec::new();
+        let mut last = None;
+        while let Some(event) = receiver.recv().await {
+            match event {
+                Ok(ForwardedDirectEvent::Batches(batch)) => {
+                    let now = tokio::time::Instant::now();
+                    if let Some(previous) = last {
+                        assert!(now.duration_since(previous) >= Duration::from_millis(450));
+                    }
+                    last = Some(now);
+                    assert_eq!(batch.directories, 1);
+                    order.push("batch");
+                }
+                Ok(ForwardedDirectEvent::Finished) => order.push("finished"),
+                Err(Error::Disconnected) => {
+                    order.push("disconnected");
+                    break;
+                }
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        task.await.unwrap();
+        assert!(!invalid.load(Ordering::Acquire));
+        assert_eq!(
+            order,
+            ["batch", "batch", "finished", "batch", "disconnected"]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn direct_live_drains_when_input_is_continuously_ready() {
         use super::*;
@@ -3696,6 +3780,14 @@ mod tests {
                 vec![
                     Ok(batch()),
                     Ok(DirectLiveEvent::Invalidated { sequence: 2 }),
+                ],
+                false,
+            ),
+            (
+                vec![
+                    Ok(batch()),
+                    Ok(DirectLiveEvent::Finished { sequence: 1 }),
+                    Ok(DirectLiveEvent::Invalidated { sequence: 1 }),
                 ],
                 false,
             ),
