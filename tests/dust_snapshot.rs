@@ -61,6 +61,52 @@ fn reporting_walk_updates_shared_file_progress() {
     assert_eq!(actual_entries, expected_entries);
 }
 
+#[test]
+fn reporting_walk_progress_is_readable_before_scan_finishes() {
+    use std::{
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::Duration,
+    };
+    use zdirstat::loading::{LoadingKind, LoadingSource, LoadingTracker, ScanCounts};
+
+    let tree = tempfile::tempdir().unwrap();
+    fs::write(tree.path().join("first"), b"one").unwrap();
+    fs::write(tree.path().join("second"), b"two").unwrap();
+    let counts = Mutex::new(ScanCounts::default());
+    let tracker = LoadingTracker::new(LoadingKind::Files);
+    let paused = AtomicBool::new(false);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Mutex::new(release_rx);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            DustSnapshotProvider.dust_open_reporting(tree.path(), false, &|event| {
+                let progress = { counts.lock().unwrap().observe(&event) };
+                if let Some(progress) = progress {
+                    tracker.update(progress.kind, progress.completed, progress.total);
+                    if progress.completed > 0 && !paused.swap(true, Ordering::SeqCst) {
+                        entered_tx.send(()).unwrap();
+                        release_rx
+                            .lock()
+                            .unwrap()
+                            .recv_timeout(Duration::from_secs(5))
+                            .unwrap();
+                    }
+                }
+            })
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(tracker.progress().completed > 0);
+        assert!(!worker.is_finished());
+        release_tx.send(()).unwrap();
+        worker.join().unwrap().unwrap();
+    });
+}
+
 fn comparable(entry: &Entry) -> Entry {
     let mut entry = entry.clone();
     entry.observed_at = None;
