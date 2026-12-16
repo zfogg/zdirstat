@@ -193,12 +193,12 @@ impl DirectCandidate {
         fn ready(candidate: &mut DirectCandidate) -> bool {
             candidate.state() == DirectCandidateState::Ready
                 && candidate.startup_status().is_some_and(|status| {
-                    status.continuity == super::direct_mft::DirectContinuity::Observed
+                    status.continuity != super::direct_mft::DirectContinuity::Unknown
                 })
         }
         if !ready(self) {
             return Err(io::Error::other(
-                "direct MFT candidate is not ready with observed continuity",
+                "direct MFT candidate is not ready with known continuity",
             ));
         }
         self.sender
@@ -252,11 +252,11 @@ impl DirectCandidate {
         })?;
         if self
             .startup_status()
-            .is_none_or(|status| status.continuity != super::direct_mft::DirectContinuity::Observed)
+            .is_none_or(|status| status.continuity == super::direct_mft::DirectContinuity::Unknown)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "candidate continuity is not observed",
+                "candidate continuity is unknown",
             ));
         }
         let initial = self.take_ready().ok_or_else(|| {
@@ -887,7 +887,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_requires_ready_observed_and_verified_source() {
+    async fn migration_requires_ready_observed_or_fenced_and_verified_source() {
         let valid = Arc::new(AtomicBool::new(true));
         let (sender, worker) = api::direct_mft::spawn_direct_worker(2, {
             let valid = valid.clone();
@@ -912,6 +912,8 @@ mod tests {
         };
         assert!(candidate.verify_for_migration().await.is_err());
         sender.mark_test_observed();
+        candidate.verify_for_migration().await.unwrap();
+        sender.mark_test_fenced();
         candidate.verify_for_migration().await.unwrap();
         valid.store(false, Ordering::Release);
         assert!(candidate.verify_for_migration().await.is_err());
@@ -1619,83 +1621,89 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn observed_candidate_is_adopted_under_its_own_root() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        std::fs::create_dir(&root).unwrap();
-        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
-        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let valid = Arc::new(AtomicBool::new(true));
-        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
-            api::direct_mft::serve_direct_requests(
-                &mut Fake {
-                    generation: 0,
-                    first_valid: valid,
-                },
-                requests,
-            );
-            Ok(())
-        })
-        .unwrap();
-        sender.mark_test_observed();
-        let continuous =
-            Arc::new(super::super::direct_changes::ContinuousHints::open(&root).unwrap());
-        let signal = continuous.signal();
-        sender.set_test_continuous_hints(continuous);
-        let baseline = signal.generation().unwrap();
-        let mut candidate = DirectCandidate {
-            root: root.clone(),
-            settings: Some(ObservedSettings {
-                max_directories: 16,
-                stream_capacity: 1,
-                startup_entries_per_window: 100,
-                startup_window: Duration::from_millis(10),
-                estimate_initial_rate: false,
-            }),
-            sender: Some(sender.clone()),
-            worker: Some(worker),
-            failure: None,
-        };
-        let instance = api.attach_direct(root.clone(), sender.clone()).unwrap();
-        let supervisor = candidate
-            .supervise_registered(api.clone(), instance.clone())
+    async fn observed_or_fenced_candidate_is_adopted_under_its_own_root() {
+        for continuity in [
+            api::direct_mft::DirectContinuity::Observed,
+            api::direct_mft::DirectContinuity::Fenced,
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+            let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+            let valid = Arc::new(AtomicBool::new(true));
+            let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
+                api::direct_mft::serve_direct_requests(
+                    &mut Fake {
+                        generation: 0,
+                        first_valid: valid,
+                    },
+                    requests,
+                );
+                Ok(())
+            })
             .unwrap();
-        drop(candidate);
-        let mut status = supervisor.subscribe();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if matches!(
-                    *status.borrow_and_update(),
-                    DirectSupervisorStatus::Ready { .. }
-                ) {
-                    break;
-                }
-                status.changed().await.unwrap();
+            match continuity {
+                api::direct_mft::DirectContinuity::Observed => sender.mark_test_observed(),
+                api::direct_mft::DirectContinuity::Fenced => sender.mark_test_fenced(),
+                api::direct_mft::DirectContinuity::Unknown => unreachable!(),
             }
-        })
-        .await
-        .unwrap();
-        let roots = api::Client::in_process(api.clone())
-            .direct_mft_roots()
+            let continuous =
+                Arc::new(super::super::direct_changes::ContinuousHints::open(&root).unwrap());
+            let signal = continuous.signal();
+            sender.set_test_continuous_hints(continuous);
+            let baseline = signal.generation().unwrap();
+            let mut candidate = DirectCandidate {
+                root: root.clone(),
+                settings: Some(ObservedSettings {
+                    max_directories: 16,
+                    stream_capacity: 1,
+                    startup_entries_per_window: 100,
+                    startup_window: Duration::from_millis(10),
+                    estimate_initial_rate: false,
+                }),
+                sender: Some(sender.clone()),
+                worker: Some(worker),
+                failure: None,
+            };
+            let instance = api.attach_direct(root.clone(), sender.clone()).unwrap();
+            let supervisor = candidate
+                .supervise_registered(api.clone(), instance.clone())
+                .unwrap();
+            drop(candidate);
+            let mut status = supervisor.subscribe();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if matches!(
+                        *status.borrow_and_update(),
+                        DirectSupervisorStatus::Ready { .. }
+                    ) {
+                        break;
+                    }
+                    status.changed().await.unwrap();
+                }
+            })
             .await
             .unwrap();
-        assert_eq!(roots.len(), 1);
-        assert_eq!(roots[0].root, root);
-        assert_eq!(roots[0].instance, instance);
-        assert_eq!(
-            roots[0].startup.continuity,
-            api::direct_mft::DirectContinuity::Observed
-        );
-        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Ready);
-        std::fs::write(root.join("after-adoption"), b"change").unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while signal.generation().unwrap() == baseline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        supervisor.shutdown().await;
-        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Stopped);
+            let roots = api::Client::in_process(api.clone())
+                .direct_mft_roots()
+                .await
+                .unwrap();
+            assert_eq!(roots.len(), 1);
+            assert_eq!(roots[0].root, root);
+            assert_eq!(roots[0].instance, instance);
+            assert_eq!(roots[0].startup.continuity, continuity);
+            assert_eq!(sender.startup_status().phase, DirectStartupPhase::Ready);
+            std::fs::write(root.join("after-adoption"), b"change").unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while signal.generation().unwrap() == baseline {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            supervisor.shutdown().await;
+            assert_eq!(sender.startup_status().phase, DirectStartupPhase::Stopped);
+        }
     }
 }

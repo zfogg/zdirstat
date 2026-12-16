@@ -5013,6 +5013,13 @@ impl DirectRequestSender {
             .store(CONTINUITY_OBSERVED, std::sync::atomic::Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn mark_test_fenced(&self) {
+        self.startup
+            .continuity
+            .store(CONTINUITY_FENCED, std::sync::atomic::Ordering::Release);
+    }
+
     pub fn startup_status(&self) -> DirectStartupStatus {
         use std::sync::atomic::Ordering;
         let raw_phase = self.startup.phase.load(Ordering::Acquire);
