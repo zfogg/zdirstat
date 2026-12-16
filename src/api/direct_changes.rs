@@ -1089,6 +1089,24 @@ mod tests {
         let mut file = std::fs::File::create(&path).unwrap();
         let watch = ProvisionalChangeWatch::open(temp.path()).unwrap();
         for byte in *b"ab" {
+            // A write may enqueue more than one notification. Wait for the
+            // previous burst to settle, reducing the chance that its trailing
+            // events make a later write appear to have been observed.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            let mut previous = watch.generation().unwrap();
+            let mut quiet_since = std::time::Instant::now();
+            while quiet_since.elapsed() < std::time::Duration::from_millis(200) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "watcher did not settle"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let current = watch.generation().unwrap();
+                if current != previous {
+                    previous = current;
+                    quiet_since = std::time::Instant::now();
+                }
+            }
             let before = watch.generation().unwrap();
             file.write_all(&[byte]).unwrap();
             file.sync_all().unwrap();
