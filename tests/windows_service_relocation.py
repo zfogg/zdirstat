@@ -12,15 +12,26 @@ function Test-Elevated { return $true }
 function Assert-AdminOnlyInstallPath { param($Path, $File) if ($Path -eq $env:TEST_DENY_DIR) { throw 'injected destination ACL denial' } }
 function Find-Service { return $script:fakeService }
 function Get-CimInstance { return $null }
+function Get-Service { param($Name) return [pscustomobject]@{ Status = $script:fakeStatus } }
+function Start-Service {
+    param($Name)
+    if ($script:fakeService.PathName -cne $oldLine) { throw 'Refused to start a changed registration' }
+    [IO.File]::WriteAllText($env:TEST_RESTARTED, 'restarted')
+    $script:fakeStatus = 'Running'
+}
 function Stop-Instance {
     if ($executable -cne $env:TEST_OLD_EXE -or $commandLine -cne $script:fakeService.PathName) { throw 'Old registration was not retained until stop' }
     [IO.File]::WriteAllText($env:TEST_STOPPED, 'stopped')
+    $script:fakeStatus = 'Stopped'
 }
 function Run-Control { return $true }
 function Invoke-CimMethod {
     param($InputObject, $MethodName, $Arguments)
     if ($MethodName -ne 'Change' -or !(Test-Path -LiteralPath $env:TEST_STOPPED)) { throw 'Unexpected SCM operation' }
-    if ($env:TEST_FAIL_CHANGE -eq '1') { return [pscustomobject]@{ ReturnValue = 5 } }
+    if ($env:TEST_FAIL_CHANGE -eq '1') {
+        if ($env:TEST_RACE -eq '1') { $script:fakeService.PathName = 'changed elsewhere' }
+        return [pscustomobject]@{ ReturnValue = 5 }
+    }
     $script:fakeService.PathName = $Arguments.PathName
     [IO.File]::WriteAllText($env:TEST_REGISTRATION, $Arguments.PathName)
     return [pscustomobject]@{ ReturnValue = 0 }
@@ -28,10 +39,17 @@ function Invoke-CimMethod {
 $oldArgs = @('service', '--service-manager', 'windows', '--service-scope', 'system', '--service-name', 'zdirstat', '--config', $env:TEST_CONFIG, '--data-dir', $env:TEST_DATA, '--log-dir', $env:TEST_LOG)
 $oldLine = (Quote-Argument $env:TEST_OLD_EXE) + ' ' + (($oldArgs | ForEach-Object { Quote-Argument $_ }) -join ' ')
 $script:fakeService = [pscustomobject]@{ PathName = $oldLine; StartName = 'LocalSystem' }
+$script:fakeStatus = $env:TEST_INITIAL_STATUS
 """
 
 
-def run_case(base: Path, fail: bool, deny: bool = False):
+def run_case(
+    base: Path,
+    fail: bool,
+    deny: bool = False,
+    initially_running: bool = True,
+    race: bool = False,
+):
     base.mkdir()
     old_dir, new_dir, data, logs = (
         base / name for name in ("old", "new", "data", "logs")
@@ -52,6 +70,9 @@ def run_case(base: Path, fail: bool, deny: bool = False):
         TEST_LOG=str(logs),
         TEST_STOPPED=str(base / "stopped"),
         TEST_REGISTRATION=str(base / "registration"),
+        TEST_RESTARTED=str(base / "restarted"),
+        TEST_INITIAL_STATUS="Running" if initially_running else "Stopped",
+        TEST_RACE="1" if race else "0",
         TEST_FAIL_CHANGE="1" if fail else "0",
         TEST_DENY_DIR=str(new_dir) if deny else "",
     )
@@ -100,9 +121,13 @@ def run_case(base: Path, fail: bool, deny: bool = False):
             result.stderr
         )
         assert not (base / "registration").exists()
+        assert (base / "restarted").exists() == (initially_running and not race)
+        if race:
+            assert "registration changed" in result.stderr
     else:
         assert result.returncode == 0, result.stderr
         assert str(new_dir / "zdirstat.exe") in (base / "registration").read_text()
+        assert not (base / "restarted").exists()
 
 
 if __name__ == "__main__":
@@ -111,5 +136,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="zdirstat-relocation-") as temp:
         run_case(Path(temp) / "success", False)
         run_case(Path(temp) / "failure", True)
+        run_case(Path(temp) / "failure-stopped", True, initially_running=False)
+        run_case(Path(temp) / "failure-race", True, race=True)
         run_case(Path(temp) / "denied", False, True)
     print("PASS: explicit relocation preserves the old binary and fences SCM changes")

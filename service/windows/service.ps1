@@ -271,6 +271,7 @@ function Stop-Instance {
     Wait-State 'the writer lease to be released' { Run-Control 'stopped' -Quiet } 45
 }
 
+$restoreServiceOnError = $false
 try {
     $options = @{}
     for ($index = 0; $index -lt $args.Count; $index++) {
@@ -497,6 +498,10 @@ try {
                     [IO.File]::WriteAllText($config, "[daemon]`nroots = []`n`n[api]`nport = 8118`n")
                 }
             }
+            if ($relocateProgram -and $registration) {
+                $previousState = (Get-Service -Name $backendName).Status
+                $restoreServiceOnError = $previousState -in @('Running', 'StartPending')
+            }
             if ($registration -or $task) { Stop-Instance }
             if ($relocateProgram) {
                 # Keep the original executable and registration intact until
@@ -591,6 +596,22 @@ try {
     }
     exit 0
 } catch {
-    [Console]::Error.WriteLine($_.Exception.Message)
+    $failure = $_.Exception.Message
+    if ($restoreServiceOnError) {
+        try {
+            $current = Find-Service
+            if ($current -and $current.PathName -ceq $registeredLine -and
+                $current.StartName -match '^(LocalSystem|\.\\LocalSystem)$') {
+                $state = (Get-Service -Name $backendName).Status
+                if ($state -notin @('Running', 'StartPending')) { Start-Service -Name $backendName }
+                [Console]::Error.WriteLine('The original service registration was retained; restart was requested if needed.')
+            } else {
+                [Console]::Error.WriteLine('The service registration changed; the installer did not restart it automatically.')
+            }
+        } catch {
+            [Console]::Error.WriteLine("Could not restart the original service: $($_.Exception.Message)")
+        }
+    }
+    [Console]::Error.WriteLine($failure)
     exit 1
 }
