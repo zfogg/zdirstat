@@ -229,11 +229,21 @@ pub(super) fn check_scan_root(path: &Path) -> Result<(), FrameError> {
         .map_err(|error| path_error("read scan root", path, error))?;
     #[cfg(not(windows))]
     {
-        fs::read_dir(path).map_err(|error| path_error("read scan root", path, error))?;
+        let mut entries =
+            fs::read_dir(path).map_err(|error| path_error("read scan root", path, error))?;
+        check_first_directory_entry(&mut entries)
+            .map_err(|error| path_error("read scan root", path, error))?;
         fs::metadata(path.join("."))
             .map_err(|error| path_error("traverse scan root", path, error))?;
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn check_first_directory_entry<T>(
+    entries: &mut impl Iterator<Item = io::Result<T>>,
+) -> io::Result<()> {
+    entries.next().transpose().map(drop)
 }
 
 fn check_root_access(
@@ -311,6 +321,22 @@ mod windows_security;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(windows))]
+    #[test]
+    fn scan_root_preflight_surfaces_first_enumeration_error() {
+        let mut empty = std::iter::empty::<io::Result<()>>();
+        assert!(check_first_directory_entry(&mut empty).is_ok());
+        let mut entry = std::iter::once(Ok(()));
+        assert!(check_first_directory_entry(&mut entry).is_ok());
+        let mut failed = std::iter::once(Err::<(), _>(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        )));
+        assert_eq!(
+            check_first_directory_entry(&mut failed).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[test]
     fn scan_progress_keeps_record_and_file_counts_separate() {
