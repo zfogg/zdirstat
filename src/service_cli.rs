@@ -208,6 +208,13 @@ fn index_matches_config(
 }
 
 fn migrate_index(options: &ArgMatches) -> RunResult {
+    migrate_index_after_check(options, || Ok(()))
+}
+
+fn migrate_index_after_check(
+    options: &ArgMatches,
+    before_backup: impl FnOnce() -> RunResult,
+) -> RunResult {
     use rusqlite::{
         Connection, OpenFlags,
         backup::{Backup, StepResult},
@@ -272,6 +279,7 @@ fn migrate_index(options: &ArgMatches) -> RunResult {
         );
         return Ok(());
     }
+    before_backup()?;
     let source_db = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let temporary = tempfile::Builder::new()
         .prefix(".index-migration-")
@@ -323,6 +331,16 @@ fn migrate_index(options: &ArgMatches) -> RunResult {
         }
     }
     zdirstat::index::Index::open_existing(temporary.path())?;
+    if let Some(path) = expected_config
+        && !index_matches_config(temporary.path(), path)?
+    {
+        progress.finish();
+        drop(animation);
+        println!(
+            "Copied profile index no longer matches the system roots; the original was retained and the system service will create its own index."
+        );
+        return Ok(());
+    }
     temporary.as_file().sync_all()?;
     temporary
         .persist_noclobber(&destination)
@@ -601,7 +619,7 @@ fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
 
 #[cfg(test)]
 mod scope_tests {
-    use super::{command, migrate_index, scope};
+    use super::{command, migrate_index, migrate_index_after_check, scope};
 
     #[test]
     fn profile_index_migration_requires_matching_roots_and_preserves_source() {
@@ -660,6 +678,15 @@ mod scope_tests {
         let matches = options();
         assert!(migrate_index(matches.subcommand().unwrap().1).is_err());
         drop(lease);
+        let matches = options();
+        migrate_index_after_check(matches.subcommand().unwrap().1, || {
+            write_config(&other);
+            Ok(())
+        })
+        .unwrap();
+        assert!(!target.join("index.sqlite3").exists());
+        assert!(database.exists());
+        write_config(&root);
         let matches = options();
         migrate_index(matches.subcommand().unwrap().1).unwrap();
         assert!(database.exists());
