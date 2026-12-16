@@ -24,6 +24,108 @@ use crate::{
 const WAIT: Duration = Duration::from_secs(12);
 
 #[tokio::test]
+async fn slow_extra_preview_page_keeps_verified_first_page() {
+    check_extra_preview_page(true).await;
+}
+
+#[tokio::test]
+async fn inconsistent_extra_preview_page_is_rejected() {
+    check_extra_preview_page(false).await;
+}
+
+async fn check_extra_preview_page(slow: bool) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(temp.path()).unwrap();
+    let mut preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    let (directory, _) = crate::scan::observe_file(&root).unwrap();
+    preview
+        .accept(crate::scan::ScanEvent::Observed(&directory))
+        .unwrap();
+    for name in ["first", "second"] {
+        let mut file = directory.clone();
+        file.path = root.join(name);
+        file.kind = crate::snapshot::EntryKind::File;
+        file.object = None;
+        file.links = None;
+        preview
+            .accept(crate::scan::ScanEvent::Observed(&file))
+            .unwrap();
+    }
+    let handle = preview.publish(1, Revision(0)).unwrap();
+    let convert = |page: crate::index::preview::PreviewPage| crate::api::PreviewDirectoryPage {
+        ancestors: page.ancestors,
+        page: crate::api::DirectoryPage {
+            watermark: handle.revision,
+            reference_at: page.reference_at,
+            directory: page.directory,
+            children: page.children,
+            next: page.next,
+            previous: page.previous,
+        },
+    };
+    let first = convert(handle.directory(None, None, None, 1).unwrap().unwrap());
+    let mut second = convert(
+        handle
+            .directory(None, first.page.next, None, 1)
+            .unwrap()
+            .unwrap(),
+    );
+    if !slow {
+        second.page.reference_at += Duration::from_secs(1);
+    }
+    let routes = Router::new().route(
+        "/v2/preview/directory",
+        post(
+            move |Json(request): Json<crate::api::PreviewDirectoryRequest>| {
+                let first = first.clone();
+                let second = second.clone();
+                async move {
+                    if request.after.is_some() {
+                        if slow {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                        }
+                        Json(second)
+                    } else {
+                        Json(first)
+                    }
+                }
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let client = Client::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        None,
+        None,
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let request = crate::api::PreviewDirectoryRequest {
+        instance: "test".into(),
+        root,
+        generation: 1,
+        epoch: handle.epoch,
+        revision: handle.revision,
+        directory: None,
+        after: None,
+        before: None,
+        limit: 1,
+    };
+    let (request, result) = crate::api::bounded_preview_page(&client, request, None).await;
+    if slow {
+        let page = result.unwrap().unwrap();
+        assert_eq!(page.page.children.len(), 1);
+        assert!(page.page.next.is_some());
+        assert!(crate::api::valid_preview_batch(&request, &page));
+    } else {
+        assert!(matches!(result, Err(crate::api::Error::Protocol(_))));
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn bounded_live_preview_collects_multiple_protocol_pages() {
     let temp = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(temp.path()).unwrap();
