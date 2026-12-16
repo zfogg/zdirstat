@@ -517,8 +517,26 @@ impl PreviewPublisher {
     /// This also fences late callbacks after an indexer/server reconnect.
     pub fn finish_root(&self, root: &std::path::Path) {
         let mut state = self.0.lock().expect("preview publisher lock");
-        let prior = state.1.borrow().get(root).cloned();
-        let Some(prior) = prior else { return };
+        let current = state.1.borrow();
+        let matching = if let Some(prior) = current.get(root) {
+            Some((root.to_owned(), prior.clone()))
+        } else {
+            let mut matches = current
+                .iter()
+                .filter(|(path, _)| dunce::simplified(path) == dunce::simplified(root));
+            let first = matches
+                .next()
+                .map(|(path, prior)| (path.clone(), prior.clone()));
+            if matches.next().is_some() {
+                None
+            } else {
+                first
+            }
+        };
+        drop(current);
+        let Some((root, prior)) = matching else {
+            return;
+        };
         if prior.terminal {
             return;
         }
@@ -542,7 +560,7 @@ impl PreviewPublisher {
             registry: state.2.clone(),
         });
         state.1.send_modify(|current| {
-            current.insert(root.to_owned(), update);
+            current.insert(root, update);
         });
     }
 
@@ -607,7 +625,18 @@ impl PreviewPublisher {
         };
         let (count, bytes, exists) = {
             let current = state.1.borrow();
-            if current.get(&root).is_some_and(|prior| {
+            let prior = current.get(&root).or_else(|| {
+                let mut matches = current
+                    .iter()
+                    .filter(|(path, _)| dunce::simplified(path) == dunce::simplified(&root));
+                let first = matches.next().map(|(_, prior)| prior);
+                if matches.next().is_some() {
+                    None
+                } else {
+                    first
+                }
+            });
+            if prior.is_some_and(|prior| {
                 generation < prior.generation || (generation == prior.generation && prior.terminal)
             }) {
                 return;
@@ -2909,6 +2938,37 @@ mod tests {
             matches!(event.message, Response::Event { event } if matches!(*event, StreamEvent::Preview { generation: 2, problem: Some(_), .. }))
         );
         worker.abort();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn finishing_preview_resolves_equivalent_windows_root_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let native = std::fs::canonicalize(temp.path()).unwrap();
+        let indexed = dunce::simplified(&native).to_owned();
+        assert_ne!(native, indexed);
+        let (publisher, receiver) = PreviewPublisher::channel();
+        publisher.publish(crate::daemon::Preview::Failed {
+            generation: 1,
+            base: crate::index::Revision(0),
+            root: indexed.clone(),
+            message: "old".into(),
+        });
+        publisher.finish_root(&native);
+        publisher.publish(crate::daemon::Preview::Failed {
+            generation: 1,
+            base: crate::index::Revision(0),
+            root: native.clone(),
+            message: "late".into(),
+        });
+        let current = receiver.borrow();
+        let frame = current.get(&indexed).unwrap();
+        assert!(frame.terminal);
+        assert!(matches!(
+            &frame.preview,
+            crate::daemon::Preview::Clear { generation: 1 }
+        ));
+        assert_eq!(current.len(), 1);
     }
 
     #[tokio::test]
