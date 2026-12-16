@@ -311,15 +311,33 @@ pub(super) struct ClassifiedRefresh {
     pub(super) walk: ManagedRefresh,
 }
 
+impl ClassifiedRefresh {
+    fn walk_root(&self, root: &Path) -> Option<PathBuf> {
+        if !self.roots.iter().any(|configured| configured == root) {
+            return None;
+        }
+        let roots = self.walk.0.roots();
+        if let Some(exact) = roots.iter().find(|candidate| candidate.as_path() == root) {
+            return Some(exact.clone());
+        }
+        let mut equivalent = roots
+            .into_iter()
+            .filter(|candidate| dunce::simplified(candidate) == dunce::simplified(root));
+        let found = equivalent.next()?;
+        equivalent.next().is_none().then_some(found)
+    }
+}
+
 impl Refresh for ClassifiedRefresh {
     fn roots(&self) -> Vec<PathBuf> {
         self.roots.clone()
     }
     fn request(&self, root: &Path) -> RefreshReply {
-        self.walk.request(root)
+        self.walk_root(root)
+            .map_or(RefreshReply::Busy, |root| self.walk.request(&root))
     }
     fn force(&self, root: &Path, completion: api::ReconcileCompletion) -> Option<u64> {
-        self.walk.force(root, completion)
+        self.walk.force(&self.walk_root(root)?, completion)
     }
     fn reconcile_path(
         &self,
@@ -327,10 +345,24 @@ impl Refresh for ClassifiedRefresh {
         path: &Path,
         completion: api::ReconcileCompletion,
     ) -> bool {
-        self.walk.reconcile_path(root, path, completion)
+        let Some(walk_root) = self.walk_root(root) else {
+            return false;
+        };
+        let Ok(relative) = dunce::simplified(path).strip_prefix(dunce::simplified(root)) else {
+            return false;
+        };
+        if relative
+            .components()
+            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return false;
+        }
+        self.walk
+            .reconcile_path(&walk_root, &walk_root.join(relative), completion)
     }
     fn reconcile(&self, root: &Path, completion: api::ReconcileCompletion) -> bool {
-        self.walk.reconcile(root, completion)
+        self.walk_root(root)
+            .is_some_and(|root| self.walk.reconcile(&root, completion))
     }
 }
 
@@ -1291,6 +1323,28 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
 mod tests {
     use super::FileConfig;
     use sha2::{Digest, Sha256};
+
+    #[cfg(windows)]
+    #[test]
+    fn classified_refresh_maps_equivalent_walk_root_without_widening_scope() {
+        use zdirstat::api::{Refresh, RefreshReply};
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let handle = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        handle.add_root(root.clone()).unwrap();
+        let stored = handle.roots().pop().unwrap();
+        assert_ne!(stored, root);
+        let refresh = super::ClassifiedRefresh {
+            roots: vec![root.clone()],
+            walk: super::ManagedRefresh(handle),
+        };
+        assert_eq!(refresh.walk_root(&root), Some(stored));
+        assert_eq!(refresh.request(&root), RefreshReply::AlreadyPending);
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        assert!(refresh.force(&root, completion).is_some());
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        assert!(!refresh.reconcile_path(&root, &root.join("..").join("outside"), completion));
+    }
 
     #[test]
     fn observation_rate_uses_process_then_dotenv_and_rejects_zero() {
