@@ -221,6 +221,7 @@ struct PreviewFrame {
     root: PathBuf,
     json: String,
     failed: bool,
+    terminal: bool,
     epoch: Option<u64>,
 }
 
@@ -681,11 +682,12 @@ impl Api {
         if let Ok(Some(configured)) = matching_root(&self.inner.refresh.roots(), &progress.root) {
             progress.root = configured;
         }
-        self.inner.progress.send_modify(|roots| {
-            roots.insert(progress.root.clone(), Arc::new(progress));
-        });
         if let Some(root) = finished_root {
             self.inner.preview.send_if_modified(|current| {
+                let keys: Vec<_> = current.keys().cloned().collect();
+                let Some(root) = matching_root(&keys, &root).ok().flatten() else {
+                    return false;
+                };
                 let Some(frame) = current.get(&root) else {
                     return false;
                 };
@@ -711,12 +713,16 @@ impl Api {
                         root,
                         json,
                         failed: false,
+                        terminal: true,
                         epoch: None,
                     }),
                 );
                 true
             });
         }
+        self.inner.progress.send_modify(|roots| {
+            roots.insert(progress.root.clone(), Arc::new(progress));
+        });
     }
 
     /// Announce an available source only while that exact instance has not
@@ -958,8 +964,14 @@ impl Api {
         self.inner.progress.subscribe()
     }
 
-    fn publish_preview_frame(&self, mut frame: PreviewFrame) {
+    fn publish_preview_frame(&self, mut frame: PreviewFrame) -> bool {
         self.inner.preview.send_if_modified(|current| {
+            if current.get(&frame.root).is_some_and(|previous| {
+                frame.generation < previous.generation
+                    || (frame.generation == previous.generation && previous.terminal)
+            }) {
+                return false;
+            }
             if !current.contains_key(&frame.root) && current.len() >= MAX_PREVIEW_ROOTS {
                 eprintln!("zdirstat preview root limit reached");
                 return false;
@@ -978,6 +990,7 @@ impl Api {
                         .close(&frame.root, frame.generation, epoch);
                 }
                 frame.failed = true;
+                frame.terminal = true;
                 frame.json = serde_json::to_string(&StreamEvent::Preview {
                     generation: frame.generation,
                     instance: self.inner.force_instance.clone(),
@@ -991,7 +1004,7 @@ impl Api {
             }
             current.insert(frame.root.clone(), Arc::new(frame));
             true
-        });
+        })
     }
 
     /// Publish a bounded ephemeral frame without advancing the committed watermark.
@@ -1027,14 +1040,17 @@ impl Api {
                     problem: None,
                 })
                 .expect("paged preview encodes");
-                self.publish_preview_frame(PreviewFrame {
+                if !self.publish_preview_frame(PreviewFrame {
                     generation,
                     base,
-                    root,
+                    root: root.clone(),
                     json,
                     failed: false,
+                    terminal: false,
                     epoch: Some(epoch),
-                });
+                }) {
+                    let _ = self.inner.preview_pages.close(&root, generation, epoch);
+                }
             }
             Preview::RemotePaged {
                 generation,
@@ -1059,6 +1075,7 @@ impl Api {
                     root,
                     json,
                     failed: false,
+                    terminal: false,
                     epoch: Some(epoch),
                 });
             }
@@ -1091,6 +1108,7 @@ impl Api {
                             root,
                             json,
                             failed: false,
+                            terminal: false,
                             epoch: None,
                         });
                     }
@@ -1109,10 +1127,9 @@ impl Api {
             }
             Preview::Clear { generation } => {
                 self.inner.preview.send_if_modified(|current| {
-                    let Some((root, frame)) = current
-                        .iter()
-                        .find(|(_, frame)| frame.generation == generation && !frame.failed)
-                    else {
+                    let Some((root, frame)) = current.iter().find(|(_, frame)| {
+                        frame.generation == generation && !frame.failed && !frame.terminal
+                    }) else {
                         return false;
                     };
                     let root = root.clone();
@@ -1138,6 +1155,7 @@ impl Api {
                             root,
                             json,
                             failed: false,
+                            terminal: false,
                             epoch: None,
                         }),
                     );
@@ -1172,6 +1190,7 @@ impl Api {
                     root,
                     json,
                     failed: true,
+                    terminal: true,
                     epoch: None,
                 });
             }
@@ -4113,6 +4132,7 @@ mod tests {
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let update = index.scan(&indexed, |_| ControlFlow::Continue(())).unwrap();
         index.commit(&[update]).unwrap();
+        let snapshot = index.read().unwrap().snapshot(&indexed).unwrap().unwrap();
         let api = Api::new(index, Arc::new(OneRoot(configured.clone()))).unwrap();
         for (root, observed) in [(configured.clone(), 0), (indexed.clone(), 3)] {
             api.progress(Progress {
@@ -4132,6 +4152,21 @@ mod tests {
         assert_eq!(result.progress.len(), 1);
         assert_eq!(result.progress[0].root, configured);
         assert_eq!(result.progress[0].observed, 3);
+        api.preview(crate::daemon::Preview::Snapshot {
+            generation: 1,
+            base: Revision(1),
+            root: indexed.clone(),
+            snapshot,
+        });
+        api.progress(Progress {
+            root: configured.clone(),
+            phase: super::super::RefreshPhase::Complete,
+            observed: 3,
+            issues: 0,
+            message: None,
+            loading: None,
+        });
+        assert!(api.inner.preview.borrow().get(&indexed).unwrap().terminal);
         api.clear_bridged_progress(std::slice::from_ref(&indexed));
         let Json(result) = status(State(api)).await.unwrap();
         assert!(result.progress.is_empty());
@@ -6000,6 +6035,131 @@ mod tests {
         ));
         assert_eq!(index.read().unwrap().watermark(), Revision(0));
         assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn completed_preview_cannot_be_replaced_by_an_old_frame() {
+        use crate::snapshot::LocalSnapshotProvider;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let snapshot = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let publish = |generation| {
+            api.preview(crate::daemon::Preview::Snapshot {
+                generation,
+                base: Revision(0),
+                root: root.clone(),
+                snapshot: snapshot.clone(),
+            })
+        };
+        publish(2);
+        publish(1);
+        assert_eq!(api.inner.preview.borrow().get(&root).unwrap().generation, 2);
+        api.progress(Progress {
+            root: root.clone(),
+            phase: super::super::RefreshPhase::Complete,
+            observed: 1,
+            issues: 0,
+            message: None,
+            loading: None,
+        });
+        publish(2);
+        api.preview(crate::daemon::Preview::Clear { generation: 2 });
+        let frame = api.inner.preview.borrow().get(&root).cloned().unwrap();
+        assert!(frame.terminal);
+        assert!(matches!(
+            serde_json::from_str::<StreamEvent>(&frame.json).unwrap(),
+            StreamEvent::Preview {
+                generation: 2,
+                snapshot: None,
+                ..
+            }
+        ));
+        publish(3);
+        let frame = api.inner.preview.borrow().get(&root).cloned().unwrap();
+        assert!(!frame.terminal);
+        assert!(matches!(
+            serde_json::from_str::<StreamEvent>(&frame.json).unwrap(),
+            StreamEvent::Preview {
+                generation: 3,
+                snapshot: Some(_),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn rejected_late_paged_preview_does_not_keep_a_live_handle() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let mut first = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        api.preview(crate::daemon::Preview::Paged(
+            first.publish(7, Revision(0)).unwrap(),
+        ));
+        api.progress(Progress {
+            root: root.clone(),
+            phase: super::super::RefreshPhase::Complete,
+            observed: 0,
+            issues: 0,
+            message: None,
+            loading: None,
+        });
+        let mut later = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        let late = later.publish(7, Revision(0)).unwrap();
+        let (epoch, revision) = (late.epoch, late.revision);
+        api.preview(crate::daemon::Preview::Paged(late));
+        assert!(api.inner.preview.borrow().get(&root).unwrap().terminal);
+        assert!(
+            api.inner
+                .preview_pages
+                .get(&root, 7, epoch, revision)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn completion_is_not_published_before_the_preview_is_cleared() {
+        use crate::snapshot::LocalSnapshotProvider;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("tree");
+        std::fs::create_dir(&root).unwrap();
+        let snapshot = crate::scan::NativeSnapshotProvider.open(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        api.preview(crate::daemon::Preview::Snapshot {
+            generation: 1,
+            base: Revision(0),
+            root: root.clone(),
+            snapshot,
+        });
+        let preview = api.inner.preview.borrow();
+        let progress = api.inner.progress.subscribe();
+        let (started, ready) = std::sync::mpsc::channel();
+        let worker_api = api.clone();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            worker_api.progress(Progress {
+                root,
+                phase: super::super::RefreshPhase::Complete,
+                observed: 1,
+                issues: 0,
+                message: None,
+                loading: None,
+            });
+        });
+        ready.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !progress.has_changed().unwrap(),
+            "completion preceded preview clearing"
+        );
+        drop(preview);
+        worker.join().unwrap();
+        assert!(progress.has_changed().unwrap());
     }
 
     #[tokio::test]
