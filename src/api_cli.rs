@@ -1197,10 +1197,17 @@ async fn first_snapshot(
             Err(error) => return Err(connect_error(client, error)),
         }
         let (activity, activity_rx) = tokio::sync::watch::channel(0_u64);
+        // A probe can take longer than the original deadline while bytes keep
+        // arriving. Preserve that activity when returning to the stream loop;
+        // otherwise a successful, still-empty probe immediately times out.
+        let active_past_deadline = std::sync::atomic::AtomicBool::new(false);
         let fetch = async {
             if let Some(tracker) = tracker {
                 let report = |completed, total| {
                     activity.send_replace(completed);
+                    if completed > 0 && Instant::now() >= deadline {
+                        active_past_deadline.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
                     tracker.update(
                         zdirstat::loading::LoadingKind::RemoteIndexBytes,
                         completed,
@@ -1220,6 +1227,9 @@ async fn first_snapshot(
             Ok(latest) => {
                 if let Some(snapshot) = latest.snapshot {
                     return snapshot.into_snapshot().map_err(|error| error.to_string());
+                }
+                if active_past_deadline.load(std::sync::atomic::Ordering::Relaxed) {
+                    deadline = Instant::now() + idle_timeout;
                 }
                 after = latest.watermark;
                 if let Some(tracker) = tracker {
@@ -1481,6 +1491,94 @@ mod tests {
             "{result}"
         );
         assert!(connections.load(Ordering::Relaxed) > 1);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn active_empty_snapshot_download_preserves_time_for_next_stream() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let event_root = root.clone();
+        let routes = Router::new()
+            .route(
+                "/v1/snapshot",
+                post(|| async {
+                    let body = serde_json::to_vec(&SnapshotResponse {
+                        watermark: Revision(0),
+                        snapshot: None,
+                    })
+                    .unwrap();
+                    let stream =
+                        futures_util::stream::unfold((body, 0), |(body, part)| async move {
+                            if part == 6 {
+                                return None;
+                            }
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            let start = body.len() * part / 6;
+                            let end = body.len() * (part + 1) / 6;
+                            Some((
+                                Ok::<_, std::io::Error>(body[start..end].to_vec()),
+                                (body, part + 1),
+                            ))
+                        });
+                    axum::body::Body::from_stream(stream)
+                }),
+            )
+            .route(
+                "/v1/stream",
+                get(move |ws: WebSocketUpgrade| {
+                    let connections = connections.clone();
+                    let root = event_root.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            if connections.fetch_add(1, Ordering::Relaxed) > 0 {
+                                let event = StreamEvent::Progress {
+                                    roots: vec![Progress {
+                                        root,
+                                        phase: RefreshPhase::Failed,
+                                        observed: 0,
+                                        issues: 1,
+                                        message: Some("deliberate failure".into()),
+                                        loading: None,
+                                    }],
+                                };
+                                let _ = socket
+                                    .send(Message::Text(
+                                        serde_json::to_string(&event).unwrap().into(),
+                                    ))
+                                    .await;
+                            }
+                        })
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let tracker =
+            zdirstat::loading::LoadingTracker::new(zdirstat::loading::LoadingKind::RemoteIndex);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            first_snapshot(
+                &client,
+                &root,
+                Revision(0),
+                Duration::from_millis(900),
+                Some(&tracker),
+            ),
+        )
+        .await
+        .expect("the retry completes")
+        .unwrap_err();
+        assert!(error.contains("deliberate failure"), "{error}");
         server.abort();
     }
 }
