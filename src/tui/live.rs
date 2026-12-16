@@ -823,7 +823,7 @@ impl LiveView {
                             format!(" | {escaped}{}", if truncated { "..." } else { "" })
                         })
                         .unwrap_or_default();
-                    if let Some(loading) = progress.loading {
+                    if let Some(loading) = progress.display_loading() {
                         return format!(
                             "{} | {} | {} issues{}",
                             caption(stage),
@@ -873,7 +873,7 @@ impl LiveView {
 
 impl crate::loading::LoadingSource for LiveView {
     fn progress(&self) -> crate::loading::LoadingProgress {
-        if let Some(progress) = self.progress.as_ref().and_then(|progress| progress.loading) {
+        if let Some(progress) = self.progress.as_ref().and_then(Progress::display_loading) {
             return progress;
         }
         crate::loading::LoadingProgress {

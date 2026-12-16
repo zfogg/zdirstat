@@ -357,7 +357,7 @@ def main():
                         completed, found = map(int, catch_up.groups())
                         if completed > found or (small and completed >= 96):
                             raise AssertionError(
-                                "preview replaced catch-up counts with the earlier scan totals"
+                                f"invalid catch-up counts {completed}/{found}; screen:\n{text}"
                             )
                         saw_catch_up = True
                 else:

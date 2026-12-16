@@ -614,6 +614,32 @@ async fn websocket_progress_preserves_file_and_mft_counts() {
     api.progress(Progress {
         root: root.clone(),
         phase: RefreshPhase::Scanning,
+        observed: 9,
+        issues: 0,
+        message: Some(crate::api::CATCH_UP_MESSAGE.into()),
+        loading: Some(LoadingProgress {
+            kind: LoadingKind::Files,
+            completed: 3,
+            total: Some(5),
+        }),
+    });
+    let view = until(&mut feed, |view| {
+        view.progress.as_ref().is_some_and(|progress| {
+            progress.message.as_deref() == Some(crate::api::CATCH_UP_MESSAGE)
+        })
+    })
+    .await;
+    assert_eq!(
+        LoadingSource::progress(&view).kind,
+        LoadingKind::RecheckingFiles
+    );
+    assert!(
+        view.status_with_loading(None, 0, true)
+            .contains("Rechecking files")
+    );
+    api.progress(Progress {
+        root: root.clone(),
+        phase: RefreshPhase::Scanning,
         observed: 10,
         issues: 1,
         message: Some("Scan issues: bad\nname: PermissionDenied".into()),
