@@ -1,9 +1,8 @@
+use crate::scan::preview::{IncrementalSnapshotSource, ProgressiveSnapshot};
 #[cfg(test)]
-use crate::scan::{
-    preview::{IncrementalSnapshotSource, ProgressiveSnapshot},
-    progressive::{LoadingEvent, LoadingScan},
-};
+use crate::scan::progressive::{LoadingEvent, LoadingScan};
 use crate::{
+    flow::{InputFlowThrottle, TimedGate},
     loading::{LoadingKind, LoadingProgress, LoadingSource, LoadingTracker},
     scan::ScanEvent,
     snapshot::{
@@ -25,7 +24,6 @@ use std::{
 };
 use tokio::sync::watch;
 
-#[cfg(test)]
 const PREVIEW_LIMIT: usize = 100_000;
 const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -3114,9 +3112,44 @@ impl LocalScanFeed {
                                 database: database.clone(),
                                 requested: root.clone(),
                             };
-                            let result = source.load_cancellable(tracker.as_ref(), &|| {
-                                cancelled.load(Ordering::Acquire)
-                            });
+                            let mut preview = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
+                            let mut preview_gate = TimedGate::new(PREVIEW_INTERVAL, Instant::now());
+                            let result = source.load_cancellable_with_entries(
+                                tracker.as_ref(),
+                                &|| cancelled.load(Ordering::Acquire),
+                                &mut |entry| {
+                                    let Some(builder) = preview.as_mut() else {
+                                        return;
+                                    };
+                                    if let Err(error) = builder.accept_indexed(entry) {
+                                        preview = None;
+                                        updates.send_modify(|state| {
+                                            state.problem =
+                                                Some(format!("Index preview unavailable: {error}"))
+                                        });
+                                        return;
+                                    }
+                                    preview_gate.changed();
+                                    if !preview_gate.take_ready(Instant::now()) {
+                                        return;
+                                    }
+                                    match builder.snapshot() {
+                                        Ok(Some(snapshot)) => updates.send_modify(|state| {
+                                            state.snapshot = Some(Arc::new(snapshot));
+                                            state.progress = tracker.progress();
+                                        }),
+                                        Ok(None) => {}
+                                        Err(error) => {
+                                            preview = None;
+                                            updates.send_modify(|state| {
+                                                state.problem = Some(format!(
+                                                    "Index preview unavailable: {error}"
+                                                ))
+                                            });
+                                        }
+                                    }
+                                },
+                            );
                             if cancelled.load(Ordering::Acquire) {
                                 break;
                             }
@@ -5868,7 +5901,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let state = feed.view.borrow().clone();
-            if let Some(snapshot) = state.snapshot {
+            if !state.active
+                && let Some(snapshot) = state.snapshot
+            {
                 let entry = snapshot
                     .entries()
                     .find(|entry| entry.path == root.join("file"))
@@ -5909,7 +5944,9 @@ mod tests {
         std::os::unix::fs::symlink(&root, &alias).unwrap();
         loop {
             let state = feed.view.borrow().clone();
-            if let Some(snapshot) = state.snapshot {
+            if !state.active
+                && let Some(snapshot) = state.snapshot
+            {
                 assert!(state.problem.is_none());
                 assert!(
                     snapshot

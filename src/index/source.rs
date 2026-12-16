@@ -26,6 +26,15 @@ impl LocalIndexSource {
         progress: &dyn LoadingReporter,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        self.load_cancellable_with_entries(progress, cancelled, &mut |_| {})
+    }
+
+    pub(crate) fn load_cancellable_with_entries(
+        &mut self,
+        progress: &dyn LoadingReporter,
+        cancelled: &dyn Fn() -> bool,
+        inspect: &mut dyn FnMut(&super::IndexedEntry),
+    ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
         fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), super::Error> {
             if cancelled() {
                 Err(std::io::Error::new(
@@ -62,6 +71,7 @@ impl LocalIndexSource {
                 let snapshot = read
                     .snapshot_scope_with(&root, &entry.entry.path, |entry| {
                         check_cancelled(cancelled)?;
+                        inspect(entry);
                         if entry.entry.kind == EntryKind::File {
                             progress.advance(1);
                         }
@@ -85,6 +95,48 @@ impl LocalIndexSource {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn local_index_rows_build_a_partial_preview_with_committed_ids() {
+        use crate::scan::preview::{IncrementalSnapshotSource, ProgressiveSnapshot};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("directory")).unwrap();
+        std::fs::write(root.join("directory").join("file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite3");
+        let index = super::super::Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        let mut source = LocalIndexSource {
+            database,
+            requested: root,
+        };
+        let tracker = crate::loading::LoadingTracker::new(crate::loading::LoadingKind::LocalIndex);
+        let mut preview = ProgressiveSnapshot::new(10);
+        let mut first = None;
+        let final_snapshot = source
+            .load_cancellable_with_entries(&tracker, &|| false, &mut |entry| {
+                preview.accept_indexed(entry).unwrap();
+                if first.is_none() {
+                    first = preview.snapshot().unwrap();
+                }
+            })
+            .unwrap();
+        let first = first.unwrap();
+        assert_eq!(first.entries().len(), 1);
+        assert_eq!(first.root().id, final_snapshot.root().id);
+        assert_eq!(first.root().coverage, crate::snapshot::Coverage::Unobserved);
+        let partial = preview.snapshot().unwrap().unwrap();
+        for entry in final_snapshot.entries() {
+            assert!(
+                partial
+                    .entries()
+                    .any(|item| item.path == entry.path && item.id == entry.id)
+            );
+        }
+    }
 
     #[test]
     fn cancelled_local_index_load_stops_without_finishing_or_mutating_the_index() {
