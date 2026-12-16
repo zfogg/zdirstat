@@ -428,19 +428,20 @@ impl BoundApi {
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         tokio::pin!(shutdown);
         let mut connections = JoinSet::new();
+        let mut prefer_ipv6 = false;
         let result = loop {
             let incoming = tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
                 _ = connections.join_next(), if !connections.is_empty() => continue,
-                incoming = self.ipv4.accept() => incoming,
-                incoming = accept_optional(self.ipv6.as_ref()) => incoming,
+                incoming = accept_fair(&self.ipv4, self.ipv6.as_ref(), prefer_ipv6) => incoming,
             };
             let (stream, _) = match incoming {
                 Ok(incoming) => incoming,
                 Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => continue,
                 Err(error) => break Err(error),
             };
+            prefer_ipv6 = !prefer_ipv6;
             if connections.len() >= 64 {
                 continue;
             }
@@ -469,6 +470,19 @@ impl BoundApi {
         self.api.stop();
         connections.shutdown().await;
         result
+    }
+}
+
+async fn accept_fair(
+    ipv4: &TcpListener,
+    ipv6: Option<&TcpListener>,
+    prefer_ipv6: bool,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    tokio::select! {
+        biased;
+        incoming = accept_optional(ipv6), if prefer_ipv6 => incoming,
+        incoming = ipv4.accept() => incoming,
+        incoming = accept_optional(ipv6), if !prefer_ipv6 => incoming,
     }
 }
 
@@ -536,5 +550,36 @@ mod writer_lease_tests {
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read(alias).unwrap(), b"keep me");
+    }
+}
+
+#[cfg(test)]
+mod listener_fairness_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn alternates_ready_ipv4_and_ipv6_listeners() {
+        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let Ok(ipv6) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+            return; // IPv6 is optional when the platform has no loopback support.
+        };
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            clients.push(
+                TcpStream::connect(ipv4.local_addr().unwrap())
+                    .await
+                    .unwrap(),
+            );
+            clients.push(
+                TcpStream::connect(ipv6.local_addr().unwrap())
+                    .await
+                    .unwrap(),
+            );
+        }
+        for prefer_ipv6 in [false, true, false, true] {
+            let (_, peer) = accept_fair(&ipv4, Some(&ipv6), prefer_ipv6).await.unwrap();
+            assert_eq!(peer.is_ipv6(), prefer_ipv6);
+        }
+        drop(clients);
     }
 }
