@@ -3891,6 +3891,9 @@ pub struct QuerySession<S: MetadataSource, Q: DirectoryFrontier> {
     traversal: Traversal<S::Position, Q>,
     identities: IdentityCache,
     totals: ProvisionalTotals,
+    hardlinks: super::direct_traversal_stage::DirectTraversalStage,
+    _hardlink_directory: crate::index::preview::PreviewDirectory,
+    scan_exhausted: bool,
     cursors: CursorStore<S::Position>,
     refresh: Option<DirectFileRefresh<S, std::rc::Rc<S>>>,
     file_batch: Option<StagedFileBatch>,
@@ -3899,6 +3902,13 @@ pub struct QuerySession<S: MetadataSource, Q: DirectoryFrontier> {
     traversal_complete: bool,
     update_gate: crate::flow::TimedGate,
     storage_failure: Option<String>,
+}
+
+fn hardlink_stage_error(error: super::Error) -> io::Error {
+    match error {
+        super::Error::Transport(error) => error,
+        other => io::Error::other(other.to_string()),
+    }
 }
 
 /// A fenced source must prove the interval independently. An observed source
@@ -4235,10 +4245,20 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             std::time::Instant::now(),
         );
         update_gate.changed();
+        let hardlink_directory = crate::index::preview::PreviewDirectory::create(None)?;
+        let hardlinks = super::direct_traversal_stage::DirectTraversalStage::new(
+            crate::snapshot::EntryId(root.id),
+            &root.path,
+            hardlink_directory.path(),
+        )
+        .map_err(hardlink_stage_error)?;
         Ok(Self {
             traversal: Traversal::new(checkpoint.clone(), root, frontier)?,
             identities: IdentityCache::temporary(checkpoint.clone())?,
             totals: ProvisionalTotals::temporary(checkpoint.clone())?,
+            hardlinks,
+            _hardlink_directory: hardlink_directory,
+            scan_exhausted: false,
             cursors: CursorStore::new(checkpoint, 1024)?,
             refresh: None,
             file_batch: None,
@@ -4256,16 +4276,51 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         &mut self,
         max_work: usize,
         max_children: usize,
-        cancelled: impl FnMut() -> ControlFlow<()>,
+        mut cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
         self.ensure_consistent()?;
+        if self.scan_exhausted {
+            let result = (|| {
+                check_request_cancelled(&mut cancelled)?;
+                if self.source.checkpoint()? != self.traversal.checkpoint {
+                    return Err(io::Error::other("MFT changed during hard-link settlement"));
+                }
+                let charges = self
+                    .hardlinks
+                    .pending_hardlinks(512)
+                    .map_err(hardlink_stage_error)?;
+                if charges.is_empty() {
+                    self.traversal_complete = true;
+                    return Ok(None);
+                }
+                self.totals
+                    .settle_hardlinks(&*self.source, &charges, true, &mut cancelled)?;
+                self.hardlinks
+                    .mark_hardlinks_settled(&charges)
+                    .map_err(hardlink_stage_error)?;
+                check_request_cancelled(&mut cancelled)?;
+                if self.source.checkpoint()? != self.traversal.checkpoint {
+                    return Err(io::Error::other("MFT changed during hard-link settlement"));
+                }
+                self.update_gate.changed();
+                Ok(Some(Vec::new()))
+            })();
+            if let Err(error) = &result {
+                if error.kind() == io::ErrorKind::StorageFull {
+                    self.storage_failure = Some(error.to_string());
+                }
+                self.totals.failed = true;
+                self.traversal.failed = true;
+            }
+            return result;
+        }
         let result = self.traversal.next_batch_with_totals(
             &*self.source,
             &mut self.identities,
             &mut self.totals,
             max_work,
             max_children,
-            cancelled,
+            &mut cancelled,
         );
         if let Err(error) = &result
             && error.kind() == io::ErrorKind::StorageFull
@@ -4274,17 +4329,49 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         }
         let batch = result?;
         if batch.is_none() {
-            self.traversal_complete = true;
+            self.scan_exhausted = true;
+            return self.scan_next(max_work, max_children, cancelled);
         }
         if batch.as_ref().is_some_and(|entries| !entries.is_empty()) {
             self.update_gate.changed();
         }
-        Ok(batch.map(|entries| {
+        let batch = batch.map(|entries| {
             entries
                 .into_iter()
                 .map(ObservedLink::into_provisional_indexed)
-                .collect()
-        }))
+                .collect::<Vec<_>>()
+        });
+        if let Some(entries) = &batch {
+            for chunk in entries.chunks(super::MAX_QUERY_PAGE as usize) {
+                if cancelled().is_break() {
+                    self.totals.failed = true;
+                    self.traversal.failed = true;
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if let Some(first) = chunk.first()
+                    && let Err(error) = self.hardlinks.append(
+                        first.entry.parent.expect("scan entries have a parent"),
+                        chunk,
+                        0,
+                    )
+                {
+                    self.totals.failed = true;
+                    self.traversal.failed = true;
+                    let error = hardlink_stage_error(error);
+                    if error.kind() == io::ErrorKind::StorageFull {
+                        self.storage_failure = Some(error.to_string());
+                    }
+                    return Err(error);
+                }
+            }
+            if !matches!(self.source.checkpoint(), Ok(checkpoint) if checkpoint == self.traversal.checkpoint)
+            {
+                self.totals.failed = true;
+                self.traversal.failed = true;
+                return Err(io::Error::other("MFT changed while staging hard links"));
+            }
+        }
+        Ok(batch)
     }
 
     /// Read one page for a discovered directory using an opaque continuation.
@@ -4319,6 +4406,32 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                     && self.totals.get(&*self.source, entry.entry.id.0)?.is_some()
                 {
                     self.totals.annotate_directory(&*self.source, entry)?;
+                } else if self.traversal_complete
+                    && entry.entry.kind == crate::snapshot::EntryKind::File
+                    && entry.links != Some(1)
+                    && let Some(object) = entry.entry.object
+                    && let Some(owner) = self
+                        .hardlinks
+                        .hardlink_owner(object)
+                        .map_err(hardlink_stage_error)?
+                    && owner.consistent
+                {
+                    if entry.entry.observed_bytes != owner.bytes {
+                        return Err(io::Error::other("MFT hard-link metadata changed"));
+                    }
+                    if entry.entry.path == owner.path {
+                        let partial = |value| match value {
+                            crate::snapshot::Bytes::Known(n)
+                            | crate::snapshot::Bytes::Partial(n) => {
+                                crate::snapshot::Bytes::Partial(n)
+                            }
+                            crate::snapshot::Bytes::Unknown => crate::snapshot::Bytes::Unknown,
+                        };
+                        entry.entry.subtree_bytes = crate::snapshot::ByteSizes {
+                            apparent: partial(owner.bytes.apparent),
+                            allocated: partial(owner.bytes.allocated),
+                        };
+                    }
                 }
             }
             let next = next.map(|cursor| self.cursors.insert(cursor)).transpose()?;
@@ -4526,6 +4639,13 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 self.step_fenced_directory_refresh(max_work, max_children, &mut cancelled)?;
             for item in page.observations {
                 check_request_cancelled(&mut cancelled)?;
+                if item.observation.kind == crate::snapshot::EntryKind::File
+                    && item.observation.links != Some(1)
+                {
+                    return Err(io::Error::other(
+                        "MFT hard-link directory needs a full traversal",
+                    ));
+                }
                 if let Some(mut expected) = batch.expected.remove(&item.link) {
                     let old = &expected.observation;
                     let new = &item.observation;
@@ -7649,6 +7769,66 @@ mod tests {
             continuity: Cell::new(true),
             evidence: Cell::new(DirectContinuity::Fenced),
         }
+    }
+
+    #[test]
+    fn query_session_settles_hardlinks_before_completion() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+        let root = std::env::temp_dir().join("direct-settled-links");
+        let source = WithMetadata::new(
+            source(),
+            |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: Some(ObjectId {
+                        volume: 1,
+                        file: 42,
+                    }),
+                    links: Some(2),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(100),
+                        allocated: Bytes::Known(64),
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let mut query = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root,
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        let mut empty_batches = 0;
+        for _ in 0..16 {
+            match query.scan_next(3, 2, || ControlFlow::Continue(())).unwrap() {
+                None => break,
+                Some(entries) if entries.is_empty() => empty_batches += 1,
+                Some(_) => {}
+            }
+        }
+        assert!(query.traversal_complete);
+        assert!(empty_batches > 0);
+        let (_, bytes) = query.totals.get(&*query.source, 1).unwrap().unwrap();
+        assert_eq!(bytes.apparent, Bytes::Partial(100));
+        let page = query
+            .page(1, None, 3, 2, || ControlFlow::Continue(()))
+            .unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(
+            page.entries[0].entry.subtree_bytes.apparent,
+            Bytes::Partial(100)
+        );
+        assert_eq!(page.entries[1].entry.subtree_bytes.apparent, Bytes::Unknown);
     }
 
     #[test]
@@ -11440,7 +11620,7 @@ mod tests {
         worker.join().unwrap();
         let (unverified, receiver) = direct_request_channel(1).unwrap();
         let worker = std::thread::spawn(move || serve_direct_requests(&mut Stub(false), receiver));
-        assert!(unverified.scan_next(1, 1).await.unwrap().is_none());
+        assert!(unverified.scan_next(1, 1).await.is_err());
         assert!(!unverified.traversal_finished());
         unverified.shutdown();
         worker.join().unwrap();
