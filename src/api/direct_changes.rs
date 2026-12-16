@@ -243,6 +243,39 @@ struct JournalHints {
 }
 
 #[cfg(windows)]
+const MAX_JOURNAL_HINT_WORKERS: usize = 64;
+#[cfg(windows)]
+static JOURNAL_HINT_WORKERS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+struct JournalWorkerSlot;
+
+#[cfg(windows)]
+impl JournalWorkerSlot {
+    fn acquire() -> io::Result<Self> {
+        JOURNAL_HINT_WORKERS
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_JOURNAL_HINT_WORKERS).then_some(count + 1)
+            })
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "journal hint worker limit reached",
+                )
+            })?;
+        Ok(Self)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for JournalWorkerSlot {
+    fn drop(&mut self) {
+        JOURNAL_HINT_WORKERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[cfg(windows)]
 trait JournalHintSource {
     fn poll(&mut self, emit: &mut dyn FnMut(Event)) -> io::Result<()>;
 }
@@ -269,19 +302,33 @@ impl JournalHints {
         state: Arc<State>,
         open: impl FnOnce() -> io::Result<Box<dyn JournalHintSource>> + Send + 'static,
     ) -> io::Result<Self> {
+        let slot = JournalWorkerSlot::acquire()?;
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let worker = std::thread::Builder::new()
             .name("zdirstat-mft-journal-hints".into())
             .spawn(move || {
+                let _slot = slot;
+                if stopped.load(Ordering::Acquire) {
+                    return;
+                }
                 let Ok(mut journal) = open() else {
                     return;
                 };
                 while !stopped.load(Ordering::Acquire) {
-                    if journal.poll(&mut |event| state.record(Ok(event))).is_err() {
-                        state.record(Err(notify::Error::generic(
-                            "NTFS journal hints unavailable",
-                        )));
+                    if journal
+                        .poll(&mut |event| {
+                            if !stopped.load(Ordering::Acquire) {
+                                state.record(Ok(event));
+                            }
+                        })
+                        .is_err()
+                    {
+                        if !stopped.load(Ordering::Acquire) {
+                            state.record(Err(notify::Error::generic(
+                                "NTFS journal hints unavailable",
+                            )));
+                        }
                         break;
                     }
                     std::thread::park_timeout(std::time::Duration::from_millis(500));
@@ -300,7 +347,8 @@ impl Drop for JournalHints {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
-            let _ = worker.join();
+            // A volume operation can stall in the kernel. Do not block service
+            // shutdown; the bounded slot remains held until the thread exits.
         }
     }
 }
@@ -551,6 +599,33 @@ mod tests {
         })
         .unwrap();
         drop(worker);
+        assert_eq!(state.generation().unwrap(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stalled_journal_open_does_not_block_shutdown() {
+        let state = Arc::new(State::default());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = JournalHints::start(state.clone(), move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap();
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel();
+        let dropping = std::thread::spawn(move || {
+            drop(worker);
+            dropped_tx.send(()).unwrap();
+        });
+        let dropped = dropped_rx.recv_timeout(std::time::Duration::from_secs(1));
+        release_tx.send(()).unwrap();
+        dropping.join().unwrap();
+        assert!(dropped.is_ok(), "shutdown waited for stalled journal open");
         assert_eq!(state.generation().unwrap(), 0);
     }
 
