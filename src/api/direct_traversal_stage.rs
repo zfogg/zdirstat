@@ -46,6 +46,7 @@ struct StoredOwner {
     owner: Vec<u8>,
     metadata: Vec<u8>,
     consistent: bool,
+    links: Option<Vec<u8>>,
 }
 
 pub(crate) struct LinkCharge {
@@ -59,6 +60,7 @@ pub(crate) struct LinkOwner {
     pub path: PathBuf,
     pub bytes: ByteSizes,
     pub consistent: bool,
+    pub links: Option<u64>,
 }
 
 pub(crate) struct DirectTraversalStage {
@@ -462,17 +464,60 @@ impl DirectTraversalStage {
     pub fn hardlink_owner(&self, object: ObjectId) -> Result<Option<LinkOwner>, Error> {
         let identity = object_key(object);
         let row: Option<StoredOwner> = self.connection.prepare_cached(
-            "SELECT owner, metadata, consistent FROM hardlinks WHERE identity = ?1 AND settled = 1"
-        ).map_err(storage)?.query_row(params![identity.as_slice()], |row| Ok(StoredOwner { owner: row.get(0)?, metadata: row.get(1)?, consistent: row.get(2)? })).optional().map_err(storage)?;
+            "SELECT hardlinks.owner, hardlinks.metadata, hardlinks.consistent, objects.links FROM hardlinks JOIN objects USING(identity) WHERE hardlinks.identity = ?1 AND hardlinks.settled = 1"
+        ).map_err(storage)?.query_row(params![identity.as_slice()], |row| Ok(StoredOwner { owner: row.get(0)?, metadata: row.get(1)?, consistent: row.get(2)?, links: row.get(3)? })).optional().map_err(storage)?;
         row.map(|stored| {
             let metadata: LinkMetadata = bincode::deserialize(&stored.metadata).map_err(storage)?;
             Ok(LinkOwner {
                 path: NativePath(stored.owner).decode().map_err(storage)?,
                 bytes: metadata.bytes,
                 consistent: stored.consistent,
+                links: stored
+                    .links
+                    .map(|bytes| {
+                        <[u8; 8]>::try_from(bytes)
+                            .map(u64::from_be_bytes)
+                            .map_err(|_| Error::DirectResnapshot)
+                    })
+                    .transpose()?,
             })
         })
         .transpose()
+    }
+
+    /// Recheck that a queried link was part of the settled traversal.
+    pub fn verify_link_entry(&self, entry: &Entry) -> Result<(), Error> {
+        let id = entry.id.0.to_be_bytes();
+        let stored: Option<StoredIdentity> = self
+            .connection
+            .query_row(
+                "SELECT parent, name, kind, digest FROM seen WHERE id = ?1",
+                params![id.as_slice()],
+                |row| {
+                    Ok(StoredIdentity {
+                        parent: row.get(0)?,
+                        name: row.get(1)?,
+                        kind: row.get(2)?,
+                        digest: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(storage)?;
+        let stored = stored.ok_or(Error::DirectResnapshot)?;
+        let parent = entry.parent.ok_or(Error::DirectResnapshot)?.0.to_be_bytes();
+        let name = NativePath::new(Path::new(
+            entry.path.file_name().ok_or(Error::DirectResnapshot)?,
+        ));
+        let digest = observation_digest(entry)?;
+        if stored.parent != parent
+            || stored.name != name.0
+            || stored.kind != entry_kind(entry.kind)
+            || stored.digest.as_deref() != Some(digest.as_slice())
+        {
+            return Err(Error::DirectResnapshot);
+        }
+        Ok(())
     }
 
     pub fn next(&mut self) -> Result<Option<(EntryId, PathBuf, usize)>, Error> {

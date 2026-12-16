@@ -4414,18 +4414,22 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                     self.totals.annotate_directory(&*self.source, entry)?;
                 } else if self.traversal_complete
                     && entry.entry.kind == crate::snapshot::EntryKind::File
-                    && entry.links != Some(1)
                     && let Some(object) = entry.entry.object
                     && let Some(owner) = self
                         .hardlinks
                         .hardlink_owner(object)
                         .map_err(hardlink_stage_error)?
-                    && owner.consistent
                 {
-                    if entry.entry.observed_bytes != owner.bytes {
+                    self.hardlinks
+                        .verify_link_entry(&entry.entry)
+                        .map_err(hardlink_stage_error)?;
+                    if entry.links == Some(1)
+                        || (owner.links.is_some() && owner.links != entry.links)
+                        || (owner.consistent && entry.entry.observed_bytes != owner.bytes)
+                    {
                         return Err(io::Error::other("MFT hard-link metadata changed"));
                     }
-                    if entry.entry.path == owner.path {
+                    if owner.consistent && entry.entry.path == owner.path {
                         let partial = |value| match value {
                             crate::snapshot::Bytes::Known(n)
                             | crate::snapshot::Bytes::Partial(n) => {
@@ -7814,6 +7818,65 @@ mod tests {
         assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Interrupted));
         assert!(!session.traversal_complete);
         assert!(DirectQuery::verify(&session).is_err());
+    }
+
+    #[test]
+    fn settled_hardlink_page_rejects_changed_links_and_metadata() {
+        use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+        let changed = std::rc::Rc::new(Cell::new(0_u8));
+        let read_changed = changed.clone();
+        let source = WithMetadata::new(
+            source(),
+            move |parent: &Path, link: &LinkIdentity| {
+                Ok(crate::scan::Observation {
+                    path: parent.join(&link.name),
+                    kind: EntryKind::File,
+                    object: Some(ObjectId {
+                        volume: 1,
+                        file: 42,
+                    }),
+                    links: Some(if read_changed.get() == 1 { 1 } else { 2 }),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(100),
+                        allocated: Bytes::Known(64),
+                    },
+                    observed_at: std::time::SystemTime::UNIX_EPOCH,
+                    modified_at: (read_changed.get() == 2)
+                        .then_some(std::time::SystemTime::UNIX_EPOCH),
+                    created_at: None,
+                })
+            },
+            |_, _: &Path| Ok(()),
+        );
+        let mut query = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: std::env::temp_dir().join("direct-changed-links"),
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        while query
+            .scan_next(3, 2, || ControlFlow::Continue(()))
+            .unwrap()
+            .is_some()
+        {}
+        assert!(
+            query
+                .page(1, None, 3, 2, || ControlFlow::Continue(()))
+                .is_ok()
+        );
+        for change in [1, 2] {
+            changed.set(change);
+            assert!(
+                query
+                    .page(1, None, 3, 2, || ControlFlow::Continue(()))
+                    .is_err()
+            );
+        }
     }
 
     #[test]
