@@ -963,14 +963,20 @@ where
                     || worker.report(ChildStreamItem::Skipped),
                     || worker.report(ChildStreamItem::End),
                     |child| {
-                        if child.namespace == crate::scan::ntfs_index::Namespace::Dos
-                            || special_index_name(&child.name)
-                        {
+                        if child.namespace == crate::scan::ntfs_index::Namespace::Dos {
                             if let Err(error) = worker.report(ChildStreamItem::Skipped) {
                                 failed = Some(error);
                                 return ControlFlow::Break(());
                             }
                             return ControlFlow::Continue(());
+                        }
+                        if special_index_name(&child.name) {
+                            let _ = worker.report(ChildStreamItem::Error(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid NTFS directory child name",
+                            )));
+                            terminal = true;
+                            return ControlFlow::Break(());
                         }
                         if child.name.len() > MAX_NAME_BYTES {
                             let _ = worker.report(ChildStreamItem::Error(io::Error::new(
@@ -6341,6 +6347,7 @@ mod tests {
                 root,
                 || false,
                 |child| {
+                    assert!(!special_index_name(&child.name), "root self-link leaked");
                     if child.namespace != Namespace::Dos && !special_index_name(&child.name) {
                         root_expected
                             .push((child.reference, String::from_utf16(&child.name).unwrap()));

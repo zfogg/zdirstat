@@ -12,6 +12,10 @@ use std::{
 
 use fast_ntfs::{Ntfs, NtfsAttributeType, NtfsFileFlags, structured_values::NtfsFileNamespace};
 
+fn is_root_self_link(parent: u64, child: u64, directory: bool, name: &[u16]) -> bool {
+    parent & 0x0000_ffff_ffff_ffff == 5 && child == parent && directory && name == [b'.' as u16]
+}
+
 /// The name namespace is preserved so callers can distinguish DOS aliases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Namespace {
@@ -289,7 +293,14 @@ impl<R: Read + Seek> DirectoryIndex<R> {
                 NtfsFileNamespace::Dos => Namespace::Dos,
                 NtfsFileNamespace::Win32AndDos => Namespace::Win32AndDos,
             };
-            let name = key.name().u16_iter().collect();
+            let name: Vec<u16> = key.name().u16_iter().collect();
+            // The volume root's index includes its self-parented `.` record.
+            // It is not a child; still return the credit consumed by the
+            // index entry so bounded stream consumers can make progress.
+            if is_root_self_link(parent, packed(number, sequence), indexed_directory, &name) {
+                skipped()?;
+                continue;
+            }
             if let Some(resolver) = &mut resolver {
                 let valid = resolver
                     .with_file(&mut self.reader, number, |file, _| {
@@ -407,6 +418,17 @@ impl<R: Read + Seek> DirectoryIndex<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_only_the_sequence_matched_volume_root_self_link() {
+        let root = (3_u64 << 48) | 5;
+        assert!(is_root_self_link(root, root, true, &[46]));
+        assert!(!is_root_self_link(root, root + (1 << 48), true, &[46]));
+        assert!(!is_root_self_link(root, root, false, &[46]));
+        assert!(!is_root_self_link(root, root, true, &[46, 46]));
+        let other = (3_u64 << 48) | 6;
+        assert!(!is_root_self_link(other, other, true, &[46]));
+    }
 
     #[test]
     fn rejects_an_invalid_volume() {

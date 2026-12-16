@@ -122,6 +122,7 @@ fn directory_index_streams_scoped_sequence_verified_children() {
                 root,
                 || false,
                 |child| {
+                    assert_ne!(child.name, [b'.' as u16], "root self-link is not a child");
                     if child.name == "sample".encode_utf16().collect::<Vec<_>>()
                         && child.namespace != Namespace::Dos
                     {
