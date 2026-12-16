@@ -892,7 +892,9 @@ fn run_with_observer(
             if child.kind == EntryKind::File {
                 if issues.is_empty() {
                     live.accept(ScanEvent::FileFound);
-                    sized = sized.saturating_add(1);
+                    if child.has_known_file_size() {
+                        sized = sized.saturating_add(1);
+                    }
                 }
                 found = found.saturating_add(1);
                 status.loading = Some(crate::loading::LoadingProgress {

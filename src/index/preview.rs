@@ -973,7 +973,7 @@ impl PreviewIndex {
         coverage: Coverage,
         count_file: bool,
     ) -> io::Result<()> {
-        if count_file && observation.kind == EntryKind::File {
+        if count_file && observation.has_known_file_size() {
             self.files_sized = self.files_sized.saturating_add(1);
         }
         if self.failed_directory {
@@ -1169,6 +1169,32 @@ mod tests {
             modified_at: None,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn preview_counts_only_files_with_known_apparent_size() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let mut preview = PreviewIndex::new(root.clone()).unwrap();
+        let directory = observed(root.clone(), EntryKind::Directory);
+        preview.accept(ScanEvent::Observed(&directory)).unwrap();
+        let known = observed(root.join("known"), EntryKind::File);
+        let mut unknown = observed(root.join("unknown"), EntryKind::File);
+        unknown.bytes.apparent = Bytes::Unknown;
+        for file in [&known, &unknown] {
+            preview.accept(ScanEvent::FileFound).unwrap();
+            preview.accept(ScanEvent::Observed(file)).unwrap();
+        }
+        let page = preview.publish(1, Revision(0)).unwrap();
+        assert_eq!((page.files_sized, page.files_found), (1, 2));
+        assert_eq!(
+            page.directory(None, None, None, 10)
+                .unwrap()
+                .unwrap()
+                .children
+                .len(),
+            2
+        );
     }
 
     #[test]

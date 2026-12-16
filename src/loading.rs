@@ -96,10 +96,7 @@ pub struct ScanCounts {
 
 impl ScanCounts {
     pub fn observe(&mut self, event: &crate::scan::ScanEvent<'_>) -> Option<LoadingProgress> {
-        use crate::{
-            scan::ScanEvent,
-            snapshot::{Bytes, EntryKind},
-        };
+        use crate::scan::ScanEvent;
         match event {
             ScanEvent::MftProgress {
                 processed, total, ..
@@ -117,10 +114,7 @@ impl ScanCounts {
                 self.found = self.found.saturating_add(1);
                 Some(self.files())
             }
-            ScanEvent::Observed(observation)
-                if observation.kind == EntryKind::File
-                    && matches!(observation.bytes.apparent, Bytes::Known(_)) =>
-            {
+            ScanEvent::Observed(observation) if observation.has_known_file_size() => {
                 self.sized = self.sized.saturating_add(1);
                 Some(self.files())
             }

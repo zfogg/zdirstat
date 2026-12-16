@@ -158,6 +158,14 @@ pub struct Observation {
     pub created_at: Option<SystemTime>,
 }
 
+impl Observation {
+    /// Whether this observation supplies a complete apparent size for a file.
+    pub fn has_known_file_size(&self) -> bool {
+        self.kind == EntryKind::File
+            && matches!(self.bytes.apparent, crate::snapshot::Bytes::Known(_))
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum ScanEvent<'a> {
     Started(&'a Path),
