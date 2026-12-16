@@ -768,6 +768,15 @@ async fn retire_after_direct_traversal(
                 result = api.wait_for_background_direct(&direct_root, &source.instance) => result,
             };
             if completed.is_ok() {
+                if source.sender.startup_status().continuity
+                    != api::direct_mft::DirectContinuity::Fenced
+                {
+                    eprintln!(
+                        "zdirstat: retaining legacy index because direct MFT continuity is not established"
+                    );
+                    incomplete_instance = Some(source.instance);
+                    continue;
+                }
                 if !source.sender.migration_metadata_complete() {
                     eprintln!(
                         "zdirstat: retaining legacy index because the completed direct MFT traversal has incomplete file metadata"
@@ -2149,7 +2158,7 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn legacy_index_survives_failed_direct_scan_until_replacement_finishes() {
+    async fn legacy_index_survives_failed_and_unfenced_direct_generations() {
         use std::{
             ops::ControlFlow,
             sync::{
@@ -2358,6 +2367,14 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert_ne!(
+            api.bridge_direct_source(&root)
+                .unwrap()
+                .sender
+                .startup_status()
+                .continuity,
+            zdirstat::api::direct_mft::DirectContinuity::Fenced
+        );
         assert!(
             index
                 .read()
@@ -2381,19 +2398,24 @@ mod tests {
         .await
         .unwrap();
         third_state.store(1, Ordering::Release);
-        tokio::time::timeout(Duration::from_secs(5), migration)
-            .await
-            .unwrap()
-            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1500), &mut migration)
+                .await
+                .is_err()
+        );
         assert!(
             index
                 .read()
                 .unwrap()
                 .by_path(&root, &root.join("old"))
                 .unwrap()
-                .is_none()
+                .is_some()
         );
         stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(5), migration)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(
             tokio::time::timeout(Duration::from_secs(5), monitor)
                 .await

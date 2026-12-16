@@ -217,10 +217,12 @@ until the requesting client is subscribed.
 Slow probes remain pending rather than triggering a second indexer. Direct
 results use best-effort notifications, which can be delayed or missed. For an
 exact indexed root, the daemon retains its existing walk index while a direct
-traversal runs. After a direct generation completes and remains verified, the
-daemon retires that root's duplicate entries and removes its records from the replay journal. If
-the traversal has files with unknown identity, link count, modification time,
-apparent size, or allocated size, the old index is retained until a later complete generation.
+traversal runs. The daemon retires that root's duplicate entries and removes its
+records from the replay journal only after a complete direct generation has
+established a continuity fence. The currently available live direct source
+does not establish that fence, so an existing walk index remains in place.
+Files with unknown identity, link count, modification time, apparent size, or
+allocated size also prevent retirement until a later complete generation.
 Other
 roots and their journal records are retained; live clients resnapshot across
 the transition. Ambiguous or overlapping indexed roots remain on walk.
@@ -232,9 +234,8 @@ Retirement rewrites retained history in one transaction, during which other
 index writes wait. Stopping the daemon cancels and rolls back an unfinished
 retirement. The service also checks the direct source during retirement and
 cancels the transaction if it observes a failure. The source's change signal
-is checked during database work and immediately before commit. This is best-effort: a
-change observed only after the transaction commits cannot restore the retired
-index, so the service falls back to a new walk if the handoff fails.
+is checked during database work and immediately before commit. Those checks
+supplement the required continuity fence; notifications alone do not qualify.
 
 The separate `zdirstat index` process and a read-only `zdirstat server` can use
 the same `--index-file PATH`. The server discovers the indexer's verified direct
