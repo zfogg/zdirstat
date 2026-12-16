@@ -688,6 +688,24 @@ mod scope_tests {
         assert!(database.exists());
         write_config(&root);
         let matches = options();
+        migrate_index_after_check(matches.subcommand().unwrap().1, || {
+            // Simulate a noncooperating writer changing the source after the
+            // application-level lease and root check were acquired.
+            let changed = zdirstat::index::Index::open(&database)?;
+            let update = changed.scan(&other, |_| ControlFlow::Continue(()))?;
+            changed.commit_revision(&[update])?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(!target.join("index.sqlite3").exists());
+        assert!(database.exists());
+        let mut doc = toml_edit::DocumentMut::new();
+        let mut roots = toml_edit::Array::new();
+        roots.push(root.to_str().unwrap());
+        roots.push(other.to_str().unwrap());
+        doc["daemon"]["roots"] = toml_edit::value(roots);
+        std::fs::write(&config, doc.to_string()).unwrap();
+        let matches = options();
         migrate_index(matches.subcommand().unwrap().1).unwrap();
         assert!(database.exists());
         let copied = zdirstat::index::Index::open_existing(target.join("index.sqlite3")).unwrap();
@@ -699,6 +717,7 @@ mod scope_tests {
                 .unwrap()
                 .is_some()
         );
+        assert_eq!(copied.read().unwrap().roots().unwrap().len(), 2);
         drop(copied);
         keeper.execute_batch("ROLLBACK").unwrap();
         drop(keeper);
