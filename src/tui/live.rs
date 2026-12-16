@@ -337,7 +337,7 @@ async fn follow(
                                 match result {
                                     Ok(page) if crate::api::bridge::proxy::valid_preview_page(&request, &page) => {
                                         match super::local_scan::provisional_page_snapshot(page) {
-                                            Ok(snapshot) if snapshot.root().path == root => {
+                                            Ok(snapshot) if dunce::simplified(&snapshot.root().path) == dunce::simplified(&root) => {
                                                 state.preview = Some((request.generation, Arc::new(snapshot)));
                                                 state.refresh_problem = None;
                                                 replica.publish(&mut state, &updates);
@@ -442,7 +442,10 @@ async fn follow(
                     problem,
                     paged,
                 }) => {
-                    if preview_root == root && replica.revision == base && !replica.dirty {
+                    if dunce::simplified(&preview_root) == dunce::simplified(&root)
+                        && replica.revision == base
+                        && !replica.dirty
+                    {
                         if !preview_batch.accepts(generation) {
                             continue;
                         }
@@ -464,7 +467,7 @@ async fn follow(
                                 pending_page = Some((
                                     crate::api::PreviewDirectoryRequest {
                                         instance,
-                                        root: root.clone(),
+                                        root: preview_root.clone(),
                                         generation,
                                         epoch: descriptor.epoch,
                                         revision: descriptor.revision,
@@ -916,12 +919,17 @@ impl Replica {
         base: Revision,
         data: Option<crate::api::SnapshotData>,
     ) {
-        if preview_root != root || self.revision != base || self.dirty {
+        if dunce::simplified(preview_root) != dunce::simplified(root)
+            || self.revision != base
+            || self.dirty
+        {
             return;
         }
         match data {
             Some(data) => match data.into_snapshot() {
-                Ok(snapshot) if snapshot.root().path == root => {
+                Ok(snapshot)
+                    if dunce::simplified(&snapshot.root().path) == dunce::simplified(root) =>
+                {
                     state.preview = Some((generation, Arc::new(snapshot)));
                 }
                 _ => {

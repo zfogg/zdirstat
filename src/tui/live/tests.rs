@@ -25,20 +25,26 @@ const WAIT: Duration = Duration::from_secs(12);
 
 #[tokio::test]
 async fn initial_feed_retries_transient_paged_preview_failure_without_new_events() {
-    initial_feed_retries_preview(false, false).await;
+    initial_feed_retries_preview(false, false, false).await;
 }
 
 #[tokio::test]
 async fn initial_feed_keeps_preview_after_committed_snapshot_exists() {
-    initial_feed_retries_preview(true, false).await;
+    initial_feed_retries_preview(true, false, false).await;
 }
 
 #[tokio::test]
 async fn initial_feed_keeps_preview_when_snapshot_exceeds_limit() {
-    initial_feed_retries_preview(false, true).await;
+    initial_feed_retries_preview(false, true, false).await;
 }
 
-async fn initial_feed_retries_preview(committed: bool, limited: bool) {
+#[cfg(windows)]
+#[tokio::test]
+async fn initial_feed_loads_paged_preview_with_equivalent_windows_root() {
+    initial_feed_retries_preview(false, false, true).await;
+}
+
+async fn initial_feed_retries_preview(committed: bool, limited: bool, verbatim: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
@@ -97,6 +103,7 @@ async fn initial_feed_retries_preview(committed: bool, limited: bool) {
     };
     let page_json = serde_json::to_value(page).unwrap();
     let initial_json = serde_json::to_value(initial).unwrap();
+    let expected_page_root = root.clone();
     let routes = Router::new()
         .route(
             "/v1/snapshot",
@@ -116,10 +123,14 @@ async fn initial_feed_retries_preview(committed: bool, limited: bool) {
             "/v2/preview/directory",
             post({
                 let calls = calls.clone();
-                move || {
+                move |Json(request): Json<crate::api::PreviewDirectoryRequest>| {
                     let calls = calls.clone();
                     let page_json = page_json.clone();
+                    let expected_page_root = expected_page_root.clone();
                     async move {
+                        if request.root != expected_page_root {
+                            return (axum::http::StatusCode::BAD_REQUEST, Json(serde_json::json!({"code":"wrong_root", "message":"wrong preview root"})));
+                        }
                         if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                             (
                                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -153,10 +164,15 @@ async fn initial_feed_retries_preview(committed: bool, limited: bool) {
         .unwrap();
     let endpoint = format!("http://{}", socket.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(socket, routes).await.unwrap() });
+    let requested = if verbatim {
+        std::fs::canonicalize(&root).unwrap()
+    } else {
+        root.clone()
+    };
     let mut feed = LiveFeed::start_initial(
         Client::new(&endpoint, None, None).unwrap(),
-        root.clone(),
-        root.clone(),
+        requested.clone(),
+        requested,
         Duration::from_millis(50),
     )
     .unwrap();
@@ -550,7 +566,8 @@ async fn initial_live_feed_renders_paged_scan_updates_and_clears_them() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn initial_feed_accepts_equivalent_windows_progress_root() {
+async fn initial_feed_accepts_equivalent_windows_progress_and_preview_root() {
+    use crate::snapshot::LocalSnapshotProvider;
     let temp = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(temp.path()).unwrap();
     let simplified = dunce::simplified(&root).to_path_buf();
@@ -575,7 +592,7 @@ async fn initial_feed_accepts_equivalent_windows_progress_root() {
         LiveFeed::start_initial(client, root.clone(), root, Duration::from_millis(50)).unwrap();
     until(&mut feed, |view| view.connected).await;
     api.progress(Progress {
-        root: simplified,
+        root: simplified.clone(),
         phase: RefreshPhase::Scanning,
         observed: 3,
         issues: 0,
@@ -588,6 +605,17 @@ async fn initial_feed_accepts_equivalent_windows_progress_root() {
             .is_some_and(|progress| progress.observed == 3)
     })
     .await;
+    let snapshot = crate::scan::NativeSnapshotProvider
+        .open(&simplified)
+        .unwrap();
+    assert_eq!(snapshot.root().path, simplified);
+    api.preview(crate::daemon::Preview::Snapshot {
+        generation: 1,
+        base: Revision(0),
+        root: simplified,
+        snapshot,
+    });
+    until(&mut feed, |view| view.preview.is_some()).await;
     drop(feed);
     server.abort();
 }
