@@ -625,17 +625,19 @@ impl PreviewPublisher {
         };
         let (count, bytes, exists) = {
             let current = state.1.borrow();
-            let prior = current.get(&root).or_else(|| {
+            let prior = if let Some(exact) = current.get(&root) {
+                Some(exact)
+            } else {
                 let mut matches = current
                     .iter()
                     .filter(|(path, _)| dunce::simplified(path) == dunce::simplified(&root));
                 let first = matches.next().map(|(_, prior)| prior);
                 if matches.next().is_some() {
-                    None
-                } else {
-                    first
+                    eprintln!("zdirstat rejected an indexer preview with an ambiguous root alias");
+                    return;
                 }
-            });
+                first
+            };
             if prior.is_some_and(|prior| {
                 generation < prior.generation || (generation == prior.generation && prior.terminal)
             }) {

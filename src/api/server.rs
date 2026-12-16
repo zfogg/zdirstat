@@ -968,13 +968,26 @@ impl Api {
 
     fn publish_preview_frame(&self, mut frame: PreviewFrame) -> bool {
         self.inner.preview.send_if_modified(|current| {
-            if current.get(&frame.root).is_some_and(|previous| {
+            let previous = if let Some(exact) = current.get(&frame.root) {
+                Some(exact)
+            } else {
+                let mut matches = current
+                    .iter()
+                    .filter(|(path, _)| dunce::simplified(path) == dunce::simplified(&frame.root));
+                let first = matches.next().map(|(_, previous)| previous);
+                if matches.next().is_some() {
+                    eprintln!("zdirstat rejected a preview with an ambiguous root alias");
+                    return false;
+                }
+                first
+            };
+            if previous.is_some_and(|previous| {
                 frame.generation < previous.generation
                     || (frame.generation == previous.generation && previous.terminal)
             }) {
                 return false;
             }
-            if let Some(previous) = current.get(&frame.root)
+            if let Some(previous) = previous
                 && frame.generation == previous.generation
                 && let (Some(old), Some(next)) = (&previous.descriptor, &frame.descriptor)
                 && (next.epoch < old.epoch
@@ -4181,7 +4194,7 @@ mod tests {
             generation: 1,
             base: Revision(1),
             root: indexed.clone(),
-            snapshot,
+            snapshot: snapshot.clone(),
         });
         api.progress(Progress {
             root: configured.clone(),
@@ -4191,6 +4204,14 @@ mod tests {
             message: None,
             loading: None,
         });
+        assert!(api.inner.preview.borrow().get(&indexed).unwrap().terminal);
+        api.preview(crate::daemon::Preview::Snapshot {
+            generation: 1,
+            base: Revision(1),
+            root: configured.clone(),
+            snapshot,
+        });
+        assert_eq!(api.inner.preview.borrow().len(), 1);
         assert!(api.inner.preview.borrow().get(&indexed).unwrap().terminal);
         api.clear_bridged_progress(std::slice::from_ref(&indexed));
         let Json(result) = status(State(api)).await.unwrap();
