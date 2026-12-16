@@ -624,7 +624,7 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
         client,
         request.clone(),
         None,
-        Duration::from_millis(50),
+        Duration::from_secs(1),
     )
     .unwrap();
     assert!(feed.follows_previews());
@@ -652,9 +652,41 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
             .accept(crate::scan::ScanEvent::Observed(&observation))
             .unwrap();
     }
-    api.preview(crate::daemon::Preview::Paged(
-        preview.publish(99, revision).unwrap(),
-    ));
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    feed.proof_gate.pause_preview_for_test(entered, wait);
+    let first = preview.publish(99, revision).unwrap();
+    let first_revision = first.revision;
+    api.preview(crate::daemon::Preview::Paged(first));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if entered_rx.try_recv().is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("preview page was not fetched");
+    let newer = root.join("newer");
+    fs::write(&newer, b"newer").unwrap();
+    let (observation, issues) = crate::scan::observe_file(&newer).unwrap();
+    assert!(issues.is_empty());
+    preview
+        .accept(crate::scan::ScanEvent::Observed(&observation))
+        .unwrap();
+    let next = preview.publish(99, revision).unwrap();
+    assert!(next.revision > first_revision);
+    let next_revision = next.revision;
+    api.preview(crate::daemon::Preview::Paged(next));
+    tokio::time::timeout(WAIT, async {
+        while feed.proof_gate.preview_revision_for_test() < next_revision.0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("new preview did not arrive while the old page was in flight");
+    release.send(()).expect("in-flight preview was cancelled");
     tokio::time::timeout(WAIT, async {
         loop {
             let view = feed.view.borrow_and_update().clone();
@@ -666,6 +698,13 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
                 let frame = view.frame.unwrap();
                 assert_eq!(frame.page.watermark, revision);
                 assert!(frame.snapshot.entries().all(|entry| entry.path != new));
+                assert!(
+                    view.preview
+                        .unwrap()
+                        .1
+                        .entries()
+                        .all(|entry| entry.path != newer)
+                );
                 break;
             }
             feed.view.changed().await.unwrap();
@@ -673,6 +712,21 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
     })
     .await
     .expect("paged preview was not received");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view
+                .preview
+                .as_ref()
+                .is_some_and(|(_, snapshot)| snapshot.entries().any(|entry| entry.path == newer))
+            {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("newer preview did not follow the delayed page");
     feed.navigate(crate::api::DirectoryRequest {
         directory: Some(nested_id),
         ..request

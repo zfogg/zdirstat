@@ -2046,8 +2046,12 @@ pub(super) async fn follow(
                         continue;
                     };
                     let client = client.clone();
+                    #[cfg(test)]
+                    let fetch_gate = Arc::clone(proof_gate);
                     preview_task = Some(tokio::spawn(async move {
                         let (request, result) = crate::api::scoped_preview_page(&client, request, Some(&scope)).await;
+                        #[cfg(test)]
+                        fetch_gate.wait_preview_for_test(request.revision).await;
                         (request, scope, result)
                     }));
                     preview_next = time::Instant::now() + interval;
@@ -2313,6 +2317,8 @@ pub(super) async fn follow(
                             }
                         }
                         preview_latest = Some(key);
+                        #[cfg(test)]
+                        proof_gate.set_preview_revision_for_test(descriptor.revision);
                         let request = crate::api::PreviewDirectoryRequest {
                             instance,
                             root,

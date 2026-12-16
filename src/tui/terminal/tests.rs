@@ -33,8 +33,10 @@ fn paged_scan_preview_renders_separately_from_the_interactive_map() {
         Options::default(),
         TerminalMapSource::new(palette),
     );
-    let mut options = Options::default();
-    options.read_only = true;
+    let options = Options {
+        read_only: true,
+        ..Options::default()
+    };
     let mut preview_app = MapApp::shared(preview, options, TerminalMapSource::new(palette));
     let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
     let (left, label, right) = paged_preview_layout(Rect::new(0, 0, 100, 30)).unwrap();
