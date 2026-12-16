@@ -4409,6 +4409,12 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             let (mut entries, next) = page.into_provisional_entries();
             pending_position = next.as_ref().map(|cursor| cursor.next.clone());
             for entry in &mut entries {
+                if self.traversal_complete
+                    && let Err(error) = self.hardlinks.verify_previous_hardlink(&entry.entry)
+                {
+                    hardlink_mismatch = matches!(error, super::Error::DirectResnapshot);
+                    return Err(hardlink_stage_error(error));
+                }
                 if entry.entry.kind == crate::snapshot::EntryKind::Directory
                     && self.totals.get(&*self.source, entry.entry.id.0)?.is_some()
                 {
@@ -7830,7 +7836,7 @@ mod tests {
     #[test]
     fn settled_hardlink_page_rejects_changed_links_and_metadata() {
         use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
-        for change in [1, 2] {
+        for change in [1, 2, 3] {
             let changed = std::rc::Rc::new(Cell::new(0_u8));
             let read_changed = changed.clone();
             let source = WithMetadata::new(
@@ -7841,9 +7847,13 @@ mod tests {
                         kind: EntryKind::File,
                         object: Some(ObjectId {
                             volume: 1,
-                            file: 42,
+                            file: if read_changed.get() == 3 { 43 } else { 42 },
                         }),
-                        links: Some(if read_changed.get() == 1 { 1 } else { 2 }),
+                        links: Some(if read_changed.get() == 1 || read_changed.get() == 3 {
+                            1
+                        } else {
+                            2
+                        }),
                         bytes: ByteSizes {
                             apparent: Bytes::Known(100),
                             allocated: Bytes::Known(64),

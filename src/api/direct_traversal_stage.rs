@@ -192,7 +192,7 @@ impl DirectTraversalStage {
         let connection = Connection::open(&file).map_err(storage)?;
         connection.execute_batch(
             "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
-             CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
+             CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, object BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
              CREATE TABLE objects (identity BLOB PRIMARY KEY, singleton INTEGER NOT NULL, links BLOB, observed INTEGER NOT NULL) WITHOUT ROWID;\
              CREATE TABLE hardlinks (identity BLOB PRIMARY KEY, owner BLOB NOT NULL, parent BLOB NOT NULL, metadata BLOB NOT NULL, consistent INTEGER NOT NULL, settled INTEGER NOT NULL) WITHOUT ROWID;\
              CREATE INDEX pending_hardlinks ON hardlinks(identity) WHERE settled = 0;\
@@ -243,7 +243,7 @@ impl DirectTraversalStage {
         {
             let mut insert_seen = transaction
                 .prepare_cached(
-                    "INSERT INTO seen(id, parent, name, kind, digest) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    "INSERT INTO seen(id, parent, name, kind, digest, object) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )
                 .map_err(storage)?;
             let mut insert_object = transaction.prepare_cached(
@@ -264,12 +264,17 @@ impl DirectTraversalStage {
                 let digest = (entry.kind == EntryKind::File)
                     .then(|| observation_digest(entry))
                     .transpose()?;
+                let object = (entry.kind == EntryKind::File)
+                    .then_some(entry.object)
+                    .flatten()
+                    .map(object_key);
                 match insert_seen.execute(params![
                     id.as_slice(),
                     parent_bytes.as_slice(),
                     name.0,
                     entry_kind(entry.kind),
-                    digest.as_ref().map(|value| value.as_slice())
+                    digest.as_ref().map(|value| value.as_slice()),
+                    object.as_ref().map(|value| value.as_slice())
                 ]) {
                     Ok(_) => {}
                     Err(rusqlite::Error::SqliteFailure(error, _))
@@ -516,6 +521,25 @@ impl DirectTraversalStage {
             || stored.digest.as_deref() != Some(digest.as_slice())
         {
             return Err(Error::DirectResnapshot);
+        }
+        Ok(())
+    }
+
+    /// Reject replacement of a path previously charged as a hard link.
+    pub fn verify_previous_hardlink(&self, entry: &Entry) -> Result<(), Error> {
+        let parent = entry.parent.ok_or(Error::DirectResnapshot)?.0.to_be_bytes();
+        let name = NativePath::new(Path::new(
+            entry.path.file_name().ok_or(Error::DirectResnapshot)?,
+        ));
+        let prior: Option<Vec<u8>> = self.connection.query_row(
+            "SELECT seen.id FROM seen JOIN hardlinks ON seen.object = hardlinks.identity WHERE seen.parent = ?1 AND seen.name = ?2 AND hardlinks.settled = 1",
+            params![parent.as_slice(), name.0], |row| row.get(0),
+        ).optional().map_err(storage)?;
+        if let Some(prior) = prior {
+            if prior != entry.id.0.to_be_bytes() {
+                return Err(Error::DirectResnapshot);
+            }
+            self.verify_link_entry(entry)?;
         }
         Ok(())
     }
