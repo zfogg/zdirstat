@@ -223,6 +223,7 @@ struct PreviewFrame {
     failed: bool,
     terminal: bool,
     epoch: Option<u64>,
+    descriptor: Option<super::PreviewDescriptor>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -715,6 +716,7 @@ impl Api {
                         failed: false,
                         terminal: true,
                         epoch: None,
+                        descriptor: None,
                     }),
                 );
                 true
@@ -972,6 +974,21 @@ impl Api {
             }) {
                 return false;
             }
+            if let Some(previous) = current.get(&frame.root)
+                && frame.generation == previous.generation
+                && let (Some(old), Some(next)) = (&previous.descriptor, &frame.descriptor)
+                && (next.epoch < old.epoch
+                    || (next.epoch == old.epoch
+                        && (frame.base != previous.base
+                            || next.revision < old.revision
+                            || next.files_sized < old.files_sized
+                            || next.files_found < old.files_found
+                            || (old.discovery_complete
+                                && (!next.discovery_complete
+                                    || next.files_found != old.files_found)))))
+            {
+                return false;
+            }
             if !current.contains_key(&frame.root) && current.len() >= MAX_PREVIEW_ROOTS {
                 eprintln!("zdirstat preview root limit reached");
                 return false;
@@ -991,6 +1008,7 @@ impl Api {
                 }
                 frame.failed = true;
                 frame.terminal = true;
+                frame.descriptor = None;
                 frame.json = serde_json::to_string(&StreamEvent::Preview {
                     generation: frame.generation,
                     instance: self.inner.force_instance.clone(),
@@ -1020,6 +1038,13 @@ impl Api {
                 let files_sized = handle.files_sized;
                 let files_found = handle.files_found;
                 let discovery_complete = handle.discovery_complete;
+                let descriptor = super::PreviewDescriptor {
+                    epoch,
+                    revision,
+                    files_sized,
+                    files_found,
+                    discovery_complete,
+                };
                 if let Err(error) = self.inner.preview_pages.publish(handle) {
                     eprintln!("zdirstat could not publish scan preview: {error}");
                     return;
@@ -1030,13 +1055,7 @@ impl Api {
                     base,
                     root: root.clone(),
                     snapshot: None,
-                    paged: Some(super::PreviewDescriptor {
-                        epoch,
-                        revision,
-                        files_sized,
-                        files_found,
-                        discovery_complete,
-                    }),
+                    paged: Some(descriptor.clone()),
                     problem: None,
                 })
                 .expect("paged preview encodes");
@@ -1048,6 +1067,7 @@ impl Api {
                     failed: false,
                     terminal: false,
                     epoch: Some(epoch),
+                    descriptor: Some(descriptor),
                 }) {
                     let _ = self.inner.preview_pages.close(&root, generation, epoch);
                 }
@@ -1059,6 +1079,7 @@ impl Api {
                 paged,
             } => {
                 let epoch = paged.epoch;
+                let descriptor = paged.clone();
                 let json = serde_json::to_string(&StreamEvent::Preview {
                     generation,
                     instance: self.inner.force_instance.clone(),
@@ -1077,6 +1098,7 @@ impl Api {
                     failed: false,
                     terminal: false,
                     epoch: Some(epoch),
+                    descriptor: Some(descriptor),
                 });
             }
             Preview::Snapshot {
@@ -1110,6 +1132,7 @@ impl Api {
                             failed: false,
                             terminal: false,
                             epoch: None,
+                            descriptor: None,
                         });
                     }
                     Err(error) => {
@@ -1157,6 +1180,7 @@ impl Api {
                             failed: false,
                             terminal: false,
                             epoch: None,
+                            descriptor: None,
                         }),
                     );
                     true
@@ -1192,6 +1216,7 @@ impl Api {
                     failed: true,
                     terminal: true,
                     epoch: None,
+                    descriptor: None,
                 });
             }
         }
@@ -6118,6 +6143,64 @@ mod tests {
                 .preview_pages
                 .get(&root, 7, epoch, revision)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn remote_paged_preview_rejects_regressing_descriptors() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let publish = |base, epoch, revision, sized, found, complete| {
+            api.preview(crate::daemon::Preview::RemotePaged {
+                generation: 9,
+                base: Revision(base),
+                root: root.clone(),
+                paged: super::super::PreviewDescriptor {
+                    epoch,
+                    revision: Revision(revision),
+                    files_sized: sized,
+                    files_found: found,
+                    discovery_complete: complete,
+                },
+            });
+        };
+        publish(2, 4, 5, 3, 6, false);
+        publish(2, 4, 4, 3, 6, false);
+        publish(2, 4, 6, 2, 6, false);
+        publish(3, 4, 6, 4, 6, false);
+        publish(2, 3, 9, 4, 6, false);
+        let current = api.inner.preview.borrow().get(&root).cloned().unwrap();
+        let descriptor = current.descriptor.as_ref().unwrap();
+        assert_eq!(
+            (
+                current.base,
+                descriptor.epoch,
+                descriptor.revision,
+                descriptor.files_sized
+            ),
+            (Revision(2), 4, Revision(5), 3)
+        );
+        publish(2, 4, 6, 4, 6, true);
+        publish(2, 4, 7, 5, 7, true);
+        assert_eq!(
+            api.inner
+                .preview
+                .borrow()
+                .get(&root)
+                .unwrap()
+                .descriptor
+                .as_ref()
+                .unwrap()
+                .files_found,
+            6
+        );
+        publish(3, 5, 1, 0, 0, false);
+        let current = api.inner.preview.borrow().get(&root).cloned().unwrap();
+        assert_eq!(
+            (current.base, current.descriptor.as_ref().unwrap().epoch),
+            (Revision(3), 5)
         );
     }
 
