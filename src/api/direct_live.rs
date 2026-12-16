@@ -65,7 +65,9 @@ fn metadata_complete_for_migration(indexed: &IndexedEntry) -> bool {
     let entry = &indexed.entry;
     entry.kind != EntryKind::File
         || (entry.object.is_some()
-            && indexed.links.is_some_and(|links| links > 0)
+            // The direct aggregate currently leaves multi-link byte
+            // attribution incomplete, even when the link count is known.
+            && indexed.links == Some(1)
             && entry.modified_at.is_some()
             && matches!(entry.observed_bytes.apparent, Bytes::Known(_))
             && matches!(entry.observed_bytes.allocated, Bytes::Known(_)))
@@ -508,6 +510,9 @@ mod tests {
             allocated: Bytes::Known(4),
         };
         assert!(metadata_complete_for_migration(&file));
+        file.links = Some(2);
+        assert!(!metadata_complete_for_migration(&file));
+        file.links = Some(1);
         file.entry.observed_bytes.allocated = Bytes::Unknown;
         assert!(!metadata_complete_for_migration(&file));
         file.entry.observed_bytes.allocated = Bytes::Known(4);
@@ -518,6 +523,83 @@ mod tests {
         assert!(!metadata_complete_for_migration(&file));
         file.entry.kind = EntryKind::Directory;
         assert!(metadata_complete_for_migration(&file));
+    }
+
+    #[tokio::test]
+    async fn hard_link_attribution_keeps_completed_traversal_ineligible_for_retirement() {
+        struct HardLinks(Stub);
+        impl DirectQuery for HardLinks {
+            fn verify(&self) -> io::Result<()> {
+                self.0.verify()
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                work: usize,
+                limit: usize,
+                cancelled: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                let mut entries = self.0.scan_next(work, limit, cancelled)?;
+                if let Some(entries) = &mut entries {
+                    for entry in entries {
+                        entry.entry.object = Some(crate::snapshot::ObjectId { volume: 1, file: 2 });
+                        entry.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+                        entry.entry.observed_bytes = ByteSizes {
+                            apparent: Bytes::Known(2),
+                            allocated: Bytes::Known(4),
+                        };
+                        entry.links = Some(2);
+                    }
+                }
+                Ok(entries)
+            }
+            fn lookup(&self, _: u64) -> io::Result<Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(
+                &mut self,
+                limit: usize,
+            ) -> io::Result<Vec<DirectoryProgress>> {
+                self.0.take_directory_updates(limit)
+            }
+        }
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(
+                &mut HardLinks(Stub {
+                    valid: Arc::new(AtomicBool::new(true)),
+                    scanned: false,
+                    updates_sent: false,
+                }),
+                requests,
+            );
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut events) = DirectLiveHub::start(source.clone());
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(3), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match event.as_ref() {
+                DirectLiveEvent::Finished { .. } => break,
+                DirectLiveEvent::Invalidated { .. } => panic!("traversal unexpectedly invalidated"),
+                _ => {}
+            }
+        }
+        assert!(source.traversal_finished());
+        assert!(!source.migration_metadata_complete());
+        source.shutdown();
+        worker.join().unwrap().unwrap();
     }
 
     #[test]
