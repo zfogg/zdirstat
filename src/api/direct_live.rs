@@ -809,6 +809,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completion_waits_for_throttled_directory_updates() {
+        struct ThrottledUpdate {
+            attempts: usize,
+        }
+        impl DirectQuery for ThrottledUpdate {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                self.attempts += 1;
+                match self.attempts {
+                    1..=2 => Err(io::ErrorKind::WouldBlock.into()),
+                    3 => Ok(vec![DirectoryProgress {
+                        id: EntryId(1),
+                        descendants: Counts::default(),
+                        subtree_bytes: ByteSizes {
+                            apparent: Bytes::Partial(5),
+                            allocated: Bytes::Unknown,
+                        },
+                    }]),
+                    _ => Ok(Vec::new()),
+                }
+            }
+        }
+        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            direct_mft::serve_direct_requests(&mut ThrottledUpdate { attempts: 0 }, requests);
+            Ok(())
+        })
+        .unwrap();
+        let (_hub, mut receiver) = DirectLiveHub::start(source.clone());
+        let first = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(first.as_ref(), DirectLiveEvent::Batch { sequence: 1, entries, directories } if entries.is_empty() && directories.len() == 1 && directories[0].subtree_bytes.apparent == Bytes::Partial(5))
+        );
+        let finished = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            finished.as_ref(),
+            DirectLiveEvent::Finished { sequence: 1 }
+        ));
+        source.shutdown();
+        worker.join().unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn completed_stream_drains_directory_updates_without_file_batches() {
         struct DirectoryOnly {
             following: bool,

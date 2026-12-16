@@ -4750,6 +4750,12 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
             ));
         }
         if !self.update_gate.take_ready(now) {
+            if self.update_gate.delay(now).is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "MFT directory updates are throttled",
+                ));
+            }
             return Ok(Vec::new());
         }
         let result = self.totals.drain_updates(&*self.source, limit);
@@ -10562,11 +10568,12 @@ mod tests {
             .scan_next(3, 1, || ControlFlow::Continue(()))
             .unwrap()
             .unwrap();
-        assert!(
+        assert_eq!(
             session
                 .take_directory_updates_at(1, start + std::time::Duration::from_millis(499))
-                .unwrap()
-                .is_empty()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
         );
         let updates = session
             .take_directory_updates_at(1, start + std::time::Duration::from_millis(500))
