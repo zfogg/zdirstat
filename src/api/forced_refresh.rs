@@ -1437,4 +1437,77 @@ mod tests {
                 .contains("stale")
         );
     }
+
+    #[tokio::test]
+    async fn older_unscoped_service_uses_revision_checked_fallback() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(root.join("selected")).unwrap();
+        std::fs::write(root.join("selected").join("fresh"), b"fresh").unwrap();
+        std::fs::write(root.join("stale"), b"old").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let stale = crate::index::Update::changes(
+            root.clone(),
+            revision,
+            vec![crate::index::Change::MarkStale {
+                path: root.join("stale"),
+                at: SystemTime::now(),
+            }],
+        );
+        let revision = index.commit_revision(&[stale]).unwrap().unwrap();
+        let api = super::super::Api::new(index, Arc::new(NoRefresh)).unwrap();
+        let sent_scope = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        let seen = sent_scope.clone();
+        let close_seen = closed.clone();
+        let routes = Router::new()
+            .route(
+                "/v2/freshness/start",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let seen = seen.clone();
+                    async move {
+                        seen.store(body.get("scope").is_some(), Ordering::Release);
+                        Json(
+                            serde_json::json!({"session": "a".repeat(32), "watermark": revision.0}),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/v2/freshness/close",
+                post(move || {
+                    let close_seen = close_seen.clone();
+                    async move {
+                        close_seen.store(true, Ordering::Release);
+                        Json(true)
+                    }
+                }),
+            )
+            .fallback_service(api.routes(None));
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        verify_fresh_pages(
+            &client,
+            &root,
+            Some(&root.join("selected")),
+            revision,
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(sent_scope.load(Ordering::Acquire));
+        assert!(closed.load(Ordering::Acquire));
+        server.abort();
+    }
 }
