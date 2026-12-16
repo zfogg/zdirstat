@@ -795,6 +795,37 @@ pub(super) struct OpenedLocalIndexData {
 }
 type OpenedLocalIndex = Arc<Mutex<Option<OpenedLocalIndexData>>>;
 
+fn paged_existing_index(
+    root: &std::path::Path,
+    database: &std::path::Path,
+    snapshot_limit: u32,
+) -> Result<Option<PagedLocalReady>, crate::index::Error> {
+    let local = crate::api::LocalIndex::open(database)?;
+    let initial = local.resolve_directory(root)?;
+    let counts = initial.directory.descendants;
+    let entries = counts
+        .files
+        .saturating_add(counts.directories)
+        .saturating_add(1);
+    if entries <= u64::from(snapshot_limit) {
+        return Ok(None);
+    }
+    let revision = initial.revision;
+    Ok(Some(PagedLocalReady {
+        database: database.to_owned(),
+        root: root.to_owned(),
+        revision,
+        preview: None,
+        database_owner: None,
+        opened: Some(Arc::new(Mutex::new(Some(OpenedLocalIndexData {
+            local,
+            initial,
+            file_root: None,
+            cleanup_roots: Vec::new(),
+        })))),
+    }))
+}
+
 #[derive(Clone)]
 pub(super) struct PagedLocalReady {
     pub database: PathBuf,
@@ -3077,6 +3108,14 @@ impl LocalScanFeed {
 
     /// Load and follow a locally readable committed index without the API.
     pub fn start_index(root: PathBuf, database: PathBuf) -> io::Result<Self> {
+        Self::start_index_with_limit(root, database, crate::index::MAX_SNAPSHOT_ENTRIES)
+    }
+
+    fn start_index_with_limit(
+        root: PathBuf,
+        database: PathBuf,
+        snapshot_limit: u32,
+    ) -> io::Result<Self> {
         let tracker = Arc::new(LoadingTracker::new(LoadingKind::LocalIndex));
         let initial = LocalScanView {
             snapshot: None,
@@ -3123,6 +3162,16 @@ impl LocalScanFeed {
                                 state.active = true;
                                 state.problem = None;
                             });
+                            if let Ok(Some(ready)) =
+                                paged_existing_index(&root, &database, snapshot_limit)
+                            {
+                                updates.send_modify(|state| {
+                                    state.active = false;
+                                    state.problem = None;
+                                    state.paged_ready = Some(ready);
+                                });
+                                break;
+                            }
                             let mut source = crate::index::source::LocalIndexSource {
                                 database: database.clone(),
                                 requested: root.clone(),
@@ -3139,6 +3188,25 @@ impl LocalScanFeed {
                                 },
                             );
                             if cancelled.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let limited = result.as_ref().err().is_some_and(|error| {
+                                matches!(
+                                    error.downcast_ref::<crate::index::Error>(),
+                                    Some(crate::index::Error::LimitExceeded { .. })
+                                ) || error.downcast_ref::<io::Error>().is_some_and(|error| {
+                                    error.to_string()
+                                        == "live index preview exceeded its entry limit"
+                                })
+                            });
+                            if limited
+                                && let Ok(Some(ready)) = paged_existing_index(&root, &database, 0)
+                            {
+                                updates.send_modify(|state| {
+                                    state.active = false;
+                                    state.problem = None;
+                                    state.paged_ready = Some(ready);
+                                });
                                 break;
                             }
                             let loaded = result.is_ok();
@@ -5909,6 +5977,71 @@ mod tests {
             assert!(Instant::now() < deadline, "local index did not load");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn local_index_feed_hands_large_snapshots_to_paged_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"old").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let database = dir.path().join("index.sqlite3");
+        let index = crate::index::Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        std::fs::write(root.join("file"), b"changed after indexing").unwrap();
+        let feed = LocalScanFeed::start_index_with_limit(root.clone(), database, 1).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let ready = loop {
+            let state = feed.view.borrow().clone();
+            if let Some(ready) = state.paged_ready {
+                assert!(!state.active);
+                assert!(state.problem.is_none());
+                break ready;
+            }
+            assert!(state.problem.is_none(), "{:?}", state.problem);
+            assert!(Instant::now() < deadline, "paged handoff did not arrive");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(ready.revision, revision);
+        let opened = ready.opened.unwrap().lock().unwrap().take().unwrap();
+        let found = opened
+            .local
+            .index()
+            .read()
+            .unwrap()
+            .by_path(&root, &root.join("file"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.entry.observed_bytes.apparent, Bytes::Known(3));
+        assert_eq!(opened.local.index().read().unwrap().watermark(), revision);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let page = runtime
+            .block_on(
+                opened
+                    .local
+                    .client()
+                    .directory(&crate::api::DirectoryRequest {
+                        root: opened.initial.source.path.clone(),
+                        directory: Some(opened.initial.directory.id),
+                        after: None,
+                        before: None,
+                        limit: 20,
+                        watermark: Some(revision),
+                    }),
+            )
+            .unwrap();
+        assert!(
+            page.children
+                .iter()
+                .any(|entry| entry.entry.path == root.join("file"))
+        );
+        drop(opened);
+        drop(feed);
     }
 
     #[cfg(unix)]

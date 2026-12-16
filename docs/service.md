@@ -54,6 +54,9 @@ scoped count of indexed file paths, including hard-link aliases. Remote reads
 check the index revision and retry if it changes; after repeated changes they
 fall back to an unpinned read with an unknown loading total. The count does not
 imply that a partial index contains every file on the filesystem.
+For `--indexed --tui` with a large local index, the TUI opens a socket-free
+paged reader instead of materializing the entire scoped snapshot. Smaller
+indexes continue to show incremental loading progress.
 While a server sends a scoped or full-root snapshot, the CLI switches to
 received-byte progress, using the response length when available. This also
 applies to live server reads and older servers using the full-root fallback. The snapshot is still
