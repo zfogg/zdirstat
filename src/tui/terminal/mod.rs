@@ -4635,14 +4635,14 @@ fn start_saved_source(
             .client
             .clone()
             .ok_or("indexed source is unavailable")?;
-        let feed =
-            match PagedFeed::start_read_only(client, saved.frame.request.clone(), None, interval) {
-                Ok(feed) => feed,
-                Err(error) => {
-                    let _ = workspace.saved_sources.save(saved);
-                    return Err(error.into());
-                }
-            };
+        let feed = match start_replay_feed(workspace, client, saved.frame.request.clone(), interval)
+        {
+            Ok(feed) => feed,
+            Err(error) => {
+                let _ = workspace.saved_sources.save(saved);
+                return Err(error.into());
+            }
+        };
         if saved.offer(&feed).is_ok() {
             workspace.source_jump = Some(SourceJump::Replaying {
                 feed,
@@ -4662,6 +4662,25 @@ fn start_saved_source(
         .remove(&root)
         .then(|| "Saved source history unavailable; opened a fresh view".into());
     start_fresh_source(workspace, root, warning)
+}
+
+/// Replaying a source must not start a scan, but a live view should keep
+/// following provisional scans started by the service or other clients.
+fn start_replay_feed(
+    workspace: &Workspace,
+    client: Client,
+    request: crate::api::DirectoryRequest,
+    interval: Duration,
+) -> io::Result<PagedFeed> {
+    if workspace
+        .paged
+        .as_ref()
+        .is_some_and(PagedFeed::follows_previews)
+    {
+        PagedFeed::start_observing(client, request, None, interval)
+    } else {
+        PagedFeed::start_read_only(client, request, None, interval)
+    }
 }
 
 fn cancel_source_jump(workspace: &mut Workspace) {
@@ -4758,8 +4777,7 @@ fn poll_source_jump<R: FrameSource>(
                     .client
                     .clone()
                     .ok_or("indexed source is unavailable")?;
-                let feed =
-                    PagedFeed::start_read_only(client, frame.request.clone(), None, interval)?;
+                let feed = start_replay_feed(workspace, client, frame.request.clone(), interval)?;
                 if saved.offer(&feed).is_err() {
                     workspace.page_loading = false;
                     workspace.file_message =

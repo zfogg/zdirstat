@@ -1187,6 +1187,7 @@ pub(super) fn retain_offered_baseline(
 
 pub(super) struct PagedFeed {
     pub view: watch::Receiver<PagedView>,
+    follow_previews: bool,
     pub(super) proof_gate: Arc<super::paged_proof::PagedProofGate>,
     request: watch::Sender<DirectoryRequest>,
     fresh_root_generation: Arc<AtomicU64>,
@@ -1297,6 +1298,7 @@ impl PagedFeed {
         (
             Self {
                 view,
+                follow_previews: false,
                 proof_gate: Arc::new(super::paged_proof::PagedProofGate::default()),
                 request,
                 fresh_root_generation: Arc::new(AtomicU64::new(0)),
@@ -1331,7 +1333,7 @@ impl PagedFeed {
         canonical: Option<PathBuf>,
         interval: Duration,
     ) -> io::Result<Self> {
-        Self::start_mode(client, request, canonical, interval, true, None)
+        Self::start_mode(client, request, canonical, interval, true, true, None)
     }
 
     pub fn start_read_only(
@@ -1340,7 +1342,7 @@ impl PagedFeed {
         canonical: Option<PathBuf>,
         interval: Duration,
     ) -> io::Result<Self> {
-        Self::start_mode(client, request, canonical, interval, false, None)
+        Self::start_mode(client, request, canonical, interval, false, false, None)
     }
 
     /// Admit a first scan when a live server root has no committed page.
@@ -1350,7 +1352,21 @@ impl PagedFeed {
         canonical: Option<PathBuf>,
         interval: Duration,
     ) -> io::Result<Self> {
-        Self::start_mode(client, request, canonical, interval, true, None)
+        Self::start_mode(client, request, canonical, interval, true, true, None)
+    }
+
+    /// Follow scans already in progress without requesting another refresh.
+    pub fn start_observing(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, request, canonical, interval, false, true, None)
+    }
+
+    pub fn follows_previews(&self) -> bool {
+        self.follow_previews
     }
 
     pub fn start_read_only_pinned(
@@ -1360,7 +1376,15 @@ impl PagedFeed {
         interval: Duration,
         expected: Revision,
     ) -> io::Result<Self> {
-        Self::start_mode(client, request, canonical, interval, false, Some(expected))
+        Self::start_mode(
+            client,
+            request,
+            canonical,
+            interval,
+            false,
+            false,
+            Some(expected),
+        )
     }
 
     fn start_mode(
@@ -1369,6 +1393,7 @@ impl PagedFeed {
         canonical: Option<PathBuf>,
         interval: Duration,
         request_refresh: bool,
+        follow_previews: bool,
         expected_initial: Option<Revision>,
     ) -> io::Result<Self> {
         let interval = crate::flow::presentation_batch_interval(interval);
@@ -1404,7 +1429,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, request_refresh, worker_generation, worker_root_lock, expected_initial) => {}
+                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, request_refresh, follow_previews, worker_generation, worker_root_lock, expected_initial) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -1413,6 +1438,7 @@ impl PagedFeed {
             })?;
         Ok(Self {
             view,
+            follow_previews,
             proof_gate,
             request,
             fresh_root_generation,
@@ -1669,6 +1695,7 @@ pub(super) async fn follow(
     canonical: Option<PathBuf>,
     interval: Duration,
     request_refresh: bool,
+    follow_previews: bool,
     fresh_root_generation: Arc<AtomicU64>,
     fresh_root_lock: Arc<Mutex<()>>,
     mut expected_initial: Option<Revision>,
@@ -1944,7 +1971,7 @@ pub(super) async fn follow(
         reducer_interest = Some(interest.clone());
         #[cfg(test)]
         proof_gate.set_test_phase(5);
-        let subscription = if request_refresh {
+        let subscription = if follow_previews {
             client.subscribe_preview_semantic(revision).await
         } else {
             client.subscribe_semantic(revision).await

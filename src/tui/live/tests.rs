@@ -557,6 +557,20 @@ async fn ordinary_walk_refresh_reaches_live_feed_before_commit() {
 
 #[tokio::test]
 async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountRefresh {
+        root: PathBuf,
+        calls: Arc<AtomicUsize>,
+    }
+    impl Refresh for CountRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.root.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            RefreshReply::Queued
+        }
+    }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
     fs::create_dir(&root).unwrap();
@@ -575,7 +589,15 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
         .unwrap()
         .entry
         .id;
-    let api = Api::new(index, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        index,
+        Arc::new(CountRefresh {
+            root: root.clone(),
+            calls: calls.clone(),
+        }),
+    )
+    .unwrap();
     let bound = ListenerConfig {
         port: 0,
         ..ListenerConfig::default()
@@ -598,12 +620,14 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
         limit: 50,
         watermark: None,
     };
-    let mut feed = crate::tui::paged_live::PagedFeed::start(
+    let mut feed = crate::tui::paged_live::PagedFeed::start_observing(
         client,
         request.clone(),
+        None,
         Duration::from_millis(50),
     )
     .unwrap();
+    assert!(feed.follows_previews());
     let _terminal = feed.drive_test_terminal();
     tokio::time::timeout(WAIT, async {
         loop {
@@ -713,6 +737,7 @@ async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
     })
     .await
     .expect("paged preview was not cleared");
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     drop(feed);
     server.abort();
 }
