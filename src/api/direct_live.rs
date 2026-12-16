@@ -272,15 +272,10 @@ async fn run(
                         "direct MFT follow batch exceeds its limit",
                     ));
                 }
-                let directories = match source.directory_updates(MAX_DIRECTORY_UPDATES).await {
-                    Ok(directories) => directories,
-                    Err(error)
-                        if error.kind() == io::ErrorKind::WouldBlock && entries.is_empty() =>
-                    {
-                        return Ok(None);
-                    }
-                    Err(error) => return Err(error),
-                };
+                // Keep the already-read file entries while a concurrent
+                // request temporarily occupies the directory-update queue.
+                let directories =
+                    request_when_ready(|| source.directory_updates(MAX_DIRECTORY_UPDATES)).await?;
                 if directories.len() > MAX_DIRECTORY_UPDATES {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -600,6 +595,7 @@ mod tests {
             source: Stub,
             sent: bool,
             pending: bool,
+            update_busy: bool,
         }
         impl DirectQuery for Following {
             fn verify(&self) -> io::Result<()> {
@@ -644,6 +640,9 @@ mod tests {
                 &mut self,
                 limit: usize,
             ) -> io::Result<Vec<DirectoryProgress>> {
+                if self.sent && !std::mem::replace(&mut self.update_busy, true) {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
                 self.source.take_directory_updates(limit)
             }
         }
@@ -657,6 +656,7 @@ mod tests {
                     },
                     sent: false,
                     pending: false,
+                    update_busy: false,
                 },
                 requests,
             );
