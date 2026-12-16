@@ -914,7 +914,7 @@ fn reusable_local_stage(
 
 pub(super) const PREVIEW_PAGE_LIMIT_MESSAGE: &str = "Scan preview shows only part of the directory";
 
-pub(super) fn provisional_page_snapshot(
+pub fn provisional_page_snapshot(
     mut page: crate::api::PreviewDirectoryPage,
 ) -> Result<Snapshot, super::FrameError> {
     let limited = page.page.next.is_some() || page.page.previous.is_some();
@@ -4139,10 +4139,30 @@ mod tests {
         .await
         .unwrap();
         let tracker = LoadingTracker::new(LoadingKind::RemoteIndex);
-        let snapshot =
-            api::load_fresh_direct(&api::Client::in_process(api.clone()), &root, &tracker)
-                .await
-                .unwrap();
+        let mut frames = Vec::new();
+        let snapshot = api::load_fresh_direct_with_preview(
+            &api::Client::in_process(api.clone()),
+            &root,
+            &tracker,
+            &mut |frame| {
+                frames.push(frame);
+                ControlFlow::Continue(())
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            frames
+                .iter()
+                .flatten()
+                .any(|frame| frame.entries().any(|entry| entry.path.ends_with("fresh")))
+        );
+        assert!(
+            frames
+                .iter()
+                .flatten()
+                .all(|frame| !frame.entries().any(|entry| entry.path.ends_with("old")))
+        );
         assert!(
             snapshot
                 .entries()

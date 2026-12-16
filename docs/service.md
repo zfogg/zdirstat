@@ -69,6 +69,11 @@ load. Local `--indexed` reads likewise display provisional previews from either
 the selected index file or direct MFT. Direct-MFT previews use temporary disk
 staging and the CLI's existing snapshot memory limits. Redirected output and
 older-server fallbacks still buffer the snapshot before rendering.
+Interactive server `--refresh-index` reads show only the new scan's provisional
+results, including bounded directory-page previews for large scans. A refresh
+whose final result exceeds the CLI snapshot limit still needs the TUI's paged
+view; the one-shot CLI reports that limit rather than printing an incomplete
+final result.
 
 ## Install and configure
 

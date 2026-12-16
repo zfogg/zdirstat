@@ -347,7 +347,7 @@ pub async fn stream_forced_refresh_paged(
     stream_forced_refresh_inner(client, requested, publish, true, None, None).await
 }
 
-pub(crate) async fn stream_forced_refresh_browsing(
+pub async fn stream_forced_refresh_browsing(
     client: &Client,
     requested: &Path,
     directory: Arc<Mutex<PreviewBrowse>>,

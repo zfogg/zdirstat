@@ -156,7 +156,32 @@ pub async fn load_fresh_direct(
     requested: &Path,
     progress: &dyn crate::loading::LoadingProgressReporter,
 ) -> Result<Snapshot, super::Error> {
+    load_fresh_direct_inner(client, requested, progress, None).await
+}
+
+/// Show only observations from the newly admitted direct traversal. A failed
+/// traversal invalidates every provisional frame before returning.
+pub async fn load_fresh_direct_with_preview(
+    client: &super::Client,
+    requested: &Path,
+    progress: &dyn crate::loading::LoadingProgressReporter,
+    publish: &mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>,
+) -> Result<Snapshot, super::Error> {
+    let result = load_fresh_direct_inner(client, requested, progress, Some(&mut *publish)).await;
+    if result.is_err() {
+        let _ = publish(None);
+    }
+    result
+}
+
+async fn load_fresh_direct_inner(
+    client: &super::Client,
+    requested: &Path,
+    progress: &dyn crate::loading::LoadingProgressReporter,
+    mut publish: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+) -> Result<Snapshot, super::Error> {
     use super::{direct_live::DirectLiveEvent, direct_mft::DirectContinuity};
+    use crate::flow::{InputFlowThrottle, TimedGate};
     let (root, scope, mut stream) = client
         .start_fresh_direct_mft(requested, progress, || false)
         .await?;
@@ -165,6 +190,10 @@ pub async fn load_fresh_direct(
     }
     let instance = stream.instance().to_owned();
     let mut preview = DirectPreview::new(root.clone(), scope)?;
+    let mut gate = TimedGate::new(
+        std::time::Duration::from_millis(500),
+        std::time::Instant::now(),
+    );
     loop {
         match stream.recv().await? {
             DirectLiveEvent::Batch {
@@ -173,6 +202,23 @@ pub async fn load_fresh_direct(
                 ..
             } => {
                 preview.ingest(&entries, &directories)?;
+                if let Some(publish) = publish.as_mut() {
+                    gate.changed();
+                    if gate.take_ready(std::time::Instant::now()) {
+                        match preview.snapshot() {
+                            Ok(snapshot) => {
+                                client.verify_direct_mft_root(&root, &instance).await?;
+                                if publish(Some(snapshot)).is_break() {
+                                    return Err(super::Error::Protocol(
+                                        "direct MFT preview cancelled".into(),
+                                    ));
+                                }
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                }
                 progress.report(crate::loading::LoadingProgress {
                     kind: crate::loading::LoadingKind::Files,
                     completed: preview.files(),

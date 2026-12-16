@@ -1055,6 +1055,7 @@ pub(super) fn open_server_refreshed(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
+    mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
 ) -> Result<Snapshot, FrameError> {
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = fs::canonicalize(&root).unwrap_or(root);
@@ -1067,11 +1068,20 @@ pub(super) fn open_server_refreshed(
         .is_none_or(|glyphs| glyphs != "ascii");
     let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
     if direct_service_supports(&client, &canonical) {
-        let direct = runtime()?.block_on(api::load_fresh_direct(
-            &client,
-            &canonical,
-            tracker.as_ref(),
-        ));
+        let direct = if let Some(publish) = preview.as_deref_mut() {
+            runtime()?.block_on(api::load_fresh_direct_with_preview(
+                &client,
+                &canonical,
+                tracker.as_ref(),
+                publish,
+            ))
+        } else {
+            runtime()?.block_on(api::load_fresh_direct(
+                &client,
+                &canonical,
+                tracker.as_ref(),
+            ))
+        };
         match direct {
             Ok(snapshot) => return require_refreshed_entries(snapshot),
             Err(
@@ -1097,16 +1107,23 @@ pub(super) fn open_server_refreshed(
     let (refresh_root, scope) = runtime()?
         .block_on(client.configured_refresh_scope(&canonical))?
         .ok_or("requested directory is outside the service's configured refresh roots")?;
+    let cancelled = tokio::sync::Notify::new();
+    let directory = Arc::new(std::sync::Mutex::new(api::PreviewBrowse::default()));
+    let mut preview_epoch = None;
     let snapshot = runtime()?
-        .block_on(api::stream_forced_refresh(
+        .block_on(async { tokio::select! {
+        result = api::stream_forced_refresh_browsing(
             &client,
             &refresh_root,
+            directory,
+            &scope,
             |update| match update {
                 api::ForcedRefreshUpdate::Committed { .. } => {}
                 api::ForcedRefreshUpdate::Progress(progress) => {
                     tracker.update(progress.kind, progress.completed, progress.total)
                 }
                 api::ForcedRefreshUpdate::Preview(snapshot) => {
+                    preview_epoch = None;
                     let files = snapshot
                         .entries()
                         .filter(|entry| entry.kind == zdirstat::snapshot::EntryKind::File)
@@ -1116,22 +1133,54 @@ pub(super) fn open_server_refreshed(
                         files as u64,
                         None,
                     );
+                    if let Some(publish) = preview.as_deref_mut() {
+                        let scoped = snapshot.entries().find(|entry| entry.path == scope)
+                            .and_then(|entry| snapshot.subtree(entry.id));
+                        if publish(scoped).is_break() { cancelled.notify_one(); }
+                    }
                 }
-                api::ForcedRefreshUpdate::Clear => tracker.reset(),
+                api::ForcedRefreshUpdate::Clear => {
+                    preview_epoch = None;
+                    tracker.reset();
+                    if let Some(publish) = preview.as_deref_mut() && publish(None).is_break() { cancelled.notify_one(); }
+                }
                 api::ForcedRefreshUpdate::Paged {
-                    descriptor: paged, ..
-                } => tracker.update(
-                    zdirstat::loading::LoadingKind::Files,
-                    paged.files_sized,
-                    Some(paged.files_found.max(paged.files_sized)),
-                ),
+                    descriptor: paged, page, ..
+                } => {
+                    tracker.update(zdirstat::loading::LoadingKind::Files, paged.files_sized,
+                        Some(paged.files_found.max(paged.files_sized)));
+                    if let Some(publish) = preview.as_deref_mut() {
+                        if preview_epoch != Some(paged.epoch) {
+                            preview_epoch = Some(paged.epoch);
+                            if publish(None).is_break() { cancelled.notify_one(); }
+                        }
+                        if let Some(page) = page {
+                            match zdirstat::tui::provisional_page_snapshot(page) {
+                                Ok(snapshot) => {
+                                    let scoped = snapshot.entries().find(|entry| entry.path == scope)
+                                        .and_then(|entry| snapshot.subtree(entry.id));
+                                    if publish(scoped).is_break() { cancelled.notify_one(); }
+                                }
+                                Err(_) => { let _ = publish(None); cancelled.notify_one(); }
+                            }
+                        }
+                    }
+                },
                 api::ForcedRefreshUpdate::Verifying { checked } => {
                     tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, checked, None)
                 }
                 api::ForcedRefreshUpdate::Problem(_) => {}
             },
-        ))
+        ) => result,
+        _ = cancelled.notified() => Err("refresh preview cancelled".into()),
+        }})
         .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;
+    let snapshot = match snapshot {
+        api::ForcedRefreshResult::Snapshot { snapshot, .. } => snapshot,
+        api::ForcedRefreshResult::Paged { .. } => {
+            return Err("refreshed index requires a paged view".into());
+        }
+    };
     let snapshot = if scope == refresh_root {
         snapshot
     } else {

@@ -1092,7 +1092,10 @@ fn dispatch(
         None
     };
     let show_cli_preview = matches!(output, Some(Output::Stdout))
-        && matches!(mode, ScanMode::ServerExisting | ScanMode::LocalExisting)
+        && matches!(
+            mode,
+            ScanMode::ServerExisting | ScanMode::LocalExisting | ScanMode::ServerRefresh
+        )
         && io::stdout().is_terminal()
         && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
     let appearance = if show_cli_preview {
@@ -1107,7 +1110,7 @@ fn dispatch(
         ScanMode::ServerLive => {
             api_cli::open(config.as_ref().expect("indexed config"), options, root)
         }
-        ScanMode::ServerExisting | ScanMode::LocalExisting => {
+        ScanMode::ServerExisting | ScanMode::LocalExisting | ScanMode::ServerRefresh => {
             let preview = show_cli_preview
                 .then(|| cli_preview::CliPreview::new(metric, age_source, glyphs, appearance))
                 .flatten();
@@ -1124,7 +1127,14 @@ fn dispatch(
                             std::ops::ControlFlow::Break(())
                         }
                     };
-                    if mode == ScanMode::ServerExisting {
+                    if mode == ScanMode::ServerRefresh {
+                        api_cli::open_server_refreshed(
+                            config.as_ref().expect("indexed config"),
+                            options,
+                            root,
+                            Some(&mut publish),
+                        )
+                    } else if mode == ScanMode::ServerExisting {
                         api_cli::open_existing(
                             config.as_ref().expect("indexed config"),
                             options,
@@ -1141,7 +1151,14 @@ fn dispatch(
                     None => result,
                 }
             } else {
-                if mode == ScanMode::ServerExisting {
+                if mode == ScanMode::ServerRefresh {
+                    api_cli::open_server_refreshed(
+                        config.as_ref().expect("indexed config"),
+                        options,
+                        root,
+                        None,
+                    )
+                } else if mode == ScanMode::ServerExisting {
                     api_cli::open_existing(
                         config.as_ref().expect("indexed config"),
                         options,
@@ -1156,10 +1173,6 @@ fn dispatch(
         }
         ScanMode::LocalRefresh => {
             api_cli::open_local_refreshed(options, root).map(|snapshot| (snapshot, None))
-        }
-        ScanMode::ServerRefresh => {
-            api_cli::open_server_refreshed(config.as_ref().expect("indexed config"), options, root)
-                .map(|snapshot| (snapshot, None))
         }
         ScanMode::LocalScan => local_input::open_with_options(
             root,
