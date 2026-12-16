@@ -23,6 +23,29 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(12);
 
+#[test]
+fn limited_live_preview_status_discloses_the_directory_page() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let temporary = tempfile::tempdir().unwrap();
+    let root = temporary.path().to_owned();
+    let snapshot = crate::scan::NativeSnapshotProvider
+        .open(&root)
+        .unwrap()
+        .with_issue(crate::snapshot::ScanIssue {
+            path: root,
+            kind: std::io::ErrorKind::Other,
+            message: super::super::local_scan::PREVIEW_PAGE_LIMIT_MESSAGE.into(),
+        });
+    let view = LiveView {
+        preview: Some((1, Arc::new(snapshot))),
+        ..LiveView::default()
+    };
+    assert!(
+        view.status_with_loading(None, 0, true)
+            .contains("one directory page")
+    );
+}
+
 #[tokio::test]
 async fn initial_feed_retries_transient_paged_preview_failure_without_new_events() {
     initial_feed_retries_preview(false, false, false, false).await;

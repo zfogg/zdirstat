@@ -291,6 +291,11 @@ impl Snapshot {
         self
     }
 
+    pub(crate) fn with_issue(mut self, issue: ScanIssue) -> Self {
+        self.issues.push(issue);
+        self
+    }
+
     pub(crate) fn indexed_age(&self, id: EntryId) -> Option<IndexedAge> {
         self.indexed_ages.get(&id).copied()
     }

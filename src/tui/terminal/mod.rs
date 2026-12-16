@@ -8674,7 +8674,17 @@ fn draw_paged_preview<R: FrameSource>(
     committed_app
         .draw_in(frame, committed, aspect)
         .map_err(io::Error::other)?;
-    frame.render_widget(Paragraph::new("Scanning preview (read-only)"), label);
+    let label_text = if preview_app
+        .snapshot
+        .issues()
+        .iter()
+        .any(|issue| issue.message == super::local_scan::PREVIEW_PAGE_LIMIT_MESSAGE)
+    {
+        "Scanning preview: one page (read-only)"
+    } else {
+        "Scanning preview (read-only)"
+    };
+    frame.render_widget(Paragraph::new(label_text), label);
     preview_app
         .draw_in(frame, preview, aspect)
         .map_err(io::Error::other)?;

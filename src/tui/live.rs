@@ -788,6 +788,12 @@ impl LiveView {
         if let Some(problem) = &self.refresh_problem {
             return format!("{} | {problem}", caption("Refresh unavailable"));
         }
+        let preview_page_limited = self.preview.as_ref().is_some_and(|(_, snapshot)| {
+            snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.message == super::local_scan::PREVIEW_PAGE_LIMIT_MESSAGE)
+        });
         if let Some(progress) = &self.progress {
             match progress.phase {
                 RefreshPhase::Failed => {
@@ -817,6 +823,11 @@ impl LiveView {
                         "Refreshing"
                     } else {
                         "First scan"
+                    };
+                    let stage = if preview_page_limited {
+                        format!("{stage} | one directory page")
+                    } else {
+                        stage.to_owned()
                     };
                     let detail = progress
                         .message
@@ -848,7 +859,7 @@ impl LiveView {
                     if let Some(loading) = progress.display_loading() {
                         return format!(
                             "{} | {} | {} issues{}",
-                            caption(stage),
+                            caption(&stage),
                             crate::loading::progress_line(loading, frame, unicode),
                             progress.issues,
                             detail
@@ -856,7 +867,7 @@ impl LiveView {
                     }
                     return format!(
                         "{} | {} observed | {} issues{}",
-                        caption(stage),
+                        caption(&stage),
                         progress.observed,
                         progress.issues,
                         detail
@@ -866,11 +877,16 @@ impl LiveView {
             }
         }
         if self.preview.is_some() {
-            return caption(if unicode {
+            let status = if unicode {
                 "Scanning · provisional"
             } else {
                 "Scanning - provisional"
-            });
+            };
+            return if preview_page_limited {
+                format!("{} | one directory page", caption(status))
+            } else {
+                caption(status)
+            };
         }
         if let Some(snapshot) = &self.snapshot {
             if self.catching_up {

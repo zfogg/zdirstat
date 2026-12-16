@@ -855,9 +855,13 @@ fn reusable_local_stage(
     Ok(complete)
 }
 
+pub(super) const PREVIEW_PAGE_LIMIT_MESSAGE: &str = "Scan preview shows only one directory page";
+
 pub(super) fn provisional_page_snapshot(
     mut page: crate::api::PreviewDirectoryPage,
 ) -> Result<Snapshot, super::FrameError> {
+    let limited = page.page.next.is_some() || page.page.previous.is_some();
+    let directory = page.page.directory.entry.path.clone();
     // A page is only a subset of a scan, even when the scan is finishing.
     for entry in page
         .ancestors
@@ -869,7 +873,16 @@ pub(super) fn provisional_page_snapshot(
             entry.entry.coverage = Coverage::Partial;
         }
     }
-    super::paged_live::projection(&page.page, page.ancestors)
+    let snapshot = super::paged_live::projection(&page.page, page.ancestors)?;
+    Ok(if limited {
+        snapshot.with_issue(crate::snapshot::ScanIssue {
+            path: directory,
+            kind: io::ErrorKind::Other,
+            message: PREVIEW_PAGE_LIMIT_MESSAGE.into(),
+        })
+    } else {
+        snapshot
+    })
 }
 
 fn finish_local_refresh(
@@ -5680,6 +5693,12 @@ mod tests {
         let snapshot = provisional_page_snapshot(page.clone()).unwrap();
         assert_eq!(snapshot.root().coverage, Coverage::Partial);
         assert_eq!(snapshot.entries().count(), 2);
+        assert!(
+            snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.message == PREVIEW_PAGE_LIMIT_MESSAGE)
+        );
         let cursor = page.page.next.unwrap();
         let (sender, view) = watch::channel(LocalScanView {
             snapshot: Some(Arc::new(snapshot)),

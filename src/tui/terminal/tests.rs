@@ -23,7 +23,16 @@ fn paged_scan_preview_renders_separately_from_the_interactive_map() {
     fs::write(committed_root.join("existing"), b"old").unwrap();
     fs::write(preview_root.join("discovered"), b"new").unwrap();
     let committed = Arc::new(NativeSnapshotProvider.open(&committed_root).unwrap());
-    let preview = Arc::new(NativeSnapshotProvider.open(&preview_root).unwrap());
+    let preview = Arc::new(
+        NativeSnapshotProvider
+            .open(&preview_root)
+            .unwrap()
+            .with_issue(crate::snapshot::ScanIssue {
+                path: preview_root.clone(),
+                kind: io::ErrorKind::Other,
+                message: super::super::local_scan::PREVIEW_PAGE_LIMIT_MESSAGE.into(),
+            }),
+    );
     let palette = TerminalPalette {
         theme: Theme::Dark,
         depth: ColorDepth::Monochrome,
@@ -76,6 +85,7 @@ fn paged_scan_preview_renders_separately_from_the_interactive_map() {
         .map(|x| terminal.backend().buffer()[(x, label.y)].symbol())
         .collect();
     assert!(text.contains("Scanning preview"));
+    assert!(text.contains("one page"));
     for y in right.bottom() - 2..right.bottom() {
         assert!(
             (right.x..right.right()).all(|x| terminal.backend().buffer()[(x, y)].symbol() == " ")

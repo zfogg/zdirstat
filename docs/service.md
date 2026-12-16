@@ -268,7 +268,8 @@ coverage and staleness in the final committed result.
 For a live paged-index TUI, the current committed map remains interactive
 beside a separately labeled, read-only scan preview. The preview follows the
 displayed directory's first page as it is discovered; it does not supply
-cleanup identities.
+cleanup identities. A preview containing more than one directory page is
+labeled accordingly; each page contains at most 512 entries.
 While a direct-MFT source starts, CLI loading reports the number of root entries
 checked; it switches to directory-entry counts once the source is ready. The
 root-entry total is unknown until the service can establish the scope.
