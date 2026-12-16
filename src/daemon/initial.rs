@@ -26,7 +26,7 @@ const MAX_CHANGED_DIRECTORY_RETRIES: usize = 64;
 #[derive(Default)]
 pub(super) struct IssueExamples(Vec<String>);
 
-fn bounded_reason(reason: impl std::fmt::Display) -> String {
+pub(super) fn bounded_reason(reason: impl std::fmt::Display) -> String {
     use std::fmt::Write;
     struct Limited {
         text: String,

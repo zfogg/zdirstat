@@ -1732,7 +1732,7 @@ fn work(
                             progress(status);
                             result.map_err(|error| error.to_string())
                         } else {
-                            submit(&mut writer, update, shared, &publish, None)
+                            submit(&mut writer, update, shared, &publish, None, None)
                                 .map_err(|error| error.to_string())
                         }
                     });
@@ -2857,6 +2857,7 @@ fn submit(
     shared: &Shared,
     publish: &Publication,
     activity: Option<Arc<std::sync::atomic::AtomicU64>>,
+    retry: Option<&dyn Fn(&service::RunError)>,
 ) -> RunResult {
     if writer
         .try_push(Submission { ticket: 0, update }, Instant::now())
@@ -2877,6 +2878,9 @@ fn submit(
             Ok(()) => {}
             Err(error) if writer.next_deadline().is_some() && !shared.stopping() => {
                 eprintln!("index commit failed, retrying: {error}");
+                if let Some(retry) = retry {
+                    retry(&error);
+                }
                 let until = Instant::now() + delay;
                 while !shared.stopping() && Instant::now() < until {
                     thread::park_timeout(
@@ -2909,10 +2913,12 @@ fn submit_reporting(
     status: &Progress,
 ) -> RunResult {
     let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let retry_error = std::sync::Mutex::new(None::<String>);
     thread::scope(|scope| {
         let (stop, stopped) = std::sync::mpsc::channel::<()>();
         let counter = Arc::clone(&activity);
         let mut report = status.clone();
+        let retry_error_ref = &retry_error;
         scope.spawn(move || {
             let mut last = 0;
             while matches!(
@@ -2922,6 +2928,10 @@ fn submit_reporting(
                 let current = counter.load(Ordering::Relaxed);
                 if current != last {
                     last = current;
+                    let retry = retry_error_ref.lock().unwrap();
+                    if let Some(error) = retry.as_ref() {
+                        report.error = Some(error.clone());
+                    }
                     report.loading = Some(crate::loading::LoadingProgress {
                         kind: crate::loading::LoadingKind::SavingIndex,
                         completed: current,
@@ -2931,7 +2941,22 @@ fn submit_reporting(
                 }
             }
         });
-        let result = submit(writer, update, shared, publish, Some(activity));
+        let on_retry = |error: &service::RunError| {
+            let mut retry = retry_error.lock().unwrap();
+            let detail = format!("Index commit retrying: {}", initial::bounded_reason(error));
+            *retry = Some(detail.clone());
+            let mut report = status.clone();
+            report.error = Some(detail);
+            progress(report);
+        };
+        let result = submit(
+            writer,
+            update,
+            shared,
+            publish,
+            Some(activity),
+            Some(&on_retry),
+        );
         let _ = stop.send(());
         result
     })
@@ -2939,6 +2964,72 @@ fn submit_reporting(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn locked_commit_reports_retry_and_recovers_after_lock_release() {
+        use super::*;
+        use std::{ops::ControlFlow, sync::mpsc};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let lock = rusqlite::Connection::open(&database).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (updates, received) = mpsc::channel();
+        let worker_index = index.clone();
+        let worker_root = root.clone();
+        let worker = std::thread::spawn(move || {
+            let publication = Publication::Revisions(Box::new(|_| Ok(())));
+            let mut writer = RuntimeWriter::new(worker_index, &publication);
+            let status = Progress {
+                root: worker_root.clone(),
+                path: worker_root,
+                active: true,
+                committing: true,
+                observed: 1,
+                issues: 0,
+                last_completed: None,
+                error: None,
+                issue_examples: None,
+                catch_up: false,
+                loading: None,
+            };
+            submit_reporting(
+                &mut writer,
+                update,
+                &handle.0,
+                &publication,
+                &|status| {
+                    let _ = updates.send(status);
+                },
+                &status,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let reported = loop {
+            let status = received
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("retry was not reported");
+            if status.error.is_some() {
+                break status;
+            }
+        };
+        let message = reported.error.as_ref().expect("retry detail was missing");
+        assert!(message.starts_with("Index commit retrying:"), "{message}");
+        assert_eq!(
+            crate::api::Progress::from(reported).phase,
+            crate::api::RefreshPhase::Committing
+        );
+        lock.execute_batch("ROLLBACK").unwrap();
+        worker.join().unwrap().unwrap();
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_some());
+    }
+
     #[test]
     fn stopping_cancels_uncommitted_writer_work_and_allows_drain() {
         use super::*;
@@ -2959,7 +3050,8 @@ mod tests {
             };
             let mut writer = RuntimeWriter::new(index.clone(), &publication);
             handle.0.stop.store(true, Ordering::Release);
-            let error = submit(&mut writer, update, &handle.0, &publication, None).unwrap_err();
+            let error =
+                submit(&mut writer, update, &handle.0, &publication, None, None).unwrap_err();
             assert!(
                 matches!(error.downcast_ref::<crate::index::Error>(), Some(crate::index::Error::Scan(cause)) if cause.kind() == io::ErrorKind::Interrupted)
             );
