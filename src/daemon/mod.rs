@@ -1655,6 +1655,15 @@ fn work(
     preview_enabled: bool,
     watch_ready: tokio::sync::watch::Sender<bool>,
 ) {
+    let last_progress = std::sync::Mutex::new(BTreeMap::<PathBuf, Progress>::new());
+    let report_progress = |status: Progress| {
+        last_progress
+            .lock()
+            .unwrap()
+            .insert(status.root.clone(), status.clone());
+        progress(status);
+    };
+    let progress = report_progress;
     let checkpoint_directory = if settings.resumable_initial_walk && !settings.ntfs_mft {
         crate::index::initial_scan::lease_directory(index.database_path())
             .and_then(|path| {
@@ -1701,14 +1710,31 @@ fn work(
         let mut last_roots = [None, None];
         loop {
             while let Ok(request) = initial_commits.try_recv() {
+                let status = last_progress.lock().unwrap().get(&request.root).cloned();
                 let result = index
                     .read()
                     .and_then(|read| read.root_revision(&request.root))
                     .map(|revision| Update::changes(request.root, revision, request.changes))
                     .map_err(|error| error.to_string())
                     .and_then(|update| {
-                        submit(&mut writer, update, shared, &publish, None)
-                            .map_err(|error| error.to_string())
+                        if let Some(mut status) = status {
+                            status.committing = true;
+                            progress(status.clone());
+                            let result = submit_reporting(
+                                &mut writer,
+                                update,
+                                shared,
+                                &publish,
+                                &progress,
+                                &status,
+                            );
+                            status.committing = false;
+                            progress(status);
+                            result.map_err(|error| error.to_string())
+                        } else {
+                            submit(&mut writer, update, shared, &publish, None)
+                                .map_err(|error| error.to_string())
+                        }
                     });
                 let _ = request.reply.send(result);
             }
@@ -2025,33 +2051,7 @@ fn finish_scan(
     let result = update.map_err(service::RunError::from).and_then(|update| {
         status.committing = true;
         progress(status.clone());
-        let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        thread::scope(|scope| {
-            let (stop, stopped) = std::sync::mpsc::channel::<()>();
-            let counter = Arc::clone(&activity);
-            let mut report = status.clone();
-            scope.spawn(move || {
-                let mut last = 0;
-                while matches!(
-                    stopped.recv_timeout(Duration::from_millis(500)),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                ) {
-                    let current = counter.load(Ordering::Relaxed);
-                    if current != last {
-                        last = current;
-                        report.loading = Some(crate::loading::LoadingProgress {
-                            kind: crate::loading::LoadingKind::SavingIndex,
-                            completed: current,
-                            total: None,
-                        });
-                        progress(report.clone());
-                    }
-                }
-            });
-            let result = submit(writer, update, shared, publish, Some(activity));
-            let _ = stop.send(());
-            result
-        })
+        submit_reporting(writer, update, shared, publish, progress, &status)
     });
     status.active = false;
     status.committing = false;
@@ -2898,6 +2898,43 @@ fn submit(
         }
     }
     Ok(())
+}
+
+fn submit_reporting(
+    writer: &mut RuntimeWriter,
+    update: crate::index::Update,
+    shared: &Shared,
+    publish: &Publication,
+    progress: &(impl Fn(Progress) + Sync),
+    status: &Progress,
+) -> RunResult {
+    let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    thread::scope(|scope| {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let counter = Arc::clone(&activity);
+        let mut report = status.clone();
+        scope.spawn(move || {
+            let mut last = 0;
+            while matches!(
+                stopped.recv_timeout(Duration::from_millis(500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                let current = counter.load(Ordering::Relaxed);
+                if current != last {
+                    last = current;
+                    report.loading = Some(crate::loading::LoadingProgress {
+                        kind: crate::loading::LoadingKind::SavingIndex,
+                        completed: current,
+                        total: None,
+                    });
+                    progress(report.clone());
+                }
+            }
+        });
+        let result = submit(writer, update, shared, publish, Some(activity));
+        let _ = stop.send(());
+        result
+    })
 }
 
 #[cfg(test)]

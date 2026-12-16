@@ -46,6 +46,39 @@ fn apparent(index: &Index, root: &Path) -> Option<Bytes> {
 }
 
 #[test]
+fn resumable_initial_batches_report_commit_then_resume_scanning() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let settings = Settings {
+        roots: vec![root],
+        ntfs_mft: false,
+        resumable_initial_walk: true,
+        observations_per_second: NonZeroU32::new(100_000).unwrap(),
+        ..Settings::default()
+    };
+    let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index,
+        settings,
+        handle,
+        |_| Ok(()),
+        move |progress| {
+            let _ = send.send(progress);
+        },
+    )
+    .unwrap();
+    let committing = until(&receive, |progress| progress.active && progress.committing);
+    let scanning = until(&receive, |progress| progress.active && !progress.committing);
+    assert_eq!(committing.root, scanning.root);
+    assert!(scanning.observed >= committing.observed);
+    drop(runtime);
+}
+
+#[test]
 fn resumed_initial_walk_reports_its_catch_up_pass() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
