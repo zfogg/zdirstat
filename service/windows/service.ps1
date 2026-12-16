@@ -33,6 +33,30 @@ function Absolute-Path([string] $Value) {
     [IO.Path]::GetFullPath($Value)
 }
 
+function Get-UserStateDirectory([string] $ProfileData, [string] $Name, [string] $LegacyData) {
+    $nested = Join-Path (Join-Path (Join-Path $ProfileData 'service') 'user') "$Name\state"
+    if ($Name -ne 'zdirstat') { return $nested }
+    $currentIndex = Join-Path $ProfileData 'index.sqlite3'
+    $nestedIndex = Join-Path $nested 'index.sqlite3'
+    $legacyIndex = Join-Path $LegacyData 'index.sqlite3'
+    foreach ($directory in @($nested, $LegacyData)) {
+        if ((Test-Path -LiteralPath $directory) -and !(Test-Path -LiteralPath $directory -PathType Container)) {
+            throw "Index state path is not a directory: $directory"
+        }
+    }
+    foreach ($candidateIndex in @($nestedIndex, $currentIndex, $legacyIndex)) {
+        if ((Test-Path -LiteralPath $candidateIndex) -and !(Test-Path -LiteralPath $candidateIndex -PathType Leaf)) {
+            throw "Index path is not a regular file: $candidateIndex"
+        }
+    }
+    if (Test-Path -LiteralPath $nestedIndex -PathType Leaf) { return $nested }
+    if (Test-Path -LiteralPath $currentIndex -PathType Leaf) { return $ProfileData }
+    if ((Test-Path -LiteralPath $legacyIndex -PathType Leaf) -or
+        (Test-Path -LiteralPath $nested -PathType Container) -or
+        (Test-Path -LiteralPath $LegacyData -PathType Container)) { return $nested }
+    return $ProfileData
+}
+
 function Test-Elevated {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -72,9 +96,11 @@ function Assert-RegularFile([string] $Path) {
 }
 
 function Copy-SystemIndexIfNeeded([string] $Binary, [string] $Target, [string] $ProgramDataState, [string] $ProgramDataConfig, [string] $ProfileData, [string] $Config, [string] $LegacyData, [string] $LegacyConfig) {
-    $candidates = @(@{ Data = $ProgramDataState; Config = $ProgramDataConfig; Protected = $true })
-    if ($ProfileData) { $candidates += @{ Data = $ProfileData; Config = $Config; Protected = $false } }
-    $candidates += @{ Data = $LegacyData; Config = $LegacyConfig; Protected = $true }
+    $candidates = @(
+        @{ Data = $ProgramDataState; Config = $ProgramDataConfig; Protected = $true; Profile = $false },
+        @{ Data = $LegacyData; Config = $LegacyConfig; Protected = $true; Profile = $false }
+    )
+    if ($ProfileData) { $candidates += @{ Data = $ProfileData; Config = $Config; Protected = $false; Profile = $true } }
     foreach ($candidate in $candidates) {
         $oldIndex = Join-Path $candidate.Data 'index.sqlite3'
         if (!(Test-Path -LiteralPath $oldIndex -PathType Leaf)) { continue }
@@ -92,6 +118,18 @@ function Copy-SystemIndexIfNeeded([string] $Binary, [string] $Target, [string] $
             Assert-RegularFile $candidate.Config
             if ($candidate.Protected) { Assert-AdminOnlyInstallPath $candidate.Config $true }
             $migration += @('--source-config', $candidate.Config)
+        }
+        if ($candidate.Profile) {
+            $expectedConfig = if (Test-Path -LiteralPath $Config -PathType Leaf) { $Config }
+                elseif (Test-Path -LiteralPath $ProgramDataConfig -PathType Leaf) { $ProgramDataConfig }
+                elseif (Test-Path -LiteralPath $LegacyConfig -PathType Leaf) { $LegacyConfig }
+                elseif ($options.ContainsKey('Config')) { $options['Config'] }
+                else { '' }
+            if (!$expectedConfig -or !(Test-Path -LiteralPath $expectedConfig -PathType Leaf)) {
+                Write-Warning "The profile index at '$($candidate.Data)' was retained; its roots cannot be matched to a system configuration."
+                return
+            }
+            $migration += @('--expected-config', $expectedConfig)
         }
         & $Binary @migration
         if ($LASTEXITCODE -ne 0) { throw "Could not migrate the existing index at '$($candidate.Data)'; the original was retained." }
@@ -365,7 +403,7 @@ try {
             if ($name -ne 'zdirstat') { $data = Join-Path $data $name }
             $logDirectory = Join-Path $data 'logs'
         } else {
-            $data = Join-Path (Join-Path (Join-Path $profileData 'service') $scope) "$name\state"
+            $data = Get-UserStateDirectory $profileData $name $legacyData
         }
     }
     $config = Join-Path $configDirectory 'config.toml'

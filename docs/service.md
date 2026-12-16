@@ -108,7 +108,9 @@ System state is under the protected LocalSystem profile at
 `%WINDIR%\System32\config\systemprofile\AppData\Local\zdirstat`.
 When reinstalling an older Windows system service, the installer checks the
 previous ProgramData, user-profile, and legacy service locations for an index.
-The unscoped user-profile location applies only to the default instance.
+The unscoped user-profile location applies only to the default instance, and
+is copied only when its indexed roots match the effective system config; a
+different user index stays in place while the system creates its own index.
 If the destination has no index, it holds the writer leases and copies a
 consistent SQLite snapshot, including committed WAL data; the original stays
 in place. An interactive terminal shows the copy's SQLite page progress;
@@ -400,7 +402,10 @@ so the job can be disabled.
 
 User scope registers a Task Scheduler background task with an at-logon
 trigger, interactive logon type and limited privileges. Manage it from the
-same account. State is under `%LOCALAPPDATA%\zdirstat\service\user` and logs
+same account. A new default instance stores its index at
+`%LOCALAPPDATA%\zdirstat\index.sqlite3`; existing registered state paths and
+older indexes are preserved. Named instances use separate state directories
+under `%LOCALAPPDATA%\zdirstat\service\user`. Logs
 are under `%TEMP%\zdirstat\service.<pid>.log`. Start enables the task and waits for its
 API. Stop disables the logon trigger and requests the process to stop through
 its private state directory, allowing the index writer to drain.

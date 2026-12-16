@@ -161,6 +161,44 @@ fn user_state_dir(
     Ok(base.join("zdirstat/zdirstat"))
 }
 
+/// Prefer the requested user-profile location while preserving older indexes.
+pub fn windows_user_data_dir(local_app_data: &std::path::Path) -> std::io::Result<PathBuf> {
+    let current = local_app_data.join("zdirstat");
+    let nested = current.join("service/user/zdirstat/state");
+    let legacy = local_app_data.join("zdirstat-service/zdirstat/state");
+    for directory in [&nested, &current, &legacy] {
+        let database = directory.join("index.sqlite3");
+        match fs::metadata(&database) {
+            Ok(metadata) if metadata.is_file() => return Ok(directory.clone()),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("index path is not a regular file: {}", database.display()),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    for directory in [&nested, &legacy] {
+        match fs::metadata(directory) {
+            Ok(metadata) if metadata.is_dir() => return Ok(directory.clone()),
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "index state path is not a directory: {}",
+                        directory.display()
+                    ),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(current)
+}
+
 pub fn default_data_dir() -> Result<PathBuf, FrameError> {
     let elevated = crate::local_input::is_elevated()?;
     #[cfg(windows)]
@@ -181,10 +219,11 @@ pub fn default_data_dir() -> Result<PathBuf, FrameError> {
         return Ok(PathBuf::from("/var/lib/zdirstat/zdirstat"));
     }
     #[cfg(windows)]
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or("LOCALAPPDATA is unavailable")?
-        .join("zdirstat/service/user/zdirstat/state");
+    let base = windows_user_data_dir(
+        &env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or("LOCALAPPDATA is unavailable")?,
+    )?;
     #[cfg(target_os = "macos")]
     let base = env::home_dir()
         .ok_or("home is unavailable")?
@@ -372,6 +411,29 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_user_data_preserves_existing_indexes_and_defaults_to_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let current = base.join("zdirstat");
+        let nested = current.join("service/user/zdirstat/state");
+        let legacy = base.join("zdirstat-service/zdirstat/state");
+        assert_eq!(windows_user_data_dir(base).unwrap(), current);
+        fs::create_dir_all(&legacy).unwrap();
+        assert_eq!(windows_user_data_dir(base).unwrap(), legacy);
+        for directory in [&legacy, &current, &nested] {
+            fs::create_dir_all(directory).unwrap();
+            fs::write(directory.join("index.sqlite3"), b"existing").unwrap();
+            assert_eq!(windows_user_data_dir(base).unwrap(), *directory);
+        }
+        fs::remove_file(nested.join("index.sqlite3")).unwrap();
+        fs::create_dir(nested.join("index.sqlite3")).unwrap();
+        assert_eq!(
+            windows_user_data_dir(base).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn explicit_data_directory_overrides_database_sidecar() {

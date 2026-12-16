@@ -138,6 +138,11 @@ pub fn command() -> Command {
                 Arg::new("source-config")
                     .long("source-config")
                     .value_parser(PathBufValueParser::new()),
+            )
+            .arg(
+                Arg::new("expected-config")
+                    .long("expected-config")
+                    .value_parser(PathBufValueParser::new()),
             ),
     );
     command
@@ -172,6 +177,34 @@ struct InstallDaemon {
     roots: Vec<PathBuf>,
     ntfs_mft: Option<bool>,
     index_file: Option<PathBuf>,
+}
+
+fn index_matches_config(
+    database: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<bool, RunError> {
+    let text = std::fs::read_to_string(path)?;
+    let config: InstallConfig = toml_edit::de::from_str(&text)
+        .map_err(|_| format!("invalid expected service config at {path:?}"))?;
+    let mut expected = config
+        .daemon
+        .roots
+        .iter()
+        .map(|root| crate::local_input::resolve_directory(root))
+        .collect::<Result<Vec<_>, _>>()?;
+    let actual_roots = zdirstat::index::Index::open_existing_pinned(database)?
+        .read()?
+        .roots()?;
+    let Ok(mut actual) = actual_roots
+        .iter()
+        .map(|root| crate::local_input::resolve_directory(root))
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        return Ok(false);
+    };
+    expected.sort();
+    actual.sort();
+    Ok(!expected.is_empty() && actual == expected)
 }
 
 fn migrate_index(options: &ArgMatches) -> RunResult {
@@ -214,6 +247,15 @@ fn migrate_index(options: &ArgMatches) -> RunResult {
         )
         .into());
     }
+    let expected_config = options.get_one::<PathBuf>("expected-config");
+    if let Some(path) = expected_config
+        && !index_matches_config(&database, path)?
+    {
+        println!(
+            "Existing profile index has different roots; it was retained and the system service will create its own index."
+        );
+        return Ok(());
+    }
     let (_source_lease, database) = WriterLease::acquire_for_index(source, &database)?;
     let _target_lease = WriterLease::acquire(target)?;
     if destination.exists() {
@@ -221,6 +263,14 @@ fn migrate_index(options: &ArgMatches) -> RunResult {
             "destination index {destination:?} already exists; neither index was changed"
         )
         .into());
+    }
+    if let Some(path) = expected_config
+        && !index_matches_config(&database, path)?
+    {
+        println!(
+            "Existing profile index has different roots; it was retained and the system service will create its own index."
+        );
+        return Ok(());
     }
     let source_db = Connection::open_with_flags(&database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let temporary = tempfile::Builder::new()
@@ -551,7 +601,62 @@ fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
 
 #[cfg(test)]
 mod scope_tests {
-    use super::{command, scope};
+    use super::{command, migrate_index, scope};
+
+    #[test]
+    fn profile_index_migration_requires_matching_roots_and_preserves_source() {
+        use std::ops::ControlFlow;
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("source");
+        let target = temporary.path().join("target");
+        let root = temporary.path().join("user-root");
+        let other = temporary.path().join("system-root");
+        for directory in [&source, &target, &root, &other] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let database = source.join("index.sqlite3");
+        let index = zdirstat::index::Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[update]).unwrap();
+        drop(index);
+        let config = temporary.path().join("config.toml");
+        let write_config = |path: &std::path::Path| {
+            let mut doc = toml_edit::DocumentMut::new();
+            let mut roots = toml_edit::Array::new();
+            roots.push(path.to_str().unwrap());
+            doc["daemon"]["roots"] = toml_edit::value(roots);
+            std::fs::write(&config, doc.to_string()).unwrap();
+        };
+        let options = || {
+            command()
+                .try_get_matches_from([
+                    std::ffi::OsString::from("service"),
+                    "__migrate-index".into(),
+                    "--source-data".into(),
+                    source.clone().into_os_string(),
+                    "--target-data".into(),
+                    target.clone().into_os_string(),
+                    "--expected-config".into(),
+                    config.clone().into_os_string(),
+                ])
+                .unwrap()
+        };
+        write_config(&other);
+        let lease = zdirstat::api::WriterLease::acquire_for_index(&source, &database).unwrap();
+        let matches = options();
+        migrate_index(matches.subcommand().unwrap().1).unwrap();
+        assert!(!target.join("index.sqlite3").exists());
+        assert!(database.exists());
+        write_config(&root);
+        let matches = options();
+        assert!(migrate_index(matches.subcommand().unwrap().1).is_err());
+        drop(lease);
+        let matches = options();
+        migrate_index(matches.subcommand().unwrap().1).unwrap();
+        assert!(database.exists());
+        assert!(target.join("index.sqlite3").exists());
+    }
 
     #[test]
     fn service_scope_and_install_start_defaults_are_consistent() {

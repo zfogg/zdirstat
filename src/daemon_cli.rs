@@ -413,7 +413,7 @@ pub(super) fn defaults(system: bool, config: bool) -> Result<PathBuf, RunError> 
         return Ok(if system {
             directory.join("zdirstat")
         } else {
-            directory.join("zdirstat/service/user/zdirstat/state")
+            crate::index_cli::windows_user_data_dir(&directory)?
         });
     }
     if cfg!(target_os = "macos") {
