@@ -676,6 +676,29 @@ async fn retire_legacy_for_direct(
     sender: &api::direct_mft::DirectRequestSender,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
+    if sender.startup_status().continuity != api::direct_mft::DirectContinuity::Fenced {
+        return Err("direct MFT continuity is not established".into());
+    }
+    let observed = sender
+        .retirement_guard()
+        .map_err(|error| error.to_string())?;
+    let fenced = sender.clone();
+    let source_guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+        fenced.startup_status().continuity != api::direct_mft::DirectContinuity::Fenced
+            || observed()
+    });
+    retire_legacy_verified(walk, root, expected, sender, stop, source_guard).await
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+async fn retire_legacy_verified(
+    walk: &RefreshHandle,
+    root: PathBuf,
+    expected: zdirstat::index::Revision,
+    sender: &api::direct_mft::DirectRequestSender,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    source_guard: Arc<dyn Fn() -> bool + Send + Sync>,
+) -> Result<(), String> {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     struct CancelOnDrop(Arc<AtomicBool>);
@@ -693,9 +716,6 @@ async fn retire_legacy_for_direct(
     }
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
-    let source_guard = sender
-        .retirement_guard()
-        .map_err(|error| error.to_string())?;
     let mut retirement = walk
         .retire_root_guarded(root, expected, Arc::clone(&cancelled), Some(source_guard))
         .map_err(|error| error.to_string())?;
@@ -2526,10 +2546,23 @@ mod tests {
         })
         .unwrap();
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
-        assert!(
+        assert_eq!(
             super::retire_legacy_for_direct(&walk, root.clone(), expected, &sender, &mut stopped)
                 .await
-                .is_err()
+                .unwrap_err(),
+            "direct MFT continuity is not established"
+        );
+        assert!(
+            super::retire_legacy_verified(
+                &walk,
+                root.clone(),
+                expected,
+                &sender,
+                &mut stopped,
+                sender.retirement_guard().unwrap()
+            )
+            .await
+            .is_err()
         );
         assert!(
             index
@@ -2546,12 +2579,13 @@ mod tests {
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
         let before = checks.load(Ordering::Acquire);
         {
-            let attempt = super::retire_legacy_for_direct(
+            let attempt = super::retire_legacy_verified(
                 &walk,
                 root.clone(),
                 expected,
                 &sender,
                 &mut stopped,
+                sender.retirement_guard().unwrap(),
             );
             tokio::pin!(attempt);
             tokio::select! {
@@ -2584,12 +2618,13 @@ mod tests {
         valid.store(true, Ordering::Release);
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
         {
-            let attempt = super::retire_legacy_for_direct(
+            let attempt = super::retire_legacy_verified(
                 &walk,
                 root.clone(),
                 expected,
                 &sender,
                 &mut stopped,
+                sender.retirement_guard().unwrap(),
             );
             tokio::pin!(attempt);
             tokio::select! {
@@ -2619,9 +2654,16 @@ mod tests {
         );
         stop.send_replace(false);
         stopped.borrow_and_update();
-        super::retire_legacy_for_direct(&walk, root.clone(), expected, &sender, &mut stopped)
-            .await
-            .unwrap();
+        super::retire_legacy_verified(
+            &walk,
+            root.clone(),
+            expected,
+            &sender,
+            &mut stopped,
+            sender.retirement_guard().unwrap(),
+        )
+        .await
+        .unwrap();
         let read = index.read().unwrap();
         assert!(read.by_path(&root, &root.join("old")).unwrap().is_none());
         assert!(read.by_path(&other, &other.join("keep")).unwrap().is_some());
