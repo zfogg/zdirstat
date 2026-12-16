@@ -23,6 +23,11 @@ pub struct RemoteIndexSource {
     pub canonical: PathBuf,
 }
 
+fn retry_canonical_root(error: &Error) -> bool {
+    matches!(error, Error::Response { status, code, .. }
+        if *status == 404 || code == "invalid_request")
+}
+
 impl SnapshotSource for RemoteIndexSource {
     fn load(
         &mut self,
@@ -69,7 +74,7 @@ impl RemoteIndexSource {
             };
             let mut selected = self.requested.clone();
             let mut first_page = runtime.block_on(self.client.directory(&first(&selected)));
-            if matches!(&first_page, Err(Error::Response { status: 404, .. }))
+            if first_page.as_ref().is_err_and(retry_canonical_root)
                 && self.canonical != self.requested
             {
                 selected = self.canonical.clone();
@@ -97,10 +102,7 @@ impl RemoteIndexSource {
                 .snapshot_with_progress(&self.requested, &download)
                 .await
             {
-                Err(Error::Response { status, code, .. })
-                    if self.canonical != self.requested
-                        && (status == 404 || code == "invalid_request") =>
-                {
+                Err(error) if self.canonical != self.requested && retry_canonical_root(&error) => {
                     self.client
                         .snapshot_with_progress(&self.canonical, &download)
                         .await
@@ -1174,6 +1176,19 @@ mod direct_page_tests {
     };
 
     #[test]
+    fn canonical_root_retry_is_limited_to_alias_errors() {
+        let response = |status, code: &str| Error::Response {
+            status,
+            code: code.into(),
+            message: String::new(),
+        };
+        assert!(retry_canonical_root(&response(404, "missing_root")));
+        assert!(retry_canonical_root(&response(400, "invalid_request")));
+        assert!(!retry_canonical_root(&response(403, "forbidden")));
+        assert!(!retry_canonical_root(&Error::Timeout));
+    }
+
+    #[test]
     fn remote_index_source_publishes_and_can_cancel_without_refresh() {
         use std::sync::{
             Arc,
@@ -1265,6 +1280,23 @@ mod direct_page_tests {
                 .any(|entry| entry.path == root.join("nested/file"))
         );
         assert_eq!(index.read().unwrap().watermark(), revision);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // A server can reject a noncanonical spelling before finding the
+        // configured root. Both progressive and final reads must retry it.
+        let mut alias = RemoteIndexSource {
+            client: Client::new(&endpoint, None, None).unwrap(),
+            requested: PathBuf::from("relative-root"),
+            canonical: root.clone(),
+        };
+        let mut alias_previews = 0;
+        let alias_snapshot = alias
+            .load(&tracker, &mut |_| {
+                alias_previews += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(alias_previews > 0);
+        assert_eq!(alias_snapshot.root().path, root);
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         let mut called = false;
         let error = source
