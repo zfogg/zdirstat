@@ -3,7 +3,11 @@ use crate::flow::{InputFlowThrottle, TimedGate};
 use std::{
     future::Future,
     io::{self, IsTerminal, Write},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -302,10 +306,17 @@ mod saving_tests {
 /// Implemented by every producer that can report work in progress.
 pub trait LoadingSource: Send + Sync {
     fn progress(&self) -> LoadingProgress;
+    fn is_cancelled(&self) -> bool {
+        false
+    }
 }
 
 /// Receives progress without tying a producer to a particular terminal or UI.
 pub trait LoadingReporter: Send + Sync {
+    /// Whether the consumer has requested cancellation.
+    fn is_cancelled(&self) -> bool {
+        false
+    }
     /// Change phase and absolute progress when a source changes its units.
     fn set_progress(&self, _progress: LoadingProgress) {}
     /// Set the number of items expected from the selected source, when known.
@@ -346,6 +357,7 @@ pub trait SnapshotSource: Send {
 /// A small progress source shared with a worker thread.
 pub struct LoadingTracker {
     state: Mutex<LoadingProgress>,
+    cancelled: Option<Arc<AtomicBool>>,
 }
 impl LoadingTracker {
     pub fn new(kind: LoadingKind) -> Self {
@@ -355,7 +367,13 @@ impl LoadingTracker {
                 completed: 0,
                 total: None,
             }),
+            cancelled: None,
         }
+    }
+    pub fn with_cancellation(kind: LoadingKind, cancelled: Arc<AtomicBool>) -> Self {
+        let mut tracker = Self::new(kind);
+        tracker.cancelled = Some(cancelled);
+        tracker
     }
     pub fn advance(&self, count: u64) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -382,9 +400,19 @@ impl LoadingSource for LoadingTracker {
     fn progress(&self) -> LoadingProgress {
         *self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|value| value.load(Ordering::Acquire))
+    }
 }
 
 impl LoadingReporter for LoadingTracker {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+            .as_ref()
+            .is_some_and(|value| value.load(Ordering::Acquire))
+    }
     fn set_progress(&self, progress: LoadingProgress) {
         self.update(progress.kind, progress.completed, progress.total);
     }
@@ -429,6 +457,9 @@ impl TerminalLoading {
                     let mut frame = 0usize;
                     let mut shown = false;
                     loop {
+                        if source.is_cancelled() {
+                            break;
+                        }
                         let now = Instant::now();
                         data_gate.changed();
                         if data_gate.take_ready(now) {

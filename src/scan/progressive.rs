@@ -172,7 +172,13 @@ impl LoadingScanSource {
             flow::{InputFlowThrottle, TimedGate},
             loading::{LoadingKind, LoadingProgress},
         };
+        if progress.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
         let mut preview = ScanPreview::new(&self.root)?;
+        if progress.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
         let scan = LoadingScan::start_with_apparent(
             self.root.clone(),
             self.ntfs_mft,
@@ -185,6 +191,10 @@ impl LoadingScanSource {
         let mut sized = 0u64;
         let mut invalid = false;
         loop {
+            if progress.is_cancelled() {
+                scan.cancel();
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+            }
             let event = match scan.try_recv() {
                 Ok(event) => event,
                 Err(mpsc::TryRecvError::Empty) => {
@@ -605,6 +615,31 @@ mod tests {
                 } else {
                     ControlFlow::Continue(())
                 }
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn local_scan_source_honors_cooperative_cancellation() {
+        use crate::loading::{LoadingKind, LoadingTracker, SnapshotSource};
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let tracker = LoadingTracker::with_cancellation(LoadingKind::Files, cancelled.clone());
+        let mut source = LoadingScanSource {
+            root,
+            ntfs_mft: false,
+            allow_partial_root: false,
+            apparent_only: false,
+        };
+        let error = source
+            .load_with_invalidation(&tracker, &mut |frame| {
+                if frame.is_some() {
+                    cancelled.store(true, Ordering::Release);
+                }
+                ControlFlow::Continue(())
             })
             .unwrap_err();
         assert!(error.to_string().contains("cancelled"));

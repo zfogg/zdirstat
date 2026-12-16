@@ -54,6 +54,8 @@ pub(super) fn open_with_preview(
     ntfs_mft: bool,
     unicode: bool,
     apparent_only: bool,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    expected_directory: bool,
     publish: &mut dyn FnMut(Option<Snapshot>) -> ControlFlow<()>,
 ) -> Result<Snapshot, FrameError> {
     use zdirstat::loading::SnapshotSource;
@@ -62,12 +64,21 @@ pub(super) fn open_with_preview(
         fs::canonicalize(&expanded).map_err(|error| path_error("resolve", &expanded, error))?;
     let metadata = fs::metadata(&path).map_err(|error| path_error("inspect", &path, error))?;
     if !metadata.is_dir() {
+        if expected_directory {
+            return Err(format!("scan {path:?}: the resolved root changed before scanning").into());
+        }
+        return open_with_options(requested, ntfs_mft, unicode, apparent_only);
+    }
+    if !expected_directory {
         return open_with_options(requested, ntfs_mft, unicode, apparent_only);
     }
     let volume_root = platform::is_volume_root(&path, &metadata)
         .map_err(|error| path_error("check filesystem root for", &path, error))?;
     check_root_access(&path, volume_root, zdirstat::util::elevation::is_elevated)?;
-    let tracker = zdirstat::loading::LoadingTracker::new(zdirstat::loading::LoadingKind::Files);
+    let tracker = zdirstat::loading::LoadingTracker::with_cancellation(
+        zdirstat::loading::LoadingKind::Files,
+        cancelled,
+    );
     let tracker = std::sync::Arc::new(tracker);
     let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
     let mut source = zdirstat::scan::progressive::LoadingScanSource {

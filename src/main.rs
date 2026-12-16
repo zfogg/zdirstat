@@ -1117,6 +1117,9 @@ fn dispatch(
         | ScanMode::LocalExisting
         | ScanMode::ServerRefresh
         | ScanMode::LocalScan => {
+            let cooperative_cancel = show_cli_preview
+                && mode == ScanMode::LocalScan
+                && local_input::expand_home(root).is_ok_and(|path| path.is_dir());
             let preview = show_cli_preview
                 .then(|| {
                     cli_preview::CliPreview::new(
@@ -1129,11 +1132,13 @@ fn dispatch(
                         } else {
                             zdirstat::loading::LoadingKind::RemoteIndex
                         },
+                        cooperative_cancel,
                     )
                 })
                 .flatten();
             let result = if let Some(mut preview) = preview {
                 let mut preview_error = None;
+                let cancellation = preview.cancellation_token();
                 let result = {
                     let mut publish = |snapshot: Option<Snapshot>| match match snapshot {
                         Some(snapshot) => preview.draw(&snapshot),
@@ -1169,11 +1174,16 @@ fn dispatch(
                                 .is_some_and(|v| v == "mft"),
                             glyphs == Glyphs::Utf8,
                             metric == ByteMetric::Apparent,
+                            cancellation.clone(),
+                            cooperative_cancel,
                             &mut publish,
                         )
                     }
                 };
                 drop(preview);
+                if cancellation.load(std::sync::atomic::Ordering::Acquire) {
+                    return ExitCode::from(130);
+                }
                 match preview_error {
                     Some(error) => Err(error),
                     None => result,

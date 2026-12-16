@@ -26,6 +26,8 @@ use zdirstat::{
 
 pub struct CliPreview {
     active: Arc<AtomicBool>,
+    interrupted: Arc<AtomicBool>,
+    cooperative_active: Arc<AtomicBool>,
     metric: ByteMetric,
     age: AgeSource,
     glyphs: Glyphs,
@@ -42,21 +44,31 @@ impl CliPreview {
         glyphs: Glyphs,
         appearance: Appearance,
         kind: zdirstat::loading::LoadingKind,
+        cooperative_cancel: bool,
     ) -> Option<Self> {
         let active = Arc::new(AtomicBool::new(false));
         let on_interrupt = Arc::clone(&active);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&interrupted);
+        let cooperative_active = Arc::new(AtomicBool::new(cooperative_cancel));
+        let cooperative = Arc::clone(&cooperative_active);
         // This one-shot CLI owns its process. Restore the user's screen even
         // when Ctrl+C terminates it while a network request is in flight.
         ctrlc::set_handler(move || {
+            cancel.store(true, Ordering::Release);
             let _guard = zdirstat::loading::terminal_output_guard();
             if on_interrupt.swap(false, Ordering::AcqRel) {
                 let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
             }
-            std::process::exit(130);
+            if !cooperative.load(Ordering::Acquire) {
+                std::process::exit(130);
+            }
         })
         .ok()?;
         Some(Self {
             active,
+            interrupted,
+            cooperative_active,
             metric,
             age,
             glyphs,
@@ -67,7 +79,18 @@ impl CliPreview {
         })
     }
 
+    pub fn cancellation_token(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.interrupted)
+    }
+
+    pub fn interrupted(&self) -> bool {
+        self.interrupted.load(Ordering::Acquire)
+    }
+
     pub fn draw(&mut self, snapshot: &Snapshot) -> Result<(), FrameError> {
+        if self.interrupted() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "preview interrupted").into());
+        }
         // Source generations each have their own gate; keep a single limit
         // across retries so a revision change cannot cause a redraw burst.
         self.gate.changed();
@@ -80,6 +103,9 @@ impl CliPreview {
             }
         }
         let _guard = zdirstat::loading::terminal_output_guard();
+        if self.interrupted() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "preview interrupted").into());
+        }
         let stdout = io::stdout();
         let mut out = stdout.lock();
         if !self.active.load(Ordering::Acquire) {
@@ -197,5 +223,6 @@ impl Drop for CliPreview {
         if self.active.swap(false, Ordering::AcqRel) {
             let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
         }
+        self.cooperative_active.store(false, Ordering::Release);
     }
 }

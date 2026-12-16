@@ -80,6 +80,9 @@ Provisional totals omit unknown identities and objects beyond the 250,000-object
 or 64 MiB path budgets; affected frames are labeled partial. If more than 64
 unavailable paths or 1 MiB of their paths need to be tracked, the provisional
 map clears while the scan and progress display continue.
+For an interactive local scan, Ctrl+C restores the terminal and cooperatively
+stops the worker, allowing its private preview to be removed before exit.
+Forced process termination can still leave temporary files behind.
 Interactive server `--refresh-index` reads show only the new scan's provisional
 results, including bounded directory-page previews for large scans. A refresh
 whose final result exceeds the CLI snapshot limit still needs the TUI's paged
