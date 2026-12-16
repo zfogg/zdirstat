@@ -25,15 +25,20 @@ const WAIT: Duration = Duration::from_secs(12);
 
 #[tokio::test]
 async fn slow_extra_preview_page_keeps_verified_first_page() {
-    check_extra_preview_page(true).await;
+    check_extra_preview_page(0).await;
 }
 
 #[tokio::test]
 async fn inconsistent_extra_preview_page_is_rejected() {
-    check_extra_preview_page(false).await;
+    check_extra_preview_page(1).await;
 }
 
-async fn check_extra_preview_page(slow: bool) {
+#[tokio::test]
+async fn forbidden_extra_preview_page_is_reported() {
+    check_extra_preview_page(2).await;
+}
+
+async fn check_extra_preview_page(mode: u8) {
     let temp = tempfile::tempdir().unwrap();
     let root = dunce::canonicalize(temp.path()).unwrap();
     let mut preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
@@ -70,7 +75,7 @@ async fn check_extra_preview_page(slow: bool) {
             .unwrap()
             .unwrap(),
     );
-    if !slow {
+    if mode == 1 {
         second.page.reference_at += Duration::from_secs(1);
     }
     let routes = Router::new().route(
@@ -81,12 +86,16 @@ async fn check_extra_preview_page(slow: bool) {
                 let second = second.clone();
                 async move {
                     if request.after.is_some() {
-                        if slow {
+                        if mode == 0 {
                             tokio::time::sleep(Duration::from_millis(500)).await;
                         }
-                        Json(second)
+                        if mode == 2 {
+                            (axum::http::StatusCode::FORBIDDEN, Json(second))
+                        } else {
+                            (axum::http::StatusCode::OK, Json(second))
+                        }
                     } else {
-                        Json(first)
+                        (axum::http::StatusCode::OK, Json(first))
                     }
                 }
             },
@@ -114,13 +123,18 @@ async fn check_extra_preview_page(slow: bool) {
         limit: 1,
     };
     let (request, result) = crate::api::bounded_preview_page(&client, request, None).await;
-    if slow {
+    if mode == 0 {
         let page = result.unwrap().unwrap();
         assert_eq!(page.page.children.len(), 1);
         assert!(page.page.next.is_some());
         assert!(crate::api::valid_preview_batch(&request, &page));
-    } else {
+    } else if mode == 1 {
         assert!(matches!(result, Err(crate::api::Error::Protocol(_))));
+    } else {
+        assert!(matches!(
+            result,
+            Err(crate::api::Error::Response { status: 403, .. })
+        ));
     }
     server.abort();
 }

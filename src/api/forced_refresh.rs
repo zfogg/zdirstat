@@ -922,10 +922,10 @@ pub(crate) async fn bounded_preview_page(
                 .min((PREVIEW_DISPLAY_LIMIT - page.page.children.len()) as u32);
             let incoming = match client.preview_directory(&next).await {
                 Ok(incoming) => incoming,
-                Err(error @ super::Error::Protocol(_)) => return Err(error),
                 // A revision may expire during a live scan. Retain the
                 // already verified page and report its remaining cursor.
-                Err(_) => break,
+                Err(error) if error.watermark_changed() => break,
+                Err(error) => return Err(error),
             };
             if !super::bridge::proxy::valid_preview_page(&next, &incoming)
                 || incoming.page.directory != page.page.directory
