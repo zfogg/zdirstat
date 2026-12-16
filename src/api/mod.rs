@@ -4,9 +4,19 @@ pub mod bridge;
 mod candidate_sessions;
 mod client;
 pub(crate) mod codec;
+pub mod direct_changes;
+pub mod direct_live;
+pub mod direct_mft;
+pub(crate) mod direct_preview;
+pub mod direct_snapshot;
+pub mod direct_supervisor;
+pub(crate) mod direct_traversal_stage;
 mod forced_refresh;
+pub(crate) use forced_refresh::{bounded_preview_page, valid_preview_batch};
 mod foreground;
+mod freshness_session;
 mod listener;
+mod local_direct;
 mod local_index;
 mod local_refresh;
 mod scoped_search;
@@ -38,12 +48,20 @@ pub use candidate_sessions::{
     CandidateRankToken, CandidateRules, CandidateSearchRequest, CandidateSearchStart,
     CandidateSearchToken, CandidateSession, CandidateSessionRef, CandidateSessionStart,
 };
-pub use client::{Client, Error, Subscription};
-pub use forced_refresh::{ForcedRefreshUpdate, stream_forced_refresh};
+pub use client::{
+    Client, DirectDirectoryHandle, DirectDirectoryPager, DirectSubscription, Error, Subscription,
+};
+pub use direct_preview::{load_fresh_direct, load_fresh_direct_with_preview};
+pub(crate) use forced_refresh::stream_initial_scan_browsing;
+pub use forced_refresh::{
+    ForcedRefreshResult, ForcedRefreshUpdate, PreviewBrowse, stream_forced_refresh,
+    stream_forced_refresh_browsing, stream_forced_refresh_paged,
+};
 pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
+pub use local_direct::{LocalDirectMft, LocalDirectMftSource};
 pub use local_index::{LocalDirectory, LocalIndex};
-pub use server::{Api, PublishError};
+pub use server::{Api, BridgeDirectReservation, PublishError};
 
 use std::{
     path::{Path, PathBuf},
@@ -75,6 +93,13 @@ pub struct ClientOverrides {
 pub trait Refresh: Send + Sync + 'static {
     fn roots(&self) -> Vec<PathBuf>;
     fn request(&self, root: &Path) -> RefreshReply;
+    /// Read a bounded provisional page from a separate indexer, if present.
+    fn preview_page(
+        &self,
+        _request: PreviewDirectoryRequest,
+    ) -> Result<PreviewDirectoryPage, String> {
+        Err("preview unavailable".into())
+    }
     /// Queue a new root scan after admission and return its unique preview generation.
     fn force(&self, _root: &Path, _completion: ReconcileCompletion) -> Option<u64> {
         None
@@ -155,7 +180,79 @@ pub struct Progress {
     pub observed: u64,
     pub issues: u64,
     pub message: Option<String>,
+    /// File or MFT progress when supplied by the indexer. Older peers omit it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loading: Option<crate::loading::LoadingProgress>,
 }
+
+impl Progress {
+    /// Adapt a compatible wire progress message to the local display phase.
+    pub fn display_loading(&self) -> Option<crate::loading::LoadingProgress> {
+        let mut loading = self.loading?;
+        if loading.kind == crate::loading::LoadingKind::Files
+            && self
+                .message
+                .as_deref()
+                .is_some_and(|message| message.starts_with(CATCH_UP_MESSAGE))
+        {
+            loading.kind = crate::loading::LoadingKind::RecheckingFiles;
+        }
+        Some(loading)
+    }
+}
+
+impl From<crate::daemon::Progress> for Progress {
+    fn from(progress: crate::daemon::Progress) -> Self {
+        let phase = if progress.committing {
+            RefreshPhase::Committing
+        } else if progress.active {
+            RefreshPhase::Scanning
+        } else if progress.error.is_some() {
+            RefreshPhase::Failed
+        } else {
+            RefreshPhase::Complete
+        };
+        let mut message = match (progress.error, progress.issue_examples) {
+            (Some(error), Some(examples)) => {
+                let details = examples.strip_prefix("Scan issues: ").unwrap_or(&examples);
+                if details.is_empty() || error.contains(details) {
+                    Some(error)
+                } else {
+                    Some(format!("{error}. {examples}"))
+                }
+            }
+            (error, examples) => error.or(examples),
+        };
+        let mut loading = progress.loading;
+        if progress.committing
+            && let Some(activity) =
+                loading.filter(|loading| loading.kind == crate::loading::LoadingKind::SavingIndex)
+        {
+            let detail = format!("Database work: {}", activity.completed);
+            message = Some(match message {
+                Some(message) => format!("{message}. {detail}"),
+                None => detail,
+            });
+            loading = None;
+        }
+        if progress.active && progress.catch_up {
+            message = Some(match message {
+                Some(message) => format!("{CATCH_UP_MESSAGE}. {message}"),
+                None => CATCH_UP_MESSAGE.to_owned(),
+            });
+        }
+        Self {
+            root: progress.root,
+            phase,
+            observed: progress.observed,
+            issues: progress.issues,
+            message,
+            loading,
+        }
+    }
+}
+
+pub(crate) const CATCH_UP_MESSAGE: &str = "Rechecking previously visited directories";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RootStatus {
@@ -203,6 +300,25 @@ pub(crate) fn mutation_path_in_scope(root: &Path, path: &Path) -> bool {
 pub struct RootRequest {
     #[serde(with = "codec::path")]
     pub root: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScopedSnapshotRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    #[serde(with = "codec::path")]
+    pub scope: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ScopedSnapshotAtRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    #[serde(with = "codec::path")]
+    pub scope: PathBuf,
+    /// Reject a snapshot from a different committed index revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<Revision>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -327,6 +443,43 @@ pub struct DirectoryPage {
     pub previous: Option<EntryId>,
 }
 
+/// A bounded page from one provisional scan attempt, never a cleanup authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewDirectoryRequest {
+    pub instance: String,
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub generation: u64,
+    pub epoch: u64,
+    pub revision: Revision,
+    pub directory: Option<EntryId>,
+    pub after: Option<EntryId>,
+    pub before: Option<EntryId>,
+    pub limit: u32,
+}
+
+/// A provisional directory page and its same-revision ancestry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewDirectoryPage {
+    pub page: DirectoryPage,
+    pub ancestors: Vec<IndexedEntry>,
+}
+
+/// Identifies an ephemeral, paged scan view within a service instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewDescriptor {
+    pub epoch: u64,
+    pub revision: Revision,
+    /// Files observed and sized in this scan attempt.
+    #[serde(default)]
+    pub files_sized: u64,
+    /// Files found so far; this can grow until discovery completes.
+    #[serde(default)]
+    pub files_found: u64,
+    #[serde(default)]
+    pub discovery_complete: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitChunkRequest {
     pub revision: Revision,
@@ -393,6 +546,8 @@ pub enum StreamEvent {
         #[serde(with = "codec::path")]
         root: PathBuf,
         snapshot: Option<Box<SnapshotData>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paged: Option<PreviewDescriptor>,
         #[serde(default)]
         problem: Option<String>,
     },
@@ -578,5 +733,42 @@ mod root_status_tests {
         );
         assert_eq!(seen.lock().unwrap().len(), 2);
         server.abort();
+    }
+}
+
+#[cfg(test)]
+mod commit_activity_tests {
+    #[test]
+    fn daemon_commit_activity_preserves_wire_compatibility() {
+        let root = std::path::PathBuf::from("root");
+        let progress = crate::daemon::Progress {
+            root: root.clone(),
+            path: root,
+            active: true,
+            committing: true,
+            observed: 42,
+            issues: 1,
+            last_completed: None,
+            error: None,
+            issue_examples: Some("Scan issues: unavailable".into()),
+            catch_up: false,
+            loading: Some(crate::loading::LoadingProgress {
+                kind: crate::loading::LoadingKind::SavingIndex,
+                completed: 5,
+                total: None,
+            }),
+        };
+        let progress = super::Progress::from(progress);
+        assert_eq!(progress.phase, super::RefreshPhase::Committing);
+        assert_eq!(progress.observed, 42);
+        assert!(progress.loading.is_none());
+        assert!(
+            progress
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Database work: 5")
+        );
+        assert!(serde_json::to_string(&progress).is_ok());
     }
 }

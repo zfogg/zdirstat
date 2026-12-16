@@ -17,6 +17,17 @@ pub trait IncrementalSnapshotSource {
     fn snapshot(&mut self) -> io::Result<Option<Snapshot>>;
 }
 
+#[derive(Debug)]
+pub(crate) struct IndexPreviewLimit;
+
+impl std::fmt::Display for IndexPreviewLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("live index preview exceeded its entry limit")
+    }
+}
+
+impl std::error::Error for IndexPreviewLimit {}
+
 /// Provisional data is bounded independently of the underlying scan.
 pub struct ProgressiveSnapshot {
     nodes: Vec<Node>,
@@ -25,6 +36,7 @@ pub struct ProgressiveSnapshot {
     previous: Option<Snapshot>,
     started: SystemTime,
     limit: usize,
+    indexed: bool,
 }
 impl ProgressiveSnapshot {
     pub fn new(limit: usize) -> Self {
@@ -35,6 +47,7 @@ impl ProgressiveSnapshot {
             previous: None,
             started: SystemTime::now(),
             limit,
+            indexed: false,
         }
     }
     /// Reuse stable IDs from the last committed map when previewing a refresh.
@@ -43,7 +56,50 @@ impl ProgressiveSnapshot {
         preview.previous = Some(previous);
         preview
     }
+    /// Accumulate committed index entries without changing their persistent IDs.
+    /// Directory totals are provisional until the complete snapshot is loaded.
+    pub fn accept_indexed(&mut self, indexed: &crate::index::IndexedEntry) -> io::Result<()> {
+        if !self.indexed && !self.nodes.is_empty() {
+            return Err(io::Error::other("cannot mix scan and index previews"));
+        }
+        self.indexed = true;
+        let mut entry = indexed.entry.clone();
+        if self.paths.contains_key(&entry.path) {
+            return Err(io::Error::other("duplicate path in index preview"));
+        }
+        if self.nodes.len() >= self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                IndexPreviewLimit,
+            ));
+        }
+        let parent = if self.nodes.is_empty() {
+            entry.parent = None;
+            None
+        } else {
+            Some(
+                *self
+                    .paths
+                    .get(entry.path.parent().unwrap_or(Path::new("")))
+                    .ok_or_else(|| io::Error::other("index entry arrived before its parent"))?,
+            )
+        };
+        if entry.kind == EntryKind::Directory {
+            entry.coverage = Coverage::Unobserved;
+        }
+        self.paths.insert(entry.path.clone(), self.nodes.len());
+        self.nodes.push(Node {
+            entry,
+            links: indexed.links,
+            parent,
+            retain_missing: false,
+        });
+        Ok(())
+    }
     fn add(&mut self, observation: &Observation) -> io::Result<()> {
+        if self.indexed {
+            return Err(io::Error::other("cannot mix index and scan previews"));
+        }
         if self.paths.contains_key(&observation.path) {
             return Ok(());
         }
@@ -150,7 +206,9 @@ impl IncrementalSnapshotSource for ProgressiveSnapshot {
             return Ok(None);
         }
         let mut nodes = self.nodes.clone();
-        assign_ids(&mut nodes, self.previous.as_ref())?;
+        if !self.indexed {
+            assign_ids(&mut nodes, self.previous.as_ref())?;
+        }
         account(&mut nodes);
         let now = SystemTime::now();
         let snapshot = Snapshot::new(
@@ -165,7 +223,9 @@ impl IncrementalSnapshotSource for ProgressiveSnapshot {
             self.issues.clone(),
         )
         .map_err(io::Error::other)?;
-        self.previous = Some(snapshot.clone());
+        if !self.indexed {
+            self.previous = Some(snapshot.clone());
+        }
         Ok(Some(snapshot))
     }
 }
@@ -251,6 +311,75 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("limit"));
         assert_eq!(source.snapshot().unwrap().unwrap().entries().len(), 1);
+    }
+
+    #[test]
+    fn indexed_preview_preserves_committed_ids_and_partial_totals() {
+        let root = PathBuf::from(if cfg!(windows) {
+            r"C:\fixture"
+        } else {
+            "/fixture"
+        });
+        let mut scan = ProgressiveSnapshot::new(4);
+        scan.accept(ScanEvent::Observed(&observation(
+            root.clone(),
+            EntryKind::Directory,
+        )))
+        .unwrap();
+        scan.accept(ScanEvent::Observed(&observation(
+            root.join("file"),
+            EntryKind::File,
+        )))
+        .unwrap();
+        let original = scan.snapshot().unwrap().unwrap();
+        let mut entries: Vec<_> = original.entries().cloned().collect();
+        entries.sort_by_key(|entry| entry.path.components().count());
+        entries[0].id = EntryId(41);
+        entries[1].id = EntryId(93);
+        entries[1].parent = Some(EntryId(41));
+        let indexed = |entry: Entry| crate::index::IndexedEntry {
+            entry,
+            links: None,
+            direct_coverage: Coverage::Complete,
+            newest_file_mtime: None,
+            earliest_file_birth: None,
+        };
+        let mut preview = ProgressiveSnapshot::new(4);
+        preview
+            .accept_indexed(&indexed(entries[0].clone()))
+            .unwrap();
+        let first = preview.snapshot().unwrap().unwrap();
+        preview
+            .accept_indexed(&indexed(entries[1].clone()))
+            .unwrap();
+        let second = preview.snapshot().unwrap().unwrap();
+        assert_eq!(first.root().id, EntryId(41));
+        assert_eq!(second.root().id, EntryId(41));
+        assert_eq!(second.root().coverage, Coverage::Unobserved);
+        assert_eq!(second.root().descendants.files, 1);
+        let child = second
+            .entries()
+            .find(|entry| entry.path == root.join("file"))
+            .unwrap();
+        assert_eq!(child.id, EntryId(93));
+        assert_eq!(child.parent, Some(EntryId(41)));
+        let mut limited = ProgressiveSnapshot::new(1);
+        limited
+            .accept_indexed(&indexed(entries[0].clone()))
+            .unwrap();
+        let error = limited
+            .accept_indexed(&indexed(entries[1].clone()))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<IndexPreviewLimit>())
+        );
+        assert!(matches!(
+            second.root().subtree_bytes.apparent,
+            Bytes::Partial(7)
+        ));
     }
 
     #[test]

@@ -27,6 +27,7 @@ clap_builder = { version = "4.6", default-features = false, features = [
   "std",
   "usage",
 ] }
+cpu-time = "1"
 crossterm = "0.29"
 ctrlc = { version = "3", features = ["termination"] }
 dotenvy = "0.15.7"
@@ -51,6 +52,7 @@ mime_guess2 = { version = "=2.3.1", default-features = false }
 notify = "8.2"
 ntfs-mft = "0.1.0"
 opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics", "logs"] }
+os_pipe = "1"
 percent-encoding = "2.3.2"
 pkcs8 = { version = "0.11", features = ["encryption", "pem"] }
 png = "0.18.1"
@@ -59,7 +61,8 @@ ratatui-core = "0.1"
 rawzip = "0.5.3"
 rayon = "1"
 regex = "1"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rolling-file = "0.2"
+rusqlite = { version = "0.43.0", features = ["backup", "blob", "bundled", "hooks"] }
 russh = { version = "0.66.1", default-features = false, features = [
   "ring",
   "cipher-aes-ctr",
@@ -112,11 +115,13 @@ plist = "1"
 windows-service = "0.8"
 clipboard-win = "5.5.0"
 windows-sys = { version = "0.61", features = [
+  "Win32_Globalization",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Storage_FileSystem",
   "Win32_Storage_Vhd",
   "Win32_System_Console",
+  "Win32_System_JobObjects",
   "Win32_System_IO",
   "Win32_System_Ioctl",
   "Win32_System_Com",

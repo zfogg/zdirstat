@@ -20,7 +20,7 @@ use crate::{
 
 use super::{MapInput, cell_aspect, with_terminal_appearance};
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Browse a single page of the indexed directory map at a time.
 pub fn run_indexed_directory(

@@ -24,6 +24,29 @@ const MAX_ANCESTORS: u32 = 4096;
 const MAX_PAGE_ROWS: u32 = 4096;
 pub(super) const MAX_PAYLOAD_BYTES: u32 = 32 * 1024 * 1024;
 
+// A stale directory can be committed before a scan report exists, or shown
+// on a page that does not include that report. Describe the committed state
+// without guessing the underlying OS error.
+pub(crate) fn describe_unreported_gaps<'a>(
+    entries: impl Iterator<Item = &'a Entry>,
+    issues: &mut Vec<ScanIssue>,
+) {
+    let reported: std::collections::HashSet<_> = issues.iter().map(|issue| &issue.path).collect();
+    let capacity = (MAX_SCAN_ISSUES as usize).saturating_sub(issues.len());
+    let added: Vec<_> = entries.filter(|entry| {
+        entry.kind == EntryKind::Directory
+            && entry.stale
+            && entry.coverage != Coverage::Complete
+            && !reported.contains(&entry.path)
+    }).take(capacity).map(|entry| ScanIssue {
+        path: entry.path.clone(),
+        kind: std::io::ErrorKind::Other,
+        message: "directory has stale or incomplete observations; detailed scan error is unavailable in this view".into(),
+    }).collect();
+    drop(reported);
+    issues.extend(added);
+}
+
 fn check_page(limit: u32) -> Result<(), Error> {
     if limit > MAX_PAGE_ROWS {
         return Err(Error::limit("index page", MAX_PAGE_ROWS, "rows"));
@@ -719,6 +742,35 @@ impl Read {
             .transpose()
     }
 
+    /// Return a bounded set of indexed paths for one filesystem object.
+    /// Callers must establish coverage and the source volume before treating
+    /// an empty result as evidence that the object is outside the root.
+    pub(crate) fn paths_for_object(
+        &self,
+        root: &Path,
+        object: ObjectId,
+        limit: u32,
+    ) -> Result<Vec<PathBuf>, Error> {
+        check_page(limit)?;
+        let root = NativePath::new(&normalized(root)?);
+        let key = bincode::serialize(&object)?;
+        PageCommitObjectAliases::builder()
+            .root(&root.0)
+            .object_key(Some(&key))
+            .after(0)
+            .limit(i64::from(limit) + 1)
+            .build()
+            .map_bounded(&self.connection, limit, |row| {
+                let id = EntryId(
+                    u64::try_from(row.id).map_err(|_| Error::Invalid("invalid alias entry ID"))?,
+                );
+                by_id(&self.connection, &root, id)?
+                    .ok_or(Error::Invalid("index alias is missing"))?
+                    .path
+                    .decode()
+            })
+    }
+
     pub fn children(&self, root: &Path, id: EntryId) -> Result<Vec<IndexedEntry>, Error> {
         children(&self.connection, &NativePath::new(&normalized(root)?), id)?
             .into_iter()
@@ -752,6 +804,27 @@ impl Read {
             .build()
             .map_bounded(&self.connection, limit, |row| {
                 record(row.id, row.path, row.parent, &row.data)?.indexed()
+            })
+    }
+
+    /// Visit a bounded ID-ordered page without materializing all its entries.
+    pub(crate) fn visit_entries_after<E: From<Error>>(
+        &self,
+        root: &Path,
+        after: Option<EntryId>,
+        limit: u32,
+        visit: &mut dyn FnMut(IndexedEntry) -> Result<ControlFlow<()>, E>,
+    ) -> Result<(), E> {
+        check_page(limit)?;
+        let root = NativePath::new(&normalized(root)?);
+        let cursor = after.map_or(0, |id| i64::try_from(id.0).unwrap_or(i64::MAX));
+        PageEntries::builder()
+            .root(&root.0)
+            .after(cursor)
+            .limit(limit.into())
+            .build()
+            .visit(&self.connection, |row| {
+                visit(record(row.id, row.path, row.parent, &row.data)?.indexed()?)
             })
     }
 
@@ -958,6 +1031,7 @@ impl Read {
         let root = NativePath::new(&normalized(root)?);
         let mut next = Some(id);
         let mut result = Vec::new();
+        let mut bytes = 0_i64;
         while let Some(id) = next {
             let Some(entry) = by_id(&self.connection, &root, id)? else {
                 break;
@@ -965,6 +1039,20 @@ impl Read {
             if result.len() == MAX_ANCESTORS as usize {
                 return Err(Error::limit("index ancestry", MAX_ANCESTORS, "entries"));
             }
+            let size = bincode::serialized_size(&entry.data)?
+                .checked_add(entry.path.0.len() as u64)
+                .and_then(|size| i64::try_from(size).ok())
+                .ok_or_else(|| {
+                    Error::limit("index ancestry", MAX_PAYLOAD_BYTES, "encoded bytes")
+                })?;
+            if size > i64::from(MAX_PAYLOAD_BYTES) {
+                return Err(Error::limit(
+                    "index ancestry",
+                    MAX_PAYLOAD_BYTES,
+                    "encoded bytes",
+                ));
+            }
+            charge_payload("index ancestry", &mut bytes, size)?;
             next = entry.parent;
             result.push(entry.indexed()?);
         }
@@ -1025,6 +1113,100 @@ impl Read {
         self.snapshot_with(root, |_| Ok(()))
     }
 
+    /// Materialize only a scoped subtree, keeping the source root's scan evidence.
+    pub fn snapshot_scope(&self, root: &Path, scope: &Path) -> Result<Option<Snapshot>, Error> {
+        self.snapshot_scope_with(root, scope, |_| Ok(()))
+    }
+
+    pub(crate) fn snapshot_scope_with(
+        &self,
+        root: &Path,
+        scope: &Path,
+        mut inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
+    ) -> Result<Option<Snapshot>, Error> {
+        let root = normalized(root)?;
+        let scope = normalized(scope)?;
+        if !scope.starts_with(&root) {
+            return Err(Error::Invalid("snapshot scope is outside its indexed root"));
+        }
+        let Some(indexed) = self.by_path(&root, &scope)? else {
+            return Ok(None);
+        };
+        if indexed.entry.kind != EntryKind::Directory {
+            return Err(Error::Invalid("snapshot scope is not a directory"));
+        }
+        let indexed_root_id = indexed.entry.id;
+        let scan = self.completed_scan(&root)?;
+        let initial_without_report = scan.is_none();
+        let root_key = NativePath::new(&root);
+        let reference_at = decode_reference(
+            ReadRootReference::builder()
+                .path(&root_key.0)
+                .build()
+                .one(&self.connection)?,
+        )?;
+        let (times, mut issues) = scan.map_or_else(
+            || {
+                (
+                    SnapshotTimes {
+                        started_at: reference_at,
+                        finished_at: reference_at,
+                        reference_at,
+                    },
+                    Vec::new(),
+                )
+            },
+            |scan| {
+                (
+                    SnapshotTimes {
+                        reference_at,
+                        ..scan.times
+                    },
+                    scan.issues,
+                )
+            },
+        );
+        for scan in self.completed_subtree_scans(&root)? {
+            issues.retain(|issue| !issue.path.starts_with(&scan.path));
+            issues.extend(scan.scan.issues);
+        }
+        issues.retain(|issue| issue.path.starts_with(&scope));
+        let mut entries = Vec::new();
+        let mut bytes = 0_u64;
+        self.visit_query_entries::<Error>(&root, Some(&scope), None, &mut |indexed| {
+            if entries.len() >= MAX_ENTRIES as usize {
+                return Err(Error::limit("scoped snapshot", MAX_ENTRIES, "entries"));
+            }
+            bytes = bytes.saturating_add(bincode::serialized_size(&indexed)?);
+            if bytes > u64::from(MAX_MATERIALIZED_BYTES) {
+                return Err(Error::limit(
+                    "scoped snapshot",
+                    MAX_MATERIALIZED_BYTES,
+                    "bytes",
+                ));
+            }
+            inspect(&indexed)?;
+            let mut entry = indexed.entry;
+            if entry.id == indexed_root_id {
+                entry.parent = None;
+            }
+            entries.push(entry);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if initial_without_report {
+            describe_unreported_gaps(entries.iter(), &mut issues);
+        }
+        Snapshot::new(
+            indexed_root_id,
+            entries,
+            times,
+            ByteAttribution::OncePerObject,
+            issues,
+        )
+        .map(Some)
+        .map_err(Error::Snapshot)
+    }
+
     /// Inspect link evidence while building the same pinned snapshot used by the map.
     pub(crate) fn snapshot_with(
         &self,
@@ -1056,6 +1238,7 @@ impl Read {
             return Ok(None);
         };
         let scan = self.completed_scan(&root.decode()?)?;
+        let initial_without_report = scan.is_none();
         let reference_at = decode_reference(
             ReadRootReference::builder()
                 .path(&root.0)
@@ -1096,6 +1279,9 @@ impl Read {
                 inspect(&indexed)?;
                 Ok(indexed.entry)
             })?;
+        if initial_without_report {
+            describe_unreported_gaps(entries.iter(), &mut issues);
+        }
         Snapshot::new(
             entry.id,
             entries,
@@ -1233,6 +1419,41 @@ impl Read {
 mod tests {
     use super::*;
     use crate::file_type::SuffixRules;
+
+    #[test]
+    fn object_path_lookup_is_root_scoped_and_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let other = temp.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let first = root.join("first");
+        let second = root.join("second");
+        let third = other.join("third");
+        std::fs::write(&first, b"fixture").unwrap();
+        std::fs::hard_link(&first, &second).unwrap();
+        std::fs::hard_link(&first, &third).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let object = read
+            .by_path(&root, &first)
+            .unwrap()
+            .unwrap()
+            .entry
+            .object
+            .unwrap();
+        let mut paths = read.paths_for_object(&root, object, 2).unwrap();
+        paths.sort();
+        assert_eq!(paths, vec![first, second]);
+        assert!(read.paths_for_object(&root, object, 1).is_err());
+        let missing = ObjectId {
+            volume: object.volume,
+            file: object.file.wrapping_add(1),
+        };
+        assert!(read.paths_for_object(&root, missing, 2).unwrap().is_empty());
+    }
 
     #[test]
     fn nested_file_type_reads_only_decode_keys_in_the_browse_subtree() {

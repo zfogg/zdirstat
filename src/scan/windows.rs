@@ -617,6 +617,83 @@ mod tests {
     }
 
     #[test]
+    fn unelevated_service_reports_denied_directory_without_escalating() {
+        if BackupToken::enter().is_ok() {
+            eprintln!("backup privilege is available; unelevated denial test skipped");
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("root");
+        let protected = root.join("protected");
+        fs::create_dir_all(&protected).unwrap();
+        fs::write(protected.join("inside"), b"fixture").unwrap();
+        let mut acl = super::windows_security::DenyAcl::apply(
+            &protected,
+            windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY,
+        )
+        .unwrap();
+        if fs::read_dir(&protected).is_ok() {
+            acl.restore().unwrap();
+            eprintln!("effective token bypasses the test ACL; denial test skipped");
+            return;
+        }
+        let result = std::panic::catch_unwind(|| {
+            let error = match crate::scan::directory_paths(&protected) {
+                Ok(_) => panic!("denied directory unexpectedly opened"),
+                Err(error) => error,
+            };
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().contains("backup access retry failed"));
+            assert_eq!(
+                crate::scan::check_directory_access(&protected)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let root = dunce::canonicalize(&root).unwrap();
+            let index = crate::index::Index::open(directory.path().join("index.sqlite")).unwrap();
+            let handle = crate::daemon::RefreshHandle::new(vec![root.clone()]).unwrap();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let runtime = crate::daemon::Runtime::start_revisions_with_preview(
+                index.clone(),
+                crate::daemon::Settings {
+                    roots: vec![root.clone()],
+                    ntfs_mft: false,
+                    resumable_initial_walk: true,
+                    observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+                    ..crate::daemon::Settings::default()
+                },
+                handle,
+                |_| Ok(()),
+                move |status| {
+                    if !status.active {
+                        let _ = sender.send(status);
+                    }
+                },
+                |_| {},
+            )
+            .unwrap();
+            let status = receiver
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("initial scan did not report its failure");
+            assert!(status.error.is_some());
+            assert!(status.issues > 0);
+            let entry = index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("protected"))
+                .unwrap()
+                .unwrap();
+            assert_ne!(entry.entry.coverage, crate::snapshot::Coverage::Complete);
+            drop(runtime);
+        });
+        acl.restore().unwrap();
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    #[test]
     fn backup_privilege_scans_an_explicitly_denied_directory_when_available() {
         if BackupToken::enter().is_err() {
             eprintln!("SeBackupPrivilege unavailable; elevated ACL test skipped");
@@ -642,6 +719,12 @@ mod tests {
             Err(error) => panic!("unexpected ACL fixture error: {error}"),
         }
         let result = std::panic::catch_unwind(|| {
+            crate::scan::check_directory_access(&protected).unwrap();
+            let names = crate::scan::directory_paths(&protected)
+                .unwrap()
+                .collect::<io::Result<Vec<_>>>()
+                .unwrap();
+            assert!(names.iter().any(|path| path.ends_with("inside")));
             let snapshot = crate::scan::NativeSnapshotProvider
                 .scan(directory.path(), None, |_| ControlFlow::Continue(()))
                 .unwrap();
@@ -661,6 +744,47 @@ mod tests {
                 "{:?}",
                 snapshot.issues()
             );
+
+            // Exercise the actual resumable service path as well as the
+            // foreground scanner. The database is outside the scanned root.
+            let state = tempfile::tempdir().unwrap();
+            let root = dunce::canonicalize(directory.path()).unwrap();
+            let index = crate::index::Index::open(state.path().join("index.sqlite")).unwrap();
+            let handle = crate::daemon::RefreshHandle::new(vec![root.clone()]).unwrap();
+            let runtime = crate::daemon::Runtime::start_revisions_with_preview(
+                index.clone(),
+                crate::daemon::Settings {
+                    roots: vec![root.clone()],
+                    ntfs_mft: false,
+                    resumable_initial_walk: true,
+                    observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+                    ..crate::daemon::Settings::default()
+                },
+                handle,
+                |_| Ok(()),
+                |_| {},
+                |_| {},
+            )
+            .unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let inside = root.join("protected").join("inside");
+            loop {
+                if index
+                    .read()
+                    .unwrap()
+                    .by_path(&root, &inside)
+                    .unwrap()
+                    .is_some()
+                {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "service did not index the protected child"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            drop(runtime);
         });
         acl.restore().unwrap();
         if let Err(panic) = result {

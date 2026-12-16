@@ -33,7 +33,7 @@ pub struct Foreground {
     roots: BTreeSet<PathBuf>,
     pending: Mutex<BTreeSet<PathBuf>>,
     requests: mpsc::SyncSender<Request>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
 }
 
 struct Request {
@@ -51,13 +51,13 @@ impl Foreground {
             roots: roots.into_iter().collect(),
             pending: Mutex::new(BTreeSet::new()),
             requests,
-            stop: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
         });
         (runtime.clone(), ForegroundWorker { runtime, queue })
     }
 
     pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
     }
 }
 
@@ -119,6 +119,20 @@ pub struct ForegroundWorker {
 }
 
 impl ForegroundWorker {
+    fn drive_writer(
+        &self,
+        writer: &mut RevisionIndexWriter,
+        api: &Api,
+        activity: Option<Arc<std::sync::atomic::AtomicU64>>,
+    ) -> crate::index::WriterResult<super::PublishError> {
+        writer.drive_with_activity(
+            Instant::now,
+            |commits| api.publish_revisions(commits),
+            Some(Arc::clone(&self.runtime.stop)),
+            activity,
+        )
+    }
+
     pub fn run(self, index: Index, api: Api) {
         let one = NonZeroUsize::MIN;
         let mut writer = RevisionIndexWriter::new(index.clone(), one, one);
@@ -181,6 +195,7 @@ impl ForegroundWorker {
             observed: 0,
             issues: 0,
             message: None,
+            loading: None,
         };
         let result = self.scan(index, writer, api, &mut progress, path);
         progress.phase = if result.is_ok() {
@@ -216,6 +231,7 @@ impl ForegroundWorker {
             ));
         }
         let mut last_report = Instant::now();
+        let mut counts = crate::loading::ScanCounts::default();
         let root = progress.root.clone();
         let mut subtree = None;
         if let Some(path) = path {
@@ -236,6 +252,9 @@ impl ForegroundWorker {
         let update = index.prepare_scan(&root, subtree, 1, |event| {
             if self.runtime.stop.load(Ordering::Relaxed) {
                 return ControlFlow::Break(());
+            }
+            if let Some(loading) = counts.observe(&event) {
+                progress.loading = Some(loading);
             }
             match event {
                 ScanEvent::Observed(_) => progress.observed += 1,
@@ -258,7 +277,29 @@ impl ForegroundWorker {
         // after the durable write without a second full collection window.
         while let Some(deadline) = writer.next_deadline() {
             thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            let result = writer.drive(Instant::now, |commits| api.publish_revisions(commits));
+            let activity = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let result = thread::scope(|scope| {
+                let (stop, stopped) = mpsc::channel::<()>();
+                let counter = activity.clone();
+                let mut report = progress.clone();
+                scope.spawn(move || {
+                    let mut last = 0;
+                    while matches!(
+                        stopped.recv_timeout(Duration::from_millis(500)),
+                        Err(mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        let current = counter.load(Ordering::Relaxed);
+                        if current != last {
+                            last = current;
+                            report.message = Some(format!("Database work: {current}"));
+                            api.progress(report.clone());
+                        }
+                    }
+                });
+                let result = self.drive_writer(writer, api, Some(activity));
+                let _ = stop.send(());
+                result
+            });
             if let Some(rejected) = result.rejected.into_iter().next() {
                 return Err(rejected.error);
             }
@@ -274,5 +315,37 @@ impl ForegroundWorker {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopping_foreground_refresh_worker_cancels_uncommitted_revision() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"fixture").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let (foreground, worker) = Foreground::new([root.clone()]);
+        let api = Api::new(index.clone(), foreground.clone()).unwrap();
+        let mut writer =
+            RevisionIndexWriter::new(index.clone(), NonZeroUsize::MIN, NonZeroUsize::MIN);
+        let now = Instant::now();
+        writer
+            .try_push(Submission { ticket: 0, update }, now)
+            .unwrap();
+        foreground.stop();
+        std::thread::sleep(crate::utils::batcher::MIN_BATCH_INTERVAL);
+        let result = worker.drive_writer(&mut writer, &api, None);
+        assert!(
+            matches!(result.stages.commit, Some(Err(index::Error::Scan(error))) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        assert_eq!(index.read().unwrap().watermark(), crate::index::Revision(0));
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
     }
 }

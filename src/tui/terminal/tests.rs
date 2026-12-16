@@ -11,6 +11,149 @@ use crate::{
     tui::Glyphs,
 };
 
+#[test]
+fn paged_scan_preview_renders_separately_from_the_interactive_map() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let temp = tempfile::tempdir().unwrap();
+    let committed_root = temp.path().join("committed");
+    let preview_root = temp.path().join("preview");
+    fs::create_dir(&committed_root).unwrap();
+    fs::create_dir(committed_root.join("nested")).unwrap();
+    fs::create_dir(&preview_root).unwrap();
+    fs::write(committed_root.join("existing"), b"old").unwrap();
+    fs::write(preview_root.join("discovered"), b"new").unwrap();
+    let committed = Arc::new(NativeSnapshotProvider.open(&committed_root).unwrap());
+    let preview = Arc::new(
+        NativeSnapshotProvider
+            .open(&preview_root)
+            .unwrap()
+            .with_issue(crate::snapshot::ScanIssue {
+                path: preview_root.clone(),
+                kind: io::ErrorKind::Other,
+                message: super::super::local_scan::PREVIEW_PAGE_LIMIT_MESSAGE.into(),
+            }),
+    );
+    let palette = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::Monochrome,
+    };
+    let mut committed_app = MapApp::shared(
+        committed.clone(),
+        Options::default(),
+        TerminalMapSource::new(palette),
+    );
+    let options = Options {
+        read_only: true,
+        ..Options::default()
+    };
+    let mut preview_app = MapApp::shared(preview, options, TerminalMapSource::new(palette));
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let (left, label, right) = paged_preview_layout(Rect::new(0, 0, 100, 30)).unwrap();
+    terminal
+        .draw(|frame| {
+            draw_paged_preview(
+                frame,
+                &mut committed_app,
+                &mut preview_app,
+                left,
+                label,
+                right,
+                2.0,
+            )
+            .unwrap()
+        })
+        .unwrap();
+    assert_eq!(committed_app.painted.area, Some(left));
+    assert_eq!(preview_app.painted.area, Some(right));
+    assert_eq!(committed_app.snapshot.root().path, committed.root().path);
+    let selected = committed_app.state.selection();
+    committed_app
+        .event(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: right.x + right.width / 2,
+                row: right.y + right.height / 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            left,
+            2.0,
+        )
+        .unwrap();
+    assert_eq!(committed_app.state.selection(), selected);
+    assert!(committed_app.drag.is_none());
+    let text: String = (label.x..label.right())
+        .map(|x| terminal.backend().buffer()[(x, label.y)].symbol())
+        .collect();
+    assert!(text.contains("Scanning preview"));
+    assert!(text.contains("partial directory"));
+    for y in right.bottom() - 2..right.bottom() {
+        assert!(
+            (right.x..right.right()).all(|x| terminal.backend().buffer()[(x, y)].symbol() == " ")
+        );
+    }
+    assert!(preview_matches_displayed_directory(
+        &committed_app,
+        &committed
+    ));
+    assert!(!preview_matches_displayed_directory(
+        &committed_app,
+        &preview_app.snapshot
+    ));
+    let nested = committed
+        .entries()
+        .find(|entry| entry.path.ends_with("nested"))
+        .unwrap()
+        .id;
+    let nested_preview = committed.subtree(nested).unwrap();
+    assert!(committed_app.state.open_directory(&committed, nested));
+    assert!(!preview_matches_displayed_directory(
+        &committed_app,
+        &committed
+    ));
+    assert!(preview_matches_displayed_directory(
+        &committed_app,
+        &nested_preview
+    ));
+    let (top, title, bottom) = paged_preview_layout(Rect::new(0, 0, 35, 14)).unwrap();
+    assert!(top.bottom() <= title.y && title.bottom() <= bottom.y);
+    assert!(paged_preview_layout(Rect::new(0, 0, 20, 5)).is_none());
+}
+
+#[test]
+fn stale_local_view_revokes_cleanup_authority_and_quarantines_marks() {
+    use crate::snapshot::LocalSnapshotProvider;
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("item"), b"data").unwrap();
+    let snapshot = NativeSnapshotProvider.open(temp.path()).unwrap();
+    let entry = snapshot
+        .entries()
+        .find(|entry| entry.path.ends_with("item"))
+        .unwrap();
+    let mark = FilesystemMark::from_snapshot(&snapshot, entry.id, vec![]).unwrap();
+    let authority = crate::cleanup::NativeCleanupRoot::capture(temp.path()).unwrap();
+    let mut workspace = Workspace {
+        trusted_cleanup_roots: vec![authority.clone()],
+        local_scan_authority: Some(LocalScanAuthority {
+            root: authority,
+            ntfs_mft: false,
+        }),
+        ..Workspace::default()
+    };
+    workspace.selection.flag_filesystem(mark);
+    invalidate_stale_local_authority(&mut workspace);
+    assert!(workspace.local_scan_authority.is_none());
+    assert!(workspace.trusted_cleanup_roots.is_empty());
+    assert!(workspace.mark_evidence.is_empty());
+    assert!(workspace.quarantine_all_marks);
+    assert_eq!(workspace.selection.filesystem().len(), 1);
+    assert!(workspace.flags_changed);
+    let stale = snapshot.stale_copy();
+    let plan = workspace
+        .selection
+        .plan(Some(&stale), CleanupMode::Permanent);
+    assert!(plan.rows()[0].blocked.is_some());
+}
+
 mod paged_host_races {
     use super::*;
     use crate::{
@@ -283,6 +426,65 @@ mod paged_host_races {
         );
         assert!(!workspace.initial_preview_feed);
         assert!(live.snapshot.is_none());
+    }
+
+    #[test]
+    fn initial_preview_handoff_keeps_the_selected_nested_root() {
+        let committed = snapshot(true);
+        let provisional = Arc::new(committed.subtree(EntryId(2)).unwrap());
+        let mut map = app(provisional.clone());
+        map.revision = None;
+        let mut app = Some(map);
+        let mut workspace = Workspace {
+            initial_preview_feed: true,
+            ..Workspace::default()
+        };
+        let mut live = LiveView {
+            snapshot: Some(provisional),
+            ..LiveView::default()
+        };
+        let next = view(frame(&committed, EntryId(2), 7));
+        finish_initial_preview(&mut workspace, &mut app, &mut live, &next);
+        let map = app.unwrap();
+        assert_eq!(map.state.root(), EntryId(2));
+        assert_eq!(map.revision, Some(Revision(7)));
+    }
+
+    #[test]
+    fn paged_preview_does_not_replace_committed_identity_or_selection() {
+        let committed = snapshot(true);
+        let provisional = snapshot(true);
+        let page = frame(&committed, EntryId(1), 1);
+        let mut map = app(committed.clone());
+        map.state.select(crate::map::TileId::Entry(EntryId(2)));
+        let mut app = Some(map);
+        let mut workspace = Workspace {
+            paged_view: view(page.clone()),
+            ..Workspace::default()
+        };
+        let mut next = view(page);
+        next.preview = Some((5, provisional));
+        let mut live = LiveView::default();
+        let mut dirty = false;
+        assert!(
+            !accept_paged_view(
+                &mut workspace,
+                &mut app,
+                &mut live,
+                next,
+                "test",
+                &mut dirty
+            )
+            .unwrap()
+        );
+        let map = app.unwrap();
+        assert_eq!(map.revision, Some(Revision(1)));
+        assert_eq!(
+            map.state.selection(),
+            Some(crate::map::TileId::Entry(EntryId(2)))
+        );
+        assert!(workspace.paged_view.preview.is_some());
+        assert!(dirty);
     }
 
     fn wait_until(mut condition: impl FnMut() -> bool) {
@@ -8986,6 +9188,79 @@ fn provisional_index_never_authorizes_native_actions_or_cleanup() {
 }
 
 #[test]
+fn existing_local_index_paged_handoff_reaches_terminal_without_rescan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("indexed"), b"old").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let database = temp.path().join("index.sqlite");
+    let index = crate::index::Index::open(&database).unwrap();
+    let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    let revision = index.commit_revision(&[scan]).unwrap().unwrap();
+    fs::write(root.join("not-indexed"), b"new").unwrap();
+    let feed = LocalScanFeed::start_index_with_limit(root.clone(), database, 1).unwrap();
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let state = output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("local paged index did not reach terminal");
+        if !state.page_loading
+            && state.paged_connected
+            && state.snapshot_children.contains("indexed")
+        {
+            assert!(!state.snapshot_children.contains("not-indexed"));
+            break;
+        }
+    }
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    result
+        .recv_timeout(Duration::from_secs(10))
+        .unwrap()
+        .unwrap();
+    ui.join().unwrap();
+    assert_eq!(index.read().unwrap().watermark(), revision);
+}
+
+#[test]
 fn fresh_local_scan_reaches_indexed_terminal_with_cleanup_authority() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");
@@ -9055,6 +9330,390 @@ fn fresh_local_scan_reaches_indexed_terminal_with_cleanup_authority() {
 }
 
 #[test]
+fn oversized_walk_handoff_reaches_terminal_and_follows_updates() {
+    use crate::api::{Api, Client, Refresh, RefreshReply};
+    use crate::loading::{LoadingKind, LoadingProgress};
+    use crate::tui::local_scan::RemoteFollow;
+
+    struct Fresh(PathBuf);
+    impl Refresh for Fresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir_all(root.join("nested")).unwrap();
+    fs::write(root.join("nested/first"), b"first").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let scope = root.join("nested");
+    let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    index.commit(&[update]).unwrap();
+    let api = Api::new(index.clone(), Arc::new(Fresh(root.clone()))).unwrap();
+    let client = Client::in_process(api.clone());
+    let initial = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(client.existing_index_directory(&scope, &scope, true, true))
+        .unwrap()
+        .unwrap();
+    let placeholder = LocalScanFeed::placeholder(&scope).unwrap();
+    let state = LocalScanView {
+        snapshot: Some(placeholder.clone()),
+        paged_ready: None,
+        remote_revision: None,
+        remote_follow: None,
+        authority: None,
+        progress: LoadingProgress {
+            kind: LoadingKind::RemoteIndex,
+            completed: 0,
+            total: None,
+        },
+        active: true,
+        following: true,
+        problem: None,
+    };
+    let (feed, updates) = LocalScanFeed::fixture(state.clone());
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(placeholder, options, TerminalMapSource::new(palette));
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(100, 30))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let mut handoff = state;
+    handoff.active = false;
+    handoff.remote_follow = Some(RemoteFollow {
+        client: Some(client),
+        root: root.clone(),
+        directory: Some(initial.directory.id),
+        live_canonical: None,
+        direct: None,
+        refresh_probe: None,
+        revision: None,
+        initial: Some(initial),
+    });
+    updates.send_replace(handoff);
+    let wait_for = |revision, needle: &str| {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut last = None;
+        loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap_or_else(|error| {
+                    panic!("paged walk handoff did not reach the terminal: {error}; last={last:?}")
+                });
+            if state.revision == Some(revision)
+                && state.browse_root.as_ref() == Some(&scope)
+                && state.snapshot_children.contains(needle)
+                && state.paged_connected
+            {
+                break;
+            }
+            last = Some(state);
+        }
+    };
+    wait_for(Revision(1), "first");
+    fs::write(scope.join("second"), b"second").unwrap();
+    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    let commit = index.commit(&[update]).unwrap().unwrap();
+    let revision = commit.revision;
+    api.publish(&[commit]).unwrap();
+    wait_for(revision, "second");
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    result
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    ui.join().unwrap();
+}
+
+#[test]
+fn direct_partial_snapshot_and_loading_progress_reach_terminal() {
+    use crate::loading::{LoadingKind, LoadingProgress};
+    use crate::snapshot::{ByteSizes, Bytes, Coverage, EntryId, EntryKind, Snapshot};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let placeholder = LocalScanFeed::placeholder(&root).unwrap();
+    let mut parent = placeholder.root().clone();
+    parent.coverage = Coverage::Partial;
+    parent.subtree_bytes = ByteSizes {
+        apparent: Bytes::Partial(3),
+        allocated: Bytes::Partial(4),
+    };
+    parent.descendants.files = 1;
+    let child = crate::api::direct_mft::ObservedLink {
+        id: 2,
+        parent_id: 1,
+        link: crate::api::direct_mft::LinkIdentity {
+            parent: 1,
+            reference: 2,
+            name: "leaf".into(),
+        },
+        observation: crate::scan::Observation {
+            path: root.join("leaf"),
+            kind: EntryKind::File,
+            object: None,
+            links: Some(1),
+            bytes: ByteSizes {
+                apparent: Bytes::Known(3),
+                allocated: Bytes::Known(4),
+            },
+            observed_at: std::time::SystemTime::UNIX_EPOCH,
+            modified_at: None,
+            created_at: None,
+        },
+    }
+    .into_provisional_indexed()
+    .entry;
+    let snapshot = Arc::new(
+        Snapshot::new(
+            EntryId(1),
+            [parent, child],
+            placeholder.times(),
+            placeholder.attribution(),
+            Vec::new(),
+        )
+        .unwrap(),
+    );
+    let initial = LocalScanView {
+        snapshot: Some(placeholder.clone()),
+        paged_ready: None,
+        remote_revision: None,
+        remote_follow: None,
+        authority: None,
+        progress: LoadingProgress {
+            kind: LoadingKind::RemoteMftDirectory,
+            completed: 0,
+            total: None,
+        },
+        active: true,
+        following: true,
+        problem: None,
+    };
+    let (feed, updates) = LocalScanFeed::fixture(initial.clone());
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(placeholder, options, TerminalMapSource::new(palette));
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(100, 30))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let rendered: String = terminal
+            .backend()
+            .0
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        let _ = finished.send((outcome.map_err(|error| error.to_string()), rendered));
+    });
+    let mut loaded = initial;
+    loaded.snapshot = Some(snapshot);
+    loaded.progress.completed = 1;
+    updates.send_replace(loaded);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        let state = output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("direct snapshot did not render");
+        if state.snapshot_children.contains("leaf") {
+            break;
+        }
+    }
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    let (outcome, rendered) = result.recv_timeout(Duration::from_secs(5)).unwrap();
+    outcome.unwrap();
+    assert!(rendered.contains("Loading server MFT directory entries 1/?"));
+    ui.join().unwrap();
+}
+
+#[test]
+fn invalidated_paged_preview_is_cleared_before_replacement_renders() {
+    use crate::loading::{LoadingKind, LoadingProgress};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("old-generation"), b"old").unwrap();
+    fs::write(root.join("new-generation"), b"new").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let create_preview = |name: &str| {
+        let mut preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        for path in [root.clone(), root.join(name)] {
+            let observation = crate::scan::observe_file(&path).unwrap().0;
+            preview.accept_provisional(&observation).unwrap();
+        }
+        preview.flush().unwrap();
+        preview
+    };
+    let old = create_preview("old-generation");
+    let new = create_preview("new-generation");
+    let placeholder = LocalScanFeed::placeholder(&root).unwrap();
+    let initial = LocalScanView {
+        snapshot: Some(placeholder.clone()),
+        paged_ready: None,
+        remote_revision: None,
+        remote_follow: None,
+        authority: None,
+        progress: LoadingProgress {
+            kind: LoadingKind::Files,
+            completed: 0,
+            total: None,
+        },
+        active: true,
+        following: false,
+        problem: None,
+    };
+    let (feed, updates) = LocalScanFeed::fixture(initial.clone());
+    let (events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui_root = root.clone();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&ui_root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let outcome = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(outcome.map_err(|error| error.to_string()));
+    });
+    let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let state = output
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("TUI observation timed out");
+            if predicate(&state) {
+                return state;
+            }
+        }
+    };
+    let ready =
+        |preview: &crate::index::preview::PreviewIndex| crate::tui::local_scan::PagedLocalReady {
+            database: preview.database(),
+            root: root.clone(),
+            revision: preview.revision(),
+            preview: Some(preview.owner()),
+            database_owner: None,
+            opened: None,
+        };
+    let mut state = initial;
+    state.snapshot = None;
+    state.paged_ready = Some(ready(&old));
+    updates.send_replace(state.clone());
+    wait(&|view| view.local_preview && view.snapshot_children.contains("old-generation"));
+    state.snapshot = Some(placeholder);
+    state.paged_ready = None;
+    state.problem = Some("Reconnecting".into());
+    updates.send_replace(state.clone());
+    wait(&|view| {
+        !view.local_preview
+            && !view.snapshot_children.contains("old-generation")
+            && view.local_scan_problem.is_some()
+    });
+    state.snapshot = None;
+    state.paged_ready = Some(ready(&new));
+    state.problem = None;
+    updates.send_replace(state);
+    let view =
+        wait(&|view| view.local_preview && view.snapshot_children.contains("new-generation"));
+    assert!(!view.snapshot_children.contains("old-generation"));
+    events
+        .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+        .unwrap();
+    assert!(
+        result
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()
+            .is_ok()
+    );
+    ui.join().unwrap();
+}
+
+#[test]
 fn large_local_refresh_handoff_quarantines_preview_marks() {
     use crate::loading::{LoadingKind, LoadingProgress};
     use crate::snapshot::LocalSnapshotProvider;
@@ -9074,6 +9733,8 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
     let initial = LocalScanView {
         snapshot: None,
         paged_ready: None,
+        remote_revision: None,
+        remote_follow: None,
         authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,
@@ -9171,6 +9832,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         revision: disk_preview.revision(),
         preview: Some(disk_preview.owner()),
         database_owner: None,
+        opened: None,
     });
     updates.send_replace(preview.clone());
     let state = wait(&|state| {
@@ -9208,6 +9870,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         revision,
         preview: None,
         database_owner: None,
+        opened: None,
     });
     updates.send_replace(preview);
     let state = wait(&|state| {
@@ -9286,6 +9949,8 @@ fn local_preview_renders_before_actions_are_enabled() {
     let initial = LocalScanView {
         snapshot: None,
         paged_ready: None,
+        remote_revision: None,
+        remote_follow: None,
         authority: None,
         progress: LoadingProgress {
             kind: LoadingKind::Files,

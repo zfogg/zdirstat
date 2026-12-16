@@ -291,6 +291,11 @@ impl Snapshot {
         self
     }
 
+    pub(crate) fn with_issue(mut self, issue: ScanIssue) -> Self {
+        self.issues.push(issue);
+        self
+    }
+
     pub(crate) fn indexed_age(&self, id: EntryId) -> Option<IndexedAge> {
         self.indexed_ages.get(&id).copied()
     }
@@ -319,12 +324,22 @@ impl Snapshot {
         &self.entries[&self.root]
     }
 
+    /// Retain a previously displayed view without treating any of its
+    /// observations as current after its source generation is invalidated.
+    pub(crate) fn stale_copy(&self) -> Self {
+        let mut snapshot = self.clone();
+        for entry in snapshot.entries.values_mut() {
+            entry.stale = true;
+        }
+        snapshot
+    }
+
     pub fn entry(&self, id: EntryId) -> Option<&Entry> {
         self.entries.get(&id)
     }
 
     /// Copy an already-accounted indexed subtree and retain its age evidence.
-    pub(crate) fn subtree(&self, root: EntryId) -> Option<Self> {
+    pub fn subtree(&self, root: EntryId) -> Option<Self> {
         let root_path = self.entry(root)?.path.clone();
         let mut pending = vec![root];
         let mut entries = Vec::new();

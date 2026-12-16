@@ -146,6 +146,13 @@ impl<R: FrameSource> MapApp<'_, R> {
                 }
             }
             Event::Mouse(mouse) if self.options.mouse && self.painted.area == Some(area) => {
+                // A separate provisional pane may be painted next to this map.
+                // Do not begin a committed-map drag from outside its own area.
+                if matches!(mouse.kind, MouseEventKind::Down(_))
+                    && !area.contains(Position::new(mouse.column, mouse.row))
+                {
+                    return Ok(Outcome::Wait);
+                }
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left)
                     && self
                         .painted

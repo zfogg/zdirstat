@@ -34,11 +34,17 @@ mod ntfs_pipeline;
 )]
 pub(crate) use ntfs_pipeline::verified_mft_link_observation;
 mod ntfs_provider;
+#[cfg(windows)]
+pub(crate) use ntfs_provider::full_volume_record_capacity;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[allow(unused_imports, reason = "direct-MFT service source integration")]
+pub(crate) use ntfs_provider::{PinnedScopedIndex, RootVerificationFlow};
 pub mod ntfs_volume;
 mod parallel;
 pub use dust_adapter::DustSnapshotProvider;
 pub mod preview;
 pub mod progressive;
+mod root_preview;
 #[cfg(windows)]
 mod windows_dirinfo;
 #[cfg(windows)]
@@ -151,6 +157,14 @@ pub struct Observation {
     pub observed_at: SystemTime,
     pub modified_at: Option<SystemTime>,
     pub created_at: Option<SystemTime>,
+}
+
+impl Observation {
+    /// Whether this observation supplies a complete apparent size for a file.
+    pub fn has_known_file_size(&self) -> bool {
+        self.kind == EntryKind::File
+            && matches!(self.bytes.apparent, crate::snapshot::Bytes::Known(_))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -788,6 +802,42 @@ impl DirectoryChild {
             metadata,
         }
     }
+}
+
+/// Enumerate paths for resumable scans using the same Windows backup-access
+/// fallback as the foreground scanner. Keep the ordinary path lazy and avoid
+/// prefetching metadata, since the service observes each child separately.
+pub(crate) fn directory_paths(
+    path: &Path,
+) -> io::Result<Box<dyn Iterator<Item = io::Result<PathBuf>>>> {
+    // Listing an empty directory can succeed with read permission alone on
+    // Unix. Require search permission before treating it as fully observed.
+    #[cfg(unix)]
+    fs::metadata(path.join("."))?;
+    match fs::read_dir(path) {
+        Ok(entries) => Ok(Box::new(
+            entries.map(|entry| entry.map(|entry| entry.path())),
+        )),
+        #[cfg(windows)]
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            let parent = path.to_owned();
+            Ok(Box::new(native::read_dir(path)?.map(move |child| {
+                child.map(|child| parent.join(child.name))
+            })))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Check that a Windows scan root can actually be enumerated under the
+/// effective token, including the scanner's backup-privilege retry.
+#[cfg(windows)]
+pub fn check_directory_access(path: &Path) -> io::Result<()> {
+    let mut entries = directory_paths(path)?;
+    if let Some(entry) = entries.next() {
+        entry?;
+    }
+    Ok(())
 }
 
 struct Scan<'a, F> {

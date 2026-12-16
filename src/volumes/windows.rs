@@ -223,6 +223,10 @@ fn mount_paths(volume: &[u16]) -> io::Result<Vec<PathBuf>> {
     }
 }
 
+pub(super) fn available_space(path: &Path) -> io::Result<u64> {
+    space(&wide(path.as_os_str())).map(|space| space.available)
+}
+
 fn space(root: &[u16]) -> io::Result<FilesystemSpace> {
     type QuerySpace = unsafe extern "system" fn(*const u16, *mut DISK_SPACE_INFORMATION) -> i32;
     // SAFETY: Kernel32 is loaded by the process. The NUL-terminated export name identifies QuerySpace.
