@@ -772,7 +772,22 @@ async fn run<F>(
         sender.shutdown();
         // Do not overlap two workers for the same root. Stop remains
         // responsive if a native operation has not returned yet.
+        let stopping_since = tokio::time::Instant::now();
+        let mut reported_stall = false;
         while !worker.is_finished() && !*stop.borrow() {
+            if !reported_stall && stopping_since.elapsed() >= Duration::from_millis(250) {
+                status.send_if_modified(|state| {
+                    if matches!(state, DirectSupervisorStatus::Recovering { .. }) {
+                        false
+                    } else {
+                        *state = DirectSupervisorStatus::Recovering {
+                            message: "waiting for the previous direct MFT worker to stop".into(),
+                        };
+                        true
+                    }
+                });
+                reported_stall = true;
+            }
             if !pause(&mut stop, Duration::from_millis(25)).await {
                 break;
             }
@@ -960,6 +975,60 @@ mod tests {
         fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
             Ok(Vec::new())
         }
+    }
+
+    #[tokio::test]
+    async fn stalled_replacement_reports_recovery_and_shutdown_remains_responsive() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = api::Api::new(index, Arc::new(NoRoots)).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
+        let supervisor = DirectSupervisor::start(api, root, {
+            let wait = wait.clone();
+            move || {
+                let wait = wait.lock().unwrap().take().unwrap();
+                api::direct_mft::spawn_direct_worker(2, move |requests| {
+                    api::direct_mft::serve_direct_requests(
+                        &mut Fake {
+                            generation: 0,
+                            first_valid: Arc::new(AtomicBool::new(true)),
+                        },
+                        requests,
+                    );
+                    let _ = wait.recv();
+                    Ok(())
+                })
+            }
+        });
+        let mut status = supervisor.subscribe();
+        let instance = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let DirectSupervisorStatus::Ready { instance } =
+                    status.borrow_and_update().clone()
+                {
+                    break instance;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let _restart = supervisor.restarter().try_restart(&instance).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(&*status.borrow_and_update(), DirectSupervisorStatus::Recovering { message } if message.contains("previous direct MFT worker")) {
+                    break;
+                }
+                status.changed().await.unwrap();
+            }
+        }).await.expect("stalled worker was not reported");
+        tokio::time::timeout(Duration::from_secs(2), supervisor.shutdown())
+            .await
+            .expect("stalled worker blocked shutdown");
+        release.send(()).unwrap();
     }
 
     #[tokio::test]
