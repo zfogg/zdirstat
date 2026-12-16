@@ -48,6 +48,51 @@ pub(super) fn open_with_options(
     )
 }
 
+/// Render provisional root pages while the same filesystem scan runs.
+pub(super) fn open_with_preview(
+    requested: &Path,
+    ntfs_mft: bool,
+    unicode: bool,
+    apparent_only: bool,
+    publish: &mut dyn FnMut(Option<Snapshot>) -> ControlFlow<()>,
+) -> Result<Snapshot, FrameError> {
+    use zdirstat::loading::SnapshotSource;
+    let expanded = expand_home(requested)?;
+    let path =
+        fs::canonicalize(&expanded).map_err(|error| path_error("resolve", &expanded, error))?;
+    let metadata = fs::metadata(&path).map_err(|error| path_error("inspect", &path, error))?;
+    if !metadata.is_dir() {
+        return open_with_options(requested, ntfs_mft, unicode, apparent_only);
+    }
+    let volume_root = platform::is_volume_root(&path, &metadata)
+        .map_err(|error| path_error("check filesystem root for", &path, error))?;
+    check_root_access(&path, volume_root, zdirstat::util::elevation::is_elevated)?;
+    let tracker = zdirstat::loading::LoadingTracker::new(zdirstat::loading::LoadingKind::Files);
+    let tracker = std::sync::Arc::new(tracker);
+    let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
+    let mut source = zdirstat::scan::progressive::LoadingScanSource {
+        root: path.clone(),
+        ntfs_mft,
+        allow_partial_root: cfg!(windows) && volume_root,
+        apparent_only,
+    };
+    let result = source.load_with_invalidation(tracker.as_ref(), publish);
+    drop(_animation);
+    match result {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) => match error.downcast::<io::Error>() {
+            Ok(error)
+                if error.kind() == io::ErrorKind::Unsupported
+                    && error.to_string() == zdirstat::scan::progressive::PREVIEW_INSIDE_ROOT =>
+            {
+                open_with_options(requested, ntfs_mft, unicode, apparent_only)
+            }
+            Ok(error) => Err(path_error("scan", &path, *error)),
+            Err(error) => Err(format!("scan {path:?}: {error}").into()),
+        },
+    }
+}
+
 pub(super) fn open_observed(
     requested: &Path,
     observe: impl FnMut(&Observation),

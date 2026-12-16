@@ -86,16 +86,17 @@ impl DustSnapshotProvider {
     pub(crate) fn dust_try_open_progressive(
         &self,
         root: &Path,
+        include_allocation: bool,
         cancelled: &std::sync::atomic::AtomicBool,
         progress: &(dyn Fn(&Observation) + Send + Sync),
     ) -> io::Result<Option<Snapshot>> {
         if !telemetry::enabled() {
-            return dust_try_open_inner(root, true, Some(cancelled), Some(progress));
+            return dust_try_open_inner(root, include_allocation, Some(cancelled), Some(progress));
         }
         let operation = telemetry::operation("scan");
         let attached = operation.attach();
         let started = Instant::now();
-        let result = dust_try_open_inner(root, true, Some(cancelled), Some(progress));
+        let result = dust_try_open_inner(root, include_allocation, Some(cancelled), Some(progress));
         let mut counts = [0; 4];
         if let Ok(Some(snapshot)) = &result {
             for entry in snapshot.entries() {

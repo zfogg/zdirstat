@@ -14,7 +14,7 @@ mod file_target;
 pub mod input;
 mod live;
 mod local_scan;
-pub use local_scan::provisional_page_snapshot;
+pub use local_scan::{PREVIEW_PAGE_LIMIT_MESSAGE, provisional_page_snapshot};
 mod map_input;
 mod native_open;
 pub mod paged_interest;

@@ -1094,7 +1094,10 @@ fn dispatch(
     let show_cli_preview = matches!(output, Some(Output::Stdout))
         && matches!(
             mode,
-            ScanMode::ServerExisting | ScanMode::LocalExisting | ScanMode::ServerRefresh
+            ScanMode::ServerExisting
+                | ScanMode::LocalExisting
+                | ScanMode::ServerRefresh
+                | ScanMode::LocalScan
         )
         && io::stdout().is_terminal()
         && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
@@ -1110,9 +1113,24 @@ fn dispatch(
         ScanMode::ServerLive => {
             api_cli::open(config.as_ref().expect("indexed config"), options, root)
         }
-        ScanMode::ServerExisting | ScanMode::LocalExisting | ScanMode::ServerRefresh => {
+        ScanMode::ServerExisting
+        | ScanMode::LocalExisting
+        | ScanMode::ServerRefresh
+        | ScanMode::LocalScan => {
             let preview = show_cli_preview
-                .then(|| cli_preview::CliPreview::new(metric, age_source, glyphs, appearance))
+                .then(|| {
+                    cli_preview::CliPreview::new(
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                        if matches!(mode, ScanMode::LocalScan | ScanMode::ServerRefresh) {
+                            zdirstat::loading::LoadingKind::Files
+                        } else {
+                            zdirstat::loading::LoadingKind::RemoteIndex
+                        },
+                    )
+                })
                 .flatten();
             let result = if let Some(mut preview) = preview {
                 let mut preview_error = None;
@@ -1141,8 +1159,18 @@ fn dispatch(
                             root,
                             Some(&mut publish),
                         )
-                    } else {
+                    } else if mode == ScanMode::LocalExisting {
                         api_cli::open_local_existing_with_preview(options, root, Some(&mut publish))
+                    } else {
+                        local_input::open_with_preview(
+                            root,
+                            options
+                                .get_one::<String>("scan-method")
+                                .is_some_and(|v| v == "mft"),
+                            glyphs == Glyphs::Utf8,
+                            metric == ByteMetric::Apparent,
+                            &mut publish,
+                        )
                     }
                 };
                 drop(preview);
@@ -1165,8 +1193,17 @@ fn dispatch(
                         root,
                         None,
                     )
-                } else {
+                } else if mode == ScanMode::LocalExisting {
                     api_cli::open_local_existing_with_preview(options, root, None)
+                } else {
+                    local_input::open_with_options(
+                        root,
+                        options
+                            .get_one::<String>("scan-method")
+                            .is_some_and(|v| v == "mft"),
+                        glyphs == Glyphs::Utf8,
+                        output.is_some() && metric == ByteMetric::Apparent,
+                    )
                 }
             };
             result.map(|snapshot| (snapshot, None))
@@ -1174,15 +1211,6 @@ fn dispatch(
         ScanMode::LocalRefresh => {
             api_cli::open_local_refreshed(options, root).map(|snapshot| (snapshot, None))
         }
-        ScanMode::LocalScan => local_input::open_with_options(
-            root,
-            options
-                .get_one::<String>("scan-method")
-                .is_some_and(|v| v == "mft"),
-            glyphs == Glyphs::Utf8,
-            output.is_some() && metric == ByteMetric::Apparent,
-        )
-        .map(|snapshot| (snapshot, None)),
     };
     let result = snapshot.and_then(|(snapshot, catch_up)| {
         let rendered = || -> Result<(), FrameError> {

@@ -69,6 +69,12 @@ load. Local `--indexed` reads likewise display provisional previews from either
 the selected index file or direct MFT. Direct-MFT previews use temporary disk
 staging and the CLI's existing snapshot memory limits. Redirected output and
 older-server fallbacks still buffer the snapshot before rendering.
+Interactive local filesystem scans also show provisional root pages as files
+are discovered. The page is bounded and labeled if the root has more children
+than fit; the final result still comes from the completed scan. If the private
+temporary preview database would be inside the scanned root, the CLI uses its
+normal progress display without a map preview so its own staging files cannot
+alter the scan result. This currently includes filesystem-root scans.
 Interactive server `--refresh-index` reads show only the new scan's provisional
 results, including bounded directory-page previews for large scans. A refresh
 whose final result exceeds the CLI snapshot limit still needs the TUI's paged

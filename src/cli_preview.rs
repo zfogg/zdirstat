@@ -31,6 +31,7 @@ pub struct CliPreview {
     glyphs: Glyphs,
     appearance: Appearance,
     frame: usize,
+    kind: zdirstat::loading::LoadingKind,
     gate: TimedGate,
 }
 
@@ -40,6 +41,7 @@ impl CliPreview {
         age: AgeSource,
         glyphs: Glyphs,
         appearance: Appearance,
+        kind: zdirstat::loading::LoadingKind,
     ) -> Option<Self> {
         let active = Arc::new(AtomicBool::new(false));
         let on_interrupt = Arc::clone(&active);
@@ -60,6 +62,7 @@ impl CliPreview {
             glyphs,
             appearance,
             frame: 0,
+            kind,
             gate: TimedGate::new(Duration::from_millis(500), Instant::now()),
         })
     }
@@ -133,18 +136,28 @@ impl CliPreview {
         }
         // The shared loading animation updates this reserved line between frames.
         let progress = zdirstat::loading::LoadingProgress {
-            kind: zdirstat::loading::LoadingKind::RemoteIndex,
+            kind: self.kind,
             completed: snapshot.root().descendants.files,
             total: None,
+        };
+        let limited = snapshot.issues().iter().any(|issue| {
+            issue.message == zdirstat::index::preview::ROOT_PAGE_LIMIT_MESSAGE
+                || issue.message == zdirstat::tui::PREVIEW_PAGE_LIMIT_MESSAGE
+        });
+        let prefix = if limited {
+            &"[page] "[..usize::from(width.saturating_sub(1)).min(7)]
+        } else {
+            ""
         };
         let line = zdirstat::loading::progress_line_for_width(
             progress,
             self.frame,
             matches!(self.glyphs, Glyphs::Utf8),
-            usize::from(width.saturating_sub(1)),
+            usize::from(width.saturating_sub(1)).saturating_sub(prefix.len()),
         );
         self.frame = self.frame.wrapping_add(1);
         execute!(out, MoveTo(0, map_height), Clear(ClearType::CurrentLine))?;
+        out.write_all(prefix.as_bytes())?;
         out.write_all(line.as_bytes())?;
         execute!(out, MoveTo(0, map_height))?;
         out.flush()?;

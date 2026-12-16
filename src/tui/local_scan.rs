@@ -912,7 +912,7 @@ fn reusable_local_stage(
     Ok(complete)
 }
 
-pub(super) const PREVIEW_PAGE_LIMIT_MESSAGE: &str = "Scan preview shows only part of the directory";
+pub const PREVIEW_PAGE_LIMIT_MESSAGE: &str = "Scan preview shows only part of the directory";
 
 pub fn provisional_page_snapshot(
     mut page: crate::api::PreviewDirectoryPage,

@@ -666,7 +666,89 @@ impl PreviewDirectory {
     }
 }
 
+pub const ROOT_PAGE_LIMIT_MESSAGE: &str =
+    "Scan preview shows only the first page of this directory";
+
 impl PreviewIndex {
+    /// Parent selected for a new private foreground preview.
+    pub(crate) fn default_staging_parent() -> io::Result<PathBuf> {
+        #[cfg(windows)]
+        {
+            private_windows::default_parent()
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(std::env::temp_dir())
+        }
+    }
+
+    /// Project one bounded root page while the scan is still in progress.
+    /// The temporary index retains the rest of the discovered tree on disk.
+    pub(crate) fn root_snapshot(
+        &mut self,
+        generation: u64,
+    ) -> io::Result<Option<crate::snapshot::Snapshot>> {
+        let handle = self.publish(generation, Revision(0))?;
+        let Some(page) = handle
+            .directory(None, None, None, crate::api::MAX_QUERY_PAGE)
+            .map_err(io::Error::other)?
+        else {
+            return Ok(None);
+        };
+        let limited = page.next.is_some() || page.previous.is_some();
+        let ages = std::iter::once(&page.directory)
+            .chain(&page.children)
+            .filter(|indexed| indexed.entry.kind == EntryKind::Directory)
+            .map(|indexed| {
+                (
+                    indexed.entry.id,
+                    crate::snapshot::IndexedAge {
+                        modified: indexed.newest_file_mtime,
+                        created: indexed.earliest_file_birth,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut root = page.directory.entry;
+        root.parent = None;
+        root.coverage = Coverage::Partial;
+        let root_id = root.id;
+        let root_path = root.path.clone();
+        let mut entries = Vec::with_capacity(page.children.len() + 1);
+        entries.push(root);
+        for child in page.children {
+            let mut entry = child.entry;
+            if entry.kind == EntryKind::Directory {
+                entry.coverage = Coverage::Partial;
+            }
+            entries.push(entry);
+        }
+        let mut issues = if limited {
+            vec![crate::snapshot::ScanIssue {
+                path: root_path,
+                kind: io::ErrorKind::Other,
+                message: ROOT_PAGE_LIMIT_MESSAGE.into(),
+            }]
+        } else {
+            Vec::new()
+        };
+        crate::index::describe_unreported_gaps(entries.iter(), &mut issues);
+        let times = crate::snapshot::SnapshotTimes {
+            started_at: page.reference_at,
+            finished_at: page.reference_at,
+            reference_at: page.reference_at,
+        };
+        crate::snapshot::Snapshot::new(
+            root_id,
+            entries,
+            times,
+            crate::snapshot::ByteAttribution::OncePerObject,
+            issues,
+        )
+        .map(|snapshot| Some(snapshot.with_indexed_ages(ages)))
+        .map_err(io::Error::other)
+    }
+
     pub fn new(root: PathBuf) -> io::Result<Self> {
         Self::create(root, None)
     }
@@ -1169,6 +1251,39 @@ mod tests {
             modified_at: None,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn root_snapshot_labels_truncated_directory_page() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let mut preview = PreviewIndex::new(root.clone()).unwrap();
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.clone(),
+                EntryKind::Directory,
+            )))
+            .unwrap();
+        for number in 0..=crate::api::MAX_QUERY_PAGE {
+            preview
+                .accept(ScanEvent::Observed(&observed(
+                    root.join(format!("file-{number:04}")),
+                    EntryKind::File,
+                )))
+                .unwrap();
+        }
+        let snapshot = preview.root_snapshot(1).unwrap().unwrap();
+        assert_eq!(
+            snapshot.entries().count(),
+            crate::api::MAX_QUERY_PAGE as usize + 1
+        );
+        assert_eq!(snapshot.root().coverage, Coverage::Partial);
+        assert!(
+            snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.message.contains("first page"))
+        );
     }
 
     #[test]
