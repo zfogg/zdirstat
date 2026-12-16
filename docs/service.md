@@ -92,8 +92,6 @@ use the invoking executable to verify the writer lease before completing. Start
 and restart require the installed executable.
 Reinstalling can restore a missing executable after stopping the registered
 instance and checking its writer lease; existing config and data are retained.
-On Windows, changing an existing system instance's installation directory
-requires uninstalling that registration first.
 Use `--name NAME` on each lifecycle command to manage a separate named instance;
 the default name is `zdirstat`.
 
@@ -124,7 +122,7 @@ directory exceeds 128 files or 64 MiB. Active process logs are retained.
 User configuration is selected in order from `%APPDATA%\zdirstat`,
 `%USERPROFILE%\.config\zdirstat`, and `%USERPROFILE%\.zdirstat`.
 An existing top-level or scope-specific configuration takes precedence over
-an empty directory; otherwise the first existing directory is used.
+an empty directory; when no configuration exists, the AppData location is used.
 
 Build with `make build DEBUG=0`. The service scripts copy a built executable
 into the chosen scope's installation directory and make it the persistent
