@@ -902,6 +902,16 @@ impl PreviewIndex {
         self.accept_provisional_update(observation, true)
     }
 
+    /// A discovered file with metadata errors remains visible but has not
+    /// been sized successfully. Do not confuse partial coverage with a
+    /// successful size observation in the progress counters.
+    pub(crate) fn accept_incomplete(&mut self, observation: &Observation) -> io::Result<()> {
+        if observation.kind == EntryKind::File {
+            self.files_found = self.files_found.saturating_add(1);
+        }
+        self.accept_observation(observation, Coverage::Partial, false)
+    }
+
     /// Repeated observations update metadata without counting another file.
     pub(crate) fn accept_provisional_update(
         &mut self,

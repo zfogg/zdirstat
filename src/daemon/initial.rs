@@ -170,7 +170,7 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
         let Some(builder) = &mut self.builder else {
             return;
         };
-        if let Err(error) = builder.accept_provisional(observation) {
+        if let Err(error) = builder.accept_incomplete(observation) {
             self.fail(error);
         }
     }
@@ -1349,6 +1349,52 @@ mod tests {
             panic!("expected paged root")
         };
         assert!(page.directory(None, None, None, 10).unwrap().is_some());
+    }
+
+    #[test]
+    fn incomplete_file_is_visible_but_not_counted_as_sized() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let good = root.join("good");
+        let incomplete = root.join("incomplete");
+        std::fs::write(&good, b"good").unwrap();
+        std::fs::write(&incomplete, b"incomplete").unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let builder = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let publish = |preview| {
+            sender.send(preview).unwrap();
+        };
+        let mut live = InitialPreview {
+            builder: Some(builder),
+            index: &index,
+            publish: &publish,
+            root: &root,
+            generation: 1,
+            next: Instant::now(),
+            published: false,
+            seeded: false,
+            root_observed: false,
+        };
+        let (root_observation, _) = observe_file(&root).unwrap();
+        live.accept(ScanEvent::Observed(&root_observation));
+        let (good_observation, _) = observe_file(&good).unwrap();
+        live.accept(ScanEvent::FileFound);
+        live.accept(ScanEvent::Observed(&good_observation));
+        let (incomplete_observation, _) = observe_file(&incomplete).unwrap();
+        live.accept_incomplete(&incomplete_observation);
+        live.publish_if_due();
+        let Preview::Paged(page) = receiver.recv().unwrap() else {
+            panic!("expected paged preview")
+        };
+        assert_eq!((page.files_sized, page.files_found), (1, 2));
+        let page = page.directory(None, None, None, 10).unwrap().unwrap();
+        let entry = page
+            .children
+            .iter()
+            .find(|entry| entry.entry.path == incomplete)
+            .unwrap();
+        assert_eq!(entry.direct_coverage, Coverage::Partial);
     }
 
     #[test]
