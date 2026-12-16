@@ -69,10 +69,20 @@ pub(crate) struct DirectTraversalStage {
     since_space_check: usize,
 }
 
-fn storage(error: impl std::fmt::Display) -> Error {
-    Error::Transport(io::Error::other(format!(
-        "temporary direct MFT traversal: {error}"
-    )))
+fn storage(error: impl std::fmt::Display + 'static) -> Error {
+    let source = &error as &dyn std::any::Any;
+    let kind = if let Some(error) = source.downcast_ref::<io::Error>() {
+        error.kind()
+    } else if matches!(source.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(code, _)) if code.code == rusqlite::ErrorCode::DiskFull)
+    {
+        io::ErrorKind::StorageFull
+    } else {
+        io::ErrorKind::Other
+    };
+    Error::Transport(io::Error::new(
+        kind,
+        format!("temporary direct MFT traversal: {error}"),
+    ))
 }
 
 fn check_space(directory: &Path) -> Result<(), Error> {
@@ -542,6 +552,36 @@ mod tests {
             },
         }
         .into_provisional_indexed()
+    }
+
+    #[test]
+    fn sqlite_full_reports_storage_exhaustion() {
+        let temp = tempfile::tempdir().unwrap();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let mut stage =
+            DirectTraversalStage::new(EntryId(1), temp.path(), protected.path()).unwrap();
+        let pages: u32 = stage
+            .connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        stage
+            .connection
+            .pragma_update(None, "max_page_count", pages)
+            .unwrap();
+        let error = (2..10_000)
+            .find_map(|id| {
+                let file = entry(
+                    id,
+                    1,
+                    temp.path().join(format!("file-{id}")),
+                    EntryKind::File,
+                );
+                stage.append(EntryId(1), &[file], 0).err()
+            })
+            .expect("the bounded staging database must fill");
+        assert!(
+            matches!(error, Error::Transport(error) if error.kind() == io::ErrorKind::StorageFull)
+        );
     }
 
     #[test]
