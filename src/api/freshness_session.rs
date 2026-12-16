@@ -586,6 +586,33 @@ mod tests {
             root.clone(),
             index.read().unwrap().root_revision(&root).unwrap(),
             vec![crate::index::Change::MarkStale {
+                path: selected.join("c"),
+                at: std::time::SystemTime::now(),
+            }],
+        );
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let mut verifier = FreshnessSession::new(
+            index.read().unwrap(),
+            root.clone(),
+            revision,
+            Some(selected.clone()),
+        )
+        .unwrap();
+        assert_eq!(verifier.step_with_limit(&cancelled, 2).unwrap().checked, 2);
+        let cursor = verifier.after_path.clone();
+        for _ in 0..2 {
+            assert_eq!(
+                verifier.step_with_limit(&cancelled, 2).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert_eq!(verifier.checked, 2);
+            assert_eq!(verifier.after_path, cursor);
+        }
+
+        let update = crate::index::Update::changes(
+            root.clone(),
+            index.read().unwrap().root_revision(&root).unwrap(),
+            vec![crate::index::Change::MarkStale {
                 path: selected.clone(),
                 at: std::time::SystemTime::now(),
             }],
