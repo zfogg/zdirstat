@@ -820,6 +820,17 @@ pub(crate) fn directory_paths(
     }
 }
 
+/// Check that a Windows scan root can actually be enumerated under the
+/// effective token, including the scanner's backup-privilege retry.
+#[cfg(windows)]
+pub fn check_directory_access(path: &Path) -> io::Result<()> {
+    let mut entries = directory_paths(path)?;
+    if let Some(entry) = entries.next() {
+        entry?;
+    }
+    Ok(())
+}
+
 struct Scan<'a, F> {
     on_event: &'a mut F,
     enclosing: &'a [Entry],

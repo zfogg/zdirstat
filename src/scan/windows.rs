@@ -644,6 +644,12 @@ mod tests {
             };
             assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert!(error.to_string().contains("backup access retry failed"));
+            assert_eq!(
+                crate::scan::check_directory_access(&protected)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
             let root = dunce::canonicalize(&root).unwrap();
             let index = crate::index::Index::open(directory.path().join("index.sqlite")).unwrap();
             let handle = crate::daemon::RefreshHandle::new(vec![root.clone()]).unwrap();
@@ -713,6 +719,7 @@ mod tests {
             Err(error) => panic!("unexpected ACL fixture error: {error}"),
         }
         let result = std::panic::catch_unwind(|| {
+            crate::scan::check_directory_access(&protected).unwrap();
             let names = crate::scan::directory_paths(&protected)
                 .unwrap()
                 .collect::<io::Result<Vec<_>>>()

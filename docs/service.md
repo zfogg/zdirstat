@@ -75,6 +75,8 @@ Manage either scope with `service start`, `stop`, `restart`, and `uninstall`,
 using `--user` or `--system` consistently. System operations require an
 Administrator terminal on Windows or `sudo` on Unix. On Windows press
 Windows+X, then A, and approve the prompt to open an Administrator terminal.
+Windows root preflight uses the same backup-privilege enumeration retry as the
+scanner when the effective token has that privilege.
 Stop and uninstall preserve configuration and index data.
 Stopping during an index transaction cancels and rolls back that uncommitted
 transaction; already committed revisions still finish publication. The next
