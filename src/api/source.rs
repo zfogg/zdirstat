@@ -1335,6 +1335,27 @@ mod direct_page_tests {
             matches!(error.downcast_ref::<io::Error>(), Some(error) if error.kind() == io::ErrorKind::Interrupted)
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let mut cancelled_final = false;
+        let error = source
+            .load(&tracker, &mut |view| {
+                if view
+                    .entries()
+                    .any(|entry| entry.path == root.join("nested/file"))
+                {
+                    cancelled_final = true;
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_err();
+        assert!(cancelled_final, "the final preview was not offered");
+        assert!(
+            matches!(error.downcast_ref::<io::Error>(), Some(error) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        use crate::loading::LoadingSource;
+        assert_eq!(tracker.progress().kind, LoadingKind::RemoteIndex);
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         let mut changed = false;
         let result = source.load(&tracker, &mut |_| {
             if !changed {
