@@ -3195,8 +3195,9 @@ impl LocalScanFeed {
                                     error.downcast_ref::<crate::index::Error>(),
                                     Some(crate::index::Error::LimitExceeded { .. })
                                 ) || error.downcast_ref::<io::Error>().is_some_and(|error| {
-                                    error.to_string()
-                                        == "live index preview exceeded its entry limit"
+                                    error.get_ref().is_some_and(|cause| {
+                                        cause.is::<crate::scan::preview::IndexPreviewLimit>()
+                                    })
                                 })
                             });
                             if limited

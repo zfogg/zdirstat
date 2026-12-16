@@ -17,6 +17,17 @@ pub trait IncrementalSnapshotSource {
     fn snapshot(&mut self) -> io::Result<Option<Snapshot>>;
 }
 
+#[derive(Debug)]
+pub(crate) struct IndexPreviewLimit;
+
+impl std::fmt::Display for IndexPreviewLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("live index preview exceeded its entry limit")
+    }
+}
+
+impl std::error::Error for IndexPreviewLimit {}
+
 /// Provisional data is bounded independently of the underlying scan.
 pub struct ProgressiveSnapshot {
     nodes: Vec<Node>,
@@ -57,8 +68,9 @@ impl ProgressiveSnapshot {
             return Err(io::Error::other("duplicate path in index preview"));
         }
         if self.nodes.len() >= self.limit {
-            return Err(io::Error::other(
-                "live index preview exceeded its entry limit",
+            return Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                IndexPreviewLimit,
             ));
         }
         let parent = if self.nodes.is_empty() {
@@ -351,6 +363,19 @@ mod tests {
             .unwrap();
         assert_eq!(child.id, EntryId(93));
         assert_eq!(child.parent, Some(EntryId(41)));
+        let mut limited = ProgressiveSnapshot::new(1);
+        limited
+            .accept_indexed(&indexed(entries[0].clone()))
+            .unwrap();
+        let error = limited
+            .accept_indexed(&indexed(entries[1].clone()))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert!(
+            error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<IndexPreviewLimit>())
+        );
         assert!(matches!(
             second.root().subtree_bytes.apparent,
             Bytes::Partial(7)
