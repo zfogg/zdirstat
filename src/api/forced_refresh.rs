@@ -677,6 +677,14 @@ async fn stream_forced_refresh_attempt(
                             publish(ForcedRefreshUpdate::Clear);
                             return Err("completed refresh returned a different root".into());
                         }
+                        let visible = match scope {
+                            Some(scope) => crate::query::scope_in_root(scope, &status.root)
+                                .ok_or("requested scope is outside the refreshed root")?,
+                            None => status.root.clone(),
+                        };
+                        if snapshot.entries().any(|entry| entry.stale && entry.path.starts_with(&visible)) {
+                            return Err("refresh retained stale entries; a refreshed-only view is unavailable".into());
+                        }
                         return Ok(ForcedRefreshResult::Snapshot { snapshot, watermark: response.watermark });
                     }
                 }
@@ -752,6 +760,9 @@ async fn stream_forced_refresh_attempt(
                                 if dunce::simplified(&snapshot.root().path) != dunce::simplified(requested) {
                                     publish(ForcedRefreshUpdate::Clear);
                                     return Err("forced refresh preview returned a different root".into());
+                                }
+                                if snapshot.entries().any(|entry| entry.stale) {
+                                    return Err("forced refresh preview contains stale entries".into());
                                 }
                                 publish(ForcedRefreshUpdate::Preview(snapshot));
                             }
@@ -1100,6 +1111,62 @@ mod tests {
                 .is_err()
         );
         assert_eq!(recv.recv().await, Some("clear"));
+    }
+
+    #[tokio::test]
+    async fn completed_forced_refresh_rejects_retained_stale_entries() {
+        struct Completed(PathBuf);
+        impl super::super::Refresh for Completed {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> super::super::RefreshReply {
+                super::super::RefreshReply::Fresh
+            }
+            fn force(
+                &self,
+                _: &Path,
+                completion: super::super::ReconcileCompletion,
+            ) -> Option<u64> {
+                completion.send(Ok(())).unwrap();
+                Some(1)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        index
+            .commit_revision(&[crate::index::Update::changes(
+                root.clone(),
+                revision,
+                vec![crate::index::Change::MarkStale {
+                    path: root.join("file"),
+                    at: SystemTime::now(),
+                }],
+            )])
+            .unwrap();
+        let api = super::super::Api::new(index, Arc::new(Completed(root.clone()))).unwrap();
+        let client = Client::in_process(api);
+        let mut cleared = false;
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            stream_forced_refresh(&client, &root, |update| {
+                if matches!(update, ForcedRefreshUpdate::Clear) {
+                    cleared = true;
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(error.contains("stale"), "{error}");
+        assert!(cleared);
     }
 
     #[tokio::test]
