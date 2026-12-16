@@ -801,6 +801,15 @@ impl LiveView {
                     return format!("{} | {detail}", caption("Refresh failed"));
                 }
                 RefreshPhase::Queued | RefreshPhase::Scanning | RefreshPhase::Committing => {
+                    if progress.phase == RefreshPhase::Committing {
+                        return format!(
+                            "{} | {} observed | {} issues  {}",
+                            caption("Saving index"),
+                            progress.observed,
+                            progress.issues,
+                            crate::loading::animation_icon(frame, unicode)
+                        );
+                    }
                     let catch_up = progress
                         .message
                         .as_deref()

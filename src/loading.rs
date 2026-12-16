@@ -131,7 +131,7 @@ impl ScanCounts {
     }
 }
 
-fn animation_icon(frame: usize, unicode: bool) -> &'static str {
+pub(crate) fn animation_icon(frame: usize, unicode: bool) -> &'static str {
     let icons = if unicode {
         [
             "►···",

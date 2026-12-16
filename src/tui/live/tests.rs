@@ -23,6 +23,30 @@ use crate::{
 
 const WAIT: Duration = Duration::from_secs(12);
 
+#[test]
+fn committing_status_animates_without_claiming_scan_progress() {
+    let view = LiveView {
+        progress: Some(Progress {
+            root: PathBuf::from("."),
+            phase: RefreshPhase::Committing,
+            observed: 42,
+            issues: 0,
+            message: None,
+            loading: Some(crate::loading::LoadingProgress {
+                kind: crate::loading::LoadingKind::Files,
+                completed: 10,
+                total: Some(42),
+            }),
+        }),
+        ..LiveView::default()
+    };
+    let first = view.status_with_loading(None, 0, true);
+    let second = view.status_with_loading(None, 1, true);
+    assert!(first.contains("Saving index | 42 observed"));
+    assert!(!first.contains("Scanning files"));
+    assert_ne!(first, second);
+}
+
 #[tokio::test]
 async fn slow_extra_preview_page_keeps_verified_first_page() {
     check_extra_preview_page(0).await;
