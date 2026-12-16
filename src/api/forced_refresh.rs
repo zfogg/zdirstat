@@ -327,7 +327,10 @@ pub(crate) async fn stream_initial_scan_browsing(
     loop {
         match initial_scan_attempt(client, root, scope, &directory, &mut publish).await {
             Ok(result) => return Ok(result),
-            Err(InitialScanError::Fatal(error)) => return Err(error),
+            Err(InitialScanError::Fatal(error)) => {
+                publish(ForcedRefreshUpdate::Clear);
+                return Err(error);
+            }
             Err(InitialScanError::Retry(error)) => {
                 publish(ForcedRefreshUpdate::Clear);
                 publish(ForcedRefreshUpdate::Problem(format!(
@@ -504,6 +507,29 @@ async fn initial_scan_attempt(
 }
 
 async fn stream_forced_refresh_inner(
+    client: &Client,
+    requested: &Path,
+    mut publish: impl FnMut(ForcedRefreshUpdate),
+    allow_paged: bool,
+    directory: Option<Arc<Mutex<PreviewBrowse>>>,
+    scope: Option<&Path>,
+) -> Result<ForcedRefreshResult, String> {
+    let result = stream_forced_refresh_attempt(
+        client,
+        requested,
+        &mut publish,
+        allow_paged,
+        directory,
+        scope,
+    )
+    .await;
+    if result.is_err() {
+        publish(ForcedRefreshUpdate::Clear);
+    }
+    result
+}
+
+async fn stream_forced_refresh_attempt(
     client: &Client,
     requested: &Path,
     mut publish: impl FnMut(ForcedRefreshUpdate),
@@ -984,6 +1010,96 @@ mod tests {
         fn request(&self, _: &Path) -> super::super::RefreshReply {
             super::super::RefreshReply::Busy
         }
+    }
+
+    #[tokio::test]
+    async fn missing_final_snapshot_clears_a_published_forced_preview() {
+        use crate::{
+            daemon::Preview, scan::NativeSnapshotProvider, snapshot::LocalSnapshotProvider,
+        };
+        use std::sync::Mutex;
+        struct Held {
+            root: PathBuf,
+            completion: Mutex<Option<super::super::ReconcileCompletion>>,
+        }
+        impl super::super::Refresh for Held {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.root.clone()]
+            }
+            fn request(&self, _: &Path) -> super::super::RefreshReply {
+                super::super::RefreshReply::Fresh
+            }
+            fn force(
+                &self,
+                _: &Path,
+                completion: super::super::ReconcileCompletion,
+            ) -> Option<u64> {
+                *self.completion.lock().unwrap() = Some(completion);
+                Some(1)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("fresh"), b"data").unwrap();
+        let root = std::fs::canonicalize(root).unwrap();
+        let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let refresh = Arc::new(Held {
+            root: root.clone(),
+            completion: Mutex::new(None),
+        });
+        let api = super::super::Api::new(index, refresh.clone()).unwrap();
+        let client = Client::in_process(api.clone());
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let requested = root.clone();
+        let task = tokio::spawn(async move {
+            stream_forced_refresh(&client, &requested, |update| match update {
+                ForcedRefreshUpdate::Preview(_) => {
+                    let _ = send.send("preview");
+                }
+                ForcedRefreshUpdate::Clear => {
+                    let _ = send.send("clear");
+                }
+                _ => {}
+            })
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while refresh.completion.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        api.preview(Preview::Snapshot {
+            generation: 1,
+            base: Revision(0),
+            root,
+            snapshot,
+        });
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), recv.recv())
+                .await
+                .unwrap(),
+            Some("preview")
+        );
+        refresh
+            .completion
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(Ok(()))
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(recv.recv().await, Some("clear"));
     }
 
     #[tokio::test]
