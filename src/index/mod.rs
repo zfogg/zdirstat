@@ -1294,6 +1294,74 @@ mod staged_scan_tests {
     }
 
     #[test]
+    fn cancelled_commit_does_not_wait_for_busy_timeout() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let lock = rusqlite::Connection::open(&database).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_flag = cancelled.clone();
+        let (started, ready) = mpsc::sync_channel(1);
+        let (done, result) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let value = writer::commit_revision_with_cancel(
+                &database,
+                [(0, &update)],
+                true,
+                Some(worker_flag),
+            );
+            done.send(value).unwrap();
+        });
+        ready.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        cancelled.store(true, Ordering::Release);
+        let result = result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("cancelled commit waited for the ordinary busy timeout");
+        assert!(
+            matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        worker.join().unwrap();
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(index.read().unwrap().watermark(), Revision(0));
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
+
+        // The cancellable handler must still wait and commit normally when
+        // another writer releases the lock without a stop request.
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let database = index.database_path().to_owned();
+        let worker = std::thread::spawn(move || {
+            writer::commit_revision_with_cancel(
+                &database,
+                [(0, &update)],
+                true,
+                Some(Arc::new(AtomicBool::new(false))),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert!(worker.join().unwrap().unwrap().0.is_some());
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_some());
+    }
+
+    #[test]
     fn staged_partial_directory_retains_old_child_but_replacement_does_not() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");

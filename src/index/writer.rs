@@ -410,6 +410,22 @@ fn commit_inner<'a>(
         check_cancelled(cancelled.as_deref())?;
         let mut connection = connect(database, true, false)?;
         if let Some(flag) = &cancelled {
+            // SQLite's ordinary busy timeout does not invoke its progress
+            // handler. Check shutdown while waiting for a writer lock too.
+            let busy_flag = Arc::clone(flag);
+            let mut started = std::time::Instant::now();
+            connection.busy_handler(Some(move |attempt| {
+                if attempt == 0 {
+                    started = std::time::Instant::now();
+                }
+                if busy_flag.load(Ordering::Acquire)
+                    || started.elapsed() >= std::time::Duration::from_secs(5)
+                {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                !busy_flag.load(Ordering::Acquire)
+            }))?;
             let flag = Arc::clone(flag);
             connection.progress_handler(1000, Some(move || flag.load(Ordering::Acquire)))?;
         }
