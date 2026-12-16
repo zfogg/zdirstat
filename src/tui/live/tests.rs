@@ -556,6 +556,100 @@ async fn ordinary_walk_refresh_reaches_live_feed_before_commit() {
 }
 
 #[tokio::test]
+async fn paged_feed_keeps_provisional_pages_separate_from_committed_frame() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("old"), b"old").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    let revision = index.commit_revision(&[scan]).unwrap().unwrap();
+    let api = Api::new(index, Arc::new(Fresh(vec![root.clone()]))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..ListenerConfig::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = bound
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+    let request = crate::api::DirectoryRequest {
+        root: root.clone(),
+        directory: None,
+        after: None,
+        before: None,
+        limit: 50,
+        watermark: None,
+    };
+    let mut feed =
+        crate::tui::paged_live::PagedFeed::start(client, request, Duration::from_millis(50))
+            .unwrap();
+    let _terminal = feed.drive_test_terminal();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view.connected && view.frame.is_some() {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    let mut preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    let new = root.join("new");
+    fs::write(&new, b"new").unwrap();
+    for path in [&root, &new] {
+        let (observation, issues) = crate::scan::observe_file(path).unwrap();
+        assert!(issues.is_empty());
+        preview
+            .accept(crate::scan::ScanEvent::Observed(&observation))
+            .unwrap();
+    }
+    api.preview(crate::daemon::Preview::Paged(
+        preview.publish(99, revision).unwrap(),
+    ));
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let view = feed.view.borrow_and_update().clone();
+            if view
+                .preview
+                .as_ref()
+                .is_some_and(|(_, snapshot)| snapshot.entries().any(|entry| entry.path == new))
+            {
+                let frame = view.frame.unwrap();
+                assert_eq!(frame.page.watermark, revision);
+                assert!(frame.snapshot.entries().all(|entry| entry.path != new));
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("paged preview was not received");
+    api.preview(crate::daemon::Preview::Clear { generation: 99 });
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if feed.view.borrow_and_update().preview.is_none() {
+                break;
+            }
+            feed.view.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("paged preview was not cleared");
+    drop(feed);
+    server.abort();
+}
+
+#[tokio::test]
 async fn initial_live_feed_renders_paged_scan_updates_and_clears_them() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("root");

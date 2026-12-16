@@ -991,6 +991,8 @@ pub(super) struct PagedSnapshot {
 #[derive(Clone, Default)]
 pub(super) struct PagedView {
     pub frame: Option<Arc<PagedSnapshot>>,
+    /// Uncommitted scan data; never used by the committed identity reducer.
+    pub preview: Option<(u64, Arc<Snapshot>)>,
     /// Generation of an explicitly requested fresh-root baseline.
     pub fresh_root_generation: Option<u64>,
     /// Last ordered stream revision received; the displayed frame may lag.
@@ -1036,6 +1038,7 @@ fn mark_disconnected(view: &mut PagedView) {
         view.connection_epoch = view.connection_epoch.saturating_add(1);
     }
     view.connected = false;
+    view.preview = None;
 }
 
 fn update_catchup(view: &mut PagedView, observed: Revision, replay_to: Revision, admitted: bool) {
@@ -1941,7 +1944,12 @@ pub(super) async fn follow(
         reducer_interest = Some(interest.clone());
         #[cfg(test)]
         proof_gate.set_test_phase(5);
-        let mut stream = match client.subscribe_semantic(revision).await {
+        let subscription = if request_refresh {
+            client.subscribe_preview_semantic(revision).await
+        } else {
+            client.subscribe_semantic(revision).await
+        };
+        let mut stream = match subscription {
             Ok(stream) => stream,
             Err(error) => {
                 mark_disconnected(&mut view);
@@ -1975,10 +1983,51 @@ pub(super) async fn follow(
         let mut reconnect_after_frame = false;
         let mut restart_after_frame = false;
         let mut replay_interests = false;
+        let mut preview_latest = None::<(u64, Revision, u64, Revision)>;
+        let mut preview_generation_seen = None::<u64>;
+        let mut preview_closed = None::<u64>;
+        let mut preview_pending = None::<crate::api::PreviewDirectoryRequest>;
+        let mut preview_task = None::<
+            tokio::task::JoinHandle<(
+                crate::api::PreviewDirectoryRequest,
+                Result<crate::api::PreviewDirectoryPage, crate::api::Error>,
+            )>,
+        >;
+        let mut preview_next = time::Instant::now();
         loop {
             #[cfg(test)]
             proof_gate.set_test_phase(if loading.is_some() { 8 } else { 6 });
             let event = tokio::select! {
+                _ = time::sleep_until(preview_next), if preview_pending.is_some() && preview_task.is_none() => {
+                    let request = preview_pending.take().expect("pending preview");
+                    let client = client.clone();
+                    preview_task = Some(tokio::spawn(async move {
+                        let result = time::timeout(Duration::from_secs(5), client.preview_directory(&request))
+                            .await.unwrap_or(Err(crate::api::Error::Timeout));
+                        (request, result)
+                    }));
+                    preview_next = time::Instant::now() + interval;
+                    continue;
+                }
+                result = async {
+                    match &mut preview_task {
+                        Some(task) => Some(task.await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    preview_task = None;
+                    if let Some(Ok((request, Ok(page)))) = result
+                        && preview_latest == Some((request.generation, observed, request.epoch, request.revision))
+                        && !dirty
+                        && crate::api::bridge::proxy::valid_preview_page(&request, &page)
+                        && let Ok(snapshot) = super::local_scan::provisional_page_snapshot(page)
+                        && dunce::simplified(&snapshot.root().path) == dunce::simplified(&refresh_root)
+                    {
+                        view.preview = Some((request.generation, Arc::new(snapshot)));
+                        proof_gate.publish(&updates, view.clone());
+                    }
+                    continue;
+                }
                 changed = interests.changed() => {
                     if changed.is_err() { return; }
                     replay_interests = true;
@@ -2104,11 +2153,99 @@ pub(super) async fn follow(
                     view.progress = roots.into_iter().find(|progress| {
                         dunce::simplified(&progress.root) == dunce::simplified(&refresh_root)
                     });
+                    if view.progress.as_ref().is_some_and(|progress| {
+                        progress.phase == crate::api::RefreshPhase::Complete
+                    }) {
+                        preview_latest = None;
+                        preview_pending = None;
+                        if let Some(task) = preview_task.take() {
+                            task.abort();
+                        }
+                        view.preview = None;
+                        preview_closed = preview_generation_seen;
+                    }
                     proof_gate.publish(&updates, view.clone());
                 }
-                // Paged views and cleanup proofs consume committed revisions only.
-                Ok(StreamEvent::Preview { .. }) => {}
+                Ok(StreamEvent::Preview {
+                    generation: preview_generation,
+                    instance,
+                    base,
+                    root,
+                    paged,
+                    snapshot: _,
+                    problem,
+                }) => {
+                    if dunce::simplified(&root) != dunce::simplified(&refresh_root)
+                        || base != observed
+                        || dirty
+                    {
+                        continue;
+                    }
+                    if preview_generation_seen.is_some_and(|latest| preview_generation < latest)
+                        || preview_closed.is_some_and(|closed| preview_generation <= closed)
+                    {
+                        continue;
+                    }
+                    preview_generation_seen = Some(preview_generation);
+                    if let Some(descriptor) = paged.filter(|_| problem.is_none()) {
+                        if preview_latest.is_some_and(|(old, _, epoch, revision)| {
+                            old == preview_generation
+                                && (descriptor.epoch, descriptor.revision) < (epoch, revision)
+                        }) {
+                            continue;
+                        }
+                        let key = (
+                            preview_generation,
+                            base,
+                            descriptor.epoch,
+                            descriptor.revision,
+                        );
+                        if preview_latest != Some(key) {
+                            if let Some(task) = preview_task.take() {
+                                task.abort();
+                            }
+                            if preview_latest.is_none_or(|(old, old_base, epoch, _)| {
+                                old != preview_generation
+                                    || old_base != base
+                                    || epoch != descriptor.epoch
+                            }) {
+                                view.preview = None;
+                                proof_gate.publish(&updates, view.clone());
+                            }
+                        }
+                        preview_latest = Some(key);
+                        preview_pending = Some(crate::api::PreviewDirectoryRequest {
+                            instance,
+                            root,
+                            generation: preview_generation,
+                            epoch: descriptor.epoch,
+                            revision: descriptor.revision,
+                            directory: None,
+                            after: None,
+                            before: None,
+                            limit: crate::api::MAX_QUERY_PAGE,
+                        });
+                    } else {
+                        if problem.is_some() {
+                            preview_closed = Some(preview_generation);
+                        }
+                        preview_latest = None;
+                        preview_pending = None;
+                        if let Some(task) = preview_task.take() {
+                            task.abort();
+                        }
+                        view.preview = None;
+                        proof_gate.publish(&updates, view.clone());
+                    }
+                }
                 Ok(event @ (StreamEvent::Commit { .. } | StreamEvent::CommitPaged { .. })) => {
+                    preview_latest = None;
+                    preview_pending = None;
+                    if let Some(task) = preview_task.take() {
+                        task.abort();
+                    }
+                    view.preview = None;
+                    preview_closed = preview_generation_seen;
                     #[cfg(test)]
                     proof_gate.set_test_phase(7);
                     let staged = StagedRevision {
@@ -2285,6 +2422,9 @@ pub(super) async fn follow(
         mark_disconnected(&mut view);
         proof_gate.publish(&updates, view.clone());
         if let Some(task) = loading {
+            task.abort();
+        }
+        if let Some(task) = preview_task {
             task.abort();
         }
         if fresh_root_generation.load(Ordering::SeqCst) != generation {
