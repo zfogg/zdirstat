@@ -1726,7 +1726,20 @@ async fn snapshot(
                         && !entry.entry.stale =>
                 {
                     match read.completed_scan(&indexed)? {
-                        None => None,
+                        None => {
+                            let prior = read.completed_subtree_scan(&indexed, entry.entry.id)?;
+                            if prior.as_ref().is_some_and(|scan| {
+                                dunce::simplified(&scan.path)
+                                    == dunce::simplified(&entry.entry.path)
+                            }) {
+                                read.snapshot_subtree(&indexed, entry.entry.id)?
+                                    .map(|subtree| {
+                                        retained_unobserved_snapshot(subtree, Vec::new())
+                                    })
+                            } else {
+                                None
+                            }
+                        }
                         Some(scan) if scan.issues.is_empty() => read
                             .snapshot_subtree(&indexed, entry.entry.id)?
                             .map(|subtree| retained_unobserved_snapshot(subtree, Vec::new())),
@@ -4351,6 +4364,104 @@ mod tests {
     use super::*;
     use std::{path::Path, thread};
     use tokio::sync::{Notify, oneshot};
+
+    #[tokio::test]
+    async fn unobserved_refresh_retains_a_completed_subtree_without_a_root_report() {
+        use crate::index::{Change, Update};
+        use crate::snapshot::Coverage;
+        use std::ops::ControlFlow;
+
+        struct OneRoot(PathBuf);
+        impl Refresh for OneRoot {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::write(root.join("child/file"), b"retained").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let child = root.join("child");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let observations = [&root, &child]
+            .into_iter()
+            .map(|path| Change::Put {
+                observation: crate::scan::observe_file(path).unwrap().0,
+                coverage: Coverage::Unobserved,
+            })
+            .collect();
+        index
+            .commit_revision(&[Update::changes(root.clone(), Revision(0), observations)])
+            .unwrap();
+        let child_id = index
+            .read()
+            .unwrap()
+            .by_path(&root, &child)
+            .unwrap()
+            .unwrap()
+            .entry
+            .id;
+        let api = Api::new(index.clone(), Arc::new(OneRoot(root.clone()))).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        assert!(client.snapshot(&child).await.unwrap().snapshot.is_none());
+
+        let update = index
+            .scan_subtree(&root, child_id, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let read = index.read().unwrap();
+        assert!(read.completed_scan(&root).unwrap().is_none());
+        assert!(
+            read.completed_subtree_scan(&root, child_id)
+                .unwrap()
+                .is_some()
+        );
+        let revision = read.root_revision(&root).unwrap();
+        drop(read);
+        let observation = crate::scan::observe_file(&child).unwrap().0;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        let data = client.snapshot(&child).await.unwrap().snapshot.unwrap();
+        assert!(data.completed_scan.is_none());
+        assert!(data.entries.iter().all(|entry| entry.stale));
+        assert!(
+            data.entries
+                .iter()
+                .any(|entry| entry.path == child.join("file"))
+        );
+        assert!(
+            data.issues
+                .iter()
+                .any(|issue| issue.path == child && issue.kind == std::io::ErrorKind::WouldBlock)
+        );
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let mut replacement = crate::scan::observe_file(&child).unwrap().0;
+        replacement.object.as_mut().unwrap().file ^= 1;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation: replacement,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        assert!(client.snapshot(&child).await.unwrap().snapshot.is_none());
+        api.stop();
+    }
 
     #[tokio::test]
     async fn unobserved_refresh_serves_prior_snapshot_as_explicitly_stale() {
