@@ -1532,6 +1532,17 @@ mod tests {
             }
         }
 
+        // Diverge the clone without changing the root reference or NTFS
+        // serial. A later scan must not confuse these two generations simply
+        // because their on-disk identifiers originated from the same image.
+        let second_only = second_path.join("second-only.txt");
+        std::fs::write(&second_only, b"different volume contents").unwrap();
+        assert!(!first_path.join("second-only.txt").exists());
+        assert_eq!(
+            native::file_identity(&second_root).unwrap(),
+            Some(first_object)
+        );
+
         let first_device = device_for_immediate_child(&first_root).unwrap();
         let second_device = device_for_immediate_child(&second_root).unwrap();
         assert_ne!(first_device, second_device);
@@ -1554,6 +1565,7 @@ mod tests {
                 native::file_identity(&remapped).unwrap(),
                 Some(first_object)
             );
+            assert!(alias_path.join("second-only.txt").exists());
             assert_eq!(
                 verify_windows_root_path(&first_root, &alias_path, first_object)
                     .unwrap_err()
@@ -1566,6 +1578,7 @@ mod tests {
             // disk-backed stage, even though observations were published.
             alias.remove_last().unwrap();
             alias.push(first_device.clone()).unwrap();
+            assert!(!alias_path.join("second-only.txt").exists());
             let staging = tempfile::tempdir().unwrap();
             let mut observed = false;
             let mut switched = false;
