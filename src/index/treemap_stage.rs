@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::{Error, IndexedEntry, Read};
+use super::{Error, IndexedEntry, Read, Revision};
 use crate::snapshot::{ByteMetric, Bytes, EntryId, EntryKind};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -23,6 +23,7 @@ pub struct TreemapStage {
     root: PathBuf,
     directory: EntryId,
     read: Read,
+    context: TreemapContext,
     metric: ByteMetric,
     max_entries: u32,
     count: u32,
@@ -35,6 +36,14 @@ pub struct TreemapPage {
     pub entries: Vec<IndexedEntry>,
     pub next: Option<EntryId>,
     pub total: u32,
+}
+
+/// Directory rollup and age reference from the same read as every staged page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreemapContext {
+    pub directory: IndexedEntry,
+    pub reference_at: std::time::SystemTime,
+    pub revision: Revision,
 }
 
 fn key(value: Bytes) -> [u8; 8] {
@@ -54,6 +63,11 @@ fn cancelled(cancel: &dyn Fn() -> bool) -> Result<(), Error> {
 }
 
 impl TreemapStage {
+    /// The directory and age reference pinned with this ordering.
+    pub fn context(&self) -> &TreemapContext {
+        &self.context
+    }
+
     /// Release the temporary ordering and return the same pinned read so a
     /// renderer can order another directory without changing snapshots.
     pub fn into_read(self) -> Read {
@@ -80,6 +94,14 @@ impl TreemapStage {
         if entry.entry.kind != EntryKind::Directory {
             return Err(Error::Invalid("treemap target is not a directory"));
         }
+        let reference_at = read
+            .root_reference(&root)?
+            .ok_or(Error::Invalid("treemap root has no reference time"))?;
+        let context = TreemapContext {
+            directory: entry,
+            reference_at,
+            revision: read.watermark(),
+        };
         let file = tempfile::Builder::new()
             .prefix("zdirstat-map-order-")
             .suffix(".sqlite")
@@ -102,6 +124,7 @@ impl TreemapStage {
             root,
             directory,
             read,
+            context,
             metric,
             max_entries,
             count: 0,
@@ -233,6 +256,8 @@ mod tests {
         index.commit_revision(&[update]).unwrap();
         let read = index.read().unwrap();
         let directory = read.by_path(&root, &root).unwrap().unwrap().entry.id;
+        let reference_at = read.root_reference(&root).unwrap().unwrap();
+        let revision = read.watermark();
         let mut stage = TreemapStage::new(
             temp.path(),
             read,
@@ -242,6 +267,9 @@ mod tests {
             100,
         )
         .unwrap();
+        assert_eq!(stage.context().directory.entry.id, directory);
+        assert_eq!(stage.context().reference_at, reference_at);
+        assert_eq!(stage.context().revision, revision);
         assert!(
             matches!(stage.build_step(&|| true), Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
         );
@@ -299,6 +327,8 @@ mod tests {
         index.commit_revision(&[update]).unwrap();
         let newer = index.read().unwrap();
         assert_ne!(stage.read.watermark(), newer.watermark());
+        assert_eq!(stage.context().revision, revision);
+        assert_eq!(stage.context().reference_at, reference_at);
         assert_eq!(stage.page(None, 4, &|| false).unwrap().total, 23);
         let stage_path = stage._file.to_path_buf();
         assert!(stage_path.exists());
