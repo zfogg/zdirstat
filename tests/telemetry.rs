@@ -314,12 +314,11 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
             {
                 assert!(log.time_unix_nano > 0);
                 assert!(log.observed_time_unix_nano >= log.time_unix_nano);
-                if let Some((span, outcome)) = commands.get(&log.trace_id) {
-                    if &log.span_id == span
-                        && attribute(&log.attributes, "operation.outcome") == Some(outcome.as_str())
-                    {
-                        correlated += 1;
-                    }
+                if let Some((span, outcome)) = commands.get(&log.trace_id)
+                    && &log.span_id == span
+                    && attribute(&log.attributes, "operation.outcome") == Some(outcome.as_str())
+                {
+                    correlated += 1;
                 }
             }
         }
