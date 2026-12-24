@@ -268,6 +268,7 @@ async fn stream_remote_index(
     publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
 ) -> Result<crate::index::Revision, Box<dyn std::error::Error + Send + Sync>> {
     let revision = first.watermark;
+    let reference_at = first.reference_at;
     let root_entry = &first.directory.entry;
     if (scope == root && root_entry.parent.is_some())
         || expected_id.is_some_and(|id| root_entry.id != id)
@@ -290,11 +291,13 @@ async fn stream_remote_index(
     preview.accept_indexed(&first.directory)?;
     let mut page = first;
     loop {
-        let directory = page.directory.entry.clone();
+        let indexed_directory = page.directory.clone();
+        let directory = &indexed_directory.entry;
         let mut after = None;
         loop {
             if page.watermark != revision
-                || page.directory.entry != directory
+                || page.reference_at != reference_at
+                || page.directory != indexed_directory
                 || page.children.len() > super::MAX_QUERY_PAGE as usize
                 || page
                     .children
@@ -1401,6 +1404,33 @@ mod direct_page_tests {
             canonical: root.clone(),
         };
         let tracker = crate::loading::LoadingTracker::new(LoadingKind::RemoteIndex);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut inconsistent = runtime
+            .block_on(source.client.directory(&super::super::DirectoryRequest {
+                root: root.clone(),
+                directory: None,
+                after: None,
+                before: None,
+                limit: super::super::MAX_QUERY_PAGE,
+                watermark: Some(revision),
+            }))
+            .unwrap();
+        inconsistent.reference_at += Duration::from_secs(1);
+        let error = runtime
+            .block_on(stream_remote_index(
+                &source.client,
+                &root,
+                &root,
+                None,
+                inconsistent,
+                &tracker,
+                &mut |_| ControlFlow::Continue(()),
+            ))
+            .unwrap_err();
+        assert!(error.to_string().contains("invalid remote index page"));
         let mut previews = Vec::new();
         let snapshot = source
             .load(&tracker, &mut |view| {
