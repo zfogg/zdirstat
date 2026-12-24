@@ -114,11 +114,7 @@ fn verify_windows_root_volume(
 /// that the volume handle is bound to the selected root. This detects stale
 /// raw metadata but does not establish journal continuity.
 #[cfg(windows)]
-#[allow(
-    dead_code,
-    reason = "selected-record validation is wired after scope discovery"
-)]
-fn verify_windows_file_freshness(
+pub(super) fn verify_windows_file_freshness(
     volume: &impl std::os::windows::io::AsHandle,
     observation: &Observation,
 ) -> io::Result<()> {
@@ -1571,6 +1567,10 @@ mod tests {
             .unwrap();
         assert_eq!(old.entry.file_reference.get(), reference);
         assert!(old.entry.is_sparse);
+        let old_evidence =
+            super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut None).unwrap();
+        let old_observation =
+            observation(&sparse_path, &old.entry, &old_evidence, first_object.volume);
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&sparse_alias)
@@ -1585,6 +1585,7 @@ mod tests {
             std::fs::metadata(&sparse_path).unwrap().len(),
             4 * 1024 * 1024 + 1
         );
+        assert!(verify_windows_file_freshness(&first_pinned, &old_observation).is_err());
         let mut inspector = None;
         let error =
             super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector)

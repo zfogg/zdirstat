@@ -122,6 +122,8 @@ pub(super) fn run_scoped_batched<R: Read + Seek, F: Fn() -> io::Result<Volume> +
         open_verified,
         publish,
         || Ok(()),
+        #[cfg(windows)]
+        |observation| ntfs_provider::verify_windows_file_freshness(volume, observation),
     )
 }
 
@@ -140,6 +142,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     open_verified: &F,
     mut publish: impl FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
     before_records: impl FnOnce() -> io::Result<()>,
+    #[cfg(windows)] mut verify_native: impl FnMut(&Observation) -> io::Result<()>,
 ) -> io::Result<()> {
     drop(index);
     let mut jobs = super::ntfs_parallel_discovery::discover(
@@ -153,6 +156,8 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     before_records()?;
     let mut observations: Vec<Option<ScanOutput>> =
         std::iter::repeat_with(|| None).take(jobs.len()).collect();
+    #[cfg(windows)]
+    let mut needs_native = vec![false; jobs.len()];
     let mut ordered = Vec::new();
     ordered
         .try_reserve_exact(jobs.len())
@@ -253,6 +258,12 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                         Some(ScanOutput::Vanished(std::mem::take(&mut job.path), error));
                     continue;
                 }
+                #[cfg(windows)]
+                {
+                    needs_native[position] = !entry.is_directory
+                        && !entry.is_reparse_point
+                        && (entry.is_sparse || entry.is_compressed);
+                }
                 observations[position] =
                     Some(ScanOutput::Observation(ntfs_provider::observation_owned(
                         std::mem::take(&mut job.path),
@@ -272,6 +283,8 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     // verified parent. Keep the directory issue and suppress its subtree;
     // the caller retains prior entries under partial coverage.
     suppress_changed_subtrees(&jobs, &mut observations)?;
+    #[cfg(windows)]
+    verify_scoped_observations(&observations, &needs_native, &mut verify_native)?;
     for observation in &observations {
         let Some(observation) = observation.as_ref() else {
             continue;
@@ -288,6 +301,26 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     for observation in observations.into_iter().flatten() {
         if publish(Event::Processed(observation)).is_break() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+    }
+    Ok(())
+}
+
+/// Only recheck records whose selected parent chain survived verification.
+#[cfg(any(windows, test))]
+fn verify_scoped_observations(
+    observations: &[Option<ScanOutput>],
+    needs_native: &[bool],
+    verify: &mut impl FnMut(&Observation) -> io::Result<()>,
+) -> io::Result<()> {
+    if observations.len() != needs_native.len() {
+        return Err(io::Error::other(
+            "NTFS observation verification plan changed",
+        ));
+    }
+    for (observation, needed) in observations.iter().zip(needs_native) {
+        if *needed && let Some(ScanOutput::Observation(observation)) = observation {
+            verify(observation)?;
         }
     }
     Ok(())
@@ -688,6 +721,20 @@ mod suppression_tests {
             output[3].as_ref(),
             Some(ScanOutput::Observation(_))
         ));
+        let mut verified = Vec::new();
+        verify_scoped_observations(&output, &[true, true, true, true], &mut |entry| {
+            verified.push(entry.path.clone());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(verified, [PathBuf::from("root/keep")]);
+        assert!(verify_scoped_observations(&output, &[true], &mut |_| Ok(())).is_err());
+        assert!(
+            verify_scoped_observations(&output, &[true, true, true, true], &mut |_| {
+                Err(io::Error::other("live metadata changed"))
+            })
+            .is_err()
+        );
     }
 }
 
@@ -764,6 +811,8 @@ mod windows_image_tests {
                     discovery.set(started.elapsed());
                     Ok(())
                 },
+                // An image has no corresponding live filesystem handles.
+                |_| Ok(()),
             )
             .unwrap();
             let elapsed = started.elapsed();
