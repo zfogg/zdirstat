@@ -38,6 +38,13 @@ pub struct TreemapPage {
     pub total: u32,
 }
 
+/// Number of direct children staged; the total is known only at completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreemapProgress {
+    pub processed: u32,
+    pub total: Option<u32>,
+}
+
 /// Directory rollup and age reference from the same read as every staged page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreemapContext {
@@ -63,6 +70,14 @@ fn cancelled(cancel: &dyn Fn() -> bool) -> Result<(), Error> {
 }
 
 impl TreemapStage {
+    /// Return progress without querying or changing the pinned index.
+    pub fn progress(&self) -> TreemapProgress {
+        TreemapProgress {
+            processed: self.count,
+            total: self.complete.then_some(self.count),
+        }
+    }
+
     /// The directory and age reference pinned with this ordering.
     pub fn context(&self) -> &TreemapContext {
         &self.context
@@ -373,9 +388,30 @@ mod tests {
             600,
         )
         .unwrap();
+        assert_eq!(
+            stage.progress(),
+            TreemapProgress {
+                processed: 0,
+                total: None
+            }
+        );
         assert!(!stage.build_step(&|| false).unwrap());
+        assert_eq!(
+            stage.progress(),
+            TreemapProgress {
+                processed: 512,
+                total: None
+            }
+        );
         assert!(stage.page(None, 100, &|| false).is_err());
         assert!(stage.build_step(&|| false).unwrap());
+        assert_eq!(
+            stage.progress(),
+            TreemapProgress {
+                processed: 513,
+                total: Some(513)
+            }
+        );
         let mut ids = Vec::new();
         let mut after = None;
         loop {
