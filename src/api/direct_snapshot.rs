@@ -172,16 +172,27 @@ impl Drop for CancelJob {
 
 /// Keep receiving invalidations while the CPU-bound snapshot is built. A
 /// failed stream cancels and joins the worker before another attempt starts.
-async fn run_snapshot_job<T, F>(stream: &mut Option<StreamTask>, job: F) -> Result<T, Error>
+async fn run_snapshot_job<T, F>(
+    stream: &mut Option<StreamTask>,
+    progress: &dyn LoadingReporter,
+    job: F,
+) -> Result<T, Error>
 where
     T: Send + 'static,
     F: FnOnce(Arc<AtomicBool>) -> Result<T, Error> + Send + 'static,
 {
+    check_loading_cancelled(progress)?;
     let cancel = CancelJob(Arc::new(AtomicBool::new(false)));
     let worker_cancel = cancel.0.clone();
     let mut worker = tokio::task::spawn_blocking(move || job(worker_cancel));
     loop {
         tokio::select! {
+            biased;
+            _ = loading_cancelled(progress) => {
+                cancel.0.store(true, Ordering::Release);
+                let _ = (&mut worker).await;
+                return Err(Error::Cancelled);
+            }
             result = &mut worker => {
                 return result.map_err(|error| Error::Protocol(format!("direct snapshot worker failed: {error}")))?;
             }
@@ -206,6 +217,31 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<(), Error> {
         Err(Error::Cancelled)
     } else {
         Ok(())
+    }
+}
+
+fn check_loading_cancelled(progress: &dyn LoadingReporter) -> Result<(), Error> {
+    if progress.is_cancelled() {
+        Err(Error::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+async fn loading_cancelled(progress: &dyn LoadingReporter) {
+    while !progress.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn cancellable<T>(
+    progress: &dyn LoadingReporter,
+    future: impl std::future::Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    tokio::select! {
+        biased;
+        _ = loading_cancelled(progress) => Err(Error::Cancelled),
+        result = future => result,
     }
 }
 
@@ -358,6 +394,7 @@ pub(crate) async fn visit_existing_observed(
             observer,
             complete: false,
         };
+        check_loading_cancelled(progress)?;
         let result = visit_existing_attempt(client, requested, progress, observer).await;
         match result {
             Ok(()) => {
@@ -374,7 +411,12 @@ pub(crate) async fn visit_existing_observed(
                     completed: 0,
                     total: None,
                 });
-                tokio::time::sleep(SNAPSHOT_RETRY_DELAY.saturating_mul((number + 1) as u32)).await;
+                cancellable(progress, async {
+                    tokio::time::sleep(SNAPSHOT_RETRY_DELAY.saturating_mul((number + 1) as u32))
+                        .await;
+                    Ok(())
+                })
+                .await?;
             }
         }
     }
@@ -406,6 +448,7 @@ async fn visit_existing_attempt(
     observer.attach_stage(stage.clone())?;
     let mut position = 1usize;
     loop {
+        check_loading_cancelled(progress)?;
         let next = stage.lock().map_err(|_| Error::DirectResnapshot)?.next()?;
         let Some((parent, path, _)) = next else { break };
         let mut pager = DirectDirectoryPager::new(
@@ -414,7 +457,8 @@ async fn visit_existing_attempt(
             Some(handle.instance.clone()),
             256,
         )?;
-        while let Some(page) = pager.next_page(client).await? {
+        while let Some(page) = cancellable(progress, pager.next_page(client)).await? {
+            check_loading_cancelled(progress)?;
             if page.entries.iter().any(|item| {
                 item.entry.parent != Some(parent)
                     || item.entry.path.parent() != Some(path.as_path())
@@ -437,15 +481,24 @@ async fn visit_existing_attempt(
                 .ok_or_else(|| Error::Protocol("direct MFT traversal position overflow".into()))?;
         }
     }
-    client
-        .verify_direct_mft_root(&handle.root, &handle.instance)
-        .await?;
-    while !observer.finish_batch(256)? {
+    cancellable(
+        progress,
+        client.verify_direct_mft_root(&handle.root, &handle.instance),
+    )
+    .await?;
+    loop {
+        check_loading_cancelled(progress)?;
+        if observer.finish_batch(256)? {
+            break;
+        }
         tokio::task::yield_now().await;
     }
-    client
-        .verify_direct_mft_root(&handle.root, &handle.instance)
-        .await?;
+    cancellable(
+        progress,
+        client.verify_direct_mft_root(&handle.root, &handle.instance),
+    )
+    .await?;
+    check_loading_cancelled(progress)?;
     progress.finish();
     Ok(())
 }
@@ -463,6 +516,7 @@ where
     Fut: std::future::Future<Output = Result<T, Error>>,
 {
     for number in 0..SNAPSHOT_ATTEMPTS {
+        check_loading_cancelled(progress)?;
         match attempt().await {
             Err(Error::DirectResnapshot) if number + 1 < SNAPSHOT_ATTEMPTS => {
                 progress.set_progress(LoadingProgress {
@@ -470,9 +524,16 @@ where
                     completed: 0,
                     total: None,
                 });
-                tokio::time::sleep(delay.saturating_mul((number + 1) as u32)).await;
+                cancellable(progress, async {
+                    tokio::time::sleep(delay.saturating_mul((number + 1) as u32)).await;
+                    Ok(())
+                })
+                .await?;
             }
-            result => return result,
+            result => {
+                check_loading_cancelled(progress)?;
+                return result;
+            }
         }
     }
     unreachable!("snapshot attempts is nonzero")
@@ -487,7 +548,8 @@ where
     Fut: std::future::Future<Output = Result<Option<super::DirectDirectoryHandle>, Error>>,
 {
     let handle = loop {
-        match resolve().await {
+        check_loading_cancelled(progress)?;
+        match cancellable(progress, resolve()).await {
             Ok(Some(handle)) => break handle,
             Ok(None) => return Err(Error::DirectUnavailable),
             Err(Error::DirectStarting { entries_inspected }) => {
@@ -496,7 +558,11 @@ where
                     completed: entries_inspected,
                     total: None,
                 });
-                tokio::time::sleep(Duration::from_millis(100)).await
+                cancellable(progress, async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(())
+                })
+                .await?
             }
             Err(error) => return Err(error),
         }
@@ -593,6 +659,7 @@ async fn load_mode(
             tokio::pin!(page);
             let page = loop {
                 tokio::select! {
+                    _ = loading_cancelled(progress) => return Err(Error::Cancelled),
                     result = &mut page => break result?,
                     result = async { match &mut stream { Some(task) => Some((&mut task.0).await), None => std::future::pending().await } } => {
                         let Some(result) = result else { unreachable!() };
@@ -636,9 +703,11 @@ async fn load_mode(
                     && let Some((generation, revision, handle, snapshot)) =
                         observer.snapshot_since(shown)?
                 {
-                    client
-                        .verify_direct_mft_root(&handle.root, &handle.instance)
-                        .await?;
+                    cancellable(
+                        progress,
+                        client.verify_direct_mft_root(&handle.root, &handle.instance),
+                    )
+                    .await?;
                     if observer.generation() != generation {
                         return Err(Error::DirectResnapshot);
                     }
@@ -664,9 +733,11 @@ async fn load_mode(
     // Snapshot construction builds its own identity index. Do not retain the
     // traversal set while calculating aggregates and freezing the result.
     drop(ids);
-    client
-        .verify_direct_mft_root(&handle.root, &handle.instance)
-        .await?;
+    cancellable(
+        progress,
+        client.verify_direct_mft_root(&handle.root, &handle.instance),
+    )
+    .await?;
     // On the CLI's current-thread runtime, give the stream reader a chance
     // to process already-ready frames before taking the pending updates.
     tokio::task::yield_now().await;
@@ -682,15 +753,17 @@ async fn load_mode(
     apply_pending_updates(&mut entries, updates)?;
     let root_id = handle.id;
     let continuity = handle.continuity;
-    let snapshot = run_snapshot_job(&mut stream, move |cancel| {
+    let snapshot = run_snapshot_job(&mut stream, progress, move |cancel| {
         materialize(root_id, entries, parents, started, continuity, &cancel)
     })
     .await?;
     // Materializing a large tree can take time, too. Do not publish a view
     // whose generation was revoked while calculating its aggregates.
-    client
-        .verify_direct_mft_root(&handle.root, &handle.instance)
-        .await?;
+    cancellable(
+        progress,
+        client.verify_direct_mft_root(&handle.root, &handle.instance),
+    )
+    .await?;
     tokio::task::yield_now().await;
     if let Some(task) = stream.as_mut()
         && task.0.is_finished()
@@ -702,6 +775,7 @@ async fn load_mode(
     // A newer observation after materialization cannot be represented by the
     // already-built snapshot. Return an explicit resnapshot error.
     ensure_no_pending_updates(&pending)?;
+    check_loading_cancelled(progress)?;
     progress.finish();
     Ok(snapshot)
 }
@@ -930,6 +1004,7 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_job_receives_invalidation_and_joins_cancelled_worker() {
+        let progress = crate::loading::LoadingTracker::new(LoadingKind::LocalMftDirectory);
         let (started, ready) = tokio::sync::oneshot::channel();
         let (exited, done) = tokio::sync::oneshot::channel();
         let mut stream = Some(StreamTask(tokio::spawn(async move {
@@ -938,7 +1013,7 @@ mod tests {
         })));
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            run_snapshot_job(&mut stream, move |cancel| {
+            run_snapshot_job(&mut stream, &progress, move |cancel| {
                 started.send(()).unwrap();
                 while !cancel.load(Ordering::Acquire) {
                     std::thread::park_timeout(Duration::from_millis(1));
@@ -958,7 +1033,8 @@ mod tests {
         let (started, ready) = tokio::sync::oneshot::channel();
         let (exited, done) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            run_snapshot_job(&mut None, move |cancel| {
+            let progress = crate::loading::LoadingTracker::new(LoadingKind::LocalMftDirectory);
+            run_snapshot_job(&mut None, &progress, move |cancel| {
                 started.send(()).unwrap();
                 while !cancel.load(Ordering::Acquire) {
                     std::thread::park_timeout(Duration::from_millis(1));
@@ -977,7 +1053,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn requested_cancellation_joins_snapshot_worker_before_return() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let tracker = crate::loading::LoadingTracker::with_cancellation(
+            LoadingKind::LocalMftDirectory,
+            cancelled.clone(),
+        );
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = exited.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            run_snapshot_job(&mut None, &tracker, move |stop| {
+                started.send(()).unwrap();
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+                worker_exited.store(true, Ordering::Release);
+                Err::<(), _>(Error::Cancelled)
+            })
+            .await
+        });
+        ready.await.unwrap();
+        cancelled.store(true, Ordering::Release);
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(exited.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
     async fn finished_legacy_stream_does_not_cancel_snapshot_job() {
+        let progress = crate::loading::LoadingTracker::new(LoadingKind::LocalMftDirectory);
         let (started, ready) = tokio::sync::oneshot::channel();
         let released = Arc::new(AtomicBool::new(false));
         let stream_released = released.clone();
@@ -988,7 +1096,7 @@ mod tests {
         })));
         let result = tokio::time::timeout(
             Duration::from_secs(2),
-            run_snapshot_job(&mut stream, move |cancel| {
+            run_snapshot_job(&mut stream, &progress, move |cancel| {
                 started.send(()).unwrap();
                 while !released.load(Ordering::Acquire) {
                     check_cancelled(&cancel)?;
@@ -1212,6 +1320,79 @@ mod tests {
                 total: None,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_direct_wait_drops_pending_request_without_retrying() {
+        use crate::loading::LoadingTracker;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let tracker = Arc::new(LoadingTracker::with_cancellation(
+            LoadingKind::RemoteMftRoot,
+            cancelled.clone(),
+        ));
+        let dropped = Arc::new(AtomicBool::new(false));
+        struct DropMarker(Arc<AtomicBool>);
+        impl Drop for DropMarker {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let marker = dropped.clone();
+        let progress = tracker.clone();
+        let job = tokio::spawn(async move {
+            let mut started = Some(started);
+            wait_for_directory(
+                || {
+                    let marker = marker.clone();
+                    let started = started.take();
+                    async move {
+                        let _marker = DropMarker(marker);
+                        if let Some(started) = started {
+                            let _ = started.send(());
+                        }
+                        std::future::pending::<
+                            Result<Option<super::super::DirectDirectoryHandle>, Error>,
+                        >()
+                        .await
+                    }
+                },
+                progress.as_ref(),
+            )
+            .await
+        });
+        ready.await.unwrap();
+        cancelled.store(true, Ordering::Release);
+        let result = tokio::time::timeout(Duration::from_secs(1), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn cancelled_direct_visit_invalidates_its_observer() {
+        use crate::loading::LoadingTracker;
+        struct Observer(AtomicBool);
+        impl DirectReadObserver for Observer {
+            fn begin(&self, _: &super::super::DirectDirectoryHandle) -> Result<(), Error> {
+                panic!("cancelled visit began")
+            }
+            fn page(&self, _: &[crate::index::IndexedEntry]) -> Result<(), Error> {
+                panic!("cancelled visit read a page")
+            }
+            fn invalidate(&self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let progress = LoadingTracker::with_cancellation(LoadingKind::LocalMftRoot, cancelled);
+        let observer = Observer(AtomicBool::new(false));
+        let client = Client::new("http://127.0.0.1:1", None, None).unwrap();
+        let result = visit_existing_observed(&client, Path::new("/"), &progress, &observer).await;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert!(observer.0.load(Ordering::Acquire));
     }
 
     #[tokio::test]

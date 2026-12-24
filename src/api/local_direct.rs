@@ -99,7 +99,7 @@ impl LocalDirectMftSource {
             .build()?;
         let reporter = LocalProgress(progress);
         let client = direct.client();
-        let result = runtime.block_on(cancel_on_request(&reporter, async {
+        let result = runtime.block_on(async {
             match preview.as_deref_mut() {
                 Some(preview) => {
                     super::direct_snapshot::load_existing_with_preview(
@@ -114,7 +114,7 @@ impl LocalDirectMftSource {
                     super::direct_snapshot::load_existing(&client, direct.root(), &reporter).await
                 }
             }
-        }));
+        });
         result.map_err(|error| {
             if matches!(error, super::Error::Cancelled) {
                 return io::Error::new(io::ErrorKind::Interrupted, "local MFT read cancelled").into();
@@ -122,23 +122,6 @@ impl LocalDirectMftSource {
             let reason = direct.failure().unwrap_or_else(|| error.to_string());
             format!("cannot read local MFT for {:?}: {reason}. If raw volume access requires elevated privileges, use --server HOST --indexed with an elevated service", self.root).into()
         })
-    }
-}
-
-async fn wait_for_cancel(progress: &dyn crate::loading::LoadingReporter) {
-    while !progress.is_cancelled() {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-}
-
-async fn cancel_on_request<T>(
-    progress: &dyn crate::loading::LoadingReporter,
-    future: impl std::future::Future<Output = Result<T, super::Error>>,
-) -> Result<T, super::Error> {
-    tokio::select! {
-        biased;
-        _ = wait_for_cancel(progress) => Err(super::Error::Cancelled),
-        result = future => result,
     }
 }
 
@@ -230,10 +213,7 @@ impl Drop for LocalDirectMft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::{Arc, atomic::AtomicBool};
 
     #[test]
     fn cancelled_local_direct_source_clears_preview_before_opening_volume() {
@@ -258,34 +238,6 @@ mod tests {
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::Interrupted
-        );
-    }
-
-    #[tokio::test]
-    async fn cancellation_drops_the_in_flight_local_direct_read() {
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let tracker = crate::loading::LoadingTracker::with_cancellation(
-            crate::loading::LoadingKind::LocalMftRoot,
-            cancelled.clone(),
-        );
-        let temporary = tempfile::tempdir().unwrap();
-        let path = temporary.path().to_owned();
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let trigger = tokio::spawn(async move {
-            ready.await.unwrap();
-            cancelled.store(true, Ordering::Release);
-        });
-        let result = cancel_on_request(&tracker, async move {
-            let _owner = temporary;
-            let _ = started.send(());
-            std::future::pending::<Result<(), super::super::Error>>().await
-        })
-        .await;
-        trigger.await.unwrap();
-        assert!(matches!(result, Err(super::super::Error::Cancelled)));
-        assert!(
-            !path.exists(),
-            "cancelled read retained its temporary owner"
         );
     }
 }
