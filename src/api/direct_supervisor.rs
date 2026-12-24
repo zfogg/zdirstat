@@ -1495,7 +1495,15 @@ mod tests {
         client.verify_direct_mft_root(&root, &second).await.unwrap();
         assert_eq!(count.load(Ordering::Acquire), 2);
         supervisor.shutdown().await;
-        assert_eq!(active.load(Ordering::Acquire), 0);
+        // Shutdown signals the source but does not wait for a native call to
+        // return. It must nevertheless retire this cooperative worker.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while active.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("direct worker did not stop after supervisor shutdown");
     }
 
     #[tokio::test]
