@@ -390,6 +390,7 @@ impl JournalWatch {
                     continue;
                 }
                 let path = self.path(record);
+                let resolved = path.is_some();
                 if reason.contains(Reason::RENAME_NEW_NAME)
                     && !path.as_deref().is_some_and(&excluded)
                     && !self.events.outside_scope(
@@ -403,15 +404,27 @@ impl JournalWatch {
                     // retains its old parent, needed for directory moves.
                     let _old_name = self.journal.match_rename(record);
                 }
-                if let Some(event) = self.events.translate_scoped(
-                    &self.root,
-                    reason,
-                    record.file_id.as_u128(),
-                    record.file_attributes,
-                    path,
-                    &excluded,
-                    &|path, id| Self::verified_link_count(path, id, self.root_volume),
-                )? {
+                let event = self
+                    .events
+                    .translate_scoped(
+                        &self.root,
+                        reason,
+                        record.file_id.as_u128(),
+                        record.file_attributes,
+                        path,
+                        &excluded,
+                        &|path, id| Self::verified_link_count(path, id, self.root_volume),
+                    )
+                    .inspect_err(|_| {
+                        // Do not log filenames or identifiers. The reason and
+                        // attributes distinguish unresolvable deletion, rename,
+                        // and metadata records without weakening invalidation.
+                        eprintln!(
+                            "zdirstat: NTFS journal record rejected (reason={:#x}, attributes={:#x}, path_resolved={resolved})",
+                            reason.bits(), record.file_attributes
+                        );
+                    })?;
+                if let Some(event) = event {
                     visit(event);
                 }
             }
