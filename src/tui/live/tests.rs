@@ -89,12 +89,31 @@ fn preview_is_uncommitted_and_reset_is_generation_fenced() {
     replica.publish(&mut state, &updates);
     assert!(view.borrow().snapshot.is_some());
     assert_eq!(view.borrow().revision, None);
+    assert!(!replica.preview(&mut state, &root, &root, 6, Revision(0), Some(data.clone())));
+    assert_eq!(state.preview.as_ref().unwrap().0, 7);
     replica.preview(&mut state, &root, &root, 6, Revision(0), None);
     replica.publish(&mut state, &updates);
     assert!(view.borrow().snapshot.is_some());
     replica.preview(&mut state, &root, &root, 7, Revision(0), None);
     replica.publish(&mut state, &updates);
     assert!(view.borrow().snapshot.is_none());
+    assert!(!replica.preview(&mut state, &root, &root, 6, Revision(0), Some(data.clone())));
+    assert!(
+        state.preview.is_none(),
+        "an older snapshot revived a cleared preview"
+    );
+    assert!(replica.preview(&mut state, &root, &root, 7, Revision(0), Some(data.clone())));
+    assert_eq!(
+        state.preview.as_ref().unwrap().0,
+        7,
+        "fallback can reuse its generation"
+    );
+    replica.preview(&mut state, &root, &root, 8, Revision(0), None);
+    assert!(
+        state.preview.is_none(),
+        "a newer clear must remove an older preview"
+    );
+    assert!(!replica.preview(&mut state, &root, &root, 7, Revision(0), Some(data.clone())));
     replica.dirty = true;
     replica.preview(&mut state, &root, &root, 8, Revision(0), Some(data.clone()));
     assert!(state.preview.is_none());
@@ -106,6 +125,8 @@ fn preview_is_uncommitted_and_reset_is_generation_fenced() {
         state.preview.is_none(),
         "a stale preview replaced a newer revision"
     );
+    assert!(replica.preview(&mut state, &root, &root, 6, Revision(1), Some(data.clone())));
+    assert_eq!(state.preview.as_ref().unwrap().0, 6);
     replica.preview(&mut state, &root, &root, 10, Revision(1), Some(data));
     replica.publish(&mut state, &updates);
     assert_eq!(view.borrow().revision, None);
