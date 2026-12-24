@@ -257,37 +257,6 @@ fn visit_prior_records(
     check_cancelled()
 }
 
-#[cfg(test)]
-mod scoped_cancel_tests {
-    use super::*;
-    use std::ops::ControlFlow;
-
-    #[test]
-    fn cancellation_after_visiting_scope_stops_even_without_descendants() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path().join("root");
-        std::fs::create_dir(&root).unwrap();
-        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
-        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
-        index.commit(&[update]).unwrap();
-        let read = index.read().unwrap();
-        let cancelled = AtomicBool::new(false);
-        let result = visit_prior_records(
-            &read,
-            &NativePath::new(&root),
-            &root,
-            &|| check_cancelled(Some(&cancelled)),
-            |_| {
-                cancelled.store(true, Ordering::Release);
-                Ok(())
-            },
-        );
-        assert!(
-            matches!(result, Err(Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted)
-        );
-    }
-}
-
 fn retain_staged_prior(
     stage: &super::staging::DiskTree,
     read: &Read,
@@ -1647,4 +1616,35 @@ fn fold(
         rollup.contribution = rollup.contribution.map(incomplete);
     }
     Ok(rollup)
+}
+
+#[cfg(test)]
+mod scoped_cancel_tests {
+    use super::*;
+    use std::ops::ControlFlow;
+
+    #[test]
+    fn cancellation_after_visiting_scope_stops_even_without_descendants() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        let read = index.read().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let result = visit_prior_records(
+            &read,
+            &NativePath::new(&root),
+            &root,
+            &|| check_cancelled(Some(&cancelled)),
+            |_| {
+                cancelled.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(result, Err(Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+    }
 }
