@@ -1564,22 +1564,20 @@ async fn first_snapshot(
         // otherwise a successful, still-empty probe immediately times out.
         let active_past_deadline = std::sync::atomic::AtomicBool::new(false);
         let fetch = async {
-            if let Some(tracker) = tracker {
-                let report = |completed, total| {
-                    activity.send_replace(completed);
-                    if completed > 0 && Instant::now() >= deadline {
-                        active_past_deadline.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+            let report = |completed, total| {
+                activity.send_replace(completed);
+                if completed > 0 && Instant::now() >= deadline {
+                    active_past_deadline.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(tracker) = tracker {
                     tracker.update(
                         zdirstat::loading::LoadingKind::RemoteIndexBytes,
                         completed,
                         total,
                     );
-                };
-                client.snapshot_with_progress(root, &report).await
-            } else {
-                client.snapshot(root).await
-            }
+                }
+            };
+            client.snapshot_with_progress(root, &report).await
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         match zdirstat::loading::timeout_on_inactivity(remaining, idle_timeout, activity_rx, fetch)
@@ -1870,6 +1868,12 @@ mod tests {
 
     #[tokio::test]
     async fn active_empty_snapshot_download_preserves_time_for_next_stream() {
+        for show_progress in [true, false] {
+            check_active_empty_snapshot_download(show_progress).await;
+        }
+    }
+
+    async fn check_active_empty_snapshot_download(show_progress: bool) {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
@@ -1946,7 +1950,7 @@ mod tests {
                 &root,
                 Revision(0),
                 Duration::from_millis(900),
-                Some(&tracker),
+                show_progress.then_some(&tracker),
             ),
         )
         .await
