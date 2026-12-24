@@ -928,11 +928,21 @@ mod tests {
                 .find(|entry| entry.path == *path)
                 .unwrap();
             assert_eq!(
-                (entry.kind, entry.object, entry.observed_bytes),
-                *expected,
+                (entry.kind, entry.object, entry.observed_bytes.apparent),
+                (expected.0, expected.1, expected.2.apparent),
                 "{}",
                 path.display()
             );
+            match (entry.observed_bytes.allocated, expected.2.allocated) {
+                // The scoped root uses its native directory observation;
+                // whole-volume MFT records may only supply a lower bound.
+                (Bytes::Partial(actual), Bytes::Known(native))
+                    if entry.kind == EntryKind::Directory =>
+                {
+                    assert!(actual <= native, "{}", path.display());
+                }
+                (actual, expected) => assert_eq!(actual, expected, "{}", path.display()),
+            }
         }
         assert!(
             staged_accounting
