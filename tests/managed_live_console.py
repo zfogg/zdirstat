@@ -364,9 +364,11 @@ def cleanup_review(binary, endpoint, root):
                 if "--expect-frozen-block" in sys.argv[4:]:
                     if (
                         not folder.is_dir()
+                        or (folder / "nested.bin").read_bytes() != b"folder" * 128
                         or first.read_bytes() != b"a" * 512
                         or second.read_bytes() != b"b" * 256
-                        or not late.is_file()
+                        or late.read_bytes() != b"late file created after review"
+                        or control.read_bytes() != b"control"
                     ):
                         raise AssertionError(
                             "a file changed while the frozen review was blocked"
