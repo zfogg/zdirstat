@@ -12,7 +12,7 @@ use crate::snapshot::{
 };
 
 /// Data needed to label a map, including whether its unknown count is complete.
-pub trait TerminalMapView {
+pub trait MapView {
     fn entry(&self, id: EntryId) -> Option<&Entry>;
     fn display_path<'a>(&'a self, entry: &'a Entry) -> &'a std::path::Path;
     fn reference_at(&self) -> std::time::SystemTime;
@@ -20,7 +20,7 @@ pub trait TerminalMapView {
     fn unknown_count(&self, layout: &Layout) -> Option<usize>;
 }
 
-impl TerminalMapView for Snapshot {
+impl MapView for Snapshot {
     fn entry(&self, id: EntryId) -> Option<&Entry> {
         Snapshot::entry(self, id)
     }
@@ -38,7 +38,7 @@ impl TerminalMapView for Snapshot {
     }
 }
 
-impl TerminalMapView for super::PagedTreeLayout {
+impl MapView for super::PagedTreeLayout {
     fn entry(&self, id: EntryId) -> Option<&Entry> {
         self.entries.get(&id).map(|row| &row.entry)
     }
@@ -381,7 +381,7 @@ impl TerminalText {
     /// are relative to the clip, while frame rectangles use absolute cells.
     pub fn paint(
         self,
-        snapshot: &dyn TerminalMapView,
+        snapshot: &dyn MapView,
         layout: &Layout,
         frame: &TerminalFrame,
         clip: CellRect,
@@ -391,7 +391,7 @@ impl TerminalText {
 
     pub(crate) fn paint_tile_cells(
         self,
-        snapshot: &dyn TerminalMapView,
+        snapshot: &dyn MapView,
         layout: &Layout,
         frame: &TerminalFrame,
         clip: CellRect,
@@ -505,7 +505,7 @@ impl TerminalText {
     /// Plain terminal text with root metadata and the snapshot age reference.
     pub fn render(
         self,
-        snapshot: &dyn TerminalMapView,
+        snapshot: &dyn MapView,
         layout: &Layout,
         frame: &TerminalFrame,
         clip: CellRect,
@@ -524,7 +524,7 @@ impl TerminalText {
     /// Terminal text with optional ANSI styles from the shared semantic palette.
     pub fn render_styled(
         self,
-        snapshot: &dyn TerminalMapView,
+        snapshot: &dyn MapView,
         layout: &Layout,
         frame: &TerminalFrame,
         clip: CellRect,

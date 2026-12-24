@@ -1125,6 +1125,39 @@ fn explicit_local_index_uses_existing_data_until_refresh_is_requested() {
     let old = run(false);
     assert_success(&old);
     assert!(String::from_utf8_lossy(&old.stdout).contains("Apparent: 3 B"));
+    let image = temp.path().join("indexed.png");
+    let png_output = zdirstat()
+        .args(["--indexed", "--index-file"])
+        .arg(&db)
+        .args([
+            "--metric",
+            "apparent",
+            "--width",
+            "480",
+            "--height",
+            "240",
+            "--output-file",
+        ])
+        .arg(&image)
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_success(&png_output);
+    let mut reader = png::Decoder::new(BufReader::new(fs::File::open(&image).unwrap()))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (480, 240));
+    let total = reader
+        .info()
+        .utf8_text
+        .iter()
+        .find(|text| text.keyword == "Total")
+        .unwrap()
+        .get_text()
+        .unwrap();
+    assert_eq!(total, "Apparent bytes / 3 B");
     let overwrite = zdirstat()
         .args(["--indexed", "--index-file"])
         .arg(&db)

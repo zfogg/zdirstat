@@ -9,8 +9,8 @@ mod raster;
 use std::{collections::HashSet, fmt, io, path::Path};
 
 use crate::{
-    map::{AgeBand, AgeSource, Layout, LayoutRect, StyleRole, TileId},
-    snapshot::{ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Snapshot},
+    map::{AgeBand, AgeSource, Layout, LayoutRect, MapView, StyleRole, TileId},
+    snapshot::{ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, SnapshotTimes},
 };
 
 use self::{
@@ -131,7 +131,7 @@ impl PngOptions {
 /// adapters. When saving to a filesystem path, use [write_png_file].
 pub fn encode_png(
     writer: impl io::Write,
-    snapshot: &Snapshot,
+    snapshot: &dyn MapView,
     layout: &Layout,
     options: PngOptions,
     color: impl Fn(StyleRole) -> PngColors,
@@ -170,7 +170,7 @@ pub fn encode_png(
     } else {
         PathLabel::new(root_display.as_os_str())
     };
-    let archive = snapshot.archive();
+    let archive = snapshot.archive_bytes();
     let metric = match layout.metric {
         ByteMetric::Apparent if archive.is_some() => ARCHIVE_METRIC_LABEL,
         ByteMetric::Apparent => "Apparent bytes",
@@ -192,8 +192,14 @@ pub fn encode_png(
         )
     );
     let coverage = format!("Coverage: {}", root.coverage.as_str());
-    let snapshot_time = snapshot.times().format_reference_utc();
-    let missing = layout.entries_without_bytes(snapshot).count();
+    let reference = snapshot.reference_at();
+    let snapshot_time = SnapshotTimes {
+        started_at: reference,
+        finished_at: reference,
+        reference_at: reference,
+    }
+    .format_reference_utc();
+    let missing = snapshot.unknown_count(layout);
 
     canvas.path_text(
         margin,
@@ -212,7 +218,7 @@ pub fn encode_png(
         &displayed_total,
     );
     let coverage_line = if let Some(archive) = archive {
-        format!("{coverage} | Container {} B", archive.container_bytes())
+        format!("{coverage} | Container {archive} B")
     } else {
         coverage.clone()
     };
@@ -245,6 +251,10 @@ pub fn encode_png(
             TileId::Group(id) => Some(id.parent),
         })
         .collect();
+    let nested_expanded: HashSet<_> = expanded
+        .iter()
+        .filter_map(|child| snapshot.entry(*child).and_then(|entry| entry.parent))
+        .collect();
     let mut frames = Vec::new();
     for tile in &layout.tiles {
         if matches!(tile.id, TileId::Group(_)) {
@@ -266,9 +276,7 @@ pub fn encode_png(
             && expanded.contains(&id)
         {
             if id != layout.root {
-                let nested = snapshot
-                    .children(id)
-                    .any(|child| expanded.contains(&child.id));
+                let nested = nested_expanded.contains(&id);
                 frames.push((rect, if nested { scale + 1 } else { 1 }));
             }
             continue;
@@ -396,6 +404,7 @@ pub fn encode_png(
             label,
         );
     }
+    let missing = missing.map_or_else(|| "unavailable".to_owned(), |count| count.to_string());
     let summary =
         format!("Unknown sizes: {missing}  |  Grouped items: {members}  |  Groups: {groups}");
     canvas.text(
@@ -411,10 +420,7 @@ pub fn encode_png(
     encoder.set_color(png::ColorType::Rgb);
     if let Some(archive) = archive {
         encoder
-            .add_itxt_chunk(
-                "Container file length".into(),
-                format!("{} B", archive.container_bytes()),
-            )
+            .add_itxt_chunk("Container file length".into(), format!("{archive} B"))
             .map_err(png_error)?;
     }
     if let Some(coverage) = age_coverage {
@@ -455,7 +461,7 @@ pub fn encode_png(
 /// A failed encode or publish leaves an existing destination intact.
 pub fn write_png_file(
     path: &Path,
-    snapshot: &Snapshot,
+    snapshot: &dyn MapView,
     layout: &Layout,
     options: PngOptions,
     color: impl Fn(StyleRole) -> PngColors,

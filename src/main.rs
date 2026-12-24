@@ -409,19 +409,7 @@ fn render_inner(
                 },
             )?;
         write_png_file(path, snapshot, &layout, options, |role| {
-            let style = appearance.theme.unwrap_or_default().png_style(role);
-            if appearance.color == ColorChoice::Never {
-                let gray = |[r, g, b]: [u8; 3]| {
-                    [(u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19).div_euclid(256)
-                        as u8; 3]
-                };
-                PngStyle {
-                    ink: gray(style.ink),
-                    fill: gray(style.fill),
-                }
-            } else {
-                style
-            }
+            png_style(appearance, role)
         })?;
         return Ok(telemetry::enabled()
             .then(|| std::fs::metadata(path).ok())
@@ -501,7 +489,7 @@ fn render_local_index_streamed(
         database: api_cli::local_database(options)?,
         requested: local_input::expand_home(requested)?,
     };
-    if let Output::Text(path) = &output
+    if let Output::Text(path) | Output::Png(path, _) = &output
         && std::fs::canonicalize(path)
             .ok()
             .zip(std::fs::canonicalize(&source.database).ok())
@@ -524,13 +512,19 @@ fn render_local_index_streamed(
         right: size.0,
         bottom: size.1,
     };
+    let (treemap, bounds) = match &output {
+        Output::Png(_, options) => (
+            Treemap::with_minimum_footprint(48, 30),
+            options.map_bounds(),
+        ),
+        _ => (metrics.treemap(), metrics.bounds(size.0, size.1)),
+    };
     let request = LayoutRequest {
         root: entry.entry.id,
         metric,
-        bounds: metrics.bounds(size.0, size.1),
+        bounds,
     };
-    let projection = metrics
-        .treemap()
+    let projection = treemap
         .with_age_source(age_source)
         .layout_streamed_tree_reporting(
             read,
@@ -599,9 +593,28 @@ fn render_local_index_streamed(
                 Err(error) => return Err(format!("write stdout: {error}").into()),
             }
         }
-        Output::Png(..) => return Err("streamed indexed PNG output is unavailable".into()),
+        Output::Png(path, options) => {
+            write_png_file(path, &projection, &projection.layout, options, |role| {
+                png_style(appearance, role)
+            })?;
+        }
     }
     Ok(())
+}
+
+fn png_style(appearance: Appearance, role: StyleRole) -> PngStyle {
+    let style = appearance.theme.unwrap_or_default().png_style(role);
+    if appearance.color == ColorChoice::Never {
+        let gray = |[r, g, b]: [u8; 3]| {
+            [(u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19).div_euclid(256) as u8; 3]
+        };
+        PngStyle {
+            ink: gray(style.ink),
+            fill: gray(style.fill),
+        }
+    } else {
+        style
+    }
 }
 
 type Dimensions = (u16, u16);
@@ -1233,7 +1246,10 @@ fn dispatch(
     };
     if mode == ScanMode::LocalExisting
         && !show_cli_preview
-        && matches!(output, Some(Output::Stdout | Output::Text(_)))
+        && matches!(
+            output,
+            Some(Output::Stdout | Output::Text(_) | Output::Png(_, _))
+        )
     {
         match api_cli::use_local_mft(options, root) {
             Ok(false) => {

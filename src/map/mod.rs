@@ -10,8 +10,7 @@ mod treemap;
 
 pub use age::{AgeEvidence, AgeSource, ModificationBytes};
 pub use terminal::{
-    Glyphs, TerminalCell, TerminalMapView, TerminalMetrics, TerminalText, TerminalViewport,
-    escape_label,
+    Glyphs, MapView, TerminalCell, TerminalMetrics, TerminalText, TerminalViewport, escape_label,
 };
 pub(crate) use treemap::effective_metric;
 pub use treemap::{
