@@ -4909,7 +4909,10 @@ mod paged_host_races {
                     .is_some_and(|counts| counts.contains("2 files"))
         });
         if injection < 6 {
-            wait(&|state| !state.summary_active && !state.summary_source_admission_busy);
+            // A completed summary keeps its proof lease alive until review
+            // starts. Waiting for it to disappear races the summary starting
+            // and can never finish after a successful installation.
+            wait(&|state| state.summary_phase == Some("result computed"));
         }
         if injection >= 6 {
             wait(&|state| state.types_ready && state.type_mark_feed_ready);
