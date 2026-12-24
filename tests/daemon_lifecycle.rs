@@ -520,15 +520,15 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
 }
 
 #[test]
-fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
-    let mut fixture = Fixture::new();
-    // The real managed watcher intentionally ignores events below its state
-    // directory. These two regular files model dropped watcher hints.
-    fixture.data = fixture.root.join("service state");
-    fs::create_dir(&fixture.data).unwrap();
-    let first = fixture.data.join("fixture-old");
-    let second = fixture.data.join("fixture-new");
+fn cleanup_forces_a_committed_refresh_after_external_link_mutation() {
+    let fixture = Fixture::new();
+    // Write through a hard link outside the watched root while keeping fixture
+    // data outside the excluded service state directory.
+    let first = fixture.root.join("fixture-old");
+    let second = fixture.root.join("fixture-new");
+    let outside_link = fixture.directory.join("outside-hardlink");
     fs::write(&first, "first").unwrap();
+    fs::hard_link(&first, &outside_link).unwrap();
     fs::write(&second, "second").unwrap();
     let endpoint = format!("http://127.0.0.1:{}", fixture.port);
     let client = Client::new(&endpoint, None, None).unwrap();
@@ -557,13 +557,7 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
     assert!(initial.entries().any(|entry| entry.path == first));
     assert!(initial.entries().any(|entry| entry.path == second));
 
-    fs::remove_file(&first).unwrap();
-    assert_eq!(
-        runtime.block_on(client.refresh(&fixture.root)).unwrap(),
-        RefreshReply::Fresh
-    );
-    let cached = read_index().snapshot.unwrap().into_snapshot().unwrap();
-    assert!(cached.entries().any(|entry| entry.path == first));
+    fs::write(&outside_link, "first changed").unwrap();
 
     let mut child = fixture
         .command()
@@ -619,11 +613,9 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
     assert!(committed.watermark >= published);
     assert!(committed.watermark > before);
     let committed = committed.snapshot.unwrap().into_snapshot().unwrap();
-    assert!(
-        !committed
-            .entries()
-            .any(|entry| entry.path == first || entry.path == second)
-    );
+    assert!(committed.entries().any(|entry| entry.path == first
+        && entry.observed_bytes.apparent == zdirstat::snapshot::Bytes::Known(13)));
+    assert!(!committed.entries().any(|entry| entry.path == second));
 }
 
 #[test]
@@ -641,10 +633,8 @@ fn indexed_worker_cleanup_publishes_a_real_daemon_revision() {
             input::Input,
         },
     };
-    let mut fixture = Fixture::new();
-    fixture.data = fixture.root.join("service state");
-    fs::create_dir(&fixture.data).unwrap();
-    let file = fixture.data.join("worker disposable");
+    let fixture = Fixture::new();
+    let file = fixture.root.join("worker disposable");
     fs::write(&file, b"worker fixture").unwrap();
     let endpoint = format!("http://127.0.0.1:{}", fixture.port);
     let client = Client::new(&endpoint, None, None).unwrap();
