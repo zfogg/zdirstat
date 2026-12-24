@@ -866,7 +866,13 @@ fn execute_start(scope: &str, name: &str, executable: &std::path::Path) -> Resul
             },
         ])
         .args(["--name", name])
-        .status()?;
+        .status()
+        .map_err(|error| {
+            format!(
+                "service installed, but could not launch start using {}: {error}",
+                executable.display()
+            )
+        })?;
     if status.success() {
         Ok(())
     } else {
@@ -876,7 +882,21 @@ fn execute_start(scope: &str, name: &str, executable: &std::path::Path) -> Resul
 
 #[cfg(test)]
 mod scope_tests {
-    use super::{command, migrate_index, migrate_index_after_check, scope};
+    use super::{command, execute_start, migrate_index, migrate_index_after_check, scope};
+
+    #[test]
+    fn install_start_launch_failure_reports_installed_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing-zdirstat-executable");
+        let error = execute_start("user", "fixture", &missing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("service installed, but could not launch start"),
+            "{error}"
+        );
+        assert!(error.contains("missing-zdirstat-executable"), "{error}");
+    }
 
     #[test]
     fn config_relocation_rejects_relative_paths() {
