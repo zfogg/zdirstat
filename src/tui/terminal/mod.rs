@@ -5682,15 +5682,16 @@ where
                 }
             }
         }
-        let remote_loading = live_state.progress.as_ref().is_some_and(|progress| {
-            progress.loading.is_some()
-                && matches!(
-                    progress.phase,
-                    crate::api::RefreshPhase::Queued
-                        | crate::api::RefreshPhase::Scanning
-                        | crate::api::RefreshPhase::Committing
-                )
-        });
+        let remote_loading = live_state.loading.is_some()
+            || live_state.progress.as_ref().is_some_and(|progress| {
+                progress.loading.is_some()
+                    && matches!(
+                        progress.phase,
+                        crate::api::RefreshPhase::Queued
+                            | crate::api::RefreshPhase::Scanning
+                            | crate::api::RefreshPhase::Committing
+                    )
+            });
         if (local_scan_state.as_ref().is_some_and(|state| state.active) || remote_loading)
             && Instant::now() >= next_scan_animation
         {

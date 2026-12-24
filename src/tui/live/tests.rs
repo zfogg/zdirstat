@@ -48,6 +48,62 @@ fn committing_status_animates_without_claiming_scan_progress() {
 }
 
 #[tokio::test]
+async fn live_snapshot_download_reports_progress_before_response_finishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let routes = Router::new().route(
+        "/v1/snapshot",
+        post(|| async {
+            let body = serde_json::to_vec(&SnapshotResponse {
+                watermark: Revision(0),
+                snapshot: None,
+            })
+            .unwrap();
+            let stream = futures_util::stream::unfold((body, 0), |(body, part)| async move {
+                if part == 8 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let start = body.len() * part / 8;
+                let end = body.len() * (part + 1) / 8;
+                Some((
+                    Ok::<_, std::io::Error>(body[start..end].to_vec()),
+                    (body, part + 1),
+                ))
+            });
+            axum::body::Body::from_stream(stream)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let client = Client::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        None,
+        None,
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let mut feed = LiveFeed::start(client, root.clone(), root, Duration::from_millis(50)).unwrap();
+    let loading = until(&mut feed, |view| {
+        view.loading.is_some_and(|progress| progress.completed > 0)
+    })
+    .await;
+    assert!(loading.snapshot.is_none());
+    assert!(
+        loading
+            .status_with_loading(None, 0, true)
+            .contains("Downloading index bytes")
+    );
+    assert_ne!(
+        loading.status_with_loading(None, 0, true),
+        loading.status_with_loading(None, 1, true)
+    );
+    drop(feed);
+    server.abort();
+}
+
+#[tokio::test]
 async fn slow_extra_preview_page_keeps_verified_first_page() {
     check_extra_preview_page(0).await;
 }
