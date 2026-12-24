@@ -546,7 +546,13 @@ mod tests {
         let (observation, _) = native::observe_mft_root(&root_path, &root).unwrap();
         let volume = volume_for(&root_path).unwrap();
         let pinned = volume.pinned_source().unwrap().open().unwrap();
-        verify_windows_root_volume(&pinned, &root, observation.object.unwrap()).unwrap();
+        let object = observation.object.unwrap();
+        verify_windows_root_volume(&pinned, &root, object).unwrap();
+        let wrong_reference = ObjectId {
+            file: object.file ^ 1,
+            ..object
+        };
+        assert!(verify_windows_root_volume(&pinned, &root, wrong_reference).is_err());
     }
 
     #[test]

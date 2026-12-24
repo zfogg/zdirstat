@@ -33,6 +33,11 @@ jobs:
       - run: cargo test --locked --workspace -- -Z unstable-options --shuffle --format pretty
         env:
           RUST_TEST_THREADS: "4"
+      - name: Check Windows NTFS root binding on the disposable runner
+        if: ${{ runner.os == 'Windows' && !cancelled() && steps.lint.outcome == 'success' }}
+        env:
+          ZDIRSTAT_NTFS_TEST_ROOT: ${{ runner.temp }}
+        run: cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --nocapture
       - name: Exercise system service on the disposable runner
         if: ${{ !cancelled() && steps.lint.outcome == 'success' }}
         env:
