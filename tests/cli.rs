@@ -266,6 +266,30 @@ fn resolves_working_directory_home_and_native_positional_paths() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn canonical_scan_path_abbreviates_symlinked_home() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let alias = temp.path().join("home-alias");
+    fs::create_dir(&home).unwrap();
+    fs::create_dir(home.join("child")).unwrap();
+    symlink(&home, &alias).unwrap();
+    let output = zdirstat()
+        .current_dir(temp.path())
+        .env("HOME", &alias)
+        .arg(home.join("child"))
+        .output()
+        .unwrap();
+    assert_success(&output);
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().lines().next(),
+        Some("Root: ~/child")
+    );
+}
+
 #[test]
 fn tui_accepts_either_flag_order_and_the_compatibility_form() {
     let temp = tempfile::tempdir().unwrap();
