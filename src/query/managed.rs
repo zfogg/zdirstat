@@ -10,6 +10,11 @@ use crate::{
     snapshot::Snapshot,
 };
 
+// Match the first-snapshot inactivity allowance: a demand scan can spend
+// several seconds in an individual filesystem operation before it reports
+// another progress update, especially on a loaded or remote volume.
+const FIRST_SCAN_IDLE: Duration = Duration::from_secs(60);
+
 /// A dedicated runtime belongs to the foreground CLI or the TUI query worker.
 pub struct Managed {
     client: Client,
@@ -86,7 +91,7 @@ impl Backend for Managed {
             };
             let result = self.run(cancel, async {
                 let mut polling = request.clone();
-                let mut deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let mut deadline = tokio::time::Instant::now() + FIRST_SCAN_IDLE;
                 let mut previous = None;
                 loop {
                     match self.client.search(&polling).await {
@@ -101,7 +106,7 @@ impl Backend for Managed {
                                     }) && matches!(progress.phase, api::RefreshPhase::Scanning | api::RefreshPhase::Committing)
                                 }).collect::<Vec<_>>();
                                 if !progress.is_empty() && previous.as_ref() != Some(&progress) {
-                                    deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                                    deadline = tokio::time::Instant::now() + FIRST_SCAN_IDLE;
                                     previous = Some(progress);
                                 }
                             }
