@@ -1860,12 +1860,12 @@ fn work(
         let mut active: [Option<Task<'_>>; 3] = [None, None, None];
         let mut last_roots = [None, None, None];
         loop {
-            while let Ok(request) = initial_commits.try_recv() {
+            while let Ok(mut request) = initial_commits.try_recv() {
                 let status = last_progress.lock().unwrap().get(&request.root).cloned();
                 let result = index
                     .read()
                     .and_then(|read| read.root_revision(&request.root))
-                    .map(|revision| Update::changes(request.root, revision, request.changes))
+                    .map(|revision| request.update(revision))
                     .map_err(|error| error.to_string())
                     .and_then(|update| {
                         if let Some(mut status) = status {

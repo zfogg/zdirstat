@@ -34,6 +34,10 @@ pub(super) enum Changes {
     Incremental(Vec<Change>),
     Seed(Box<Seed>),
     Refresh(Box<Refresh>),
+    FinishInitial {
+        object: ObjectId,
+        finished_at: std::time::SystemTime,
+    },
 }
 
 /// A bounded-memory, parent-first copy of a committed requested subtree.
@@ -824,6 +828,14 @@ fn prepare_update<'a>(
     }
     EnsureRoot::builder().path(&root.0).build().execute(tx)?;
     let mut writer = Writer::new(tx, root, cancelled);
+    if writers
+        .get(&writer.root)
+        .is_some_and(|prior| prior.initial_finished)
+    {
+        return Err(Error::Invalid(
+            "initial scan finalization requires its own root revision",
+        ));
+    }
     match &update.changes {
         Changes::Incremental(changes) => {
             for change in changes {
@@ -873,6 +885,18 @@ fn prepare_update<'a>(
             }
             writer.refresh(refresh)?;
         }
+        Changes::FinishInitial {
+            object,
+            finished_at,
+        } => {
+            if writers.contains_key(&writer.root) {
+                return Err(Error::Invalid(
+                    "initial scan finalization requires its own root revision",
+                ));
+            }
+            writer.finish_initial(&path, *object, *finished_at)?;
+            writer.initial_finished = true;
+        }
     }
     Ok(writer)
 }
@@ -885,6 +909,7 @@ struct Writer<'a> {
     subtree_scans: Vec<StoredSubtreeScan>,
     refresh_paths: Vec<PathBuf>,
     incremental: bool,
+    initial_finished: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -897,6 +922,7 @@ impl<'a> Writer<'a> {
             subtree_scans: Vec::new(),
             refresh_paths: Vec::new(),
             incremental: false,
+            initial_finished: false,
         }
     }
 
@@ -904,6 +930,7 @@ impl<'a> Writer<'a> {
         self.subtree_scans.extend(next.subtree_scans);
         self.refresh_paths.extend(next.refresh_paths);
         self.incremental |= next.incremental;
+        self.initial_finished |= next.initial_finished;
     }
 
     fn check_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
@@ -918,6 +945,73 @@ impl<'a> Writer<'a> {
 
     fn get(&self, path: &Path) -> Result<Option<Record>, Error> {
         by_path(self.db, &self.root, &NativePath::new(path))
+    }
+
+    fn finish_initial(
+        &mut self,
+        root: &Path,
+        object: ObjectId,
+        finished_at: std::time::SystemTime,
+    ) -> Result<(), Error> {
+        let record = self
+            .get(root)?
+            .ok_or(Error::Invalid("initial scan root is unavailable"))?;
+        if record.parent.is_some()
+            || record.data.metadata.kind != EntryKind::Directory
+            || record.data.metadata.object != Some(object)
+            || record.data.metadata.stale
+            || record.data.metadata.direct != Coverage::Complete
+            || record.data.rollup.coverage != Coverage::Complete
+        {
+            return Err(Error::Invalid("initial scan root evidence is incomplete"));
+        }
+        let bytes: Vec<u8> = self
+            .db
+            .query_row(
+                "SELECT started FROM initial_scan_passes WHERE root=?1",
+                [&self.root.0],
+                |row| row.get(0),
+            )
+            .map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    Error::Invalid("initial scan pass start is unavailable")
+                }
+                other => Error::Database(other),
+            })?;
+        let started: Stamp = bincode::deserialize(&bytes)?;
+        let started_at = started.decode()?;
+        if finished_at < started_at {
+            return Err(Error::Invalid("initial scan clock moved backwards"));
+        }
+        let identity = bincode::serialize(&Some(object))?;
+        let changed = self.db.execute(
+            "UPDATE initial_scan_roots SET complete=1,reconcile_active=0 WHERE root=?1 AND object=?2 AND complete=0 AND verify_after_pending=0 AND reconcile_active=0 AND NOT EXISTS (SELECT 1 FROM initial_scan_directories WHERE root=?1 AND finished=0) AND NOT EXISTS (SELECT 1 FROM initial_scan_seen WHERE root=?1)",
+            rusqlite::params![&self.root.0, identity],
+        )?;
+        if changed != 1 {
+            return Err(Error::Invalid(
+                "initial scan checkpoint is not ready to finalize",
+            ));
+        }
+        let scan = Scan::new(
+            crate::snapshot::SnapshotTimes {
+                started_at,
+                finished_at,
+                reference_at: finished_at,
+            },
+            &[],
+        );
+        DeleteRootSubtreeScans::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?;
+        UpdateRootScan::builder()
+            .path(&self.root.0)
+            .scan(Some(&encode_payload("scan report", &scan)?))
+            .build()
+            .execute(self.db)?;
+        self.scan = Some(scan);
+        Ok(())
     }
 
     fn parent(&self, path: &Path) -> Result<Option<EntryId>, Error> {

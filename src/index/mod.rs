@@ -39,7 +39,7 @@ use std::{
 
 use crate::{
     scan::{NativeSnapshotProvider, Observation, ScanEvent},
-    snapshot::{Coverage, Entry, EntryId, ScanIssue, Snapshot},
+    snapshot::{Coverage, Entry, EntryId, ObjectId, ScanIssue, Snapshot},
     utils::batcher::{CommitPipeline, DriveResult, PushError},
 };
 
@@ -199,6 +199,22 @@ impl Update {
             root,
             expected,
             changes: writer::Changes::Incremental(changes),
+        }
+    }
+
+    pub(crate) fn finish_initial(
+        root: PathBuf,
+        expected: Revision,
+        object: ObjectId,
+        finished_at: SystemTime,
+    ) -> Self {
+        Self {
+            root,
+            expected,
+            changes: writer::Changes::FinishInitial {
+                object,
+                finished_at,
+            },
         }
     }
 

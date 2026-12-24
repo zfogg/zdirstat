@@ -1,7 +1,7 @@
 //! Incremental, restartable first traversal for a managed service.
 use super::{Pacer, Preview, Progress, Settings, Shared, check_directory, is_internal_path};
 use crate::{
-    index::{Change, Error, Index, IndexedEntry, Read},
+    index::{Change, Error, Index, IndexedEntry, Read, Revision, Update},
     scan::{Observation, ScanEvent, observe_file},
     snapshot::{Coverage, EntryKind, ObjectId},
     telemetry::{self, Outcome},
@@ -287,7 +287,23 @@ impl<F: Fn(Preview)> Drop for InitialPreview<'_, F> {
 pub(super) struct CommitRequest {
     pub root: PathBuf,
     pub changes: Vec<Change>,
+    finish: Option<(ObjectId, SystemTime)>,
     pub reply: SyncSender<Result<(), String>>,
+}
+
+impl CommitRequest {
+    pub(super) fn update(&mut self, revision: Revision) -> Update {
+        match self.finish.take() {
+            Some((object, finished_at)) => {
+                Update::finish_initial(self.root.clone(), revision, object, finished_at)
+            }
+            None => Update::changes(
+                self.root.clone(),
+                revision,
+                std::mem::take(&mut self.changes),
+            ),
+        }
+    }
 }
 
 fn commit(
@@ -299,10 +315,21 @@ fn commit(
     if changes.is_empty() {
         return Ok(());
     }
+    send_commit(sender, root, std::mem::take(changes), None, shared)
+}
+
+fn send_commit(
+    sender: &SyncSender<CommitRequest>,
+    root: &Path,
+    changes: Vec<Change>,
+    finish: Option<(ObjectId, SystemTime)>,
+    shared: &Shared,
+) -> Result<(), Error> {
     let (reply, receiver) = mpsc::sync_channel(1);
     let mut request = CommitRequest {
         root: root.to_owned(),
-        changes: std::mem::take(changes),
+        changes,
+        finish,
         reply,
     };
     loop {
@@ -642,7 +669,7 @@ fn run_with_observer(
     let (index, root, root_object) = scan;
     let checkpoint = index.initial_scan(root, root_object)?;
     let completed = checkpoint.is_complete()?;
-    if completed {
+    if completed || root_object.is_none() || index.read()?.completed_scan(root)?.is_some() {
         return Ok(false);
     }
     let operation = telemetry::operation("scan");
@@ -1179,7 +1206,16 @@ fn run_pending(
         mark_stale(index, sender, root, root, shared)?;
         return Err(io::Error::other("initial scan root changed before completion").into());
     }
-    checkpoint.finish_root()?;
+    let Some(object) = root_object else {
+        return Ok(false);
+    };
+    send_commit(
+        sender,
+        root,
+        Vec::new(),
+        Some((object, SystemTime::now())),
+        shared,
+    )?;
     Ok(true)
 }
 
@@ -1323,16 +1359,12 @@ mod tests {
         std::thread::scope(|scope| {
             let writer_index = &index;
             scope.spawn(move || {
-                while let Ok(request) = receiver.recv() {
+                while let Ok(mut request) = receiver.recv() {
                     let result = writer_index
                         .read()
                         .and_then(|read| read.root_revision(&request.root))
                         .and_then(|revision| {
-                            writer_index.commit_revision(&[Update::changes(
-                                request.root,
-                                revision,
-                                request.changes,
-                            )])
+                            writer_index.commit_revision(&[request.update(revision)])
                         })
                         .map(|_| ())
                         .map_err(|error| error.to_string());
@@ -1371,13 +1403,14 @@ mod tests {
                     }
                 }
             };
-            run_with_observer(
+            run_pending(
                 (&index, &root, root_object),
                 (&handle.0, &pacer, &pacer, &sender, &settings),
                 &mut status,
                 &|_| {},
                 (&publish, true),
                 &observer,
+                index.initial_scan(&root, root_object).unwrap(),
             )
             .unwrap();
             drop(sender);
@@ -1542,13 +1575,9 @@ mod tests {
         std::thread::scope(|scope| {
             let index = &index;
             scope.spawn(move || {
-                let request = receiver.recv().unwrap();
+                let mut request = receiver.recv().unwrap();
                 let revision = index.read().unwrap().root_revision(&request.root).unwrap();
-                let result = index.commit_revision(&[Update::changes(
-                    request.root,
-                    revision,
-                    request.changes,
-                )]);
+                let result = index.commit_revision(&[request.update(revision)]);
                 request
                     .reply
                     .send(result.map(|_| ()).map_err(|error| error.to_string()))
@@ -1622,16 +1651,12 @@ mod tests {
         std::thread::scope(|scope| {
             let writer_index = &index;
             scope.spawn(move || {
-                while let Ok(request) = receiver.recv() {
+                while let Ok(mut request) = receiver.recv() {
                     let result = writer_index
                         .read()
                         .and_then(|read| read.root_revision(&request.root))
                         .and_then(|revision| {
-                            writer_index.commit_revision(&[Update::changes(
-                                request.root,
-                                revision,
-                                request.changes,
-                            )])
+                            writer_index.commit_revision(&[request.update(revision)])
                         })
                         .map(|_| ())
                         .map_err(|error| error.to_string());
@@ -1654,13 +1679,14 @@ mod tests {
                 provider: None,
             };
             let run_once = |status: &mut Progress| {
-                run_with_observer(
+                run_pending(
                     (&index, &root, root_object),
                     (&handle.0, &pacer, &pacer, &sender, &settings),
                     status,
                     &|_| {},
                     (&|_| {}, false),
                     &observer,
+                    index.initial_scan(&root, root_object).unwrap(),
                 )
             };
             assert!(run_once(&mut status).is_err());
