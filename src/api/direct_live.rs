@@ -63,14 +63,19 @@ pub(crate) fn encoded_entry_bytes(entries: &[IndexedEntry]) -> io::Result<usize>
 fn metadata_complete_for_migration(indexed: &IndexedEntry) -> bool {
     use crate::snapshot::{Bytes, EntryKind};
     let entry = &indexed.entry;
-    entry.kind != EntryKind::File
-        || (entry.object.is_some()
-            // The direct aggregate currently leaves multi-link byte
-            // attribution incomplete, even when the link count is known.
-            && indexed.links == Some(1)
-            && entry.modified_at.is_some()
-            && matches!(entry.observed_bytes.apparent, Bytes::Known(_))
-            && matches!(entry.observed_bytes.allocated, Bytes::Known(_)))
+    let common = entry.object.is_some()
+        && entry.modified_at.is_some()
+        && entry.created_at.is_some()
+        && matches!(entry.observed_bytes.apparent, Bytes::Known(_))
+        && matches!(entry.observed_bytes.allocated, Bytes::Known(_));
+    common
+        && match entry.kind {
+            // Direct aggregation does not yet prove multi-link attribution.
+            EntryKind::File => indexed.links == Some(1),
+            EntryKind::Directory => true,
+            // Reparse and other special-file preservation is not established.
+            EntryKind::Symlink | EntryKind::Other => false,
+        }
 }
 
 /// These are provisional observations, not committed index revisions.
@@ -510,12 +515,13 @@ mod tests {
     }
 
     #[test]
-    fn migration_requires_known_file_identity_links_and_sizes() {
+    fn migration_requires_complete_supported_entry_metadata() {
         let mut file = entry(2);
         assert!(!metadata_complete_for_migration(&file));
         file.entry.object = Some(crate::snapshot::ObjectId { volume: 1, file: 2 });
         file.links = Some(1);
         file.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        file.entry.created_at = Some(std::time::SystemTime::UNIX_EPOCH);
         file.entry.observed_bytes = ByteSizes {
             apparent: Bytes::Known(2),
             allocated: Bytes::Known(4),
@@ -534,6 +540,28 @@ mod tests {
         assert!(!metadata_complete_for_migration(&file));
         file.entry.kind = EntryKind::Directory;
         assert!(metadata_complete_for_migration(&file));
+        file.entry.observed_bytes.apparent = Bytes::Unknown;
+        assert!(!metadata_complete_for_migration(&file));
+        file.entry.observed_bytes.apparent = Bytes::Known(2);
+        file.entry.created_at = None;
+        assert!(!metadata_complete_for_migration(&file));
+        file.entry.created_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        file.entry.kind = EntryKind::Symlink;
+        assert!(!metadata_complete_for_migration(&file));
+        file.entry.kind = EntryKind::Other;
+        assert!(!metadata_complete_for_migration(&file));
+    }
+
+    #[test]
+    fn empty_traversal_does_not_prove_root_metadata() {
+        let (source, _requests) = direct_mft::direct_request_channel(1).unwrap();
+        source.mark_test_fenced();
+        source.mark_traversal_finished();
+        assert!(!source.migration_metadata_complete());
+        source.mark_test_root_metadata_complete();
+        assert!(source.migration_metadata_complete());
+        source.mark_migration_incomplete();
+        assert!(!source.migration_metadata_complete());
     }
 
     #[tokio::test]
@@ -564,6 +592,7 @@ mod tests {
                     for entry in entries {
                         entry.entry.object = Some(crate::snapshot::ObjectId { volume: 1, file: 2 });
                         entry.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+                        entry.entry.created_at = Some(std::time::SystemTime::UNIX_EPOCH);
                         entry.entry.observed_bytes = ByteSizes {
                             apparent: Bytes::Known(2),
                             allocated: Bytes::Known(4),
@@ -796,6 +825,11 @@ mod tests {
             finished.as_ref(),
             DirectLiveEvent::Finished { sequence: 1 }
         ));
+        assert!(
+            !source.migration_metadata_complete(),
+            "root metadata is unproven"
+        );
+        source.mark_test_root_metadata_complete();
         assert!(source.migration_metadata_complete());
         source.mark_test_fenced();
         let retirement_guard = source.retirement_guard().unwrap();

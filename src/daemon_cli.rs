@@ -821,7 +821,7 @@ async fn retire_after_direct_traversal(
                 }
                 if !source.sender.migration_metadata_complete() {
                     eprintln!(
-                        "zdirstat: retaining legacy index because the completed direct MFT traversal has incomplete file metadata"
+                        "zdirstat: retaining legacy index because direct MFT root or entry metadata is incomplete"
                     );
                     incomplete_instance = Some(source.instance);
                     continue;

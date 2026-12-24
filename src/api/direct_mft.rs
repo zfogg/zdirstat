@@ -4064,6 +4064,9 @@ struct DirectStartupState {
     scan_rate: std::sync::atomic::AtomicU32,
     traversal_finished: std::sync::atomic::AtomicBool,
     migration_incomplete: std::sync::atomic::AtomicBool,
+    // The child stream does not include the root. No production source has
+    // supplied a complete, identity-verified root observation yet.
+    migration_root_complete: std::sync::atomic::AtomicBool,
     change_observed: std::sync::Arc<std::sync::atomic::AtomicU8>,
     pending_changes:
         std::sync::Mutex<Option<std::sync::Arc<super::direct_changes::PendingChanges>>>,
@@ -5101,14 +5104,21 @@ impl DirectRequests {
 }
 
 impl DirectRequestSender {
-    /// True only if the observed traversal did not encounter incomplete file
-    /// metadata. This is not a continuity or complete-name guarantee.
+    /// True only after traversal and explicit root and entry metadata proof.
+    /// This is not a continuity or complete-name guarantee.
     #[doc(hidden)]
     pub fn migration_metadata_complete(&self) -> bool {
-        !self
-            .startup
-            .migration_incomplete
-            .load(std::sync::atomic::Ordering::Acquire)
+        use std::sync::atomic::Ordering;
+        self.startup.traversal_finished.load(Ordering::Acquire)
+            && self.startup.migration_root_complete.load(Ordering::Acquire)
+            && !self.startup.migration_incomplete.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn mark_test_root_metadata_complete(&self) {
+        self.startup
+            .migration_root_complete
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub(super) fn mark_migration_incomplete(&self) {
@@ -5463,6 +5473,7 @@ pub fn direct_request_channel(
         scan_rate: std::sync::atomic::AtomicU32::new(0),
         traversal_finished: std::sync::atomic::AtomicBool::new(false),
         migration_incomplete: std::sync::atomic::AtomicBool::new(false),
+        migration_root_complete: std::sync::atomic::AtomicBool::new(false),
         change_observed: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0)),
         pending_changes: std::sync::Mutex::new(None),
         priority_hints: std::sync::Mutex::new(None),
