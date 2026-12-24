@@ -93,9 +93,9 @@ public static class ZdirstatTokenInfo {
         finally { CloseHandle(token); }
     }
 
-    public static string DescribeInteractiveLogon(string user, IntPtr password) {
+    public static string DescribeLogon(string user, IntPtr password, int logonType) {
         IntPtr token;
-        if (!LogonUserW(user, ".", password, 2, 0, out token))
+        if (!LogonUserW(user, ".", password, logonType, 0, out token))
             throw new Win32Exception(Marshal.GetLastWin32Error());
         try { return DescribeToken(token); }
         finally { CloseHandle(token); }
@@ -165,7 +165,17 @@ try {
     Add-LocalGroupMember -Group $administrators -Member $verified -ErrorAction Stop
     if (@(Find-FixtureMembers $administrators $sid).Count -ne 1) { throw 'Fixture administrator membership was not verified' }
     $passwordPointer = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($password)
-    Write-Host "Disposable administrator interactive token: $([ZdirstatTokenInfo]::DescribeInteractiveLogon($user, $passwordPointer))"
+    Write-Host "Disposable administrator interactive token: $([ZdirstatTokenInfo]::DescribeLogon($user, $passwordPointer, 2))"
+    # Batch and service logons can be subject to different local user-rights
+    # policies. Report a denial without granting rights or changing policy.
+    foreach ($probe in @(@('batch', 4), @('service', 5))) {
+        try {
+            $shape = [ZdirstatTokenInfo]::DescribeLogon($user, $passwordPointer, $probe[1])
+            Write-Host "Disposable administrator $($probe[0]) token: $shape"
+        } catch {
+            Write-Host "Disposable administrator $($probe[0]) logon unavailable: $($_.Exception.GetBaseException().Message)"
+        }
+    }
 } catch {
     $primaryFailure = $_.Exception
 } finally {
