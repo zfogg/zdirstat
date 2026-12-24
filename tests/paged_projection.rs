@@ -51,7 +51,6 @@ fn setup() -> (TempDir, PathBuf, PagedProjection) {
     let root = temp.path().join("root");
     let page = (2..258).map(|id| indexed(&root, id, Some(1))).collect();
     let projection = PagedProjection::new(
-        temp.path(),
         root.clone(),
         Revision(1),
         EntryId(1),
@@ -164,7 +163,7 @@ fn rejected_streams_roll_back_and_unrelated_roots_do_not_dirty() {
 
 #[test]
 fn aborted_revision_can_replay_after_interest_change() {
-    let (temp, root, mut projection) = setup();
+    let (_temp, root, mut projection) = setup();
     {
         let mut tx = projection.begin(Revision(2)).unwrap();
         tx.begin_root(&root).unwrap();
@@ -176,7 +175,6 @@ fn aborted_revision_can_replay_after_interest_change() {
     let newly_focused = indexed(&root, 299, Some(1));
     let page = (2..258).map(|id| indexed(&root, id, Some(1))).collect();
     let mut replacement = PagedProjection::new(
-        temp.path(),
         root.clone(),
         Revision(1),
         EntryId(1),
@@ -326,7 +324,6 @@ fn actual_writer_move_and_replacement_commits_feed_the_reducer() {
     let b = reader.by_path(&root, &root.join("b")).unwrap().unwrap();
     drop(reader);
     let mut projection = PagedProjection::new(
-        temp.path(),
         root.clone(),
         seed.revision,
         root_entry.entry.id,
@@ -380,28 +377,36 @@ fn actual_writer_move_and_replacement_commits_feed_the_reducer() {
 }
 
 #[test]
-fn begin_failure_rolls_back_before_retry() {
+fn duplicate_root_rolls_back_without_creating_a_file() {
     let (temp, root, mut projection) = setup();
     commit(&mut projection, 2, &root, &[EntryDelta::Remove(EntryId(2))]);
-    let db_path = std::fs::read_dir(temp.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_string_lossy()
-                .starts_with("zdirstat-projection-")
-        })
-        .unwrap();
-    let connection = rusqlite::Connection::open(db_path).unwrap();
-    connection.execute_batch("CREATE TRIGGER fail_seen_delete BEFORE DELETE ON entries BEGIN SELECT RAISE(FAIL, 'injected failure'); END;").unwrap();
-    assert!(projection.begin(Revision(3)).is_err());
+    {
+        let mut transaction = projection.begin(Revision(3)).unwrap();
+        transaction.begin_root(&root).unwrap();
+        transaction.end_root().unwrap();
+        assert!(transaction.begin_root(&root).is_err());
+        assert!(transaction.finish().is_err());
+    }
     assert_eq!(projection.revision(), Revision(2));
-    connection
-        .execute_batch("DROP TRIGGER fail_seen_delete;")
-        .unwrap();
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
     commit(&mut projection, 3, &root, &[]);
     assert_eq!(projection.revision(), Revision(3));
+}
+
+#[test]
+fn revision_entry_ids_are_deduplicated_per_root() {
+    let (_temp, root, mut projection) = setup();
+    let other = root.with_file_name("other");
+    let mut transaction = projection.begin(Revision(2)).unwrap();
+    transaction.begin_root(&root).unwrap();
+    transaction.push(&EntryDelta::Remove(EntryId(2))).unwrap();
+    transaction.end_root().unwrap();
+    transaction.begin_root(&other).unwrap();
+    transaction.push(&EntryDelta::Remove(EntryId(2))).unwrap();
+    transaction.end_root().unwrap();
+    transaction.finish().unwrap();
+    assert_eq!(projection.revision(), Revision(2));
+    assert!(projection.entry(EntryId(2)).is_none());
 }
 
 #[test]

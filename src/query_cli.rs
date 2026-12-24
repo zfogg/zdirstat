@@ -167,12 +167,21 @@ pub fn run(
         );
     }
 
+    let kind = if database.is_some() {
+        zdirstat::loading::LoadingKind::LocalIndex
+    } else {
+        zdirstat::loading::LoadingKind::RemoteIndex
+    };
+    let (progress, animation) = crate::api_cli::loading(args, kind);
     let page = backend.page(
         &query,
         limit,
         args.get_one::<String>("cursor").map(String::as_str),
         &|| false,
     )?;
+    progress.advance(page.hits.len() as u64);
+    progress.finish();
+    drop(animation);
     let mut out = io::stdout().lock();
     let result = match args.get_one::<String>("results").map(String::as_str) {
         Some("json") => write_json(&mut out, &page),

@@ -539,8 +539,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -666,6 +668,16 @@ name = "core_detect"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
+
+[[package]]
+name = "cpu-time"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9e393a7668fe1fad3075085b86c781883000b4ede868f43627b34a87c8b7ded"
+dependencies = [
+ "libc",
+ "winapi",
+]
 
 [[package]]
 name = "cpubits"
@@ -2460,8 +2472,6 @@ dependencies = [
 [[package]]
 name = "ntfs-mft"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1378f68110f13e8a0a5c56f521721b5dded69bb263dd7551784d0c98335945f"
 dependencies = [
  "bitflags",
  "libc",
@@ -3559,6 +3569,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rolling-file"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8395b4f860856b740f20a296ea2cd4d823e81a2658cf05ef61be22916026a906"
+dependencies = [
+ "chrono",
 ]
 
 [[package]]
@@ -5553,6 +5572,7 @@ dependencies = [
  "chrono",
  "clap_builder",
  "clipboard-win",
+ "cpu-time",
  "crossterm",
  "ctrlc",
  "dotenvy",
@@ -5574,6 +5594,7 @@ dependencies = [
  "ntfs-reader",
  "opentelemetry",
  "opentelemetry-proto",
+ "os_pipe",
  "percent-encoding",
  "pkcs8",
  "plist",
@@ -5588,6 +5609,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "rolling-file",
  "rusqlite",
  "russh",
  "rustc-hash",

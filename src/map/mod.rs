@@ -10,10 +10,13 @@ mod treemap;
 
 pub use age::{AgeEvidence, AgeSource, ModificationBytes};
 pub use terminal::{
-    Glyphs, TerminalCell, TerminalMetrics, TerminalText, TerminalViewport, escape_label,
+    Glyphs, MapView, TerminalCell, TerminalMetrics, TerminalText, TerminalViewport, escape_label,
 };
 pub(crate) use treemap::effective_metric;
-pub use treemap::{LayoutError, TileDetails, Treemap};
+pub use treemap::{
+    LayoutError, MapDirectorySource, PagedDirectoryLayout, PagedTreeLayout, SourceDirectory,
+    StagedTreeLimits, TileDetails, Treemap,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupId {
@@ -78,6 +81,8 @@ pub struct Tile {
     pub rect: LayoutRect,
     /// Children represented by a group, in stable sibling order. Empty for entry tiles.
     pub members: Vec<EntryId>,
+    /// Total children represented by this group, even when IDs are paged.
+    pub member_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -4,13 +4,14 @@ set -eu
 usage() {
     cat <<'EOF'
 Usage: service.sh --install=system|user [--binary=PATH] [--config=PATH] [--run-as=USER]
-       service.sh --start|--stop|--restart|--status|--remove [--scope=system|user]
+       service.sh --start|--stop|--restart|--status|--remove [--scope=system|user] [--control-binary=PATH]
        service.sh --install=system|user --stage=DIR [install options]
 
 Lifecycle operations default to user scope. Use --name=NAME for separate instances
 (default: zdirstat). Install copies the binary and seeds an editable config.
 --stage writes an inspectable definition without registering it or requiring root.
 --remove unregisters the service and preserves its config and index.
+--control-binary supplies zdirstat for the lease check if the installed binary is missing.
 EOF
 }
 
@@ -20,7 +21,8 @@ set_action() {
     action=$1
 }
 
-action= scope= install_scope= binary= source_config= stage= run_as= name=zdirstat
+action= scope= install_scope= binary= control_binary= source_config= stage= run_as= name=zdirstat
+validate_config= check_root= check_method= check_port=
 for arg in "$@"; do
     case "$arg" in
         --help|-h) usage; exit 0 ;;
@@ -29,7 +31,12 @@ for arg in "$@"; do
         --scope=*) scope=${arg#*=} ;;
         --name=*) name=${arg#*=} ;;
         --binary=*) binary=${arg#*=} ;;
+        --control-binary=*) control_binary=${arg#*=} ;;
         --config=*) source_config=${arg#*=} ;;
+        --validate-config) validate_config=1 ;;
+        --check-root) check_root=1 ;;
+        --check-method) check_method=1 ;;
+        --check-port) check_port=1 ;;
         --stage=*) stage=${arg#*=} ;;
         --run-as=*) run_as=${arg#*=} ;;
         *) die "Unknown option: $arg. See --help." ;;
@@ -43,10 +50,12 @@ if [ "$action" = install ]; then
     scope=$install_scope
     [ -n "$scope" ] || die "Choose --install=user or --install=system."
 else
-    [ -z "$binary$source_config$stage$run_as" ] || die "Install options require --install."
+    [ -z "$binary$source_config$stage$run_as$validate_config$check_root$check_method$check_port" ] || die "Install options require --install."
     scope=${scope:-user}
 fi
 case "$scope" in system|user) ;; *) die "Invalid service scope: $scope" ;; esac
+[ -z "$check_root$check_method$check_port" ] || [ -n "$validate_config" ] || die "Config checks require --validate-config."
+[ -z "$validate_config" ] || [ -n "$source_config" ] || die "Config validation requires --config."
 uid=$(id -u)
 if [ "$scope" = user ]; then
     [ -z "$run_as" ] || die "--run-as applies to system installations."
@@ -74,10 +83,15 @@ case "$(uname -s)" in
             data=/var/lib/zdirstat/$name
             definition=/etc/systemd/system/$unit
         else
-            program=${XDG_DATA_HOME:-$HOME/.local/share}/zdirstat/$name/bin
-            config_dir=${XDG_CONFIG_HOME:-$HOME/.config}/zdirstat/$name
-            data=${XDG_STATE_HOME:-$HOME/.local/state}/zdirstat/$name
-            definition=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/$unit
+            # The XDG base-directory specification requires absolute paths;
+            # ignore relative values and use the corresponding home default.
+            case ${XDG_DATA_HOME:-} in /*) data_home=$XDG_DATA_HOME ;; *) data_home=$HOME/.local/share ;; esac
+            case ${XDG_CONFIG_HOME:-} in /*) config_home=$XDG_CONFIG_HOME ;; *) config_home=$HOME/.config ;; esac
+            case ${XDG_STATE_HOME:-} in /*) state_home=$XDG_STATE_HOME ;; *) state_home=$HOME/.local/state ;; esac
+            program=$data_home/zdirstat/$name/bin
+            config_dir=$config_home/zdirstat/$name
+            data=$state_home/zdirstat/$name
+            definition=$config_home/systemd/user/$unit
         fi
         journal_scope=; [ "$scope" = system ] || journal_scope="--user "
         logs="$data/logs/service.<pid>.log (or journalctl ${journal_scope}-u $unit)"
@@ -101,6 +115,27 @@ case "$(uname -s)" in
             data="$HOME/Library/Application Support/zdirstat/$name/state"
             definition="$HOME/Library/LaunchAgents/$label.plist"
             domain=gui/$uid
+            session_type=Aqua
+            if [ -z "$stage" ]; then
+                gui_loaded= user_loaded=
+                launchctl print "gui/$uid/$label" >/dev/null 2>&1 && gui_loaded=1
+                launchctl print "user/$uid/$label" >/dev/null 2>&1 && user_loaded=1
+                [ -z "$gui_loaded" ] || [ -z "$user_loaded" ] ||
+                    die "The user service is loaded in both gui/$uid and user/$uid. Remove the duplicate before continuing."
+                if [ -n "$user_loaded" ]; then
+                    domain=user/$uid; session_type=Background
+                elif [ -n "$gui_loaded" ]; then
+                    domain=gui/$uid
+                elif [ -f "$definition" ]; then
+                    # Preserve a previously installed job's session type.
+                    if [ -x /usr/libexec/PlistBuddy ] &&
+                        [ "$(/usr/libexec/PlistBuddy -c 'Print :LimitLoadToSessionType' "$definition" 2>/dev/null || :)" = Background ]; then
+                        domain=user/$uid; session_type=Background
+                    fi
+                elif launchctl print "user/$uid" >/dev/null 2>&1; then
+                    domain=user/$uid; session_type=Background
+                fi
+            fi
         fi
         logs="$data/logs/service.<pid>.log"
         ;;
@@ -122,10 +157,23 @@ fi
 config=$config_dir/config.toml
 executable=$program/zdirstat
 for path in "$program" "$config_dir" "$data" "$definition"; do absolute "$path"; done
+[ -z "$control_binary" ] || absolute "$control_binary"
 
 if [ "$action" = install ] || [ "$action" = status ]; then
     printf 'Backend %s | scope %s | instance %s\nDefinition %s\nConfig %s\nData %s\nLogs %s\n' \
         "$backend" "$scope" "$name" "$definition" "$config" "$data" "$logs"
+    if [ "$backend" = launchctl ]; then printf 'Domain %s\n' "$domain"; fi
+fi
+
+# Check the selected launchd domain before copying or writing configuration.
+# Staged definitions remain inspectable without a running launchd session.
+if [ "$backend" = launchctl ] && [ "$scope" = user ] && [ -z "$stage" ]; then
+    case "$action" in
+        install|start|stop|restart)
+            launchctl print "$domain" >/dev/null 2>&1 ||
+                die "The macOS user service needs an accessible $domain launchd domain for $identity. Sign in to that user session and rerun this command, or use a system service with sudo."
+            ;;
+    esac
 fi
 
 systemctl_for_scope() {
@@ -171,6 +219,9 @@ write_definition() {
 <key>ExitTimeOut</key><integer>45</integer>
 EOF
         if [ "$scope" = system ]; then printf '<key>UserName</key>'; xml_string "$identity"; fi
+        if [ "$scope" = user ] && [ "$session_type" = Background ]; then
+            printf '<key>LimitLoadToSessionType</key>'; xml_string Background
+        fi
         printf '<key>WorkingDirectory</key>'; xml_string "$data"
         printf '<key>ProgramArguments</key><array>\n'
         for argument in "$@"; do xml_string "$argument"; done
@@ -195,8 +246,22 @@ install_files() {
         chown "$identity:$group" "$data"
         chmod 700 "$data"
     fi
-    if [ -e "$config" ] && [ -n "$source_config" ] && ! cmp -s "$source_config" "$config"; then
-        die "Existing configuration at $config differs from the requested root. Preserve it and update it explicitly before reinstalling."
+    if [ -e "$config" ] && [ -n "$source_config" ]; then
+        if [ -n "$validate_config" ]; then
+            set -- service __validate-install-config --existing "$config" --candidate "$source_config" --scope "$scope"
+            [ -z "$check_root" ] || set -- "$@" --check-root
+            [ -z "$check_method" ] || set -- "$@" --check-method
+            [ -z "$check_port" ] || set -- "$@" --check-port
+            "$binary" "$@" || die "Existing configuration at $config cannot be used for this install."
+        elif ! cmp -s "$source_config" "$config"; then
+            die "Existing configuration at $config differs from the requested root. Preserve it and update it explicitly before reinstalling."
+        fi
+    fi
+    # Replacing a Unix executable does not replace an already-running
+    # process. Stop the previous installation before updating its files so a
+    # subsequent start runs the new binary, and --start=false leaves it down.
+    if [ -z "$stage" ] && [ -e "$definition" ]; then
+        stop
     fi
     tmp=$(mktemp "$program/.install.XXXXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
@@ -225,8 +290,24 @@ install_files() {
 }
 
 require_install() {
-    [ -f "$definition" ] && [ -x "$executable" ] ||
+    [ -f "$definition" ] ||
         die "No $scope installation for $name. Run --install=$scope with --name=$name."
+}
+
+require_executable() {
+    [ -x "$executable" ] && [ -f "$executable" ] || die "Installed executable is missing: $executable"
+}
+
+select_control() {
+    if [ -f "$executable" ] && [ -x "$executable" ]; then
+        control=$executable
+    elif [ -n "$control_binary" ] && [ -f "$control_binary" ] && [ -x "$control_binary" ]; then
+        control=$control_binary
+    elif [ "$action" = install ] && [ -n "$binary" ] && [ -f "$binary" ] && [ -x "$binary" ]; then
+        control=$binary
+    else
+        die "The installed executable is missing: $executable. Supply --control-binary with a zdirstat executable for the writer-lease check."
+    fi
 }
 
 wait_stopped() {
@@ -234,7 +315,7 @@ wait_stopped() {
     # launchd can still list the old job while bootout is finishing. Wait for
     # the job to disappear as well as for the daemon to release its index.
     while { [ "$backend" = launchctl ] && launchctl print "$domain/$label" >/dev/null 2>&1; } ||
-        ! "$executable" daemon stopped --data-dir "$data" 2>/dev/null; do
+        ! "$control" daemon stopped --data-dir "$data" 2>/dev/null; do
         attempt=$((attempt + 1))
         [ "$attempt" -lt 45 ] || die "Timed out waiting for $scope instance $name to stop and release its index. See $logs."
         sleep 1
@@ -269,6 +350,7 @@ start() {
 }
 
 stop() {
+    select_control
     if [ "$backend" = systemd ]; then
         systemctl_for_scope stop "$unit"
     else
@@ -296,9 +378,9 @@ case "$action" in
         fi
         printf 'State installed\n'
         ;;
-    start) require_install; start ;;
+    start) require_install; require_executable; start ;;
     stop) require_install; stop; printf 'State stopped\n' ;;
-    restart) require_install; stop; start ;;
+    restart) require_install; require_executable; stop; start ;;
     status)
         require_install
         if [ "$backend" = systemd ]; then
@@ -309,7 +391,21 @@ case "$action" in
         ;;
     remove)
         require_install
-        stop
+        domain_status=0
+        if [ "$backend" = launchctl ] && [ "$scope" = user ]; then
+            launchctl print "$domain" >/dev/null 2>&1 || domain_status=$?
+        fi
+        if [ "$domain_status" -eq 125 ]; then
+            # An absent user domain cannot contain a loaded job. Still prove
+            # the daemon released its index before removing the definition.
+            select_control
+            "$control" daemon stopped --data-dir "$data" >/dev/null 2>&1 ||
+                die "The $domain launchd domain is unavailable and the service has not released its index. Stop it before removing the definition."
+        elif [ "$domain_status" -ne 0 ]; then
+            die "Cannot inspect the $domain launchd domain (exit $domain_status); the service was not removed."
+        else
+            stop
+        fi
         if [ "$backend" = systemd ]; then systemctl_for_scope disable "$unit"; fi
         rm -- "$definition"
         if [ "$backend" = systemd ]; then systemctl_for_scope daemon-reload; fi

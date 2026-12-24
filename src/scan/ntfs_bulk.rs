@@ -1,0 +1,455 @@
+//! Sequential MFT collection for a live volume.
+//!
+//! This is a single pass over the logical MFT stream. It collects each name
+//! from its base or extension record and attaches extensions only to the exact
+//! sequence-bearing base reference. It is not a journal-fenced snapshot.
+use std::{
+    io::{self, BufReader, Read, Seek, SeekFrom},
+    ops::ControlFlow,
+};
+
+use ntfs_mft::{MftFieldState, MftStream, MftStreamOptions, RawMft, RawMftEntry};
+
+use super::ntfs::{MftEvidence, MftRecords};
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+// MftStream seeks to selected records. BufReader::seek discards its buffer,
+// even when the target is already buffered; seek_relative preserves it.
+pub(super) struct BufferedSeeker<R>(BufReader<R>);
+
+impl<R: Read> BufferedSeeker<R> {
+    pub(super) fn new(capacity: usize, reader: R) -> Self {
+        Self(BufReader::with_capacity(capacity, reader))
+    }
+}
+
+impl<R: Read> Read for BufferedSeeker<R> {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        self.0.read(output)
+    }
+}
+
+impl<R: Read + Seek> Seek for BufferedSeeker<R> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        if let SeekFrom::Start(target) = position {
+            let current = self.0.stream_position()?;
+            if let Ok(delta) = i64::try_from(i128::from(target) - i128::from(current)) {
+                self.0.seek_relative(delta)?;
+                return Ok(target);
+            }
+        }
+        self.0.seek(position)
+    }
+}
+
+/// Read selected, sorted MFT references from a bounded buffered stream. Every
+/// returned record must match the full sequence-bearing reference. The caller
+/// must still verify the parent/name link and volume identity before use.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(super) fn visit_selected(
+    _volume: &ntfs_mft::Volume,
+    mft: &RawMft<'_>,
+    serial: u64,
+    references: &[u64],
+    mut visit: impl FnMut(u64, io::Result<ntfs_mft::MftRecord>) -> io::Result<()>,
+) -> io::Result<()> {
+    const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
+    if references
+        .windows(2)
+        .any(|pair| (pair[0] & RECORD_MASK) >= (pair[1] & RECORD_MASK))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "MFT references must be ordered and unique by slot",
+        ));
+    }
+    #[cfg(windows)]
+    if mft.volume_serial() != serial {
+        return Err(io::Error::other("NTFS record volume changed"));
+    }
+    #[cfg(not(windows))]
+    let _ = serial;
+    const BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4 * 1024 * 1024).unwrap();
+    let source = mft
+        .byte_reader_with_buffer_size(BUFFER)
+        .map_err(io::Error::other)?;
+    let options = MftStreamOptions::new(mft.file_record_size()).map_err(io::Error::other)?;
+    // The volume reader already caches data. A second BufReader adds another
+    // copy while providing no additional read-ahead.
+    let mut stream = MftStream::from_reader(source, options).map_err(io::Error::other)?;
+    for &reference in references {
+        let number = reference & RECORD_MASK;
+        if number >= mft.record_count() {
+            visit(
+                reference,
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "MFT reference is outside the captured record range",
+                )),
+            )?;
+            continue;
+        }
+        match mft.bitmap_usage(number) {
+            Some(true) => {}
+            Some(false) => {
+                visit(
+                    reference,
+                    Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "NTFS MFT slot is no longer allocated",
+                    )),
+                )?;
+                continue;
+            }
+            None => {
+                return Err(io::Error::other(
+                    "NTFS MFT allocation bitmap is unavailable",
+                ));
+            }
+        }
+        let record = stream.read_record(number).map_err(io::Error::other)?;
+        if !record.entry.is_used
+            || record.entry.base_reference().is_some()
+            || record.entry.file_reference.get() != reference
+        {
+            visit(
+                reference,
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "NTFS MFT reference changed",
+                )),
+            )?;
+            continue;
+        }
+        visit(reference, Ok(record))?;
+    }
+    Ok(())
+}
+
+pub(super) fn collect(
+    volume: &ntfs_mft::Volume,
+    mft: &RawMft<'_>,
+    serial: u64,
+    mut progress: impl FnMut(u64, u64) -> ControlFlow<()>,
+) -> io::Result<(MftRecords, Vec<MftEvidence>)> {
+    const BUFFER_BYTES: usize = 4 * 1024 * 1024;
+    #[cfg(windows)]
+    let (source, ranges): (Box<dyn ReadSeek>, Option<Vec<std::ops::Range<u64>>>) =
+        match super::ntfs_extents::MftExtentReader::open(volume, mft, serial) {
+            Ok(reader) => {
+                let ranges = reader.record_ranges(mft.file_record_size());
+                (Box::new(reader), Some(ranges))
+            }
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                (Box::new(mft.byte_reader().map_err(io::Error::other)?), None)
+            }
+            Err(error) => return Err(error),
+        };
+    #[cfg(not(windows))]
+    let (source, ranges): (Box<dyn ReadSeek>, Option<Vec<std::ops::Range<u64>>>) = {
+        let _ = (volume, serial);
+        (Box::new(mft.byte_reader().map_err(io::Error::other)?), None)
+    };
+    let reader = BufferedSeeker::new(BUFFER_BYTES, source);
+    // Extension records are merged during the sequential pass instead of
+    // triggering a random seek for every attribute list.
+    let options = MftStreamOptions::new(mft.file_record_size()).map_err(io::Error::other)?;
+    let mut stream = MftStream::from_reader(reader, options).map_err(io::Error::other)?;
+    let total = stream.record_count();
+    let mut entries = Vec::<RawMftEntry>::new();
+    let mut allocation_inspector = None;
+    let mut evidence = Vec::new();
+    let mut extensions = Vec::new();
+    let mut unaccounted_count = 0u64;
+    let mut unaccounted_slots = Vec::new();
+    let mut unknown_bitmap_slots = mft.record_count().saturating_sub(total);
+    let ranges = ranges.unwrap_or_else(|| std::iter::once(0..total).collect());
+    let mut processed = 0u64;
+    for number in ranges.into_iter().flatten() {
+        if processed % 4096 == 0 && progress(processed, total).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        processed += 1;
+        let result = stream.read_record(number);
+        let used = mft.bitmap_usage(number);
+        if used.is_none() {
+            unknown_bitmap_slots += 1;
+        }
+        let record = match result {
+            Ok(record) => record,
+            Err(error) if error.is_io_error() => return Err(io::Error::other(error)),
+            Err(_) => {
+                if used == Some(true) {
+                    unaccounted_count += 1;
+                    if unaccounted_slots.len() < 4096 {
+                        unaccounted_slots.push(number);
+                    }
+                }
+                continue;
+            }
+        };
+        let mut entry = record.entry;
+        if !entry.is_used || used == Some(false) {
+            if entry.is_used != (used == Some(true)) && used.is_some() {
+                unaccounted_count += 1;
+            }
+            continue;
+        }
+        // Named stream descriptions are not consumed by scanner accounting.
+        entry.alternate_data_streams = Box::new([]);
+        if let Some(base) = entry.base_reference() {
+            extensions.try_reserve(1).map_err(io::Error::other)?;
+            extensions.push((base.get(), entry.links));
+        } else {
+            super::ntfs::reserve_record_batch(&mut entries, 1)?;
+            evidence.try_reserve(1).map_err(io::Error::other)?;
+            evidence.push(super::ntfs::batched_evidence(
+                mft,
+                &entry,
+                record.metadata,
+                &mut allocation_inspector,
+            )?);
+            entries.push(entry);
+        }
+    }
+    if processed != total {
+        return Err(io::Error::other(
+            "MFT retrieval runs do not cover every record",
+        ));
+    }
+    // Extension references encode the slot number. A flat slot table avoids
+    // a hash entry per live record and still checks the full sequence below.
+    let mut positions = Vec::new();
+    if !extensions.is_empty() {
+        let count = usize::try_from(total).map_err(io::Error::other)?;
+        positions
+            .try_reserve_exact(count)
+            .map_err(io::Error::other)?;
+        positions.resize(count, usize::MAX);
+        for (index, entry) in entries.iter().enumerate() {
+            let slot = usize::try_from(entry.record_number).map_err(io::Error::other)?;
+            let position = positions
+                .get_mut(slot)
+                .ok_or_else(|| io::Error::other("MFT record is out of range"))?;
+            if *position != usize::MAX {
+                return Err(io::Error::other("duplicate MFT record"));
+            }
+            *position = index;
+        }
+    }
+    for (index, (base, links_from_extension)) in extensions.into_iter().enumerate() {
+        if index % 4096 == 0 && progress(total, total).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        let slot = usize::try_from(base & 0x0000_ffff_ffff_ffff).map_err(io::Error::other)?;
+        let index = positions.get(slot).copied().unwrap_or(usize::MAX);
+        if index != usize::MAX && entries[index].file_reference.get() == base {
+            let entry = &mut entries[index];
+            let mut links = std::mem::take(&mut entry.links).into_vec();
+            for link in links_from_extension.into_vec() {
+                if !links.contains(&link) {
+                    links.try_reserve(1).map_err(io::Error::other)?;
+                    links.push(link);
+                }
+            }
+            entry.links = links.into_boxed_slice();
+            if let Some(metadata) = &mut evidence[index].metadata {
+                // An MFT-only pass cannot prove nonresident attribute-list
+                // completeness or reconstruct split data extents.
+                metadata.file_names = MftFieldState::Present { complete: false };
+                if !entry.has_unnamed_data {
+                    metadata.unnamed_data = MftFieldState::Unknown;
+                }
+            }
+        } else {
+            unaccounted_count += 1;
+        }
+    }
+    if progress(total, total).is_break() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "NTFS scan cancelled",
+        ));
+    }
+    Ok((
+        MftRecords {
+            entries,
+            unaccounted_slots,
+            unaccounted_count,
+            unknown_bitmap_slots,
+        },
+        evidence,
+    ))
+}
+
+#[cfg(test)]
+mod buffered_tests {
+    use super::*;
+    use std::{cell::Cell, io::Cursor, rc::Rc};
+
+    struct Counted {
+        bytes: Cursor<Vec<u8>>,
+        seeks: Rc<Cell<usize>>,
+    }
+
+    impl Read for Counted {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            self.bytes.read(output)
+        }
+    }
+
+    impl Seek for Counted {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.seeks.set(self.seeks.get() + 1);
+            self.bytes.seek(position)
+        }
+    }
+
+    #[test]
+    fn selected_records_reuse_buffered_bytes() {
+        let seeks = Rc::new(Cell::new(0));
+        let source = Counted {
+            bytes: Cursor::new((0..64).collect()),
+            seeks: seeks.clone(),
+        };
+        let mut reader = BufferedSeeker(BufReader::with_capacity(16, source));
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        reader.seek(SeekFrom::Start(9)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [9]);
+        // stream_position may query the underlying offset, but seeking within
+        // the buffer must not issue an additional underlying seek.
+        let before = seeks.get();
+        reader.seek(SeekFrom::Start(4)).unwrap();
+        let after = seeks.get();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [4]);
+        assert_eq!(after - before, 1);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_image_tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with allocated MFT records"]
+    fn scattered_selected_records_match_individual_reads() {
+        let image = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_fixture_image(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let mut expected = Vec::new();
+        for number in (24..mft.record_count()).step_by(97) {
+            if mft.bitmap_usage(number) == Some(true)
+                && let Some(entry) = mft.read_record(number).unwrap()
+                && entry.is_used
+                && entry.base_reference().is_none()
+            {
+                expected.push((
+                    entry.file_reference.get(),
+                    entry.is_directory,
+                    entry.file_name,
+                ));
+            }
+        }
+        assert!(expected.len() >= 100);
+        let references: Vec<_> = expected.iter().map(|entry| entry.0).collect();
+        let mut actual = Vec::new();
+        let started = std::time::Instant::now();
+        visit_selected(
+            &volume,
+            &mft,
+            mft.volume_serial(),
+            &references,
+            |reference, record| {
+                let entry = record?.entry;
+                actual.push((reference, entry.is_directory, entry.file_name));
+                Ok(())
+            },
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(actual, expected);
+        eprintln!(
+            "matched {} scattered MFT records in {elapsed:?}",
+            actual.len()
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{os::unix::fs::MetadataExt, path::PathBuf};
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn bulk_stream_reconstructs_extended_hard_links_and_cancels() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let first = root.path().join("first");
+        std::fs::write(&first, b"hello").unwrap();
+        for number in 0..20 {
+            std::fs::hard_link(&first, root.path().join(format!("hardlink-{number:02}"))).unwrap();
+        }
+        let volume = ntfs_mft::Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let first_record = mft
+            .read_record(std::fs::metadata(&first).unwrap().ino())
+            .unwrap()
+            .unwrap();
+        let reference = first_record.file_reference.get();
+        let mut selected = Vec::new();
+        visit_selected(&volume, &mft, 0, &[reference], |found, record| {
+            let record = record?;
+            assert_eq!(record.entry.file_reference.get(), found);
+            selected.push(found);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(selected, [reference]);
+        visit_selected(&volume, &mft, 0, &[reference ^ (1 << 48)], |_, result| {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+            Ok(())
+        })
+        .unwrap();
+        visit_selected(&volume, &mft, 0, &[mft.record_count() + 1], |_, result| {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            collect(&volume, &mft, 0, |_, _| ControlFlow::Break(()))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        let (records, evidence) =
+            collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(())).unwrap();
+        assert_eq!(records.entries.len(), evidence.len());
+        let paths = super::super::ntfs::paths_under(
+            &records.entries,
+            std::fs::metadata(root.path()).unwrap().ino(),
+            root.path(),
+        )
+        .unwrap();
+        for number in 0..20 {
+            assert!(
+                paths
+                    .iter()
+                    .any(|path| path.path == root.path().join(format!("hardlink-{number:02}")))
+            );
+        }
+        assert!(paths.iter().any(|path| path.path == first));
+    }
+}

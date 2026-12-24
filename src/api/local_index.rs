@@ -40,12 +40,60 @@ pub struct LocalDirectory {
     pub source: crate::snapshot::Entry,
     pub directory: crate::snapshot::Entry,
     pub revision: Revision,
+    pub require_exact_revision: bool,
 }
 
 impl LocalIndex {
     pub fn open(database: &Path) -> Result<Self, index::Error> {
-        let index = Index::open_existing_pinned(database)?;
-        let api = Api::new(index.clone(), Arc::new(ReadOnly))?;
+        Self::open_with_owner(database, None)
+    }
+
+    pub(crate) fn open_with_owner(
+        database: &Path,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<Self, index::Error> {
+        Self::open_inner(database, owner, None)
+    }
+
+    pub(crate) fn open_refreshable(
+        database: &Path,
+        source: crate::snapshot::Entry,
+        authority: &crate::cleanup::NativeCleanupRoot,
+        ntfs_mft: bool,
+        owner: Option<Arc<dyn Send + Sync>>,
+    ) -> Result<Self, index::Error> {
+        if !authority.matches_indexed(&source) {
+            return Err(index::Error::Invalid(
+                "local cleanup root no longer matches the indexed source",
+            ));
+        }
+        super::local_refresh::verify_root(&source)?;
+        Self::open_inner(database, owner, Some((source, ntfs_mft)))
+    }
+
+    fn open_inner(
+        database: &Path,
+        owner: Option<Arc<dyn Send + Sync>>,
+        local_refresh: Option<(crate::snapshot::Entry, bool)>,
+    ) -> Result<Self, index::Error> {
+        let database = dunce::canonicalize(database).map_err(index::Error::Scan)?;
+        let index = Index::open_existing_pinned_with_owner(&database, owner)?;
+        let refresh = local_refresh.map(|(source, ntfs_mft)| {
+            super::local_refresh::LocalRefresh::new(
+                index.clone(),
+                database.clone(),
+                source,
+                ntfs_mft,
+            )
+        });
+        let provider: Arc<dyn Refresh> = match &refresh {
+            Some(refresh) => Arc::new(refresh.clone()),
+            None => Arc::new(ReadOnly),
+        };
+        let api = Api::new(index.clone(), provider)?;
+        if let Some(refresh) = &refresh {
+            refresh.bind(&api);
+        }
         let mut cursor = api.published_revision();
         let worker_index = index.clone();
         let worker_api = api.clone();
@@ -97,28 +145,22 @@ impl LocalIndex {
         let requested = std::path::absolute(requested).map_err(index::Error::Scan)?;
         let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
         let read = self.index.read()?;
-        let mut roots = read.roots()?;
-        roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
-        for root in roots {
-            let entry = match read.by_path(&root, &requested)? {
-                Some(entry) => Some(entry),
-                None if canonical != requested => read.by_path(&root, &canonical)?,
-                None => None,
-            };
-            if let Some(entry) = entry {
-                if entry.entry.kind != crate::snapshot::EntryKind::Directory {
-                    return Err(index::Error::Invalid("indexed path is not a directory"));
-                }
-                let source = read
-                    .by_path(&root, &root)?
-                    .ok_or(index::Error::Invalid("indexed source root is missing"))?
-                    .entry;
-                return Ok(LocalDirectory {
-                    source,
-                    directory: entry.entry,
-                    revision: read.watermark(),
-                });
+        if let Some((root, entry)) =
+            index::source::resolve_local_scope(&read, &requested, &canonical, &|| false)?
+        {
+            if entry.entry.kind != crate::snapshot::EntryKind::Directory {
+                return Err(index::Error::Invalid("indexed path is not a directory"));
             }
+            let source = read
+                .by_path(&root, &root)?
+                .ok_or(index::Error::Invalid("indexed source root is missing"))?
+                .entry;
+            return Ok(LocalDirectory {
+                source,
+                directory: entry.entry,
+                revision: read.watermark(),
+                require_exact_revision: false,
+            });
         }
         Err(index::Error::Invalid(
             "path is not present in the local index",
@@ -140,6 +182,58 @@ impl Drop for LocalIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_cleanup_reconciliation_refreshes_index_and_refuses_replaced_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("selected"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let source = index
+            .read()
+            .unwrap()
+            .by_path(&root, &root)
+            .unwrap()
+            .unwrap()
+            .entry;
+        let authority = crate::cleanup::NativeCleanupRoot::capture(&root).unwrap();
+        let local =
+            LocalIndex::open_refreshable(&database, source, &authority, false, None).unwrap();
+        let client = local.client();
+        std::fs::remove_file(root.join("selected")).unwrap();
+        client.reconcile_after_mutation(&root).await.unwrap();
+        assert!(
+            local
+                .index()
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("selected"))
+                .unwrap()
+                .is_none()
+        );
+        let retired = temp.path().join("old-root");
+        std::fs::rename(&root, &retired).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("replacement"), b"keep").unwrap();
+        assert!(client.reconcile_after_mutation(&root).await.is_err());
+        assert_eq!(std::fs::read(root.join("replacement")).unwrap(), b"keep");
+        assert!(
+            local
+                .index()
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("replacement"))
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn local_stream_follows_committed_revisions() {
@@ -210,7 +304,16 @@ mod tests {
         let client = local.client();
         client.status().await.unwrap();
         let mut stream = client.subscribe(Revision(0)).await.unwrap();
-        std::fs::rename(&database, temp.path().join("old.sqlite")).unwrap();
+        if let Err(error) = std::fs::rename(&database, temp.path().join("old.sqlite")) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(32) {
+                // SQLite can deny delete sharing on Windows; in that case the
+                // replacement did not happen and the original client remains valid.
+                client.status().await.unwrap();
+                return;
+            }
+            panic!("could not replace the test database: {error}");
+        }
         drop(Index::open(&database).unwrap());
         tokio::time::timeout(Duration::from_secs(5), async {
             while stream.recv().await.is_ok() {}

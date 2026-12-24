@@ -6,6 +6,116 @@ use ntfs_mft::{MftError, MftFieldState, RawMftEntry, Volume};
 use super::{ntfs, *};
 
 #[cfg(windows)]
+fn require_windows_root_volume_binding() -> io::Result<()> {
+    // The handle-based proof below has not yet been validated against a raw
+    // volume and cloned/remapped devices. Serial and record IDs alone cannot
+    // distinguish cloned volumes, so do not enable the provider yet.
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "NTFS root-to-volume identity cannot be verified",
+    ))
+}
+
+#[cfg(windows)]
+fn windows_device_path(file: &std::fs::File) -> io::Result<Vec<u16>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
+    };
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: file owns a live handle and path is writable for its length.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_NT,
+            )
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < path.len() {
+            path.truncate(length);
+            if !path.starts_with(&"\\Device\\".encode_utf16().collect::<Vec<_>>()) {
+                return Err(io::Error::other("NTFS root device path is ambiguous"));
+            }
+            return Ok(path);
+        }
+        if length > 32768 {
+            return Err(io::Error::other("NTFS root device path is too long"));
+        }
+        path.resize(length + 1, 0);
+    }
+}
+
+#[cfg(windows)]
+fn verify_windows_root_volume(
+    volume: &impl std::os::windows::io::AsHandle,
+    root: &std::fs::File,
+    expected: ObjectId,
+) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
+            FILE_ID_DESCRIPTOR_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType,
+            OpenFileById,
+        },
+    };
+    let id = u64::try_from(expected.file).map_err(io::Error::other)?;
+    let descriptor = FILE_ID_DESCRIPTOR {
+        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: id as i64 },
+    };
+    let hint = volume.as_handle();
+    // SAFETY: hint and descriptor remain live for the call; a successful
+    // handle is transferred exactly once into File below.
+    let raw = unsafe {
+        OpenFileById(
+            hint.as_raw_handle(),
+            &descriptor,
+            0x80,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenFileById returned a uniquely owned, valid handle.
+    let opened = unsafe { std::fs::File::from_raw_handle(raw) };
+    if native::file_identity(root)? != Some(expected)
+        || native::file_identity(&opened)? != Some(expected)
+        || !opened.metadata()?.is_dir()
+        || windows_device_path(root)? != windows_device_path(&opened)?
+    {
+        return Err(io::Error::other("NTFS root and volume identities disagree"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_root_path(
+    root: &std::fs::File,
+    path: &Path,
+    expected: ObjectId,
+) -> io::Result<()> {
+    let current = native::open_mft_root(path)?;
+    let (observation, _) = native::observe_mft_root(path, &current)?;
+    if observation.object != Some(expected)
+        || windows_device_path(root)? != windows_device_path(&current)?
+    {
+        return Err(io::Error::other("NTFS scan root changed"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn volume_for(root: &Path) -> Result<Volume, MftError> {
     use std::{
         ffi::OsString,
@@ -44,6 +154,30 @@ fn volume_for(root: &Path) -> Result<Volume, MftError> {
     Volume::from_mount_point(mount)
 }
 
+/// Cheap capacity estimate for a drive-root walk. MFT slots include unused and
+/// extension records, so this is a pacing heuristic, not a file count.
+#[cfg(windows)]
+pub(crate) fn full_volume_record_capacity(root: &Path) -> io::Result<u64> {
+    if root.parent().is_some() {
+        return Err(io::Error::other("root is not a drive root"));
+    }
+    let (observation, issues) = native::observe(root)?;
+    let object = observation
+        .object
+        .filter(|_| issues.is_empty())
+        .ok_or_else(|| io::Error::other("root identity is unavailable"))?;
+    let volume = volume_for(root).map_err(io::Error::other)?;
+    let raw = volume.raw_mft().map_err(io::Error::other)?;
+    if raw.volume_serial() != object.volume || native::observe(root)?.0.object != Some(object) {
+        return Err(io::Error::other("root volume changed while estimating"));
+    }
+    let slots = raw.record_count();
+    if slots == 0 {
+        return Err(io::Error::other("MFT record capacity is unavailable"));
+    }
+    Ok(slots)
+}
+
 #[cfg(not(windows))]
 fn volume_for(root: &Path) -> Result<Volume, MftError> {
     use std::os::unix::fs::MetadataExt;
@@ -65,6 +199,26 @@ fn volume_for(root: &Path) -> Result<Volume, MftError> {
     ))
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) trait RootVerificationFlow {
+    fn cancelled(&self) -> bool;
+    fn credit(&self) -> io::Result<()>;
+    fn inspected(&self, child: bool) -> io::Result<()>;
+}
+
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+impl RootVerificationFlow for () {
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn credit(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn inspected(&self, _child: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn verify_scoped_root<R: io::Read + io::Seek>(
     index: &mut super::ntfs_index::DirectoryIndex<R>,
@@ -72,10 +226,51 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
     mount: &Path,
     expected: u64,
     root_object: ObjectId,
-    mut progress: impl FnMut() -> ControlFlow<()>,
+    progress: impl FnMut() -> ControlFlow<()>,
+) -> io::Result<()> {
+    struct ScanFlow<F>(std::cell::RefCell<F>);
+    impl<F: FnMut() -> ControlFlow<()>> RootVerificationFlow for ScanFlow<F> {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn credit(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn inspected(&self, child: bool) -> io::Result<()> {
+            if child && (self.0.borrow_mut())().is_break() {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS root verification cancelled",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    verify_scoped_root_with_flow(
+        index,
+        root,
+        mount,
+        expected,
+        root_object,
+        &ScanFlow(std::cell::RefCell::new(progress)),
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_scoped_root_with_flow<R: io::Read + io::Seek>(
+    index: &mut super::ntfs_index::DirectoryIndex<R>,
+    root: &Path,
+    mount: &Path,
+    expected: u64,
+    root_object: ObjectId,
+    flow: &impl RootVerificationFlow,
 ) -> io::Result<()> {
     use super::ntfs_index::{Namespace, Visit};
     use std::{os::unix::fs::MetadataExt, path::Component};
+    if flow.cancelled() {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
     let canonical_root = std::fs::canonicalize(root)?;
     let mount = std::fs::canonicalize(mount)?;
     let metadata = std::fs::metadata(&mount)?;
@@ -104,13 +299,16 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
             .collect();
         let mut matched = None;
         let mut ambiguous = false;
-        let mut cancelled = false;
-        let status = index.visit_children(
+        let mut report_error = None;
+        let status = index.visit_children_with_credits(
             reference,
-            || false,
+            || flow.cancelled(),
+            || flow.credit(),
+            || flow.inspected(false),
+            || flow.inspected(false),
             |child| {
-                if progress().is_break() {
-                    cancelled = true;
+                if let Err(error) = flow.inspected(true) {
+                    report_error = Some(error);
                     return ControlFlow::Break(());
                 }
                 if child.namespace != Namespace::Dos && child.directory && child.name == name {
@@ -122,11 +320,8 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
                 ControlFlow::Continue(())
             },
         )?;
-        if cancelled {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "NTFS root verification cancelled",
-            ));
+        if let Some(error) = report_error {
+            return Err(error);
         }
         if status != Visit::Complete || ambiguous {
             return Err(io::Error::other("ambiguous NTFS scoped root"));
@@ -140,6 +335,304 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
         ));
     }
     Ok(())
+}
+
+/// Pinned directory-index source for the direct service. The caller still
+/// needs a continuity fence before describing its results as a live snapshot.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) struct PinnedScopedIndex {
+    root: PathBuf,
+    mount: PathBuf,
+    object: ObjectId,
+    reference: u64,
+    reader: super::ntfs_volume::AlignedReader<std::fs::File>,
+    pinned: ntfs_mft::volume::PinnedVolumeSource,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+impl PinnedScopedIndex {
+    #[cfg(test)]
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_flow(root, &())
+    }
+
+    /// Open and verify a scoped source under the caller's startup work flow.
+    pub(crate) fn open_with_flow(
+        root: &Path,
+        flow: &impl RootVerificationFlow,
+    ) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let root = std::fs::canonicalize(root)?;
+        let (observation, _) = native::observe(&root)?;
+        if observation.kind != EntryKind::Directory {
+            return Err(io::Error::other("NTFS scan root is not a directory"));
+        }
+        let object = observation
+            .object
+            .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+        let volume = volume_for(&root).map_err(io::Error::other)?;
+        let mount = volume
+            .mount_point()
+            .ok_or_else(|| io::Error::other("missing NTFS mount root"))?
+            .to_owned();
+        let reader = super::ntfs_volume::open(&volume)?;
+        let anchor = reader.pin_device()?;
+        let prefix = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        let pinned = Volume::from_device_path(format!("{prefix}/{}", anchor.as_raw_fd()))
+            .map_err(io::Error::other)?;
+        let pinned_source = pinned.pinned_source().map_err(io::Error::other)?;
+        let raw = pinned.raw_mft().map_err(io::Error::other)?;
+        let record = (object.file as u64) & 0x0000_ffff_ffff_ffff;
+        let reference = raw
+            .read_record(record)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS root is unavailable"))?
+            .file_reference
+            .get();
+        let source = Self {
+            root,
+            mount,
+            object,
+            reference,
+            reader,
+            pinned: pinned_source,
+        };
+        source.open_index_with_flow(flow)?;
+        Ok(source)
+    }
+
+    pub(crate) fn root_reference(&self) -> u64 {
+        self.reference
+    }
+
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn native_volume(&self) -> u64 {
+        self.object.volume
+    }
+
+    /// Duplicate the retained device and check the full
+    /// root reference against the native root before returning the MFT source.
+    /// This does not establish a consistent point-in-time view of a live MFT.
+    pub(crate) fn open_verified_volume(&self) -> io::Result<Volume> {
+        let volume = self.pinned.open().map_err(io::Error::other)?;
+        let raw = volume.raw_mft().map_err(io::Error::other)?;
+        self.verify_pinned_root(&raw)?;
+        drop(raw);
+        Ok(volume)
+    }
+
+    /// `raw` must come from this source's `open_verified_volume`; it remains
+    /// tied to that retained descriptor for its entire lifetime.
+    pub(crate) fn verify_pinned_root(&self, raw: &ntfs_mft::RawMft<'_>) -> io::Result<()> {
+        let entry = raw
+            .read_record((self.object.file as u64) & 0x0000_ffff_ffff_ffff)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS worker root is unavailable"))?;
+        if entry.file_reference.get() != self.reference
+            || native::observe(&self.root)?.0.object != Some(self.object)
+        {
+            return Err(io::Error::other("NTFS worker root changed"));
+        }
+        Ok(())
+    }
+
+    /// Open an index without a work budget for fixture tests.
+    #[cfg(test)]
+    pub(crate) fn open_index(
+        &self,
+    ) -> io::Result<
+        super::ntfs_index::DirectoryIndex<
+            super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
+        >,
+    > {
+        self.open_index_with_flow(&())
+    }
+
+    /// Revalidate the root for this worker, charging every ancestor-index
+    /// entry and end marker to the caller's cancellable work flow.
+    pub(crate) fn open_index_with_flow(
+        &self,
+        flow: &impl RootVerificationFlow,
+    ) -> io::Result<
+        super::ntfs_index::DirectoryIndex<
+            super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
+        >,
+    > {
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        self.open_verified_volume()?;
+        let mut index = super::ntfs_index::DirectoryIndex::new(self.reader.pinned_reader()?)?;
+        verify_scoped_root_with_flow(
+            &mut index,
+            &self.root,
+            &self.mount,
+            self.reference,
+            self.object,
+            flow,
+        )?;
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if native::observe(&self.root)?.0.object != Some(self.object) {
+            return Err(io::Error::other(
+                "NTFS worker root changed during verification",
+            ));
+        }
+        Ok(index)
+    }
+}
+
+/// Windows readers are created on their owning thread from duplicates of the
+/// same open volume handle. Live NTFS continuity is a separate requirement.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) struct PinnedScopedIndex {
+    root: PathBuf,
+    object: ObjectId,
+    reference: u64,
+    record_capacity: u64,
+    pinned: ntfs_mft::volume::PinnedVolumeSource,
+}
+
+#[cfg(windows)]
+fn verify_windows_root_identity(
+    expected: ObjectId,
+    expected_reference: u64,
+    observed_reference: u64,
+    volume_serial: u64,
+    native_object: Option<ObjectId>,
+) -> io::Result<()> {
+    if volume_serial != expected.volume
+        || u128::from(observed_reference) != expected.file
+        || observed_reference != expected_reference
+        || native_object != Some(expected)
+    {
+        return Err(io::Error::other("NTFS worker root or volume changed"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+impl PinnedScopedIndex {
+    #[cfg(test)]
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_flow(root, &())
+    }
+
+    pub(crate) fn open_with_flow(
+        root: &Path,
+        flow: &impl RootVerificationFlow,
+    ) -> io::Result<Self> {
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let root = dunce::canonicalize(root)?;
+        let (observation, _) = native::observe(&root)?;
+        if observation.kind != EntryKind::Directory {
+            return Err(io::Error::other("NTFS scan root is not a directory"));
+        }
+        let object = observation
+            .object
+            .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+        let volume = volume_for(&root).map_err(io::Error::other)?;
+        let pinned = volume.pinned_source().map_err(io::Error::other)?;
+        let raw = volume.raw_mft().map_err(io::Error::other)?;
+        let record = (object.file as u64) & 0x0000_ffff_ffff_ffff;
+        let reference = raw
+            .read_record(record)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS root is unavailable"))?
+            .file_reference
+            .get();
+        let source = Self {
+            root,
+            object,
+            reference,
+            record_capacity: raw.record_count(),
+            pinned,
+        };
+        source.verify_pinned_root(&raw)?;
+        source.open_index_with_flow(flow)?;
+        Ok(source)
+    }
+
+    pub(crate) fn root_reference(&self) -> u64 {
+        self.reference
+    }
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
+    }
+    pub(crate) fn record_capacity(&self) -> u64 {
+        self.record_capacity
+    }
+    pub(crate) fn native_volume(&self) -> u64 {
+        self.object.volume
+    }
+
+    pub(crate) fn open_verified_volume(&self) -> io::Result<Volume> {
+        let volume = self.pinned.open().map_err(io::Error::other)?;
+        let raw = volume.raw_mft().map_err(io::Error::other)?;
+        self.verify_pinned_root(&raw)?;
+        drop(raw);
+        Ok(volume)
+    }
+
+    /// `raw` must be created from this source's pinned volume.
+    pub(crate) fn verify_pinned_root(&self, raw: &ntfs_mft::RawMft<'_>) -> io::Result<()> {
+        let record = (self.object.file as u64) & 0x0000_ffff_ffff_ffff;
+        let entry = raw
+            .read_record(record)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS worker root is unavailable"))?;
+        verify_windows_root_identity(
+            self.object,
+            self.reference,
+            entry.file_reference.get(),
+            raw.volume_serial(),
+            native::observe(&self.root)?.0.object,
+        )
+    }
+
+    pub(crate) fn open_index_with_flow(
+        &self,
+        flow: &impl RootVerificationFlow,
+    ) -> io::Result<super::ntfs_index::DirectoryIndex<ntfs_mft::raw_mft::VolumeByteReader>> {
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        // Windows proves the scoped root by its full native file reference;
+        // charge that fixed verification as one unit of startup work.
+        flow.credit()?;
+        let volume = self.open_verified_volume()?;
+        let raw = volume.raw_mft().map_err(io::Error::other)?;
+        let reader = raw
+            .volume_byte_reader(NonZeroUsize::new(64 * 1024).unwrap())
+            .map_err(io::Error::other)?;
+        let index = super::ntfs_index::DirectoryIndex::new(reader)?;
+        if index.volume_serial() != self.object.volume {
+            return Err(io::Error::other("NTFS directory reader volume changed"));
+        }
+        self.verify_pinned_root(&raw)?;
+        flow.inspected(false)?;
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        Ok(index)
+    }
 }
 
 fn present_complete(state: MftFieldState) -> bool {
@@ -170,6 +663,38 @@ pub(super) fn observation(
     evidence: &ntfs::MftEvidence,
     volume: u64,
 ) -> Observation {
+    observation_owned(path.to_owned(), entry, evidence, volume)
+}
+
+pub(super) fn observation_owned(
+    path: PathBuf,
+    entry: &RawMftEntry,
+    evidence: &ntfs::MftEvidence,
+    volume: u64,
+) -> Observation {
+    let (kind, bytes, timestamps_complete) = record_measurements(entry, evidence);
+    let timestamp = |value: ntfs_mft::Filetime| {
+        (timestamps_complete && !value.is_zero())
+            .then(|| value.to_system_time())
+            .flatten()
+    };
+    Observation {
+        path,
+        kind,
+        object: Some(object_id(entry, volume)),
+        links: Some(entry.hard_link_count.into()),
+        bytes,
+        observed_at: SystemTime::now(),
+        modified_at: timestamp(entry.si_modified),
+        created_at: timestamp(entry.si_created),
+    }
+}
+
+/// Interpret a parsed record without allocating a path or reading the clock.
+pub(super) fn record_measurements(
+    entry: &RawMftEntry,
+    evidence: &ntfs::MftEvidence,
+) -> (EntryKind, ByteSizes, bool) {
     let kind = entry_kind(entry);
     let data = evidence.metadata.map(|metadata| metadata.unnamed_data);
     let size =
@@ -197,24 +722,14 @@ pub(super) fn observation(
         && evidence
             .metadata
             .is_some_and(|metadata| present_complete(metadata.standard_information));
-    let timestamp = |value: ntfs_mft::Filetime| {
-        (timestamps_complete && !value.is_zero())
-            .then(|| value.to_system_time())
-            .flatten()
-    };
-    Observation {
-        path: path.to_owned(),
+    (
         kind,
-        object: Some(object_id(entry, volume)),
-        links: Some(entry.hard_link_count.into()),
-        bytes: ByteSizes {
+        ByteSizes {
             apparent: size.map_or(Bytes::Unknown, Bytes::Known),
             allocated,
         },
-        observed_at: SystemTime::now(),
-        modified_at: timestamp(entry.si_modified),
-        created_at: timestamp(entry.si_created),
-    }
+        timestamps_complete,
+    )
 }
 
 fn resident_allocation(size: u64) -> Bytes {
@@ -251,7 +766,7 @@ fn scan_scoped<R, F, P>(
     on_event: &mut P,
 ) -> io::Result<ScanTree>
 where
-    R: io::Read + io::Seek + Send,
+    R: ScopedReader,
     F: Fn() -> io::Result<Volume> + Sync,
     P: FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 {
@@ -268,6 +783,59 @@ where
     let mut parents = HashMap::from([(root.to_owned(), 0usize)]);
     let mut publication_error = None;
     let cancelled = AtomicBool::new(false);
+    let mut publish = |event| {
+        match event {
+            Event::Discovered => scan.emit(ScanEvent::FileFound),
+            Event::DiscoveryFinished => scan.emit(ScanEvent::DiscoveryFinished),
+            #[cfg(any(windows, all(test, target_os = "linux")))]
+            Event::Processed(super::ntfs_pipeline::ScanOutput::Progress) => {
+                scan.emit(ScanEvent::Discovering)
+            }
+            Event::Processed(super::ntfs_pipeline::ScanOutput::Vanished(path, error)) => {
+                scan.issue(&path, &error);
+            }
+            Event::Processed(super::ntfs_pipeline::ScanOutput::Observation(observation)) => {
+                let parent = observation
+                    .path
+                    .parent()
+                    .and_then(|path| parents.get(path).copied());
+                let Some(parent) = parent else {
+                    publication_error = Some(io::Error::other(
+                        "NTFS observation arrived before its parent",
+                    ));
+                    return ControlFlow::Break(());
+                };
+                let path =
+                    (observation.kind == EntryKind::Directory).then(|| observation.path.clone());
+                let id = scan.nodes.len();
+                scan.add(Some(parent), observation, Vec::new());
+                if let Some(path) = path {
+                    parents.insert(path, id);
+                }
+            }
+        }
+        if scan.cancelled {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    };
+    #[cfg(windows)]
+    let result = {
+        let _ = (workers, &cancelled);
+        let volume = open_verified()?;
+        super::ntfs_pipeline::run_scoped_batched(
+            index,
+            root,
+            root_reference,
+            &volume,
+            root_object.volume,
+            workers,
+            &open_verified,
+            &mut publish,
+        )
+    };
+    #[cfg(not(windows))]
     let result = super::ntfs_pipeline::run_scoped(
         index,
         root.to_owned(),
@@ -277,36 +845,7 @@ where
         workers.saturating_mul(4).max(1),
         workers,
         open_verified,
-        |event| {
-            match event {
-                Event::Discovered => scan.emit(ScanEvent::FileFound),
-                Event::DiscoveryFinished => scan.emit(ScanEvent::DiscoveryFinished),
-                Event::Processed(observation) => {
-                    let parent = observation
-                        .path
-                        .parent()
-                        .and_then(|path| parents.get(path).copied());
-                    let Some(parent) = parent else {
-                        publication_error = Some(io::Error::other(
-                            "NTFS observation arrived before its parent",
-                        ));
-                        return ControlFlow::Break(());
-                    };
-                    let path = observation.path.clone();
-                    let directory = observation.kind == EntryKind::Directory;
-                    let id = scan.nodes.len();
-                    scan.add(Some(parent), observation, Vec::new());
-                    if directory {
-                        parents.insert(path, id);
-                    }
-                }
-            }
-            if scan.cancelled {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        },
+        &mut publish,
     );
     if let Some(error) = publication_error {
         return Err(error);
@@ -333,29 +872,621 @@ where
             "filesystem scan cancelled",
         ));
     }
-    let direct: HashMap<_, _> = scan
-        .nodes
-        .iter()
-        .map(|node| (node.entry.path.clone(), (node.entry.coverage, node.links)))
-        .collect();
-    let mut tree = scan.finish(previous, started)?;
-    tree.observations = tree
-        .snapshot
-        .entries()
-        .filter(|entry| !entry.stale)
-        .filter_map(|entry| {
-            direct
-                .get(&entry.path)
-                .copied()
-                .map(|value| (entry.id, value))
-        })
-        .collect();
-    Ok(tree)
+    scan.finish(previous, started)
 }
+
+#[cfg(windows)]
+trait ScopedReader: io::Read + io::Seek {}
+#[cfg(windows)]
+impl<T: io::Read + io::Seek> ScopedReader for T {}
+#[cfg(not(windows))]
+trait ScopedReader: io::Read + io::Seek + Send {}
+#[cfg(not(windows))]
+impl<T: io::Read + io::Seek + Send> ScopedReader for T {}
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    fn query_dos_device(name: &[u16]) -> io::Result<Option<Vec<u16>>> {
+        use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+        let mut buffer = vec![0u16; 32768];
+        // SAFETY: name is NUL-terminated and buffer is writable for its length.
+        let length =
+            unsafe { QueryDosDeviceW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(2) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        let end = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(length as usize);
+        buffer.truncate(end);
+        Ok(Some(buffer))
+    }
+
+    struct TemporaryDosAlias {
+        name: Vec<u16>,
+        targets: Vec<Vec<u16>>,
+    }
+
+    impl TemporaryDosAlias {
+        fn unused() -> io::Result<(Self, char)> {
+            for letter in (b'D'..=b'Z').rev() {
+                let name: Vec<_> = format!("{}:\0", char::from(letter))
+                    .encode_utf16()
+                    .collect();
+                if query_dos_device(&name)?.is_none() {
+                    return Ok((
+                        Self {
+                            name,
+                            targets: Vec::new(),
+                        },
+                        char::from(letter),
+                    ));
+                }
+            }
+            Err(io::Error::other("no unused DOS drive alias"))
+        }
+
+        fn push(&mut self, mut target: Vec<u16>) -> io::Result<()> {
+            use windows_sys::Win32::Storage::FileSystem::{
+                DDD_NO_BROADCAST_SYSTEM, DDD_RAW_TARGET_PATH, DefineDosDeviceW,
+            };
+            if query_dos_device(&self.name)?.is_some() {
+                return Err(io::Error::other("DOS drive alias is already occupied"));
+            }
+            target.push(0);
+            // SAFETY: name and target are NUL-terminated and live for the call.
+            if unsafe {
+                DefineDosDeviceW(
+                    DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM,
+                    self.name.as_ptr(),
+                    target.as_ptr(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.targets.push(target);
+            Ok(())
+        }
+
+        fn remove_last(&mut self) -> io::Result<()> {
+            use windows_sys::Win32::Storage::FileSystem::{
+                DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM, DDD_RAW_TARGET_PATH,
+                DDD_REMOVE_DEFINITION, DefineDosDeviceW,
+            };
+            let Some(target) = self.targets.last() else {
+                return Ok(());
+            };
+            // SAFETY: this NUL-terminated mapping was created by the test;
+            // exact matching avoids removing an unrelated mapping.
+            if unsafe {
+                DefineDosDeviceW(
+                    DDD_REMOVE_DEFINITION
+                        | DDD_EXACT_MATCH_ON_REMOVE
+                        | DDD_RAW_TARGET_PATH
+                        | DDD_NO_BROADCAST_SYSTEM,
+                    self.name.as_ptr(),
+                    target.as_ptr(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.targets.pop();
+            Ok(())
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            while !self.targets.is_empty() {
+                self.remove_last()?;
+            }
+            if query_dos_device(&self.name)?.is_some() {
+                return Err(io::Error::other("DOS drive alias remains occupied"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for TemporaryDosAlias {
+        fn drop(&mut self) {
+            let _ = self.clear();
+        }
+    }
+
+    fn device_for_immediate_child(root: &std::fs::File) -> io::Result<Vec<u16>> {
+        let mut path = windows_device_path(root)?;
+        let separator = path
+            .iter()
+            .rposition(|unit| *unit == u16::from(b'\\'))
+            .ok_or_else(|| io::Error::other("NTFS root device path has no parent"))?;
+        path.truncate(separator);
+        Ok(path)
+    }
+
+    #[test]
+    fn root_device_proof_rejects_a_different_file_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = native::open_mft_root(temp.path()).unwrap();
+        let (observed, issues) = native::observe_mft_root(temp.path(), &root).unwrap();
+        assert!(issues.is_empty());
+        let object = observed.object.unwrap();
+        verify_windows_root_volume(&root, &root, object).unwrap();
+        let other = ObjectId {
+            file: object.file ^ 1,
+            ..object
+        };
+        assert!(verify_windows_root_volume(&root, &root, other).is_err());
+    }
+
+    #[test]
+    fn root_device_proof_rejects_renamed_or_replaced_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("root");
+        std::fs::create_dir(&path).unwrap();
+        let root = native::open_mft_root(&path).unwrap();
+        let expected = native::observe_mft_root(&path, &root)
+            .unwrap()
+            .0
+            .object
+            .unwrap();
+        verify_windows_root_path(&root, &path, expected).unwrap();
+        std::fs::rename(&path, temp.path().join("moved")).unwrap();
+        assert!(verify_windows_root_path(&root, &path, expected).is_err());
+        std::fs::create_dir(&path).unwrap();
+        assert!(verify_windows_root_path(&root, &path, expected).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and raw NTFS volume access"]
+    fn live_root_device_proof_matches_pinned_volume() {
+        let root_path = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
+        let root = native::open_mft_root(&root_path).unwrap();
+        let (observation, _) = native::observe_mft_root(&root_path, &root).unwrap();
+        let volume = volume_for(&root_path).unwrap();
+        let pinned = volume.pinned_source().unwrap().open().unwrap();
+        let object = observation.object.unwrap();
+        verify_windows_root_volume(&pinned, &root, object).unwrap();
+        let wrong_reference = ObjectId {
+            file: object.file ^ 1,
+            ..object
+        };
+        assert!(verify_windows_root_volume(&pinned, &root, wrong_reference).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires two mounted NTFS clones, raw access, and an unused DOS drive alias"]
+    fn live_root_device_proof_rejects_cloned_volume() {
+        let first_path = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_CLONE_A").unwrap());
+        let second_path = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_CLONE_B").unwrap());
+        assert_eq!(
+            first_path.file_name(),
+            Some(std::ffi::OsStr::new("fixture"))
+        );
+        assert_eq!(first_path.file_name(), second_path.file_name());
+        assert!(
+            first_path
+                .parent()
+                .is_some_and(|parent| parent.parent().is_none())
+        );
+        assert!(
+            second_path
+                .parent()
+                .is_some_and(|parent| parent.parent().is_none())
+        );
+        let first_root = native::open_mft_root(&first_path).unwrap();
+        let second_root = native::open_mft_root(&second_path).unwrap();
+        let first_object = native::observe_mft_root(&first_path, &first_root)
+            .unwrap()
+            .0
+            .object
+            .unwrap();
+        let second_object = native::observe_mft_root(&second_path, &second_root)
+            .unwrap()
+            .0
+            .object
+            .unwrap();
+        assert_eq!(
+            first_object, second_object,
+            "fixture must preserve serial and reference"
+        );
+        assert_ne!(
+            windows_device_path(&first_root).unwrap(),
+            windows_device_path(&second_root).unwrap(),
+            "fixture must use two distinct mounted devices"
+        );
+        let first_volume = volume_for(&first_path).unwrap();
+        let second_volume = volume_for(&second_path).unwrap();
+        let first_pinned = first_volume.pinned_source().unwrap().open().unwrap();
+        let second_pinned = second_volume.pinned_source().unwrap().open().unwrap();
+        verify_windows_root_volume(&first_pinned, &first_root, first_object).unwrap();
+        verify_windows_root_volume(&second_pinned, &second_root, second_object).unwrap();
+        for error in [
+            verify_windows_root_volume(&first_pinned, &second_root, second_object).unwrap_err(),
+            verify_windows_root_volume(&second_pinned, &first_root, first_object).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "NTFS root and volume identities disagree"
+            );
+        }
+
+        // Exercise the real scan body behind the production safety gate on the
+        // disposable volume. The fixture has two hard-linked file paths.
+        let native = NativeSnapshotProvider
+            .scan(&first_path, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let fields = |snapshot: &Snapshot| {
+            snapshot
+                .entries()
+                .map(|entry| {
+                    (
+                        entry.path.clone(),
+                        (entry.kind, entry.object, entry.observed_bytes.apparent),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let expected = fields(&native);
+        assert_eq!(expected.len(), 3, "fixture root and two hard-link paths");
+        let first_file = expected.get(&first_path.join("file.txt")).unwrap();
+        let alias_file = expected.get(&first_path.join("alias.txt")).unwrap();
+        assert_eq!(first_file.1, alias_file.1);
+        assert!(first_file.1.is_some());
+        for worker_limit in [1, 8] {
+            let tree = scan_verified(&first_path, None, worker_limit, |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            assert_eq!(fields(&tree.snapshot), expected);
+            assert_eq!(tree.snapshot.root().coverage, Coverage::Partial);
+            assert!(
+                tree.snapshot
+                    .issues()
+                    .iter()
+                    .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+            );
+        }
+        let staging = tempfile::tempdir().unwrap();
+        let staged =
+            scan_staged_verified(
+                &first_path,
+                2,
+                staging.path(),
+                |_| ControlFlow::Continue(()),
+            )
+            .unwrap();
+        let mut staged_fields = std::collections::BTreeMap::new();
+        staged
+            .stage
+            .visit_nodes(|node| {
+                if node.entry.kind == EntryKind::File {
+                    assert_eq!(node.links, Some(2));
+                } else if node.entry.kind == EntryKind::Directory {
+                    assert_eq!(node.entry.coverage, Coverage::Partial);
+                    assert!(node.retain_missing);
+                }
+                staged_fields.insert(
+                    node.entry.path,
+                    (
+                        node.entry.kind,
+                        node.entry.object,
+                        node.entry.observed_bytes.apparent,
+                    ),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(staged_fields, expected);
+        assert!(
+            staged
+                .issues
+                .iter()
+                .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+        );
+
+        let volume_root = first_path.parent().unwrap();
+        let full = scan_verified(volume_root, None, 8, |_| ControlFlow::Continue(())).unwrap();
+        let full_fields = fields(&full.snapshot);
+        for path in [first_path.join("file.txt"), first_path.join("alias.txt")] {
+            assert_eq!(full_fields.get(&path), expected.get(&path));
+        }
+        assert_eq!(full.snapshot.root().coverage, Coverage::Partial);
+        assert!(
+            full.snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+        );
+
+        // Real NTFS size semantics: compare each native path and apparent
+        // size, and ensure any claimed allocation agrees with the native
+        // observation. Unknown or partial evidence must stay explicit.
+        let accounting = volume_root.join("accounting");
+        let native_accounting = NativeSnapshotProvider
+            .scan(&accounting, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert_eq!(native_accounting.root().coverage, Coverage::Complete);
+        assert!(native_accounting.issues().is_empty());
+        let mft_accounting = scan_verified(&accounting, None, 2, |_| ControlFlow::Continue(()))
+            .unwrap()
+            .snapshot;
+        assert_eq!(fields(&mft_accounting), fields(&native_accounting));
+        for name in ["sparse.bin", "compressed.bin", "streams.txt"] {
+            let path = accounting.join(name);
+            let native = native_accounting
+                .entries()
+                .find(|entry| entry.path == path)
+                .unwrap();
+            let mft = mft_accounting
+                .entries()
+                .find(|entry| entry.path == path)
+                .unwrap();
+            let Bytes::Known(native_bytes) = native.observed_bytes.allocated else {
+                panic!("native allocation is unavailable for {name}");
+            };
+            if name != "streams.txt" {
+                let Bytes::Known(apparent) = native.observed_bytes.apparent else {
+                    panic!("native apparent size is unavailable for {name}");
+                };
+                assert!(
+                    native_bytes < apparent,
+                    "{name} fixture is not space-saving"
+                );
+                assert_eq!(
+                    mft.observed_bytes.allocated,
+                    Bytes::Known(native_bytes),
+                    "{name}"
+                );
+            } else {
+                match mft.observed_bytes.allocated {
+                    Bytes::Known(mft_bytes) => assert_eq!(mft_bytes, native_bytes, "{name}"),
+                    Bytes::Partial(mft_bytes) => assert!(mft_bytes <= native_bytes, "{name}"),
+                    Bytes::Unknown => panic!("MFT allocation is unavailable for {name}"),
+                }
+            }
+        }
+        for (name, expected_size) in [
+            ("sparse.bin", 4 * 1024 * 1024),
+            ("compressed.bin", 128 * 1024),
+            ("streams.txt", 7),
+        ] {
+            let entry = mft_accounting
+                .entries()
+                .find(|entry| entry.path == accounting.join(name))
+                .unwrap();
+            assert_eq!(
+                entry.observed_bytes.apparent,
+                Bytes::Known(expected_size),
+                "{name}"
+            );
+        }
+        assert_eq!(mft_accounting.root().coverage, Coverage::Partial);
+        let accounting_stage = tempfile::tempdir().unwrap();
+        let staged_accounting =
+            scan_staged_verified(&accounting, 2, accounting_stage.path(), |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let mut staged_accounting_fields = std::collections::BTreeMap::new();
+        staged_accounting
+            .stage
+            .visit_nodes(|node| {
+                if node.entry.kind == EntryKind::Directory {
+                    assert_eq!(node.entry.coverage, Coverage::Partial);
+                    assert!(node.retain_missing);
+                }
+                staged_accounting_fields.insert(
+                    node.entry.path,
+                    (
+                        node.entry.kind,
+                        node.entry.object,
+                        node.entry.observed_bytes,
+                    ),
+                );
+                Ok(())
+            })
+            .unwrap();
+        let mft_accounting_fields = mft_accounting
+            .entries()
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    (entry.kind, entry.object, entry.observed_bytes),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(staged_accounting_fields, mft_accounting_fields);
+        for (path, expected) in &mft_accounting_fields {
+            let entry = full
+                .snapshot
+                .entries()
+                .find(|entry| entry.path == *path)
+                .unwrap();
+            assert_eq!(
+                (entry.kind, entry.object, entry.observed_bytes.apparent),
+                (expected.0, expected.1, expected.2.apparent),
+                "{}",
+                path.display()
+            );
+            match (entry.observed_bytes.allocated, expected.2.allocated) {
+                // The scoped root uses its native directory observation;
+                // whole-volume MFT records may only supply a lower bound.
+                (Bytes::Partial(actual), Bytes::Known(native))
+                    if entry.kind == EntryKind::Directory =>
+                {
+                    assert!(actual <= native, "{}", path.display());
+                }
+                (actual, expected) => assert_eq!(actual, expected, "{}", path.display()),
+            }
+        }
+        assert!(
+            staged_accounting
+                .issues
+                .iter()
+                .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+        );
+
+        // Change the shared sparse object after its initial MFT read. The
+        // common evidence helper must reject the stale record shared by both
+        // hard-link paths; collectors propagate this error as scan failure.
+        let sparse_path = accounting.join("sparse.bin");
+        let sparse_alias = accounting.join("sparse-alias.bin");
+        let sparse_object = native::observe(&sparse_path).unwrap().0.object.unwrap();
+        assert_eq!(
+            native::observe(&sparse_alias).unwrap().0.object,
+            Some(sparse_object)
+        );
+        let raw_mft = first_volume.raw_mft().unwrap();
+        let options = ntfs_mft::MftStreamOptions::new(raw_mft.file_record_size())
+            .unwrap()
+            .resolve_extensions(true);
+        let mut stream =
+            ntfs_mft::MftStream::from_reader(raw_mft.byte_reader().unwrap(), options).unwrap();
+        let reference = u64::try_from(sparse_object.file).unwrap();
+        let old = stream
+            .read_record(reference & 0x0000_ffff_ffff_ffff)
+            .unwrap();
+        assert_eq!(old.entry.file_reference.get(), reference);
+        assert!(old.entry.is_sparse);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sparse_alias)
+            .unwrap();
+        file.set_len(4 * 1024 * 1024 + 1).unwrap();
+        file.sync_all().unwrap();
+        let mut inspector = None;
+        let error =
+            super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector)
+                .unwrap_err();
+        assert!(error.to_string().contains("changed during verification"));
+
+        let first_device = device_for_immediate_child(&first_root).unwrap();
+        let second_device = device_for_immediate_child(&second_root).unwrap();
+        assert_ne!(first_device, second_device);
+        let (mut alias, letter) = TemporaryDosAlias::unused().unwrap();
+        let name = alias.name.clone();
+        let alias_path = PathBuf::from(format!("{letter}:\\fixture"));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            alias.push(first_device.clone()).unwrap();
+            assert_eq!(query_dos_device(&name).unwrap(), Some(first_device));
+            verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
+            alias.remove_last().unwrap();
+            assert!(query_dos_device(&name).unwrap().is_none());
+            alias.push(second_device.clone()).unwrap();
+            assert_eq!(query_dos_device(&name).unwrap(), Some(second_device));
+            let remapped = native::open_mft_root(&alias_path).unwrap();
+            assert_eq!(
+                native::file_identity(&remapped).unwrap(),
+                Some(first_object)
+            );
+            assert_eq!(
+                verify_windows_root_path(&first_root, &alias_path, first_object)
+                    .unwrap_err()
+                    .to_string(),
+                "NTFS scan root changed"
+            );
+        }));
+        let cleanup = alias.clear();
+        if let Err(panic) = result {
+            if let Err(error) = cleanup {
+                eprintln!("DOS drive alias cleanup failed: {error}");
+            }
+            std::panic::resume_unwind(panic);
+        }
+        cleanup.unwrap();
+    }
+
+    #[test]
+    fn unproven_windows_root_volume_binding_fails_closed() {
+        assert_eq!(
+            require_windows_root_volume_binding().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with an NTFS image"]
+    fn scoped_index_reader_stays_pinned_after_source_path_replacement() {
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("volume.img");
+        std::fs::copy(image, &path).unwrap();
+        let volume = Volume::from_fixture_image(&path).unwrap();
+        let source = volume.pinned_source().unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let expected = mft.read_record(5).unwrap().unwrap().file_reference.get();
+        std::fs::rename(&path, temp.path().join("original.img")).unwrap();
+        std::fs::write(&path, [0u8; 512]).unwrap();
+
+        for candidate in [&volume, &source.open().unwrap()] {
+            let raw = candidate.raw_mft().unwrap();
+            let reader = raw
+                .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                .unwrap();
+            let mut index = super::super::ntfs_index::DirectoryIndex::new(reader).unwrap();
+            assert_eq!(index.volume_serial(), mft.volume_serial());
+            assert_eq!(index.root_reference().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn windows_root_identity_requires_volume_reference_and_native_match() {
+        let expected = ObjectId {
+            volume: 42,
+            file: u128::from((7_u64 << 48) | 33),
+        };
+        let reference = expected.file as u64;
+        assert!(
+            verify_windows_root_identity(expected, reference, reference, 42, Some(expected))
+                .is_ok()
+        );
+        assert!(
+            verify_windows_root_identity(expected, reference, reference, 43, Some(expected))
+                .is_err()
+        );
+        assert!(
+            verify_windows_root_identity(
+                expected,
+                reference,
+                reference ^ (1 << 48),
+                42,
+                Some(expected)
+            )
+            .is_err()
+        );
+        assert!(verify_windows_root_identity(expected, reference, reference, 42, None).is_err());
+        let mut replacement = expected;
+        replacement.file ^= 1;
+        assert!(
+            verify_windows_root_identity(expected, reference, reference, 42, Some(replacement))
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and elevated raw-volume access"]
+    fn pinned_windows_workers_reject_root_and_volume_mismatches() {
+        let root = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
+        let mut source = PinnedScopedIndex::open(&root).unwrap();
+        let expected = source.reference;
+        let first = source.open_index_with_flow(&()).unwrap();
+        let second = source.open_index_with_flow(&()).unwrap();
+        assert_eq!(first.volume_serial(), source.object.volume);
+        assert_eq!(second.volume_serial(), source.object.volume);
+        source.reference ^= 1 << 48;
+        assert!(source.open_index_with_flow(&()).is_err());
+        source.reference = expected;
+        source.object.volume = source.object.volume.wrapping_add(1);
+        assert!(source.open_index_with_flow(&()).is_err());
+    }
 
     #[test]
     fn resident_lower_bound_agrees_with_windows_allocation_units() {
@@ -372,6 +1503,138 @@ mod tests {
 mod scoped_identity_tests {
     use super::*;
     use std::{io::BufReader, os::unix::fs::MetadataExt};
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn pinned_scoped_workers_verify_the_full_root_reference() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let mut source = PinnedScopedIndex::open(&mount.join("sample")).unwrap();
+        let expected = source.root_reference();
+        let mut first = source.open_index().unwrap();
+        let mut second = source.open_index().unwrap();
+        assert_eq!(
+            first.root_reference().unwrap(),
+            second.root_reference().unwrap()
+        );
+        assert_ne!(expected, 0);
+        source.reference ^= 1 << 48;
+        assert!(source.open_index().is_err());
+        source.reference = expected;
+        source.object.volume = source.object.volume.wrapping_add(1);
+        assert!(source.open_index().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn scoped_worker_charges_ancestor_entries_and_honors_cancellation() {
+        use std::cell::Cell;
+        struct Budget {
+            credits: Cell<usize>,
+            inspected: Cell<usize>,
+            limit: usize,
+        }
+        impl RootVerificationFlow for Budget {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn credit(&self) -> io::Result<()> {
+                let count = self.credits.get();
+                if count == self.limit {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                self.credits.set(count + 1);
+                Ok(())
+            }
+            fn inspected(&self, _child: bool) -> io::Result<()> {
+                self.inspected.set(self.inspected.get() + 1);
+                Ok(())
+            }
+        }
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let initial = Budget {
+            credits: Cell::new(0),
+            inspected: Cell::new(0),
+            limit: 1,
+        };
+        assert_eq!(
+            PinnedScopedIndex::open_with_flow(&mount.join("sample"), &initial)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(initial.credits.get(), 1);
+        assert_eq!(initial.inspected.get(), 1);
+        let source = PinnedScopedIndex::open(&mount.join("sample")).unwrap();
+        let limited = Budget {
+            credits: Cell::new(0),
+            inspected: Cell::new(0),
+            limit: 1,
+        };
+        assert_eq!(
+            source.open_index_with_flow(&limited).err().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(limited.credits.get(), 1);
+        assert_eq!(limited.inspected.get(), 1);
+        let complete = Budget {
+            credits: Cell::new(0),
+            inspected: Cell::new(0),
+            limit: 10_000,
+        };
+        source.open_index_with_flow(&complete).unwrap();
+        assert!(complete.inspected.get() > 1);
+        assert_eq!(complete.credits.get(), complete.inspected.get());
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn scoped_provider_preserves_nested_parents() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = mount.join("sample");
+        let volume = Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let (root_observation, issues) = native::observe(&root).unwrap();
+        let object = root_observation.object.unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(&root).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let reader = super::super::ntfs_volume::open(&volume).unwrap();
+        let index = super::super::ntfs_index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
+        let tree = scan_scoped(
+            index,
+            &root,
+            reference,
+            object,
+            root_observation,
+            issues,
+            None,
+            SystemTime::now(),
+            2,
+            || Volume::from_mount_point(&mount).map_err(io::Error::other),
+            &mut |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let find = |path: &Path| {
+            tree.snapshot
+                .entries()
+                .find(|entry| entry.path == path)
+                .unwrap()
+        };
+        let directory = find(&root.join("sub"));
+        assert_eq!(directory.parent, Some(tree.snapshot.root().id));
+        assert_eq!(
+            find(&root.join("hello.txt")).parent,
+            Some(tree.snapshot.root().id)
+        );
+        assert_eq!(
+            find(&root.join("sub/hardlink.txt")).parent,
+            Some(directory.id)
+        );
+    }
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
@@ -422,8 +1685,122 @@ mod scoped_identity_tests {
     }
 }
 
-/// Attempt an MFT snapshot; callers can fall back before any events are emitted.
+/// Convert compact bulk records into the ordinary scan and accounting model.
+#[cfg(windows)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "scan context and event callback are independent"
+)]
+fn scan_bulk_compact(
+    root: &Path,
+    root_object: ObjectId,
+    root_observation: Observation,
+    root_issues: Vec<io::Error>,
+    volume: &Volume,
+    mft: &ntfs_mft::RawMft<'_>,
+    workers: usize,
+    previous: Option<&Snapshot>,
+    started: SystemTime,
+    on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<ScanTree> {
+    let mut progress = |processed, total| {
+        on_event(ScanEvent::MftProgress {
+            processed,
+            total,
+            verifying: false,
+        })
+    };
+    let records = if workers > 1 && super::ntfs_volume::has_no_seek_penalty(volume) {
+        let source = volume.pinned_source().map_err(io::Error::other)?;
+        super::ntfs_compact::collect_parallel(
+            mft,
+            root_object.volume,
+            workers,
+            &|| source.open().map_err(io::Error::other),
+            &mut progress,
+        )?
+    } else {
+        super::ntfs_compact::collect(volume, mft, root_object.volume, &mut progress)?
+    };
+    let reference = u64::try_from(root_object.file).map_err(io::Error::other)?;
+    let paths = records.paths_under(reference, root)?;
+    let (bases, unaccounted, unknown_bitmap) = records.into_bases();
+    let current_root = native::observe(root)?.0;
+    if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {
+        return Err(io::Error::other("NTFS scan root changed during the scan"));
+    }
+    let incomplete_evidence = unaccounted != 0
+        || unknown_bitmap != 0
+        || bases
+            .iter()
+            .any(|entry| entry.reference & 0x0000_ffff_ffff_ffff >= 24 && !entry.names_complete());
+    let mut scan = Scan::new(on_event);
+    scan.add(None, root_observation, root_issues);
+    for path in paths.iter().skip(1) {
+        if bases[path.record_index].kind() == EntryKind::File {
+            scan.emit(ScanEvent::FileFound);
+        }
+        if scan.cancelled {
+            break;
+        }
+    }
+    scan.emit(ScanEvent::DiscoveryFinished);
+    for path in paths.into_iter().skip(1) {
+        if scan.cancelled {
+            break;
+        }
+        let observation = bases[path.record_index].observation_owned(path.path, root_object.volume);
+        scan.add(path.parent, observation, Vec::new());
+    }
+    if scan.cancelled {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    for node in &mut scan.nodes {
+        if node.entry.kind == EntryKind::Directory {
+            node.entry.coverage = Coverage::Partial;
+            node.retain_missing = true;
+        }
+    }
+    if incomplete_evidence {
+        scan.issue(
+            root,
+            &io::Error::other("NTFS MFT records changed or could not be inspected completely"),
+        );
+    }
+    scan.issue(
+        root,
+        &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
+    );
+    scan.emit(ScanEvent::TraversalFinished);
+    if scan.cancelled {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    scan.finish(previous, started)
+}
+
+/// Attempt a foreground MFT snapshot; callers can fall back before any events
+/// are emitted. The foreground caller consumes only the snapshot; staged
+/// indexing uses `scan_staged` and maintains its own observation metadata.
 pub(super) fn scan(
+    root: &Path,
+    previous: Option<&Snapshot>,
+    worker_limit: usize,
+    on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<ScanTree> {
+    #[cfg(windows)]
+    require_windows_root_volume_binding()?;
+    scan_verified(root, previous, worker_limit, on_event)
+}
+
+// The production entry point retains the Windows safety gate. Unit tests on
+// disposable mounted volumes can exercise the identical verified scan body.
+fn scan_verified(
     root: &Path,
     previous: Option<&Snapshot>,
     worker_limit: usize,
@@ -437,6 +1814,11 @@ pub(super) fn scan(
             "previous snapshot is for a different scan root",
         ));
     }
+    #[cfg(windows)]
+    let retained_root = native::open_mft_root(&root)?;
+    #[cfg(windows)]
+    let (root_observation, root_issues) = native::observe_mft_root(&root, &retained_root)?;
+    #[cfg(not(windows))]
     let (root_observation, root_issues) = native::observe(&root)?;
     if root_observation.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root is not a directory"));
@@ -446,7 +1828,10 @@ pub(super) fn scan(
         .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
     let root_record = (root_object.file as u64) & 0x0000_ffff_ffff_ffff;
     let volume = volume_for(&root).map_err(io::Error::other)?;
+    #[cfg(windows)]
+    verify_windows_root_volume(&volume, &retained_root, root_object)?;
     let scoped = root_record != 5;
+    #[cfg(not(windows))]
     let mut scoped_reader = if scoped {
         Some(super::ntfs_volume::open(&volume)?)
     } else {
@@ -478,6 +1863,19 @@ pub(super) fn scan(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mft_volume = &volume;
     let mft = mft_volume.raw_mft().map_err(io::Error::other)?;
+    #[cfg(windows)]
+    let mut scoped_reader = if scoped {
+        Some(
+            mft.volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                .map_err(io::Error::other)?,
+        )
+    } else {
+        None
+    };
+    #[cfg(windows)]
+    if mft.volume_serial() != root_object.volume {
+        return Err(io::Error::other("NTFS MFT volume does not match scan root"));
+    }
     let workers = NonZeroUsize::new(
         thread::available_parallelism()
             .map_or(1, |v| v.get())
@@ -489,7 +1887,45 @@ pub(super) fn scan(
     // subtree, enumerate its directory indexes so unrelated volume records do
     // not dominate latency or memory. Any unsafe observation falls back to
     // native traversal before snapshot observations have been emitted.
-    let records = if scoped {
+    let use_bulk = cfg!(windows) && !scoped;
+    let (records, evidence) = if use_bulk {
+        if on_event(ScanEvent::Started(&root)).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "filesystem scan cancelled",
+            ));
+        }
+        #[cfg(windows)]
+        {
+            let reader = mft
+                .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                .map_err(io::Error::other)?;
+            let index = super::ntfs_index::DirectoryIndex::new(reader)?;
+            if index.volume_serial() != root_object.volume {
+                return Err(io::Error::other("NTFS volume does not match scan root"));
+            }
+        }
+        #[cfg(windows)]
+        let tree = scan_bulk_compact(
+            &root,
+            root_object,
+            root_observation,
+            root_issues,
+            &volume,
+            &mft,
+            workers.get(),
+            previous,
+            started,
+            &mut on_event,
+        )?;
+        #[cfg(windows)]
+        {
+            verify_windows_root_path(&retained_root, &root, root_object)?;
+            return Ok(tree);
+        }
+        #[cfg(not(windows))]
+        unreachable!("bulk MFT scanning is only selected on Windows");
+    } else if scoped {
         if on_event(ScanEvent::Started(&root)).is_break() {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -508,10 +1944,9 @@ pub(super) fn scan(
         }
         let reader = scoped_reader.take().expect("scoped volume reader");
         #[cfg_attr(windows, allow(unused_mut))]
-        let mut index = super::ntfs_index::DirectoryIndex::new(std::io::BufReader::with_capacity(
-            1024 * 1024,
-            reader,
-        ))?;
+        let mut index = super::ntfs_index::DirectoryIndex::new(
+            super::ntfs_bulk::BufferedSeeker::new(16 * 1024, reader),
+        )?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         verify_scoped_root(
             &mut index,
@@ -544,22 +1979,29 @@ pub(super) fn scan(
             format!("{prefix}/{fd}")
         };
         let expected_reference = root_entry.file_reference.get();
+        #[cfg(windows)]
+        let pinned_source = volume.pinned_source().map_err(io::Error::other)?;
         let open_verified = || -> io::Result<Volume> {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             let candidate = Volume::from_device_path(&source).map_err(io::Error::other)?;
             #[cfg(windows)]
-            let candidate = volume_for(&root).map_err(io::Error::other)?;
+            let candidate = pinned_source.open().map_err(io::Error::other)?;
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             let candidate = volume_for(&root).map_err(io::Error::other)?;
+            let raw = candidate.raw_mft().map_err(io::Error::other)?;
             #[cfg(windows)]
             {
-                let reader = super::ntfs_volume::open(&candidate)?;
+                if raw.volume_serial() != root_object.volume {
+                    return Err(io::Error::other("NTFS worker MFT volume changed"));
+                }
+                let reader = raw
+                    .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                    .map_err(io::Error::other)?;
                 let index = super::ntfs_index::DirectoryIndex::new(reader)?;
                 if index.volume_serial() != root_object.volume {
                     return Err(io::Error::other("NTFS worker volume changed"));
                 }
             }
-            let raw = candidate.raw_mft().map_err(io::Error::other)?;
             let entry = raw
                 .read_record(root_record)
                 .map_err(io::Error::other)?
@@ -571,7 +2013,7 @@ pub(super) fn scan(
             }
             Ok(candidate)
         };
-        return scan_scoped(
+        let tree = scan_scoped(
             index,
             &root,
             expected_reference,
@@ -583,23 +2025,27 @@ pub(super) fn scan(
             workers.get(),
             open_verified,
             &mut on_event,
-        );
+        )?;
+        #[cfg(windows)]
+        verify_windows_root_path(&retained_root, &root, root_object)?;
+        return Ok(tree);
     } else {
-        ntfs::read_records_cancellable(&mft, workers, |processed, total| {
+        let records = ntfs::read_records_cancellable(&mft, workers, |processed, total| {
             on_event(ScanEvent::MftProgress {
                 processed,
                 total,
                 verifying: false,
             })
-        })?
+        })?;
+        let evidence = ntfs::inspect_records_cancellable(&mft, &records, |processed, total| {
+            on_event(ScanEvent::MftProgress {
+                processed,
+                total,
+                verifying: true,
+            })
+        })?;
+        (records, evidence)
     };
-    let evidence = ntfs::inspect_records_cancellable(&mft, &records, |processed, total| {
-        on_event(ScanEvent::MftProgress {
-            processed,
-            total,
-            verifying: true,
-        })
-    })?;
     let paths = ntfs::paths_under(&records.entries, root_record, &root)?;
     #[cfg(windows)]
     if u128::from(records.entries[paths[0].record_index].file_reference.get()) != root_object.file {
@@ -625,12 +2071,14 @@ pub(super) fn scan(
                             .is_none_or(|metadata| !present_complete(metadata.file_names)))
             });
     let mut scan = Scan::new(&mut on_event);
-    if !scoped {
+    if !scoped && !use_bulk {
         scan.emit(ScanEvent::Started(&root));
     }
     scan.add(None, root_observation, root_issues);
     for path in paths.iter().skip(1) {
-        if !scoped && entry_kind(&records.entries[path.record_index]) == EntryKind::File {
+        if (!scoped || use_bulk)
+            && entry_kind(&records.entries[path.record_index]) == EntryKind::File
+        {
             scan.emit(ScanEvent::FileFound);
         }
         if scan.cancelled {
@@ -685,24 +2133,7 @@ pub(super) fn scan(
             "filesystem scan cancelled",
         ));
     }
-    let direct: HashMap<_, _> = scan
-        .nodes
-        .iter()
-        .map(|node| (node.entry.path.clone(), (node.entry.coverage, node.links)))
-        .collect();
-    let mut tree = scan.finish(previous, started)?;
-    tree.observations = tree
-        .snapshot
-        .entries()
-        .filter(|entry| !entry.stale)
-        .filter_map(|entry| {
-            direct
-                .get(&entry.path)
-                .copied()
-                .map(|value| (entry.id, value))
-        })
-        .collect();
-    Ok(tree)
+    scan.finish(previous, started)
 }
 
 fn stage_paths(
@@ -818,9 +2249,10 @@ fn stage_scoped(
     root_object: ObjectId,
     volume: &Volume,
     on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
-) -> io::Result<bool> {
+) -> io::Result<(bool, Vec<(PathBuf, io::Error)>)> {
     use super::ntfs_index::{DirectoryIndex, Namespace, Visit};
     use std::path::Component;
+    #[cfg(not(windows))]
     let reader = super::ntfs_volume::open(volume)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let pinned_device = reader.pin_device()?;
@@ -839,6 +2271,10 @@ fn stage_scoped(
     let mft = pinned_volume.raw_mft().map_err(io::Error::other)?;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mft = volume.raw_mft().map_err(io::Error::other)?;
+    #[cfg(windows)]
+    let reader = mft
+        .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+        .map_err(io::Error::other)?;
     let number = (root_object.file as u64) & 0x0000_ffff_ffff_ffff;
     let root_entry = mft
         .read_record(number)
@@ -900,13 +2336,14 @@ fn stage_scoped(
     staged.visit_directory(reference)?;
     let mut count = 0_u64;
     let mut extended_index = None;
+    let mut missing = Vec::new();
     while let Some(parent) = staged.next_path()? {
         let parent_record = staged
             .record(parent.record)?
             .ok_or_else(|| io::Error::other("missing staged MFT directory"))?;
         if parent_record.directory && !parent_record.reparse {
             let mut failure = None;
-            let status = index.visit_children(
+            let status = index.visit_children_for_mft_verification(
                 parent_record.reference,
                 || false,
                 |child| {
@@ -949,7 +2386,19 @@ fn stage_scoped(
                         if staged.owns_path(&path) {
                             return Ok(());
                         }
-                        let entry = inspector.read_reference(&mft, child.reference)?;
+                        let entry = match inspector.read_reference(&mft, child.reference) {
+                            Ok(entry) => entry,
+                            Err(error)
+                                if error.kind() == io::ErrorKind::NotFound && !child.directory =>
+                            {
+                                incomplete = true;
+                                if missing.len() < 1024 {
+                                    missing.push((path, error));
+                                }
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        };
                         let matched = entry.links.iter().any(|link| {
                             link.namespace != ntfs_mft::FileNameNamespace::Dos
                                 && link.parent_reference.get() == parent_record.reference
@@ -960,9 +2409,15 @@ fn stage_scoped(
                         if !matched && extended_index.is_none() {
                             #[cfg(any(target_os = "linux", target_os = "macos"))]
                             let source = &pinned_volume;
-                            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                             let source = &volume;
-                            let index = DirectoryIndex::new(super::ntfs_volume::open(source)?)?;
+                            #[cfg(not(windows))]
+                            let reader = super::ntfs_volume::open(source)?;
+                            #[cfg(windows)]
+                            let reader = mft
+                                .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                                .map_err(io::Error::other)?;
+                            let index = DirectoryIndex::new(reader)?;
                             #[cfg(windows)]
                             index.verify_volume_serial(root_object.volume)?;
                             extended_index = Some(index);
@@ -1044,11 +2499,22 @@ fn stage_scoped(
     if staged.has_missing_expected_link()? {
         return Err(io::Error::other("NTFS index is missing an MFT name"));
     }
-    Ok(incomplete)
+    Ok((incomplete, missing))
 }
 
 /// Collect a complete MFT scan into a disk-backed traversal stage.
 pub(super) fn scan_staged(
+    root: &Path,
+    worker_limit: usize,
+    staging_directory: &Path,
+    on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<StagedScan> {
+    #[cfg(windows)]
+    require_windows_root_volume_binding()?;
+    scan_staged_verified(root, worker_limit, staging_directory, on_event)
+}
+
+fn scan_staged_verified(
     root: &Path,
     worker_limit: usize,
     staging_directory: &Path,
@@ -1059,6 +2525,11 @@ pub(super) fn scan_staged(
 
     let started_at = SystemTime::now();
     let root = absolute_root(root)?;
+    #[cfg(windows)]
+    let retained_root = native::open_mft_root(&root)?;
+    #[cfg(windows)]
+    let (root_observation, root_issues) = native::observe_mft_root(&root, &retained_root)?;
+    #[cfg(not(windows))]
     let (root_observation, root_issues) = native::observe(&root)?;
     if root_observation.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root is not a directory"));
@@ -1068,13 +2539,19 @@ pub(super) fn scan_staged(
         .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
     let root_number = (root_object.file as u64) & 0x0000_ffff_ffff_ffff;
     let volume = volume_for(&root).map_err(io::Error::other)?;
+    #[cfg(windows)]
+    verify_windows_root_volume(&volume, &retained_root, root_object)?;
     let mut staged = MftStage::new(staging_directory)?;
     let mut incomplete = false;
     let mut scoped_problem = None;
-    let scoped = if root_number != 5 {
+    let mut missing = Vec::new();
+    let scoped = if cfg!(windows) {
+        false
+    } else if root_number != 5 {
         match stage_scoped(&mut staged, &root, root_object, &volume, &mut on_event) {
-            Ok(value) => {
+            Ok((value, issues)) => {
                 incomplete = value;
+                missing = issues;
                 true
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
@@ -1090,139 +2567,217 @@ pub(super) fn scan_staged(
     if !scoped {
         let mft = volume.raw_mft().map_err(io::Error::other)?;
         let total = mft.record_count();
-        let workers = NonZeroUsize::new(
-            thread::available_parallelism()
-                .map_or(1, |v| v.get())
-                .min(MAX_WORKERS)
-                .min(worker_limit.max(1)),
-        )
-        .unwrap();
-        let progress = Cell::new(0);
-        let cancelled = Cell::new(false);
-        ntfs::visit_record_batches(
-            &mft,
-            workers,
-            |done, _| {
-                progress.set(done);
-                if cancelled.get() {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
+        if cfg!(windows) {
+            #[cfg(windows)]
+            {
+                let source = mft
+                    .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                    .map_err(io::Error::other)?;
+                let index = super::ntfs_index::DirectoryIndex::new(source)?;
+                if index.volume_serial() != root_object.volume {
+                    return Err(io::Error::other("NTFS volume does not match scan root"));
                 }
-            },
-            |entries| {
-                if on_event(ScanEvent::MftProgress {
-                    processed: progress.get(),
-                    total,
-                    verifying: false,
-                })
-                .is_break()
+            }
+            let (records, evidence) = super::ntfs_bulk::collect(
+                &volume,
+                &mft,
+                root_object.volume,
+                |processed, total| {
+                    on_event(ScanEvent::MftProgress {
+                        processed,
+                        total,
+                        verifying: false,
+                    })
+                },
+            )?;
+            incomplete |= records.unaccounted_count != 0 || records.unknown_bitmap_slots != 0;
+            for (number, (entry, evidence)) in records.entries.iter().zip(&evidence).enumerate() {
+                if number % 4096 == 0
+                    && on_event(ScanEvent::MftProgress {
+                        processed: number as u64,
+                        total: records.entries.len() as u64,
+                        verifying: true,
+                    })
+                    .is_break()
                 {
-                    cancelled.set(true);
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "NTFS scan cancelled",
                     ));
                 }
-                let records = ntfs::MftRecords {
-                    entries,
-                    unaccounted_slots: Vec::new(),
-                    unaccounted_count: 0,
-                    unknown_bitmap_slots: 0,
-                };
-                ntfs::inspect_records_visit(
-                    &mft,
-                    &records,
-                    |_, _| ControlFlow::Continue(()),
-                    |entry, evidence| {
-                        if entry.record_number >= total {
-                            return Err(io::Error::other(
-                                "NTFS reader returned an out-of-range record",
-                            ));
+                incomplete |= entry.record_number >= 24
+                    && evidence
+                        .metadata
+                        .is_none_or(|metadata| !present_complete(metadata.file_names));
+                let value = observation(Path::new(""), entry, evidence, root_object.volume);
+                staged.insert_record(
+                    entry.record_number,
+                    entry.file_reference.get(),
+                    entry.is_directory,
+                    entry.is_reparse_point,
+                    &value,
+                )?;
+                if entry.record_number >= 24 {
+                    for link in &entry.links {
+                        if link.namespace != ntfs_mft::FileNameNamespace::Dos {
+                            staged.insert_link(
+                                link.parent_reference.get(),
+                                entry.record_number,
+                                link.file_name.as_utf16(),
+                            )?;
                         }
-                        let uncertain = entry.record_number >= 24
-                            && (evidence.changed_or_unreadable
-                                || evidence
-                                    .metadata
-                                    .is_none_or(|metadata| !present_complete(metadata.file_names)));
-                        incomplete |= uncertain;
-                        let value =
-                            observation(Path::new(""), entry, &evidence, root_object.volume);
-                        staged.insert_record(
+                    }
+                    if !entry.file_name.is_empty()
+                        && entry.namespace != ntfs_mft::FileNameNamespace::Dos
+                        && !entry.links.iter().any(|link| {
+                            link.parent_reference == entry.parent_reference
+                                && link.file_name == entry.file_name
+                        })
+                    {
+                        staged.insert_link(
+                            entry.parent_reference.get(),
                             entry.record_number,
-                            entry.file_reference.get(),
-                            entry.is_used && entry.is_directory,
-                            entry.is_reparse_point,
-                            &value,
+                            entry.file_name.as_utf16(),
                         )?;
-                        if entry.is_used
-                            && entry.base_reference().is_none()
-                            && entry.record_number >= 24
-                        {
-                            for link in &entry.links {
-                                if link.namespace != ntfs_mft::FileNameNamespace::Dos {
+                    }
+                }
+            }
+        } else {
+            let workers = NonZeroUsize::new(
+                thread::available_parallelism()
+                    .map_or(1, |v| v.get())
+                    .min(MAX_WORKERS)
+                    .min(worker_limit.max(1)),
+            )
+            .unwrap();
+            let progress = Cell::new(0);
+            let cancelled = Cell::new(false);
+            ntfs::visit_record_batches(
+                &mft,
+                workers,
+                |done, _| {
+                    progress.set(done);
+                    if cancelled.get() {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                },
+                |entries| {
+                    if on_event(ScanEvent::MftProgress {
+                        processed: progress.get(),
+                        total,
+                        verifying: false,
+                    })
+                    .is_break()
+                    {
+                        cancelled.set(true);
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "NTFS scan cancelled",
+                        ));
+                    }
+                    let records = ntfs::MftRecords {
+                        entries,
+                        unaccounted_slots: Vec::new(),
+                        unaccounted_count: 0,
+                        unknown_bitmap_slots: 0,
+                    };
+                    ntfs::inspect_records_visit(
+                        &mft,
+                        &records,
+                        |_, _| ControlFlow::Continue(()),
+                        |entry, evidence| {
+                            if entry.record_number >= total {
+                                return Err(io::Error::other(
+                                    "NTFS reader returned an out-of-range record",
+                                ));
+                            }
+                            let uncertain = entry.record_number >= 24
+                                && (evidence.changed_or_unreadable
+                                    || evidence.metadata.is_none_or(|metadata| {
+                                        !present_complete(metadata.file_names)
+                                    }));
+                            incomplete |= uncertain;
+                            let value =
+                                observation(Path::new(""), entry, &evidence, root_object.volume);
+                            staged.insert_record(
+                                entry.record_number,
+                                entry.file_reference.get(),
+                                entry.is_used && entry.is_directory,
+                                entry.is_reparse_point,
+                                &value,
+                            )?;
+                            if entry.is_used
+                                && entry.base_reference().is_none()
+                                && entry.record_number >= 24
+                            {
+                                for link in &entry.links {
+                                    if link.namespace != ntfs_mft::FileNameNamespace::Dos {
+                                        staged.insert_link(
+                                            link.parent_reference.get(),
+                                            entry.record_number,
+                                            link.file_name.as_utf16(),
+                                        )?;
+                                    }
+                                }
+                                if !entry.file_name.is_empty()
+                                    && !entry.links.iter().any(|link| {
+                                        link.parent_reference == entry.parent_reference
+                                            && link.file_name == entry.file_name
+                                    })
+                                {
                                     staged.insert_link(
-                                        link.parent_reference.get(),
+                                        entry.parent_reference.get(),
                                         entry.record_number,
-                                        link.file_name.as_utf16(),
+                                        entry.file_name.as_utf16(),
                                     )?;
                                 }
                             }
-                            if !entry.file_name.is_empty()
-                                && !entry.links.iter().any(|link| {
-                                    link.parent_reference == entry.parent_reference
-                                        && link.file_name == entry.file_name
-                                })
-                            {
-                                staged.insert_link(
-                                    entry.parent_reference.get(),
-                                    entry.record_number,
-                                    entry.file_name.as_utf16(),
-                                )?;
-                            }
-                        }
-                        Ok(())
-                    },
-                )?;
-                if on_event(ScanEvent::MftProgress {
-                    processed: progress.get(),
-                    total,
-                    verifying: true,
-                })
-                .is_break()
+                            Ok(())
+                        },
+                    )?;
+                    if on_event(ScanEvent::MftProgress {
+                        processed: progress.get(),
+                        total,
+                        verifying: true,
+                    })
+                    .is_break()
+                    {
+                        cancelled.set(true);
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "NTFS scan cancelled",
+                        ));
+                    }
+                    Ok(())
+                },
+            )?;
+            for number in 0..total {
+                if number % 8192 == 0
+                    && on_event(ScanEvent::MftProgress {
+                        processed: number,
+                        total,
+                        verifying: true,
+                    })
+                    .is_break()
                 {
-                    cancelled.set(true);
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "NTFS scan cancelled",
                     ));
                 }
-                Ok(())
-            },
-        )?;
-        for number in 0..total {
-            if number % 8192 == 0
-                && on_event(ScanEvent::MftProgress {
-                    processed: number,
-                    total,
-                    verifying: true,
-                })
-                .is_break()
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "NTFS scan cancelled",
-                ));
-            }
-            match mft.bitmap_usage(number) {
-                Some(true)
-                    if !staged.has_record(i64::try_from(number).map_err(io::Error::other)?)?
-                        && !matches!(mft.read_record(number), Ok(Some(entry)) if entry.is_used && entry.base_reference().is_some()) =>
-                {
-                    incomplete = true;
+                match mft.bitmap_usage(number) {
+                    Some(true)
+                        if !staged
+                            .has_record(i64::try_from(number).map_err(io::Error::other)?)?
+                            && !matches!(mft.read_record(number), Ok(Some(entry)) if entry.is_used && entry.base_reference().is_some()) =>
+                    {
+                        incomplete = true;
+                    }
+                    None => incomplete = true,
+                    _ => {}
                 }
-                None => incomplete = true,
-                _ => {}
             }
         }
         let root_record = staged
@@ -1344,6 +2899,9 @@ pub(super) fn scan_staged(
             &io::Error::other("NTFS MFT records changed or could not be inspected completely"),
         );
     }
+    for (path, error) in missing {
+        scan.issue(&path, &error);
+    }
     scan.issue(
         &root,
         &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
@@ -1356,6 +2914,8 @@ pub(super) fn scan_staged(
         ));
     }
     let finished_at = SystemTime::now();
+    #[cfg(windows)]
+    verify_windows_root_path(&retained_root, &root, root_object)?;
     Ok(StagedScan {
         stage: scan.stage.take().expect("MFT disk stage"),
         issues: scan.issues,

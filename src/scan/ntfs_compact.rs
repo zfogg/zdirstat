@@ -1,0 +1,1028 @@
+//! Compact retained metadata for bulk NTFS scanning.
+//!
+//! The MFT parser returns a rich owned record. The scanner only needs a small
+//! subset after parsing; storing that subset avoids retaining unused stream and
+//! timestamp descriptions for every file on a volume.
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+use ntfs_mft::RawMftEntry;
+
+use super::{Observation, ntfs::MftEvidence, ntfs_provider};
+use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
+
+const KIND_DIRECTORY: u16 = 1;
+const KIND_SYMLINK: u16 = 2;
+const APPARENT_KNOWN: u16 = 1 << 2;
+const ALLOCATED_KNOWN: u16 = 1 << 3;
+const ALLOCATED_PARTIAL: u16 = 1 << 4;
+const MODIFIED_KNOWN: u16 = 1 << 5;
+const CREATED_KNOWN: u16 = 1 << 6;
+const DIRECTORY: u16 = 1 << 7;
+const REPARSE: u16 = 1 << 8;
+const HAS_DATA: u16 = 1 << 9;
+const NAMES_COMPLETE: u16 = 1 << 10;
+
+fn reserve_growth<T>(items: &mut Vec<T>, additional: usize) -> io::Result<()> {
+    let needed = items
+        .len()
+        .checked_add(additional)
+        .ok_or_else(|| io::Error::other("NTFS retained-data capacity overflow"))?;
+    if needed > items.capacity() {
+        let capacity = items
+            .capacity()
+            .saturating_add(items.capacity() / 4)
+            .max(needed);
+        items
+            .try_reserve_exact(capacity - items.len())
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// One base record, indexed independently of its hard-link names.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Base {
+    pub reference: u64,
+    apparent: u64,
+    allocated: u64,
+    modified: u64,
+    created: u64,
+    links: u16,
+    flags: u16,
+}
+
+impl Base {
+    pub fn from_record(entry: &RawMftEntry, evidence: &MftEvidence) -> Self {
+        let (kind, bytes, timestamps_complete) =
+            ntfs_provider::record_measurements(entry, evidence);
+        let mut flags = match kind {
+            EntryKind::Directory => KIND_DIRECTORY,
+            EntryKind::Symlink => KIND_SYMLINK,
+            _ => 0,
+        };
+        let apparent = match bytes.apparent {
+            Bytes::Known(value) => {
+                flags |= APPARENT_KNOWN;
+                value
+            }
+            _ => 0,
+        };
+        let allocated = match bytes.allocated {
+            Bytes::Known(value) => {
+                flags |= ALLOCATED_KNOWN;
+                value
+            }
+            Bytes::Partial(value) => {
+                flags |= ALLOCATED_PARTIAL;
+                value
+            }
+            Bytes::Unknown => 0,
+        };
+        if timestamps_complete && !entry.si_modified.is_zero() {
+            flags |= MODIFIED_KNOWN;
+        }
+        if timestamps_complete && !entry.si_created.is_zero() {
+            flags |= CREATED_KNOWN;
+        }
+        if entry.is_directory {
+            flags |= DIRECTORY;
+        }
+        if entry.is_reparse_point {
+            flags |= REPARSE;
+        }
+        if entry.has_unnamed_data {
+            flags |= HAS_DATA;
+        }
+        if evidence.metadata.is_some_and(|metadata| {
+            matches!(
+                metadata.file_names,
+                ntfs_mft::MftFieldState::Present { complete: true }
+            )
+        }) {
+            flags |= NAMES_COMPLETE;
+        }
+        Self {
+            reference: entry.file_reference.get(),
+            apparent,
+            allocated,
+            modified: entry.si_modified.raw(),
+            created: entry.si_created.raw(),
+            links: entry.hard_link_count,
+            flags,
+        }
+    }
+
+    pub fn extension_seen(&mut self) {
+        self.flags &= !NAMES_COMPLETE;
+        if self.flags & HAS_DATA == 0 {
+            self.flags &= !(APPARENT_KNOWN | ALLOCATED_KNOWN | ALLOCATED_PARTIAL);
+        }
+    }
+
+    pub fn names_complete(self) -> bool {
+        self.flags & NAMES_COMPLETE != 0
+    }
+
+    pub fn descend(self) -> bool {
+        self.flags & DIRECTORY != 0 && self.flags & REPARSE == 0
+    }
+
+    pub fn kind(self) -> EntryKind {
+        match self.flags & 3 {
+            KIND_DIRECTORY => EntryKind::Directory,
+            KIND_SYMLINK => EntryKind::Symlink,
+            _ => EntryKind::File,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn observation(self, path: &Path, volume: u64) -> Observation {
+        self.observation_owned(path.to_owned(), volume)
+    }
+
+    pub fn observation_owned(self, path: PathBuf, volume: u64) -> Observation {
+        let apparent = if self.flags & APPARENT_KNOWN != 0 {
+            Bytes::Known(self.apparent)
+        } else {
+            Bytes::Unknown
+        };
+        let allocated = if self.flags & ALLOCATED_KNOWN != 0 {
+            Bytes::Known(self.allocated)
+        } else if self.flags & ALLOCATED_PARTIAL != 0 {
+            Bytes::Partial(self.allocated)
+        } else {
+            Bytes::Unknown
+        };
+        let timestamp = |raw, flag| {
+            (self.flags & flag != 0)
+                .then(|| ntfs_mft::Filetime::new(raw).to_system_time())
+                .flatten()
+        };
+        #[cfg(windows)]
+        let file = u128::from(self.reference);
+        #[cfg(not(windows))]
+        let file = u128::from(self.reference & 0x0000_ffff_ffff_ffff);
+        Observation {
+            path,
+            kind: self.kind(),
+            object: Some(ObjectId { volume, file }),
+            links: Some(u64::from(self.links)),
+            bytes: ByteSizes {
+                apparent,
+                allocated,
+            },
+            observed_at: SystemTime::now(),
+            modified_at: timestamp(self.modified, MODIFIED_KNOWN),
+            created_at: timestamp(self.created, CREATED_KNOWN),
+        }
+    }
+}
+
+/// One link into the shared UTF-16 arena. Parent and target references include
+/// their sequence numbers so a reused MFT slot cannot acquire an old name.
+#[derive(Clone, Copy, Debug)]
+struct Link {
+    parent: u64,
+    target: u64,
+    offset: usize,
+    len: usize,
+    namespace: ntfs_mft::FileNameNamespace,
+    extension: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Names {
+    units: Vec<u16>,
+    links: Vec<Link>,
+}
+
+impl Names {
+    fn push(
+        &mut self,
+        parent: u64,
+        target: u64,
+        name: &[u16],
+        namespace: ntfs_mft::FileNameNamespace,
+        extension: bool,
+    ) -> io::Result<()> {
+        if namespace == ntfs_mft::FileNameNamespace::Dos {
+            return Ok(());
+        }
+        reserve_growth(&mut self.units, name.len())?;
+        reserve_growth(&mut self.links, 1)?;
+        let offset = self.units.len();
+        self.units.extend_from_slice(name);
+        self.links.push(Link {
+            parent,
+            target,
+            offset,
+            len: name.len(),
+            namespace,
+            extension,
+        });
+        Ok(())
+    }
+
+    pub fn add_base(&mut self, entry: &RawMftEntry) -> io::Result<()> {
+        let target = entry.file_reference.get();
+        for link in &entry.links {
+            self.push(
+                link.parent_reference.get(),
+                target,
+                link.file_name.as_utf16(),
+                link.namespace,
+                false,
+            )?;
+        }
+        if !entry.file_name.is_empty()
+            && entry.namespace != ntfs_mft::FileNameNamespace::Dos
+            && !entry.links.iter().any(|link| {
+                link.parent_reference == entry.parent_reference && link.file_name == entry.file_name
+            })
+        {
+            self.push(
+                entry.parent_reference.get(),
+                target,
+                entry.file_name.as_utf16(),
+                entry.namespace,
+                false,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn add_extension(&mut self, base: u64, entry: &RawMftEntry) -> io::Result<()> {
+        for link in &entry.links {
+            self.push(
+                link.parent_reference.get(),
+                base,
+                link.file_name.as_utf16(),
+                link.namespace,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Group links by parent for traversal and discard exact duplicate names
+    /// introduced when the same link appears in a base and extension record.
+    pub fn finish(&mut self) {
+        let units = &self.units;
+        self.links.sort_unstable_by(|a, b| {
+            (
+                a.parent,
+                a.target,
+                &units[a.offset..a.offset + a.len],
+                a.namespace as u8,
+                a.extension,
+            )
+                .cmp(&(
+                    b.parent,
+                    b.target,
+                    &units[b.offset..b.offset + b.len],
+                    b.namespace as u8,
+                    b.extension,
+                ))
+        });
+        self.links.dedup_by(|a, b| {
+            a.parent == b.parent
+                && a.target == b.target
+                && a.namespace == b.namespace
+                && (a.extension || b.extension)
+                && units[a.offset..a.offset + a.len] == units[b.offset..b.offset + b.len]
+        });
+    }
+}
+
+/// Compact records and their names from one live MFT pass.
+pub(super) struct Records {
+    pub bases: Vec<Base>,
+    positions: Vec<usize>,
+    names: Names,
+    pub unaccounted: u64,
+    pub unknown_bitmap: u64,
+}
+
+impl Records {
+    /// Release the volume-wide lookup and filename arena once descendant
+    /// paths have been resolved; neither is needed to build the snapshot.
+    pub fn into_bases(self) -> (Vec<Base>, u64, u64) {
+        (self.bases, self.unaccounted, self.unknown_bitmap)
+    }
+
+    fn position(&self, reference: u64) -> Option<usize> {
+        let slot = usize::try_from(reference & 0x0000_ffff_ffff_ffff).ok()?;
+        let index = *self.positions.get(slot)?;
+        (index != usize::MAX && self.bases[index].reference == reference).then_some(index)
+    }
+
+    /// Resolve only descendants of the verified root, retaining hard-link
+    /// paths separately while rejecting stale references and directory cycles.
+    pub fn paths_under(
+        &self,
+        root: u64,
+        root_path: &Path,
+    ) -> io::Result<Vec<super::ntfs::MftPath>> {
+        use std::collections::{HashSet, VecDeque};
+        use std::path::Component;
+
+        let root_index = self
+            .position(root)
+            .filter(|&index| self.bases[index].flags & DIRECTORY != 0)
+            .ok_or_else(|| io::Error::other("scan root is missing from the NTFS MFT"))?;
+        let mut paths = vec![super::ntfs::MftPath {
+            path: root_path.to_owned(),
+            record_index: root_index,
+            parent: None,
+        }];
+        let mut pending = VecDeque::from([0usize]);
+        let mut directories = HashSet::from([root]);
+        let mut seen_names = HashSet::new();
+        while let Some(parent) = pending.pop_front() {
+            seen_names.clear();
+            let reference = self.bases[paths[parent].record_index].reference;
+            let first = self
+                .names
+                .links
+                .partition_point(|link| link.parent < reference);
+            let last = self
+                .names
+                .links
+                .partition_point(|link| link.parent <= reference);
+            for link in &self.names.links[first..last] {
+                if link.target & 0x0000_ffff_ffff_ffff < 24 || link.target == root {
+                    continue;
+                }
+                let Some(index) = self.position(link.target) else {
+                    continue;
+                };
+                let units = &self.names.units[link.offset..link.offset + link.len];
+                #[cfg(windows)]
+                let name = {
+                    use std::os::windows::ffi::OsStringExt;
+                    std::ffi::OsString::from_wide(units)
+                };
+                #[cfg(not(windows))]
+                let name =
+                    std::ffi::OsString::from(String::from_utf16(units).map_err(io::Error::other)?);
+                let mut components = Path::new(&name).components();
+                if !matches!(components.next(), Some(Component::Normal(component)) if component == name)
+                    || components.next().is_some()
+                {
+                    return Err(io::Error::other("invalid NTFS path component"));
+                }
+                seen_names.try_reserve(1).map_err(io::Error::other)?;
+                if !seen_names.insert(units) {
+                    return Err(io::Error::other("duplicate NTFS path"));
+                }
+                let path = paths[parent].path.join(name);
+                let child = paths.len();
+                paths.try_reserve(1).map_err(io::Error::other)?;
+                paths.push(super::ntfs::MftPath {
+                    path,
+                    record_index: index,
+                    parent: Some(parent),
+                });
+                if self.bases[index].descend() {
+                    directories.try_reserve(1).map_err(io::Error::other)?;
+                    if !directories.insert(link.target) {
+                        return Err(io::Error::other("NTFS directory cycle or alias"));
+                    }
+                    pending.try_reserve(1).map_err(io::Error::other)?;
+                    pending.push_back(child);
+                }
+            }
+        }
+        Ok(paths)
+    }
+}
+
+/// Parse an MFT stream once and retain only compact metadata and names.
+pub(super) fn collect(
+    volume: &ntfs_mft::Volume,
+    mft: &ntfs_mft::RawMft<'_>,
+    serial: u64,
+    mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+) -> io::Result<Records> {
+    use std::io::{Read, Seek};
+    trait ReadSeek: Read + Seek {}
+    impl<T: Read + Seek> ReadSeek for T {}
+    #[cfg(windows)]
+    let (source, ranges): (Box<dyn ReadSeek>, Option<Vec<std::ops::Range<u64>>>) =
+        match super::ntfs_extents::MftExtentReader::open(volume, mft, serial) {
+            Ok(reader) => {
+                let ranges = reader.record_ranges(mft.file_record_size());
+                (Box::new(reader), Some(ranges))
+            }
+            Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                (Box::new(mft.byte_reader().map_err(io::Error::other)?), None)
+            }
+            Err(error) => return Err(error),
+        };
+    #[cfg(not(windows))]
+    let (source, ranges): (Box<dyn ReadSeek>, Option<Vec<std::ops::Range<u64>>>) = {
+        let _ = (volume, serial);
+        (Box::new(mft.byte_reader().map_err(io::Error::other)?), None)
+    };
+    let reader = super::ntfs_bulk::BufferedSeeker::new(4 * 1024 * 1024, source);
+    let options =
+        ntfs_mft::MftStreamOptions::new(mft.file_record_size()).map_err(io::Error::other)?;
+    let mut stream = ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?;
+    let total = stream.record_count();
+    let count = usize::try_from(total).map_err(io::Error::other)?;
+    let mut positions = Vec::new();
+    positions
+        .try_reserve_exact(count)
+        .map_err(io::Error::other)?;
+    positions.resize(count, usize::MAX);
+    let mut records = Records {
+        bases: Vec::new(),
+        positions,
+        names: Names::default(),
+        unaccounted: 0,
+        unknown_bitmap: mft.record_count().saturating_sub(total),
+    };
+    let mut extensions = Vec::new();
+    let mut allocation_inspector = None;
+    let mut processed = 0u64;
+    let ranges = ranges.unwrap_or_else(|| std::iter::once(0..total).collect());
+    for number in ranges.into_iter().flatten() {
+        if processed % 4096 == 0 && progress(processed, total).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        processed += 1;
+        let used = mft.bitmap_usage(number);
+        if used.is_none() {
+            records.unknown_bitmap += 1;
+        }
+        let record = match stream.read_record(number) {
+            Ok(record) => record,
+            Err(error) if error.is_io_error() => return Err(io::Error::other(error)),
+            Err(_) => {
+                if used == Some(true) {
+                    records.unaccounted += 1;
+                }
+                continue;
+            }
+        };
+        let entry = record.entry;
+        if !entry.is_used || used == Some(false) {
+            if entry.is_used != (used == Some(true)) && used.is_some() {
+                records.unaccounted += 1;
+            }
+            continue;
+        }
+        if let Some(base) = entry.base_reference() {
+            extensions.try_reserve(1).map_err(io::Error::other)?;
+            extensions.push(base.get());
+            records.names.add_extension(base.get(), &entry)?;
+        } else {
+            let slot = usize::try_from(entry.record_number).map_err(io::Error::other)?;
+            let position = records
+                .positions
+                .get_mut(slot)
+                .ok_or_else(|| io::Error::other("MFT record is out of range"))?;
+            if *position != usize::MAX {
+                return Err(io::Error::other("duplicate MFT record"));
+            }
+            reserve_growth(&mut records.bases, 1)?;
+            *position = records.bases.len();
+            let evidence = super::ntfs::batched_evidence(
+                mft,
+                &entry,
+                record.metadata,
+                &mut allocation_inspector,
+            )?;
+            records.bases.push(Base::from_record(&entry, &evidence));
+            records.names.add_base(&entry)?;
+        }
+    }
+    if processed != total {
+        return Err(io::Error::other(
+            "MFT retrieval runs do not cover every record",
+        ));
+    }
+    for (index, reference) in extensions.into_iter().enumerate() {
+        if index % 4096 == 0 && progress(total, total).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        if let Some(position) = records.position(reference) {
+            records.bases[position].extension_seen();
+        } else {
+            records.unaccounted += 1;
+        }
+    }
+    records.names.finish();
+    if progress(total, total).is_break() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "NTFS scan cancelled",
+        ));
+    }
+    Ok(records)
+}
+
+/// Experimental parallel whole-MFT collector; kept test-only until the
+/// assembled snapshot and source identity are verified on Windows.
+#[cfg(any(windows, all(test, target_os = "linux")))]
+pub(super) fn collect_parallel<F>(
+    mft: &ntfs_mft::RawMft<'_>,
+    serial: u64,
+    workers: usize,
+    open_verified: &F,
+    mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+) -> io::Result<Records>
+where
+    F: Fn() -> io::Result<ntfs_mft::Volume> + Sync,
+{
+    let size = mft.file_record_size();
+    let bytes = mft.byte_reader().map_err(io::Error::other)?.len();
+    if bytes % size as u64 != 0 || bytes / size as u64 > 1u64 << 48 {
+        return Err(io::Error::other("invalid MFT stream length"));
+    }
+    let total = bytes / size as u64;
+    let count = usize::try_from(total).map_err(io::Error::other)?;
+    let mut positions = Vec::new();
+    positions
+        .try_reserve_exact(count)
+        .map_err(io::Error::other)?;
+    positions.resize(count, usize::MAX);
+    let mut records = Records {
+        bases: Vec::new(),
+        positions,
+        names: Names::default(),
+        unaccounted: 0,
+        unknown_bitmap: mft.record_count().saturating_sub(total),
+    };
+    let mut extensions = Vec::new();
+    let mut allocation_inspector = None;
+    let mut processed = 0u64;
+    super::ntfs_parallel_full::visit(
+        total,
+        size,
+        serial,
+        workers,
+        open_verified,
+        |number, record| {
+            if processed % 4096 == 0 && progress(processed, total).is_break() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS scan cancelled",
+                ));
+            }
+            processed += 1;
+            let used = mft.bitmap_usage(number);
+            if used.is_none() {
+                records.unknown_bitmap += 1;
+            }
+            let Some(record) = record else {
+                if used == Some(true) {
+                    records.unaccounted += 1;
+                }
+                return Ok(());
+            };
+            let entry = record.entry;
+            if !entry.is_used || used == Some(false) {
+                if entry.is_used != (used == Some(true)) && used.is_some() {
+                    records.unaccounted += 1;
+                }
+                return Ok(());
+            }
+            if let Some(base) = entry.base_reference() {
+                extensions.try_reserve(1).map_err(io::Error::other)?;
+                extensions.push(base.get());
+                records.names.add_extension(base.get(), &entry)?;
+            } else {
+                let slot = usize::try_from(entry.record_number).map_err(io::Error::other)?;
+                let position = records
+                    .positions
+                    .get_mut(slot)
+                    .ok_or_else(|| io::Error::other("MFT record is out of range"))?;
+                if *position != usize::MAX {
+                    return Err(io::Error::other("duplicate MFT record"));
+                }
+                reserve_growth(&mut records.bases, 1)?;
+                *position = records.bases.len();
+                let evidence = super::ntfs::batched_evidence(
+                    mft,
+                    &entry,
+                    record.metadata,
+                    &mut allocation_inspector,
+                )?;
+                records.bases.push(Base::from_record(&entry, &evidence));
+                records.names.add_base(&entry)?;
+            }
+            Ok(())
+        },
+    )?;
+    if processed != total {
+        return Err(io::Error::other("missing MFT records"));
+    }
+    for (index, reference) in extensions.into_iter().enumerate() {
+        if index % 4096 == 0 && progress(total, total).is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        if let Some(position) = records.position(reference) {
+            records.bases[position].extension_seen();
+        } else {
+            records.unaccounted += 1;
+        }
+    }
+    records.names.finish();
+    if progress(total, total).is_break() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "NTFS scan cancelled",
+        ));
+    }
+    Ok(records)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ntfs_mft::FileNameNamespace::Win32;
+
+    fn base(reference: u64, flags: u16) -> Base {
+        Base {
+            reference,
+            apparent: 17,
+            allocated: 32,
+            modified: 0,
+            created: 0,
+            links: 2,
+            flags,
+        }
+    }
+
+    #[test]
+    fn compact_records_keep_hard_links_and_reject_old_sequences() {
+        let root = (3u64 << 48) | 5;
+        let directory = (7u64 << 48) | 24;
+        let file = (9u64 << 48) | 25;
+        let stale = (8u64 << 48) | 25;
+        let mut names = Names::default();
+        names
+            .push(root, directory, &['d' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(directory, file, &['a' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(directory, file, &['b' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(directory, file, &['a' as u16], Win32, true)
+            .unwrap();
+        names
+            .push(directory, stale, &['z' as u16], Win32, true)
+            .unwrap();
+        names.finish();
+        let mut positions = vec![usize::MAX; 26];
+        positions[5] = 0;
+        positions[24] = 1;
+        positions[25] = 2;
+        let records = Records {
+            bases: vec![
+                base(root, DIRECTORY | KIND_DIRECTORY),
+                base(directory, DIRECTORY | KIND_DIRECTORY),
+                base(file, APPARENT_KNOWN | ALLOCATED_KNOWN),
+            ],
+            positions,
+            names,
+            unaccounted: 0,
+            unknown_bitmap: 0,
+        };
+        let paths = records.paths_under(root, Path::new("root")).unwrap();
+        let found: Vec<_> = paths.iter().map(|path| path.path.clone()).collect();
+        assert_eq!(found.len(), 4);
+        assert!(found.contains(&Path::new("root").join("d").join("a")));
+        assert!(found.contains(&Path::new("root").join("d").join("b")));
+        assert!(!found.contains(&Path::new("root").join("d").join("z")));
+        assert!(
+            records
+                .paths_under(root ^ (1 << 48), Path::new("root"))
+                .is_err()
+        );
+        let observed = records.bases[2].observation(Path::new("a"), 42);
+        assert_eq!(observed.bytes.apparent, Bytes::Known(17));
+        assert_eq!(observed.bytes.allocated, Bytes::Known(32));
+        assert_eq!(observed.links, Some(2));
+        assert!(std::mem::size_of::<Base>() <= 48);
+    }
+
+    #[test]
+    fn compact_paths_allow_same_name_in_different_directories() {
+        let root = (3u64 << 48) | 5;
+        let first = (7u64 << 48) | 24;
+        let second = (8u64 << 48) | 25;
+        let file = (9u64 << 48) | 26;
+        let mut names = Names::default();
+        names
+            .push(root, first, &[b'a' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(root, second, &[b'b' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(first, file, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(second, file, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names.finish();
+        let mut positions = vec![usize::MAX; 27];
+        positions[5] = 0;
+        positions[24] = 1;
+        positions[25] = 2;
+        positions[26] = 3;
+        let records = Records {
+            bases: vec![
+                base(root, DIRECTORY | KIND_DIRECTORY),
+                base(first, DIRECTORY | KIND_DIRECTORY),
+                base(second, DIRECTORY | KIND_DIRECTORY),
+                base(file, 0),
+            ],
+            positions,
+            names,
+            unaccounted: 0,
+            unknown_bitmap: 0,
+        };
+        let paths = records.paths_under(root, Path::new("root")).unwrap();
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.path == Path::new("root").join("a").join("x"))
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.path == Path::new("root").join("b").join("x"))
+        );
+    }
+
+    #[test]
+    fn compact_paths_reject_duplicate_names_with_different_targets() {
+        let root = (3u64 << 48) | 5;
+        let first = (7u64 << 48) | 24;
+        let second = (8u64 << 48) | 25;
+        let mut names = Names::default();
+        names
+            .push(root, first, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(root, second, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names.finish();
+        let mut positions = vec![usize::MAX; 26];
+        positions[5] = 0;
+        positions[24] = 1;
+        positions[25] = 2;
+        let mut records = Records {
+            bases: vec![
+                base(root, DIRECTORY | KIND_DIRECTORY),
+                base(first, 0),
+                base(second, 0),
+            ],
+            positions,
+            names,
+            unaccounted: 0,
+            unknown_bitmap: 0,
+        };
+        assert!(records.paths_under(root, Path::new("root")).is_err());
+        let mut invalid = Names::default();
+        invalid
+            .push(root, first, &[b'x' as u16, b'/' as u16], Win32, false)
+            .unwrap();
+        invalid.finish();
+        records.names = invalid;
+        assert!(records.paths_under(root, Path::new("root")).is_err());
+    }
+
+    #[test]
+    fn extension_without_data_clears_previously_assumed_zero() {
+        let mut value = base(25, APPARENT_KNOWN | ALLOCATED_KNOWN | NAMES_COMPLETE);
+        value.extension_seen();
+        let observed = value.observation(Path::new("a"), 1);
+        assert_eq!(observed.bytes.apparent, Bytes::Unknown);
+        assert_eq!(observed.bytes.allocated, Bytes::Unknown);
+        assert!(!value.names_complete());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with an NTFS image"]
+    fn windows_image_compact_collection_matches_single_worker() {
+        use std::ops::ControlFlow;
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_fixture_image(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft.read_record(5).unwrap().unwrap().file_reference.get();
+        let source = volume.pinned_source().unwrap();
+        let serial = mft.volume_serial();
+        let started = std::time::Instant::now();
+        let sequential = collect(&volume, &mft, serial, |_, _| ControlFlow::Continue(())).unwrap();
+        let single_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let parallel = collect_parallel(
+            &mft,
+            serial,
+            8,
+            &|| source.open().map_err(io::Error::other),
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let parallel_time = started.elapsed();
+        assert_eq!(sequential.unaccounted, parallel.unaccounted);
+        assert_eq!(sequential.unknown_bitmap, parallel.unknown_bitmap);
+        let root = Path::new(r"C:\zdirstat-image-fixture");
+        let convert = |records: &Records| {
+            let mut entries: Vec<_> = records
+                .paths_under(reference, root)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    let observation =
+                        records.bases[path.record_index].observation_owned(path.path, serial);
+                    (
+                        observation.path,
+                        observation.kind,
+                        observation.object,
+                        observation.bytes,
+                        observation.links,
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let single = convert(&sequential);
+        let multiple = convert(&parallel);
+        if let Some(minimum) = std::env::var_os("ZDIRSTAT_NTFS_MIN_ENTRIES") {
+            assert!(single.len() >= minimum.to_string_lossy().parse::<usize>().unwrap());
+        }
+        assert_eq!(single, multiple);
+        let started = std::time::Instant::now();
+        let paths = parallel.paths_under(reference, root).unwrap();
+        let reconstruction = started.elapsed();
+        let started = std::time::Instant::now();
+        let mut callback = |_: super::super::ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = super::super::Scan::new(&mut callback);
+        for path in paths {
+            let observation =
+                parallel.bases[path.record_index].observation_owned(path.path, serial);
+            scan.add(path.parent, observation, Vec::new());
+        }
+        for node in &mut scan.nodes {
+            if node.entry.kind == EntryKind::Directory {
+                node.entry.coverage = crate::snapshot::Coverage::Partial;
+                node.retain_missing = true;
+            }
+        }
+        let snapshot = scan
+            .finish(None, std::time::SystemTime::now())
+            .unwrap()
+            .snapshot;
+        let snapshot_time = started.elapsed();
+        assert_eq!(snapshot.entries().len(), single.len());
+        assert_eq!(snapshot.root().coverage, crate::snapshot::Coverage::Partial);
+        eprintln!(
+            "{} compact image paths: one worker {single_time:?}, eight workers {parallel_time:?}, reconstruction {reconstruction:?}, snapshot {snapshot_time:?}",
+            single.len()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and ZDIRSTAT_NTFS_TEST_IMAGE"]
+    fn parallel_compact_collection_matches_sequential_image() {
+        use std::{ops::ControlFlow, os::unix::fs::MetadataExt};
+        let root = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_device_path(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let reference = mft
+            .read_record(std::fs::metadata(&root).unwrap().ino())
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let started = std::time::Instant::now();
+        let sequential = collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(())).unwrap();
+        let single_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let parallel = collect_parallel(
+            &mft,
+            mft.volume_serial(),
+            8,
+            &|| ntfs_mft::Volume::from_device_path(&image).map_err(io::Error::other),
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let parallel_time = started.elapsed();
+        assert_eq!(sequential.unaccounted, parallel.unaccounted);
+        assert_eq!(sequential.unknown_bitmap, parallel.unknown_bitmap);
+        let convert = |records: &Records| {
+            let mut entries: Vec<_> = records
+                .paths_under(reference, &root)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    let observation =
+                        records.bases[path.record_index].observation_owned(path.path, 0);
+                    (
+                        observation.path,
+                        observation.kind,
+                        observation.object,
+                        observation.bytes,
+                        observation.links,
+                        observation.modified_at,
+                        observation.created_at,
+                    )
+                })
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let single = convert(&sequential);
+        let multiple = convert(&parallel);
+        assert!(
+            single == multiple,
+            "parallel compact observations differ from sequential"
+        );
+        eprintln!(
+            "{} compact paths: sequential {single_time:?}, eight workers {parallel_time:?}",
+            single.len()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device access"]
+    fn compact_scan_matches_rich_scan_on_mounted_fixture() {
+        use std::{
+            collections::HashMap, ops::ControlFlow, os::unix::fs::MetadataExt, path::PathBuf,
+        };
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let root = tempfile::tempdir_in(&mount).unwrap();
+        let file = root.path().join("first");
+        std::fs::write(&file, b"hello").unwrap();
+        for number in 0..20 {
+            std::fs::hard_link(&file, root.path().join(format!("hardlink-{number:02}"))).unwrap();
+        }
+        let volume = ntfs_mft::Volume::from_mount_point(&mount).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let root_number = std::fs::metadata(root.path()).unwrap().ino();
+        let root_reference = mft
+            .read_record(root_number)
+            .unwrap()
+            .unwrap()
+            .file_reference
+            .get();
+        let (rich, evidence) =
+            super::super::ntfs_bulk::collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(()))
+                .unwrap();
+        let compact = collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(())).unwrap();
+        assert_eq!(rich.unaccounted_count, compact.unaccounted);
+        assert_eq!(rich.unknown_bitmap_slots, compact.unknown_bitmap);
+        let rich_paths =
+            super::super::ntfs::paths_under(&rich.entries, root_number, root.path()).unwrap();
+        let compact_paths = compact.paths_under(root_reference, root.path()).unwrap();
+        let expected: HashMap<_, _> = rich_paths
+            .into_iter()
+            .map(|path| {
+                let entry = &rich.entries[path.record_index];
+                let observation =
+                    ntfs_provider::observation(&path.path, entry, &evidence[path.record_index], 0);
+                (path.path, observation)
+            })
+            .collect();
+        assert_eq!(expected.len(), compact_paths.len());
+        for path in compact_paths {
+            let actual = compact.bases[path.record_index].observation(&path.path, 0);
+            let expected = &expected[&path.path];
+            assert_eq!(actual.kind, expected.kind);
+            assert_eq!(actual.object, expected.object);
+            assert_eq!(actual.bytes, expected.bytes);
+            assert_eq!(actual.links, expected.links);
+            assert_eq!(actual.modified_at, expected.modified_at);
+            assert_eq!(actual.created_at, expected.created_at);
+        }
+        let (bases, _, _) = compact.into_bases();
+        assert!(!bases.is_empty());
+    }
+}

@@ -8,11 +8,18 @@ pub mod colors;
 mod config;
 #[cfg(windows)]
 mod console_modes;
+mod direct_map;
+pub use direct_map::{
+    DirectMapOptions, FreshPreviewFrame, layout_direct_existing, layout_direct_fresh,
+    layout_direct_fresh_with_preview,
+};
+mod direct_totals;
 mod file_editor;
 mod file_target;
 pub mod input;
 mod live;
 mod local_scan;
+pub use local_scan::{PREVIEW_PAGE_LIMIT_MESSAGE, provisional_page_snapshot};
 mod map_input;
 mod native_open;
 pub mod paged_interest;
@@ -65,14 +72,16 @@ pub use state::{
     PagedHistory, Viewport, VisibleTiles,
 };
 pub use terminal::{
-    INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, run, run_configured, run_configured_at,
-    run_existing_appearance, run_indexed, run_indexed_appearance,
-    run_indexed_appearance_with_cleanup_roots, run_indexed_appearance_with_local_cleanup,
-    run_indexed_directory, run_indexed_directory_appearance, run_indexed_with_local_files,
+    INDEXED_MAP_PAGE_SIZE, IndexedMapLimit, LocalIndexAccess, run, run_configured,
+    run_configured_at, run_direct_appearance, run_existing_appearance, run_indexed,
+    run_indexed_appearance, run_indexed_appearance_with_cleanup_roots,
+    run_indexed_appearance_with_local_cleanup, run_indexed_directory,
+    run_indexed_directory_appearance, run_indexed_with_local_files,
     run_indexed_with_local_files_appearance, run_local_appearance, run_local_configured,
-    run_local_configured_at, run_local_indexed_paged_appearance, run_local_roots_configured,
-    run_local_scanning, run_map_configured, run_map_configured_at, run_remote_refresh,
-    run_roots_configured, run_roots_configured_at, run_with_vim,
+    run_local_configured_at, run_local_existing, run_local_indexed_paged_appearance,
+    run_local_roots_configured, run_local_scanning, run_map_configured, run_map_configured_at,
+    run_remote_existing, run_remote_live, run_remote_refresh, run_roots_configured,
+    run_roots_configured_at, run_with_vim,
 };
 pub use volumes::{run_volumes, run_volumes_at};
 pub use widgets::MapApp;

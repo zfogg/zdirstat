@@ -220,7 +220,14 @@ pub fn children_page(
                 while cursor.link < record.links.len() {
                     let link = &record.links[cursor.link];
                     cursor.link += 1;
-                    if link.parent == parent {
+                    // NTFS gives the volume root (record 5) a self-parented
+                    // `.` name. It is not a directory entry and must not be
+                    // exposed as a child or treated as a malformed path.
+                    let root_self_link = parent & 0x0000_ffff_ffff_ffff == 5
+                        && record.reference == parent
+                        && record.directory
+                        && link.name == std::ffi::OsStr::new(".");
+                    if link.parent == parent && !root_self_link {
                         children.push(Child {
                             reference: record.reference,
                             directory: record.directory,
@@ -273,6 +280,47 @@ mod tests {
             parent,
             name: name.into(),
         }
+    }
+
+    #[test]
+    fn omits_only_the_ntfs_root_self_link() {
+        let root = reference(5, 2);
+        let other = reference(6, 1);
+        let file = reference(7, 1);
+        let mut slots = vec![None; 8];
+        slots[5] = Some(Record {
+            reference: root,
+            directory: true,
+            links: vec![link(root, ".")],
+        });
+        slots[6] = Some(Record {
+            reference: other,
+            directory: true,
+            links: vec![link(root, "nested"), link(other, ".")],
+        });
+        slots[7] = Some(Record {
+            reference: file,
+            directory: false,
+            links: vec![link(root, "file")],
+        });
+        let source = Fake(slots);
+        let root_page = children_page(&source, root, Cursor::default(), 8, 8, || {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(
+            root_page
+                .children
+                .iter()
+                .map(|child| child.name.clone())
+                .collect::<Vec<_>>(),
+            [OsString::from("nested"), OsString::from("file")]
+        );
+        let other_page = children_page(&source, other, Cursor::default(), 8, 8, || {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(other_page.children[0].name, OsString::from("."));
     }
 
     #[test]

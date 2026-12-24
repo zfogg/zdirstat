@@ -39,7 +39,7 @@ use super::{
     file_target::FileTarget,
     input::{Action, Context, Input, KeyboardShortcutTextColorized, ShortcutHelp},
     live::{LiveFeed, LiveView},
-    local_scan::{LocalScanFeed, LocalScanView},
+    local_scan::{LocalScanAuthority, LocalScanFeed, LocalScanView, RemoteRefreshProbe},
     native_open,
     paged_live::{self, PagedFeed, PagedView},
     search::SearchPane,
@@ -61,7 +61,7 @@ use crate::{
     telemetry::{self, KeyValue},
 };
 
-const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(60).unwrap();
+const DEFAULT_FPS: NonZeroU16 = NonZeroU16::new(20).unwrap();
 const BACKGROUND_POLL: Duration = Duration::from_millis(16);
 
 #[cfg(test)]
@@ -105,11 +105,17 @@ struct Workspace {
     feed: Option<LiveFeed>,
     initial_preview_feed: bool,
     initial_local_directory: Option<crate::api::LocalDirectory>,
+    local_index: Option<crate::api::LocalIndex>,
     local_scan: Option<LocalScanFeed>,
+    local_fallback_reason: Option<&'static str>,
+    local_provider: Option<&'static str>,
     force_follow_root: Option<PathBuf>,
     local_after_scan: bool,
+    local_scan_authority: Option<LocalScanAuthority>,
     paged: Option<PagedFeed>,
     retired_paged: Option<RetiredPaged>,
+    // The temporary database must outlive both its feed and any retiring feed.
+    local_preview: Option<Arc<crate::index::preview::PreviewDirectory>>,
     paged_view: PagedView,
     displayed_page: Option<Arc<paged_live::PagedSnapshot>>,
     page_loading: bool,
@@ -242,6 +248,42 @@ struct Workspace {
     multi_handoff_blocked: bool,
     #[cfg(test)]
     multi_union_starts: usize,
+}
+
+fn local_status_line(
+    scan: Option<&LocalScanView>,
+    provider: Option<&'static str>,
+    fallback: Option<&'static str>,
+    message: Option<&str>,
+    frame: usize,
+    glyphs: crate::map::Glyphs,
+) -> Option<String> {
+    if let Some(problem) = scan.and_then(|scan| scan.problem.as_ref()) {
+        return Some(format!("Scan: {problem}"));
+    }
+    if let Some(scan) = scan.filter(|scan| scan.active) {
+        let progress =
+            crate::loading::progress_line(scan.progress, frame, glyphs == crate::map::Glyphs::Utf8);
+        return Some(match (scan.provider, scan.fallback_reason) {
+            (Some(provider), Some(reason)) => {
+                format!("{progress} | {provider}; MFT fallback: {reason}")
+            }
+            (Some(provider), None) => format!("{progress} | {provider}"),
+            (None, Some(reason)) => format!("{progress} | MFT fallback: {reason}"),
+            (None, None) => progress,
+        });
+    }
+    if let Some(message) = message {
+        return Some(crate::map::escape_label(message.as_ref(), glyphs));
+    }
+    match (provider, fallback) {
+        (Some(provider), Some(reason)) => {
+            Some(format!("Scanner: {provider}; MFT fallback: {reason}"))
+        }
+        (Some(provider), None) => Some(format!("Scanner: {provider}")),
+        (None, Some(reason)) => Some(format!("NTFS MFT fallback: {reason}")),
+        (None, None) => None,
+    }
 }
 
 /// A previous feed stops off the input thread. Retain its join handle until
@@ -592,6 +634,8 @@ type TestMultiHandoff = (
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LoopObservation {
     local_enabled: bool,
+    local_preview: bool,
+    local_scan_problem: Option<String>,
     processed_inputs: u64,
     source_root_count: usize,
     retired_paged_busy: bool,
@@ -610,8 +654,13 @@ struct LoopObservation {
     visible_tiles: String,
     snapshot_children: String,
     marks: usize,
+    preview_tree_marks: usize,
     tracked: usize,
     quarantined: usize,
+    flags_changed: bool,
+    interest_blocked: bool,
+    quarantine_all: bool,
+    source_jump_pending: bool,
     history_forward: bool,
     capture_open: bool,
     capture_phase: Option<String>,
@@ -1258,10 +1307,11 @@ impl Workspace {
     }
 
     fn verified_native_root(&self, snapshot: &Snapshot) -> bool {
-        self.local
-            || self.local_file_root.as_deref().is_some_and(|root| {
-                dunce::simplified(root) == dunce::simplified(&snapshot.root().path)
-            })
+        self.local_preview.is_none()
+            && (self.local
+                || self.local_file_root.as_deref().is_some_and(|root| {
+                    dunce::simplified(root) == dunce::simplified(&snapshot.root().path)
+                }))
     }
 
     fn edit<R: FrameSource>(
@@ -1362,6 +1412,10 @@ impl Workspace {
         mode: Option<CleanupMode>,
         read_only: bool,
     ) -> Result<(), FrameError> {
+        if self.local_preview.is_some() {
+            self.file_message = Some("Cleanup is unavailable for an unfinished scan".into());
+            return Ok(());
+        }
         if read_only {
             self.popup = Some(super::popup_box::PopupBox {
                 title: "Deletion disabled",
@@ -1405,6 +1459,10 @@ impl Workspace {
         vim: bool,
         mode: Option<CleanupMode>,
     ) -> Result<(), FrameError> {
+        if self.local_preview.is_some() {
+            self.file_message = Some("Cleanup is unavailable for an unfinished scan".into());
+            return Ok(());
+        }
         if self.paged.is_some() {
             if let Some(map) = app {
                 self.start_indexed_capture(map, vim, mode)?;
@@ -2176,7 +2234,7 @@ pub fn run_local_scanning(
                     LocalScanFeed::start_local_refresh(root, database, ntfs_mft)?
                 }
                 (Some(database), false) => LocalScanFeed::start_index(root, database)?,
-                (None, _) => LocalScanFeed::start(root, ntfs_mft)?,
+                (None, _) => LocalScanFeed::start_ephemeral(root, ntfs_mft)?,
             };
             let workspace = Workspace {
                 local: false,
@@ -2199,11 +2257,239 @@ pub fn run_local_scanning(
     )
 }
 
+/// Open the existing index after displaying the local loading view.
+pub struct LocalIndexAccess {
+    pub file_actions: bool,
+    pub trust_index: bool,
+    pub cleanup_roots: Vec<PathBuf>,
+    pub resolve: fn(&std::path::Path) -> Result<PathBuf, String>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Local indexed map launch options"
+)]
+pub fn run_local_existing(
+    root: PathBuf,
+    database: PathBuf,
+    access: LocalIndexAccess,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    let placeholder = LocalScanFeed::placeholder(&root)?;
+    with_terminal_appearance(
+        "the indexed disk map",
+        "indexed_map",
+        options.mouse,
+        appearance.eligible(),
+        |terminal, session| {
+            let mut app = MapApp::shared(placeholder, options, renderer);
+            app.set_vim(vim);
+            app.set_config_available(true);
+            app.input.set_types_available(true);
+            app.input.set_workspace_available(false, false);
+            terminal.try_draw(|frame| -> io::Result<()> {
+                let area = frame.area();
+                app.draw_in(frame, area, cell_aspect(area.width, area.height))
+                    .map_err(io::Error::other)
+            })?;
+            let feed = LocalScanFeed::start_existing_index(root, database, access)?;
+            let workspace = Workspace {
+                local_scan: Some(feed),
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                Some(app),
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, None, palette)),
+                vim,
+                fps,
+            )
+        },
+    )
+}
+
+/// Display a provisional direct-MFT directory without granting local actions.
+/// The current direct source does not yet follow live changes.
+#[expect(clippy::too_many_arguments, reason = "Direct map launch options")]
+pub fn run_direct_appearance(
+    client: Client,
+    root: PathBuf,
+    live: bool,
+    mut options: Options,
+    mut renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    mut palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    startup_appearance(&mut options, &mut renderer, &mut palette, appearance);
+    let vim = config.open(scope.clone())?.vim_bindings()?;
+    let placeholder = LocalScanFeed::placeholder(&root)?;
+    with_terminal_appearance(
+        "the direct MFT map",
+        "direct_mft_map",
+        options.mouse,
+        appearance.eligible(),
+        |terminal, session| {
+            let mut app = MapApp::shared(placeholder, options, renderer);
+            app.set_vim(vim);
+            app.set_config_available(true);
+            app.input.set_workspace_available(false, false);
+            terminal.try_draw(|frame| -> io::Result<()> {
+                let area = frame.area();
+                app.draw_in(frame, area, cell_aspect(area.width, area.height))
+                    .map_err(io::Error::other)
+            })?;
+            let feed = if client.is_in_process() && !live {
+                LocalScanFeed::start_local_direct(client, root)?
+            } else {
+                LocalScanFeed::start_direct(client, root, live)?
+            };
+            let workspace = Workspace {
+                local_scan: Some(feed),
+                file_message: Some(
+                    "Direct MFT data is provisional; notifications can be delayed or missed".into(),
+                ),
+                ..Workspace::default()
+            };
+            event_loop(
+                terminal,
+                session,
+                Some(app),
+                options,
+                Some((config, scope, palette)),
+                Some((workspace, None, palette)),
+                vim,
+                fps.min(NonZeroU16::new(20).unwrap()),
+            )
+        },
+    )
+}
+
 /// Display only a newly admitted remote refresh before following committed data.
 #[expect(clippy::too_many_arguments, reason = "Remote map launch options")]
 pub fn run_remote_refresh(
     client: Client,
     root: PathBuf,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_paths: Vec<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    run_remote_loading(
+        client,
+        root,
+        RemoteLoading::Refresh,
+        local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_paths,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance,
+    )
+}
+
+enum RemoteLoading {
+    Refresh,
+    Existing { canonical: PathBuf },
+    Live { canonical: PathBuf },
+}
+
+/// Open the terminal before resolving an existing remote indexed directory.
+#[expect(clippy::too_many_arguments, reason = "Remote map launch options")]
+pub fn run_remote_existing(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_paths: Vec<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    run_remote_loading(
+        client,
+        root,
+        RemoteLoading::Existing { canonical },
+        local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_paths,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance,
+    )
+}
+
+/// Display loading immediately while resolving the live server's indexed root.
+#[expect(clippy::too_many_arguments, reason = "Remote map launch options")]
+pub fn run_remote_live(
+    client: Client,
+    root: PathBuf,
+    canonical: PathBuf,
+    local_file_root: Option<PathBuf>,
+    local_cleanup_root: Option<PathBuf>,
+    trusted_cleanup_paths: Vec<PathBuf>,
+    options: Options,
+    renderer: impl FrameSource,
+    config: Config,
+    scope: Scope,
+    palette: TerminalPalette,
+    fps: NonZeroU16,
+    appearance: crate::appearance::Appearance,
+) -> Result<(), FrameError> {
+    run_remote_loading(
+        client,
+        root,
+        RemoteLoading::Live { canonical },
+        local_file_root,
+        local_cleanup_root,
+        trusted_cleanup_paths,
+        options,
+        renderer,
+        config,
+        scope,
+        palette,
+        fps,
+        appearance,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "Remote map launch options")]
+fn run_remote_loading(
+    client: Client,
+    root: PathBuf,
+    mode: RemoteLoading,
     local_file_root: Option<PathBuf>,
     local_cleanup_root: Option<PathBuf>,
     mut trusted_cleanup_paths: Vec<PathBuf>,
@@ -2249,7 +2535,23 @@ pub fn run_remote_refresh(
                 app.draw_in(frame, area, cell_aspect(area.width, area.height))
                     .map_err(io::Error::other)
             })?;
-            let feed = LocalScanFeed::start_remote_refresh(client.clone(), root.clone())?;
+            let feed = match mode {
+                RemoteLoading::Refresh => {
+                    LocalScanFeed::start_refresh_probe(client.clone(), root.clone())?
+                }
+                RemoteLoading::Existing { canonical } => LocalScanFeed::start_remote_existing(
+                    client.clone(),
+                    root.clone(),
+                    canonical,
+                    false,
+                )?,
+                RemoteLoading::Live { canonical } => LocalScanFeed::start_remote_existing(
+                    client.clone(),
+                    root.clone(),
+                    canonical,
+                    true,
+                )?,
+            };
             let workspace = Workspace {
                 client: Some(client),
                 local_scan: Some(feed),
@@ -2894,6 +3196,7 @@ fn begin_untrusted_reset<R: FrameSource>(
     if workspace.gap_barrier != Some(token) {
         // Nothing saved before an irrecoverable gap proves continuity.
         workspace.trusted_cleanup_roots.clear();
+        workspace.local_scan_authority = None;
         workspace.local_file_root = None;
         workspace.local = false;
         if let Some(feed) = &workspace.paged {
@@ -2998,6 +3301,14 @@ fn begin_untrusted_reset<R: FrameSource>(
         workspace.gap_barrier = Some(token);
         *dirty = true;
     }
+}
+
+fn invalidate_stale_local_authority(workspace: &mut Workspace) {
+    workspace.local_scan_authority = None;
+    workspace.trusted_cleanup_roots.clear();
+    workspace.mark_evidence.clear();
+    workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
+    workspace.flags_changed = true;
 }
 
 /// Fence an unprovable ancestry before processing any further input.
@@ -3273,6 +3584,7 @@ fn local_initial_page_matches(
                 .is_none_or(|created| after.created_at == Some(created))
     };
     frame.page.watermark >= initial.revision
+        && (!initial.require_exact_revision || same_revision)
         && same(&initial.source, frame.snapshot.root())
         && same(&initial.directory, &frame.page.directory.entry)
 }
@@ -4361,14 +4673,14 @@ fn start_saved_source(
             .client
             .clone()
             .ok_or("indexed source is unavailable")?;
-        let feed =
-            match PagedFeed::start_read_only(client, saved.frame.request.clone(), None, interval) {
-                Ok(feed) => feed,
-                Err(error) => {
-                    let _ = workspace.saved_sources.save(saved);
-                    return Err(error.into());
-                }
-            };
+        let feed = match start_replay_feed(workspace, client, saved.frame.request.clone(), interval)
+        {
+            Ok(feed) => feed,
+            Err(error) => {
+                let _ = workspace.saved_sources.save(saved);
+                return Err(error.into());
+            }
+        };
         if saved.offer(&feed).is_ok() {
             workspace.source_jump = Some(SourceJump::Replaying {
                 feed,
@@ -4388,6 +4700,25 @@ fn start_saved_source(
         .remove(&root)
         .then(|| "Saved source history unavailable; opened a fresh view".into());
     start_fresh_source(workspace, root, warning)
+}
+
+/// Replaying a source must not start a scan, but a live view should keep
+/// following provisional scans started by the service or other clients.
+fn start_replay_feed(
+    workspace: &Workspace,
+    client: Client,
+    request: crate::api::DirectoryRequest,
+    interval: Duration,
+) -> io::Result<PagedFeed> {
+    if workspace
+        .paged
+        .as_ref()
+        .is_some_and(PagedFeed::follows_previews)
+    {
+        PagedFeed::start_observing(client, request, None, interval)
+    } else {
+        PagedFeed::start_read_only(client, request, None, interval)
+    }
 }
 
 fn cancel_source_jump(workspace: &mut Workspace) {
@@ -4484,8 +4815,7 @@ fn poll_source_jump<R: FrameSource>(
                     .client
                     .clone()
                     .ok_or("indexed source is unavailable")?;
-                let feed =
-                    PagedFeed::start_read_only(client, frame.request.clone(), None, interval)?;
+                let feed = start_replay_feed(workspace, client, frame.request.clone(), interval)?;
                 if saved.offer(&feed).is_err() {
                     workspace.page_loading = false;
                     workspace.file_message =
@@ -4815,6 +5145,10 @@ where
         None => (None, None, None),
     };
     let mut live_state = LiveView::default();
+    // The preview has its own renderer and state: its IDs must never become
+    // the committed map's navigation or cleanup evidence.
+    let mut paged_preview_app: Option<MapApp<'static, TerminalMapSource>> = None;
+    let mut paged_preview_palette = None::<TerminalPalette>;
     let mut local_scan_state: Option<LocalScanView> = workspace
         .as_ref()
         .and_then(|workspace| workspace.local_scan.as_ref())
@@ -4858,20 +5192,151 @@ where
         }
         requested |= dirty;
         let pane = surface(app.as_ref(), workspace.as_ref(), config_open);
+        if let (Some(map), Some(feed)) = (
+            app.as_ref(),
+            workspace
+                .as_ref()
+                .and_then(|workspace| workspace.local_scan.as_ref()),
+        ) {
+            let directory = map.state.browse_root();
+            feed.browse_remote_directory(
+                (directory != map.snapshot.root().id).then_some(directory),
+            );
+        }
         if let Some(workspace) = workspace.as_mut() {
             let mut closed = false;
+            let mut paged_ready = None;
             if let Some(feed) = workspace.local_scan.as_mut() {
                 let (latest, is_closed) = feed.poll();
                 if let Some(latest) = latest {
+                    if latest.problem.is_some()
+                        && latest
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|snapshot| snapshot.root().stale)
+                    {
+                        invalidate_stale_local_authority(workspace);
+                        if let Some(review) = app.as_mut().and_then(|map| map.tree.review.as_mut())
+                        {
+                            review.invalidate_scope();
+                        }
+                    }
+                    // A new scan generation must not leave the old paged
+                    // preview visible while its replacement is opening.
+                    if latest.active
+                        && latest.paged_ready.is_none()
+                        && workspace.local_preview.is_some()
+                        && let Some(snapshot) = &latest.snapshot
+                    {
+                        let old_feed = workspace.paged.take();
+                        let old_index = workspace.local_index.take();
+                        let old_preview = workspace.local_preview.take();
+                        let previous = workspace.retired_paged.take();
+                        workspace.retired_paged =
+                            Some(RetiredPaged(Some(std::thread::spawn(move || {
+                                drop(old_feed);
+                                drop(old_index);
+                                drop(old_preview);
+                                drop(previous);
+                            }))));
+                        workspace.client.take();
+                        workspace.displayed_page = None;
+                        workspace.paged_view = PagedView::default();
+                        workspace.page_history = super::PagedHistory::default();
+                        workspace.pending_page = None;
+                        workspace.page_loading = false;
+                        workspace.initial_local_directory = None;
+                        workspace.local_scan_authority = None;
+                        workspace.local_file_root = None;
+                        workspace.trusted_cleanup_roots.clear();
+                        if workspace.pending_review.take().is_some() {
+                            workspace.popup = None;
+                        }
+                        workspace.page_transition = None;
+                        workspace.page_seek = None;
+                        workspace.refresh_probe = None;
+                        workspace.refresh_page = None;
+                        workspace.refresh_blocked = None;
+                        workspace.search_seek = None;
+                        cancel_source_jump(workspace);
+                        workspace.tree_requests.clear();
+                        workspace.tree_page = None;
+                        workspace.tree_rebuild_after = None;
+                        if let Some(search) = workspace.tree_search.take() {
+                            search.cancel.store(true, Ordering::Relaxed);
+                        }
+                        workspace.gap_barrier = None;
+                        workspace.source_roots.clear();
+                        workspace.source_roots_job = None;
+                        workspace.source_roots_requested = false;
+                        workspace.history_changes.clear();
+                        workspace.invalidated_page_ids.clear();
+                        workspace.invalidated_group_selection = None;
+                        workspace.mark_evidence.clear();
+                        workspace.type_marks.quarantine_all()?;
+                        workspace.type_worker = None;
+                        workspace.type_pending = None;
+                        workspace.type_cursors = None;
+                        workspace.type_failed = None;
+                        workspace.type_retry = None;
+                        if let Some(search) = &mut workspace.search {
+                            search.suspend_index();
+                        }
+                        workspace.search_source = None;
+                        workspace.search_revision = None;
+                        live_state = LiveView::default();
+                        if let Some(map) = &mut app {
+                            let marks = map.tree.take_selection();
+                            for mark in marks.filesystem() {
+                                workspace.selection.flag_filesystem(mark.clone());
+                            }
+                            for object in marks.docker() {
+                                workspace.selection.flag_docker(object.clone());
+                            }
+                            if let Some(review) = &mut map.tree.review {
+                                review.invalidate_scope();
+                            }
+                            map.state = super::MapState::new(snapshot);
+                            map.replace_snapshot(Arc::clone(snapshot));
+                            map.revision = None;
+                            map.input.set_workspace_available(false, false);
+                            map.invalidate_types_history();
+                            map.remote_tree = None;
+                        }
+                        workspace.quarantine_all_marks =
+                            !workspace.selection.filesystem().is_empty();
+                        workspace.selection_generation =
+                            workspace.selection_generation.wrapping_add(1);
+                        workspace.flags_changed = true;
+                        local_snapshot_applied = Some(snapshot.clone());
+                    }
+                    workspace.local_fallback_reason = latest.fallback_reason;
+                    workspace.local_provider = latest.provider;
+                    if workspace.local_preview.is_none()
+                        && workspace.local_scan_authority.is_none()
+                        && let Some(authority) = &latest.authority
+                    {
+                        workspace.local_scan_authority = Some(authority.clone());
+                    }
+                    if !latest.active
+                        && workspace.file_message.as_deref() == Some("Loading provisional page...")
+                    {
+                        workspace.file_message = None;
+                    }
                     if !latest.active
                         && !latest.following
                         && let Some(problem) = &latest.problem
+                        && latest
+                            .paged_ready
+                            .as_ref()
+                            .is_none_or(|ready| ready.preview.is_none())
                     {
                         return Err(io::Error::other(problem.clone()).into());
                     }
                     if !latest.active
                         && latest.problem.is_none()
                         && latest.snapshot.is_some()
+                        && latest.paged_ready.is_none()
                         && workspace.local_after_scan
                     {
                         workspace.local_after_scan = false;
@@ -4880,6 +5345,7 @@ where
                             map.input.set_workspace_available(true, false);
                         }
                     }
+                    paged_ready = latest.paged_ready.clone();
                     local_scan_state = Some(latest);
                     dirty = true;
                 }
@@ -4888,31 +5354,339 @@ where
             if closed {
                 workspace.local_scan.take();
             }
+            if let (Some(feed), Some(map)) = (workspace.local_scan.as_ref(), app.as_mut())
+                && feed.is_remote_refresh()
+                && workspace.paged.is_none()
+            {
+                map.input.set_pages_available(feed.has_remote_pages());
+                if feed.has_remote_page()
+                    && workspace.file_message.as_deref() == Some("Loading provisional page...")
+                {
+                    workspace.file_message = None;
+                }
+            }
+            // Keep at most one retirement chain alive. If the new generation
+            // is ready first, retry its installation after the old worker exits.
+            if workspace.local_preview.is_none() && paged_ready.is_none() {
+                paged_ready = local_scan_state
+                    .as_ref()
+                    .and_then(|state| state.paged_ready.clone());
+            }
+            if workspace.retired_paged.as_ref().is_some_and(|worker| {
+                worker
+                    .0
+                    .as_ref()
+                    .is_some_and(|thread| !thread.is_finished())
+            }) {
+                paged_ready = None;
+            } else {
+                drop(workspace.retired_paged.take());
+            }
+            if let Some(ready) = paged_ready
+                && ready.preview.as_ref().is_none_or(|preview| {
+                    workspace
+                        .local_preview
+                        .as_ref()
+                        .is_none_or(|current| !Arc::ptr_eq(current, preview))
+                })
+            {
+                let owner = ready
+                    .preview
+                    .clone()
+                    .map(|owner| owner as Arc<dyn Send + Sync>)
+                    .or_else(|| ready.database_owner.clone());
+                let existing = ready.opened.is_some();
+                let (mut local, mut initial, file_root, cleanup_roots) = if let Some(opened) =
+                    &ready.opened
+                {
+                    let opened = opened
+                        .lock()
+                        .map_err(|_| io::Error::other("local index handoff failed"))?
+                        .take()
+                        .ok_or_else(|| {
+                            io::Error::other("local index handoff was already consumed")
+                        })?;
+                    (
+                        opened.local,
+                        opened.initial,
+                        opened.file_root,
+                        opened.cleanup_roots,
+                    )
+                } else {
+                    let local = crate::api::LocalIndex::open_with_owner(&ready.database, owner)?;
+                    let initial = local.resolve_directory(&ready.root)?;
+                    (local, initial, None, Vec::new())
+                };
+                if initial.revision < ready.revision
+                    || (ready.preview.is_none() && initial.revision != ready.revision)
+                {
+                    return Err(
+                        "local index changed while opening the refreshed scan; retry".into(),
+                    );
+                }
+                let requested_local_authority =
+                    ready.preview.is_none() && workspace.local_after_scan;
+                let authority = if requested_local_authority {
+                    workspace
+                        .local_scan_authority
+                        .take()
+                        .filter(|authority| authority.root.matches_indexed(&initial.source))
+                } else {
+                    None
+                };
+                if let Some(authority) = &authority {
+                    drop(local);
+                    local = crate::api::LocalIndex::open_refreshable(
+                        &ready.database,
+                        initial.source.clone(),
+                        &authority.root,
+                        authority.ntfs_mft,
+                        ready.database_owner.clone(),
+                    )?;
+                    initial = local.resolve_directory(&ready.root)?;
+                    if initial.revision != ready.revision
+                        || !authority.root.matches_indexed(&initial.source)
+                    {
+                        return Err("local index changed while enabling cleanup; retry".into());
+                    }
+                }
+                initial.require_exact_revision = ready.preview.is_none() && !existing;
+                let client = local.client();
+                let request = crate::api::DirectoryRequest {
+                    root: initial.source.path.clone(),
+                    directory: Some(initial.directory.id),
+                    after: None,
+                    before: None,
+                    limit: 256,
+                    watermark: None,
+                };
+                let paged = PagedFeed::start_read_only(
+                    client.clone(),
+                    request.clone(),
+                    Some(initial.source.path.clone()),
+                    interval,
+                )?;
+                if ready.preview.is_none() {
+                    workspace.local_scan.take();
+                    workspace.local_after_scan = false;
+                }
+                workspace.local = false;
+                workspace.local_file_root = file_root;
+                workspace.trusted_cleanup_roots = cleanup_roots;
+                if requested_local_authority && authority.is_none() {
+                    workspace.file_message = Some("The scan root could not be verified; local cleanup and file actions are unavailable".into());
+                }
+                if let Some(authority) = authority {
+                    workspace.local_file_root = Some(initial.source.path.clone());
+                    workspace.trusted_cleanup_roots.push(authority.root);
+                }
+                if workspace.pending_review.take().is_some() {
+                    workspace.popup = None;
+                }
+                if let Some(map) = &mut app {
+                    let preview_marks = map.tree.take_selection();
+                    for mark in preview_marks.filesystem() {
+                        workspace.selection.flag_filesystem(mark.clone());
+                    }
+                    for object in preview_marks.docker() {
+                        workspace.selection.flag_docker(object.clone());
+                    }
+                    if let Some(review) = &mut map.tree.review {
+                        review.invalidate_scope();
+                    }
+                    map.invalidate_types_history();
+                    map.remote_tree = None;
+                }
+                workspace.type_marks.quarantine_all()?;
+                workspace.page_transition = None;
+                workspace.page_seek = None;
+                workspace.refresh_probe = None;
+                workspace.refresh_page = None;
+                workspace.refresh_blocked = None;
+                workspace.search_seek = None;
+                cancel_source_jump(workspace);
+                if let Some(search) = &mut workspace.search {
+                    search.suspend_index();
+                }
+                workspace.search_source = None;
+                workspace.search_revision = None;
+                workspace.tree_requests.clear();
+                workspace.tree_page = None;
+                workspace.tree_rebuild_after = None;
+                if let Some(search) = workspace.tree_search.take() {
+                    search.cancel.store(true, Ordering::Relaxed);
+                }
+                if let Some(capture) = workspace.indexed_capture.take()
+                    && let Some(worker) = &mut workspace.type_worker
+                {
+                    worker.cancel_indexed_capture(capture.generation);
+                }
+                if let Some(capture) = workspace.multi_capture.take()
+                    && let Some(generation) = capture.types_generation
+                    && let Some(worker) = &mut workspace.type_worker
+                {
+                    worker.cancel_indexed_capture(generation);
+                }
+                workspace.type_worker = None;
+                workspace.type_pending = None;
+                workspace.type_cursors = None;
+                workspace.type_failed = None;
+                workspace.type_retry = None;
+                workspace.remote_candidates = None;
+                workspace.candidates = None;
+                workspace.candidates_open = false;
+                if let Some(modal) = &mut workspace.indexed_review {
+                    modal.host.invalidate_scope(&mut modal.input);
+                }
+                workspace.summary_job = None;
+                workspace.saved_sources = saved_sources::SavedSources::default();
+                workspace.history_changes.clear();
+                workspace.invalidated_page_ids.clear();
+                workspace.invalidated_group_selection = None;
+                workspace.gap_barrier = None;
+                workspace.degraded_source = None;
+                workspace.degraded_generation = None;
+                workspace.source_roots.clear();
+                workspace.source_roots_job = None;
+                workspace.source_roots_requested = false;
+                live_state = LiveView::default();
+                workspace.mark_evidence.clear();
+                workspace.quarantined_marks.clear();
+                workspace.quarantine_all_marks = !workspace.selection.filesystem().is_empty();
+                workspace.selection_generation = workspace.selection_generation.wrapping_add(1);
+                workspace.flags_changed = true;
+                workspace.paged.take();
+                workspace.displayed_page = None;
+                workspace.paged_view = PagedView::default();
+                workspace.page_history = super::PagedHistory::default();
+                workspace.client = Some(client);
+                workspace.local_index = Some(local);
+                workspace.local_preview = ready.preview.clone();
+                workspace.initial_local_directory = Some(initial);
+                workspace.page_loading = true;
+                workspace.pending_page = Some(request);
+                workspace.paged = Some(paged);
+                if ready.preview.is_none() {
+                    local_scan_state = None;
+                }
+                dirty = true;
+            }
             if local_scan_state.as_ref().is_some_and(|state| {
                 !state.active && state.problem.is_none() && state.snapshot.is_some()
-            }) && let Some(root) = workspace.force_follow_root.take()
-                && let Some(client) = workspace.client.clone()
+            }) && let Some(follow) = local_scan_state
+                .as_ref()
+                .and_then(|state| state.remote_follow.clone())
+                && (workspace.force_follow_root.is_some() || follow.client.is_some())
+                && let Some(client) = follow.client.clone().or_else(|| workspace.client.clone())
             {
-                workspace.paged = Some(PagedFeed::start_read_only(
-                    client,
-                    crate::api::DirectoryRequest {
-                        root: root.clone(),
-                        directory: None,
+                workspace.force_follow_root.take();
+                if let Some(state) = &mut local_scan_state {
+                    state.remote_follow = None;
+                }
+                workspace.client = Some(client.clone());
+                if let Some(probe) = follow.refresh_probe {
+                    if matches!(probe, RemoteRefreshProbe::Direct)
+                        && (workspace.local_file_root.is_some()
+                            || !workspace.trusted_cleanup_roots.is_empty())
+                    {
+                        return Err(
+                            "direct MFT views do not grant local file actions or cleanup authority"
+                                .into(),
+                        );
+                    }
+                    let feed = match probe {
+                        RemoteRefreshProbe::Direct => {
+                            workspace.file_message = Some("Direct MFT data is provisional; notifications can be delayed or missed".into());
+                            LocalScanFeed::start_direct_refresh(client, follow.root.clone())?
+                        }
+                        RemoteRefreshProbe::Forced => {
+                            LocalScanFeed::start_remote_refresh(client, follow.root.clone())?
+                        }
+                        RemoteRefreshProbe::Initial => {
+                            LocalScanFeed::start_remote_initial(client, follow.root.clone())?
+                        }
+                    };
+                    local_scan_state = Some(feed.view.borrow().clone());
+                    workspace.local_scan = Some(feed);
+                    workspace.force_follow_root = Some(follow.root);
+                    dirty = true;
+                } else if let Some(live) = follow.direct {
+                    if workspace.local_file_root.is_some()
+                        || !workspace.trusted_cleanup_roots.is_empty()
+                    {
+                        return Err(
+                            "direct MFT views do not grant local file actions or cleanup authority"
+                                .into(),
+                        );
+                    }
+                    let feed = LocalScanFeed::start_direct(client, follow.root, live)?;
+                    local_scan_state = Some(feed.view.borrow().clone());
+                    workspace.local_scan = Some(feed);
+                    workspace.client = None;
+                    workspace.file_message = Some(
+                        "Direct MFT data is provisional; notifications can be delayed or missed"
+                            .into(),
+                    );
+                    dirty = true;
+                } else {
+                    let request = crate::api::DirectoryRequest {
+                        root: follow.root.clone(),
+                        directory: follow.directory,
                         after: None,
                         before: None,
                         limit: 256,
                         watermark: None,
-                    },
-                    Some(root),
-                    interval,
-                )?);
-                workspace.initial_preview_feed = true;
-                if let Some(map) = app.as_mut() {
-                    map.input.set_workspace_available(true, true);
+                    };
+                    let revision = follow.revision;
+                    workspace.initial_local_directory = follow.initial.clone();
+                    if let Some(canonical) = &follow.live_canonical {
+                        workspace.feed = Some(LiveFeed::start_initial(
+                            client.clone(),
+                            follow.root.clone(),
+                            canonical.clone(),
+                            interval,
+                        )?);
+                    }
+                    if workspace.file_message.as_deref()
+                        == Some(
+                            "Direct MFT data is provisional; notifications can be delayed or missed",
+                        )
+                    {
+                        workspace.file_message = None;
+                    }
+                    let waiting_for_pinned_page = revision.is_some();
+                    let request_live = follow.live_canonical.is_some();
+                    let canonical = follow.live_canonical.unwrap_or(follow.root);
+                    workspace.paged = Some(if let Some(revision) = revision {
+                        PagedFeed::start_read_only_pinned(
+                            client,
+                            request,
+                            Some(canonical),
+                            interval,
+                            revision,
+                        )?
+                    } else if request_live {
+                        PagedFeed::start_live(client, request, Some(canonical), interval)?
+                    } else {
+                        PagedFeed::start_read_only(client, request, Some(canonical), interval)?
+                    });
+                    workspace.initial_preview_feed = true;
+                    if !waiting_for_pinned_page && let Some(map) = app.as_mut() {
+                        map.input.set_workspace_available(true, true);
+                    }
                 }
             }
         }
-        if local_scan_state.as_ref().is_some_and(|state| state.active)
+        let remote_loading = live_state.progress.as_ref().is_some_and(|progress| {
+            progress.loading.is_some()
+                && matches!(
+                    progress.phase,
+                    crate::api::RefreshPhase::Queued
+                        | crate::api::RefreshPhase::Scanning
+                        | crate::api::RefreshPhase::Committing
+                )
+        });
+        if (local_scan_state.as_ref().is_some_and(|state| state.active) || remote_loading)
             && Instant::now() >= next_scan_animation
         {
             dirty = true;
@@ -5002,7 +5776,33 @@ where
                             .into(),
                     );
                 }
+                if let (Some(initial), Some(frame), Some(map)) =
+                    (&workspace.initial_local_directory, &next.frame, &mut app)
+                {
+                    let snapshot = Arc::new(frame.snapshot.clone());
+                    map.state = super::MapState::new(&snapshot);
+                    map.replace_paged_snapshot(Arc::clone(&snapshot));
+                    if initial.directory.id != map.state.root()
+                        && !map.state.promote(&snapshot, initial.directory.id)
+                    {
+                        return Err("the requested indexed directory is unavailable".into());
+                    }
+                    map.revision = Some(frame.page.watermark);
+                    map.input.set_workspace_available(true, true);
+                    workspace.initial_local_directory = None;
+                    if let Some(preview) = &workspace.local_preview {
+                        preview.acknowledge();
+                    }
+                }
+                let pinned_page_ready = workspace.initial_preview_feed
+                    && next.frame.is_some()
+                    && local_scan_state
+                        .as_ref()
+                        .is_some_and(|state| state.remote_revision.is_some());
                 finish_initial_preview(workspace, &mut app, &mut live_state, &next);
+                if pinned_page_ready && let Some(map) = app.as_mut() {
+                    map.input.set_workspace_available(true, true);
+                }
                 if accept_paged_view(workspace, &mut app, &mut live_state, next, pane, &mut dirty)?
                 {
                     continue;
@@ -5026,6 +5826,8 @@ where
         {
             let observation = LoopObservation {
                 local_enabled: workspace.local,
+                local_preview: workspace.local_preview.is_some(),
+                local_scan_problem: local_scan_state.as_ref().and_then(|state| state.problem.clone()),
                 processed_inputs,
                 source_root_count: workspace.source_roots.len(),
                 retired_paged_busy: workspace.retired_paged.as_ref().is_some_and(|worker| {
@@ -5056,6 +5858,9 @@ where
                 snapshot_children: format!("{:?}", app.as_ref().map(|map| map.snapshot.children(map.state.root())
                     .map(|entry| (entry.id, entry.path.clone(), entry.kind, entry.subtree_bytes)).collect::<Vec<_>>())),
                 marks: workspace.selection.filesystem().len(),
+                preview_tree_marks: app
+                    .as_ref()
+                    .map_or(0, |map| map.tree.selection().filesystem().len()),
                 tracked: workspace.mark_evidence.len(),
                 quarantined: if workspace.quarantine_all_marks {
                     workspace.selection.filesystem().len()
@@ -5078,6 +5883,10 @@ where
                 )).or_else(|| workspace.indexed_capture.as_ref().map(|_| "single capture".to_owned())),
                 review_source_admission_busy: workspace.proof_admission.is_busy(),
                 summary_source_admission_busy: workspace.summary_source_admission.is_busy(),
+                flags_changed: workspace.flags_changed,
+                interest_blocked: workspace.interest_blocked,
+                quarantine_all: workspace.quarantine_all_marks,
+                source_jump_pending: workspace.source_jump.is_some(),
 
                 review_open: workspace.indexed_review.is_some(),
                 review_attempts: workspace.review_attempts,
@@ -6292,6 +7101,38 @@ where
             redraw_gate.changed();
         }
         if dirty && redraw_gate.take_ready(now) {
+            let paged_preview = workspace.as_ref().and_then(|workspace| {
+                workspace
+                    .paged_view
+                    .preview
+                    .as_ref()
+                    .and_then(|(_, snapshot)| {
+                        app.as_ref()
+                            .filter(|map| preview_matches_displayed_directory(map, snapshot))
+                            .map(|_| Arc::clone(snapshot))
+                    })
+            });
+            match (paged_preview, palette) {
+                (Some(snapshot), Some(current_palette)) => {
+                    if paged_preview_palette != Some(current_palette) || paged_preview_app.is_none()
+                    {
+                        let mut preview_options = options;
+                        preview_options.read_only = true;
+                        paged_preview_app = Some(MapApp::shared(
+                            snapshot,
+                            preview_options,
+                            TerminalMapSource::new(current_palette),
+                        ));
+                        paged_preview_palette = Some(current_palette);
+                    } else if let Some(preview) = &mut paged_preview_app {
+                        preview.replace_snapshot(snapshot);
+                    }
+                }
+                _ => {
+                    paged_preview_app = None;
+                    paged_preview_palette = None;
+                }
+            }
             if let (Some(snapshot), Some(app)) = (
                 local_scan_state
                     .as_ref()
@@ -6302,6 +7143,16 @@ where
                 .is_some_and(|previous| Arc::ptr_eq(previous, &snapshot))
             {
                 app.replace_snapshot(Arc::clone(&snapshot));
+                if let Some(directory) = workspace
+                    .as_ref()
+                    .and_then(|workspace| workspace.local_scan.as_ref())
+                    .and_then(|feed| feed.take_handoff_focus(&snapshot))
+                {
+                    app.state = super::MapState::new(&snapshot);
+                    if directory != app.state.root() && !app.state.promote(&snapshot, directory) {
+                        return Err("the selected direct MFT directory is unavailable".into());
+                    }
+                }
                 local_snapshot_applied = Some(snapshot);
             }
             if let Some(snapshot) = live_state.snapshot.clone() {
@@ -6332,6 +7183,7 @@ where
             }
             if let (Some(workspace), Some(map)) = (&mut workspace, &mut app)
                 && workspace.paged.is_some()
+                && workspace.initial_local_directory.is_none()
                 && let (Some(revision), Some(browse)) = (
                     map.revision,
                     map.snapshot.entry(map.state.browse_root()).cloned(),
@@ -6460,7 +7312,7 @@ where
                         let cached_disconnect = live_state.problem.is_some() && app.is_some();
                         body = live_layout(area, cached_disconnect);
                         let displayed = app.as_ref().and_then(|map| map.revision);
-                        let mut status = live_state.status(displayed);
+                        let mut status = live_state.status_with_loading(displayed, scan_frame, options.glyphs == crate::map::Glyphs::Utf8);
                         if live_state.snapshot.is_none() && displayed.is_some() {
                             status.push_str(" | cached map is stale");
                         }
@@ -6525,27 +7377,21 @@ where
                         }
                         Ok(())
                     } else if let Some(app) = &mut app {
-                        app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
-                        if let Some(scan) = local_scan_state.as_ref().filter(|scan| scan.active || scan.problem.is_some())
+                        if let Some(preview) = &mut paged_preview_app
+                            && let Some((committed, label, preview_area)) = paged_preview_layout(body)
+                        {
+                            body = committed;
+                            draw_paged_preview(frame, app, preview, committed, label, preview_area, aspect)?;
+                        } else {
+                            app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
+                        }
+                        if let Some(workspace) = workspace.as_ref()
+                            && let Some(text) = local_status_line(local_scan_state.as_ref(), workspace.local_provider, workspace.local_fallback_reason, workspace.file_message.as_deref(), scan_frame, options.glyphs)
                             && body.height > 0
                         {
                             let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
                             frame.render_widget(ratatui::widgets::Clear, row);
-                            let text = if let Some(problem) = &scan.problem {
-                                format!("Scan: {problem}")
-                            } else {
-                                crate::loading::progress_line(scan.progress, scan_frame, options.glyphs == crate::map::Glyphs::Utf8)
-                            };
                             frame.render_widget(Paragraph::new(text), row);
-                        }
-                        if let Some(message) = workspace.as_ref().and_then(|workspace| workspace.file_message.as_ref())
-                            && !local_scan_state.as_ref().is_some_and(|scan| scan.active || scan.problem.is_some())
-                            && body.height > 2
-                        {
-                            let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
-                            frame.render_widget(ratatui::widgets::Clear, row);
-                            let message = crate::map::escape_label(message.as_ref(), options.glyphs);
-                            frame.render_widget(Paragraph::new(message), row);
                         }
                         Ok(())
                     } else if let Some(endpoint) = &endpoint {
@@ -6864,6 +7710,19 @@ where
             if plain_map
                 && let (Some(workspace), Some(map), Event::Key(key)) =
                     (&mut workspace, &app, &event)
+                && let Some(feed) = workspace.local_scan.as_ref()
+                && feed.is_remote_refresh()
+                && let Some(action) = map.input.map_page_action(*key)
+                && matches!(action, Action::PageUp | Action::PageDown)
+                && feed.browse_remote_page(action == Action::PageDown)
+            {
+                workspace.file_message = Some("Loading provisional page...".into());
+                dirty = true;
+                continue;
+            }
+            if plain_map
+                && let (Some(workspace), Some(map), Event::Key(key)) =
+                    (&mut workspace, &app, &event)
                 && !workspace.page_loading
                 && workspace.gap_barrier.is_none()
                 && workspace.source_jump.is_none()
@@ -7010,7 +7869,7 @@ where
                 continue;
             }
             if plain_map
-                && matches!(event, Event::Key(key) if key.code == KeyCode::Tab && key.modifiers.is_empty())
+                && matches!(event, Event::Key(key) if key.code == KeyCode::Char(' ') && key.modifiers.is_empty())
                 && let (Some(workspace), Some(map)) = (&mut workspace, &app)
             {
                 let selected = map.active_entry().map(|entry| entry.path.clone());
@@ -7819,6 +8678,77 @@ fn draw_candidate_message(
             Paragraph::new(crate::map::escape_label(message.as_ref(), glyphs)),
             row,
         );
+    }
+}
+
+/// Never show a page from a previously displayed directory after navigation.
+fn preview_matches_displayed_directory<R>(map: &MapApp<'_, R>, preview: &Snapshot) -> bool {
+    map.snapshot.entry(map.state.root()).is_some_and(|entry| {
+        dunce::simplified(&entry.path) == dunce::simplified(&preview.root().path)
+    })
+}
+
+/// Keep the interactive committed map visible while showing provisional data.
+fn draw_paged_preview<R: FrameSource>(
+    frame: &mut ratatui::Frame<'_>,
+    committed_app: &mut MapApp<'_, R>,
+    preview_app: &mut MapApp<'_, TerminalMapSource>,
+    committed: Rect,
+    label: Rect,
+    preview: Rect,
+    aspect: f64,
+) -> io::Result<()> {
+    committed_app
+        .draw_in(frame, committed, aspect)
+        .map_err(io::Error::other)?;
+    let label_text = if preview_app
+        .snapshot
+        .issues()
+        .iter()
+        .any(|issue| issue.message == super::local_scan::PREVIEW_PAGE_LIMIT_MESSAGE)
+    {
+        "Scanning preview: partial directory (read-only)"
+    } else {
+        "Scanning preview (read-only)"
+    };
+    frame.render_widget(Paragraph::new(label_text), label);
+    preview_app
+        .draw_in(frame, preview, aspect)
+        .map_err(io::Error::other)?;
+    // Input always belongs to the committed pane. Do not display shortcuts
+    // in the read-only preview that suggest it can receive keyboard input.
+    if preview.height > 8 {
+        let footer = Rect::new(preview.x, preview.bottom() - 2, preview.width, 2);
+        frame.render_widget(ratatui::widgets::Clear, footer);
+    }
+    Ok(())
+}
+
+fn paged_preview_layout(area: Rect) -> Option<(Rect, Rect, Rect)> {
+    if area.width >= 80 && area.height >= 4 {
+        let width = area.width / 2;
+        let committed = Rect::new(area.x, area.y, width, area.height);
+        let label = Rect::new(area.x.saturating_add(width), area.y, area.width - width, 1);
+        let preview = Rect::new(
+            label.x,
+            area.y.saturating_add(1),
+            label.width,
+            area.height - 1,
+        );
+        Some((committed, label, preview))
+    } else if area.width > 0 && area.height >= 6 {
+        let height = area.height / 2;
+        let committed = Rect::new(area.x, area.y, area.width, height);
+        let label = Rect::new(area.x, area.y.saturating_add(height), area.width, 1);
+        let preview = Rect::new(
+            area.x,
+            label.y.saturating_add(1),
+            area.width,
+            area.height - height - 1,
+        );
+        Some((committed, label, preview))
+    } else {
+        None
     }
 }
 

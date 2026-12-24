@@ -22,6 +22,15 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn command(&self) -> Command {
+        let mut command = Command::new(BINARY);
+        command
+            .env("APPDATA", self.directory.join("appdata"))
+            .env("LOCALAPPDATA", self.directory.join("localappdata"))
+            .env("PROGRAMDATA", self.directory.join("programdata"));
+        command
+    }
+
     fn new() -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let directory = dunce::canonicalize(temporary.path()).unwrap();
@@ -51,13 +60,13 @@ impl Fixture {
         // generated fixture, including Windows backslashes and spaces.
         let root = serde_json::to_string(self.root.to_str().unwrap()).unwrap();
         fs::write(&self.config, format!(
-            "[daemon]\nroots = [{root}]\nobservations_per_second = {rate}\n\n[api]\nport = {}\n{api}",
+            "[daemon]\nroots = [{root}]\nntfs_mft = false\nobservations_per_second = {rate}\n\n[api]\nport = {}\n{api}",
             self.port,
         )).unwrap();
     }
 
     fn daemon(&self, data: &Path) -> Command {
-        let mut command = Command::new(BINARY);
+        let mut command = self.command();
         command
             .arg("daemon")
             .arg("--service-scope=user")
@@ -71,7 +80,7 @@ impl Fixture {
     }
 
     fn control(&self, arg: &str) -> Output {
-        let mut command = Command::new(BINARY);
+        let mut command = self.command();
         command
             .arg("daemon")
             .arg(arg)
@@ -94,11 +103,14 @@ impl Fixture {
     }
 
     fn indexed_stdout(&self, endpoint: &str) -> Output {
-        Command::new(BINARY)
+        self.command()
             .args([
                 "--server", endpoint, "--metric", "apparent", "--color", "never",
             ])
             .arg(&self.root)
+            .env("PROGRAMDATA", &self.directory)
+            .env("APPDATA", &self.directory)
+            .env("XDG_CONFIG_HOME", &self.directory)
             .env_remove("ZDIRSTAT_ENDPOINT")
             .env_remove("ZDIRSTAT_API_CA_FILE")
             .env_remove("ZDIRSTAT_API_TOKEN_FILE")
@@ -164,6 +176,234 @@ fn wait_for_pid(client: &Client, pid: u32) {
             true
         })
     });
+}
+
+#[test]
+fn managed_mft_selects_direct_or_walk_without_duplicate_indexing() {
+    use zdirstat::api::direct_mft::{DirectContinuity, DirectStartupPhase};
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("file"), b"data").unwrap();
+    let mut command = fixture.daemon(&fixture.data);
+    command
+        .args(["--scan-method", "mft"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    let mut process = Process(command.spawn().unwrap());
+    let endpoint = format!("http://127.0.0.1:{}", fixture.port);
+    let client = Client::new(&endpoint, None, None).unwrap();
+    wait_for_pid(&client, process.0.id());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let direct = loop {
+        if let Ok(roots) = runtime.block_on(client.direct_mft_roots())
+            && let Some(root) = roots
+                .iter()
+                .find(|root| root.startup.phase == DirectStartupPhase::Ready)
+        {
+            assert_eq!(root.startup.continuity, DirectContinuity::Observed);
+            break true;
+        }
+        if status(&client).is_some_and(|status| status.watermark.0 > 0) {
+            break false;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "MFT classification did not finish"
+        );
+        thread::sleep(Duration::from_millis(30));
+    };
+    eprintln!(
+        "managed MFT fixture selected {}",
+        if direct { "direct" } else { "walk fallback" }
+    );
+    if direct {
+        let tracker = zdirstat::loading::LoadingTracker::new(
+            zdirstat::loading::LoadingKind::RemoteMftDirectory,
+        );
+        let snapshot = runtime
+            .block_on(zdirstat::api::direct_snapshot::load(
+                &client,
+                &fixture.root,
+                &tracker,
+            ))
+            .unwrap();
+        assert!(snapshot.entries().any(|entry| entry.path.ends_with("file")));
+        assert!(!snapshot.issues().is_empty());
+        let index =
+            zdirstat::index::Index::open_existing(fixture.data.join("index.sqlite3")).unwrap();
+        assert!(
+            index.read().unwrap().roots().unwrap().is_empty(),
+            "direct root was also persisted in the walk index"
+        );
+    } else {
+        // Incremental walk indexing can publish a root-only revision before
+        // the first child. Wait for the requested observation rather than
+        // treating any nonzero watermark as a completed traversal.
+        until("the walk fallback to index the file", || {
+            runtime
+                .block_on(client.snapshot(&fixture.root))
+                .ok()
+                .and_then(|response| response.snapshot)
+                .and_then(|snapshot| snapshot.into_snapshot().ok())
+                .is_some_and(|snapshot| {
+                    snapshot.entries().any(|entry| entry.path.ends_with("file"))
+                })
+        });
+    }
+    expect_success(fixture.control("request-stop"));
+    until("the classified daemon to stop", || {
+        process
+            .0
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn foreground_service_starts_without_a_config_using_the_user_home() {
+    // This command intentionally uses its standard port. Avoid interfering
+    // with an existing service or scanning the host root under a root token.
+    let uid = Command::new("id").arg("-u").output().unwrap();
+    if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+        return;
+    }
+    let Ok(port) = TcpListener::bind((Ipv4Addr::LOCALHOST, 8118)) else {
+        return;
+    };
+    drop(port);
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path().join("home");
+    let data = fixture.path().join("state");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join("visible"), b"fresh").unwrap();
+    let home = dunce::canonicalize(home).unwrap();
+    let mut process = Process(
+        Command::new(BINARY)
+            .arg("service")
+            .arg("--data-dir")
+            .arg(&data)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", fixture.path().join("config"))
+            .env("XDG_STATE_HOME", fixture.path().join("xdg-state"))
+            .env_remove("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let client = Client::new("http://127.0.0.1:8118", None, None).unwrap();
+    wait_for_pid(&client, process.0.id());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    until("the default service root to be indexed", || {
+        runtime
+            .block_on(client.snapshot(&home))
+            .ok()
+            .and_then(|response| response.snapshot)
+            .and_then(|snapshot| snapshot.into_snapshot().ok())
+            .is_some_and(|snapshot| {
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path == home.join("visible"))
+            })
+    });
+    let output = Command::new(BINARY)
+        .args(["service", "request-stop", "--data-dir"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    expect_success(output);
+    until("the foreground service to stop", || {
+        process
+            .0
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+}
+
+#[test]
+fn foreground_service_indexes_and_serves_a_configured_root() {
+    let fixture = Fixture::new();
+    fs::write(fixture.root.join("visible"), b"data").unwrap();
+    let mut process = Process(
+        Command::new(BINARY)
+            .arg("service")
+            .arg("--config")
+            .arg(&fixture.config)
+            .arg("--data-dir")
+            .arg(&fixture.data)
+            .arg("--log-dir")
+            .arg(fixture.directory.join("logs"))
+            .env_remove("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let endpoint = format!("http://127.0.0.1:{}", fixture.port);
+    let client = Client::new(&endpoint, None, None).unwrap();
+    wait_for_pid(&client, process.0.id());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    until("the service to index its configured root", || {
+        runtime
+            .block_on(client.snapshot(&fixture.root))
+            .ok()
+            .and_then(|response| response.snapshot)
+            .and_then(|snapshot| snapshot.into_snapshot().ok())
+            .is_some_and(|snapshot| {
+                snapshot
+                    .entries()
+                    .any(|entry| entry.path.ends_with("visible"))
+            })
+    });
+    let output = Command::new(BINARY)
+        .args(["service", "request-stop", "--data-dir"])
+        .arg(&fixture.data)
+        .output()
+        .unwrap();
+    expect_success(output);
+    until("the foreground service to stop", || {
+        process
+            .0
+            .try_wait()
+            .unwrap()
+            .is_some_and(|status| status.success())
+    });
+}
+
+#[test]
+fn foreground_service_reports_log_directory_creation_failure() {
+    let fixture = Fixture::new();
+    let log_path = fixture.directory.join("not-a-log-directory");
+    fs::write(&log_path, b"existing file").unwrap();
+    let output = Command::new(BINARY)
+        .arg("service")
+        .arg("--config")
+        .arg(&fixture.config)
+        .arg("--data-dir")
+        .arg(&fixture.data)
+        .arg("--log-dir")
+        .arg(&log_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("could not open service logs"), "{error}");
+    assert!(error.contains("not-a-log-directory"), "{error}");
+    assert_eq!(fs::read(&log_path).unwrap(), b"existing file");
 }
 
 #[test]
@@ -301,7 +541,8 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
     let cached = read_index().snapshot.unwrap().into_snapshot().unwrap();
     assert!(cached.entries().any(|entry| entry.path == first));
 
-    let mut child = Command::new(BINARY)
+    let mut child = fixture
+        .command()
         .current_dir(&fixture.directory)
         .args(["cleanup", "--root"])
         .arg(&fixture.root)

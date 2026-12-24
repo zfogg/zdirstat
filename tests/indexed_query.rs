@@ -115,7 +115,13 @@ fn cli_search_and_locate_share_filters_ranking_and_stable_pages_after_reopen() {
         if let Some(cursor) = cursor {
             cmd.args(["--cursor", cursor]);
         }
-        json(cmd.output().unwrap())
+        let output = cmd.output().unwrap();
+        assert!(
+            !output.stderr.contains(&0x1b),
+            "redirected query output contained terminal controls"
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("Loading index"));
+        json(output)
     };
     let first = output(None);
     let next = first["next"].as_str().unwrap();

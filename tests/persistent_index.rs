@@ -955,6 +955,93 @@ fn rollup_processes_multiple_disk_backed_leaf_pages_before_parents() {
 }
 
 #[test]
+fn rollup_revisits_earlier_parents_across_broad_leaf_pages() {
+    let f = Fixture::new();
+    let mut changes = vec![f.directory("")];
+    changes.extend((0..300).map(|directory| f.directory(&format!("dir-{directory:03}"))));
+    for directory in 0..300 {
+        for file in 0..4 {
+            changes.push(f.file(
+                &format!("dir-{directory:03}/file-{file}"),
+                (directory * 4 + file + 1) as u128,
+                1,
+                11,
+                1,
+            ));
+        }
+    }
+    f.commit(changes);
+    let read = f.index.read().unwrap();
+    let root = read.by_path(&f.root, &f.root).unwrap().unwrap().entry;
+    assert_eq!(root.descendants.files, 1200);
+    assert_eq!(root.descendants.directories, 300);
+    assert_eq!(root.subtree_bytes.apparent, Bytes::Known(1200));
+    drop(read);
+
+    f.commit(vec![
+        f.remove("dir-000", 30),
+        f.remove("dir-299", 30),
+        f.file("dir-001/file-0", 5, 5, 30, 2),
+    ]);
+    let read = f.index.read().unwrap();
+    let root = read.by_path(&f.root, &f.root).unwrap().unwrap().entry;
+    assert_eq!(root.descendants.files, 1192);
+    assert_eq!(root.descendants.directories, 298);
+    assert_eq!(root.subtree_bytes.apparent, Bytes::Known(1196));
+    let child = read
+        .by_path(&f.root, &f.root.join("dir-001"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    assert_eq!(child.subtree_bytes.apparent, Bytes::Known(8));
+}
+
+#[test]
+fn rollup_rejects_a_mismatched_object_key_without_partial_commit() {
+    let f = Fixture::new();
+    let revision = f.commit(vec![
+        f.directory(""),
+        f.directory("dir"),
+        f.file("dir/file", 7, 1, 11, 1),
+    ]);
+    let read = f.index.read().unwrap();
+    let directory = read
+        .by_path(&f.root, &f.root.join("dir"))
+        .unwrap()
+        .unwrap()
+        .entry
+        .id;
+    drop(read);
+    let connection = rusqlite::Connection::open(&f.database).unwrap();
+    connection
+        .execute(
+            "UPDATE entries SET object = ?1 WHERE id = ?2",
+            rusqlite::params![vec![0u8], directory.0 as i64],
+        )
+        .unwrap();
+    drop(connection);
+
+    let error = f
+        .index
+        .commit(&[f.update(vec![f.file("dir/file", 7, 5, 30, 2)])]);
+    assert!(matches!(
+        error,
+        Err(Error::Invalid("index object key does not match entry"))
+    ));
+    let read = f.index.read().unwrap();
+    assert_eq!(read.watermark(), revision);
+    assert_eq!(
+        read.by_path(&f.root, &f.root.join("dir/file"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_bytes
+            .apparent,
+        Bytes::Known(1)
+    );
+}
+
+#[test]
 fn hard_link_owner_is_preserved_across_alias_pages_and_removal() {
     let f = Fixture::new();
     let mut changes = vec![f.directory(""), f.directory("a"), f.directory("b")];
@@ -1117,6 +1204,46 @@ fn subtree_refresh_updates_ancestors_and_cross_branch_aliases_without_reobservin
 }
 
 #[test]
+fn subtree_refresh_excludes_siblings_with_the_same_path_prefix() {
+    let f = Fixture::new();
+    let selected = f.root.join("branch");
+    let adjacent = f.root.join("branch-extra");
+    fs::create_dir(&selected).unwrap();
+    fs::create_dir(&adjacent).unwrap();
+    let outside = adjacent.join("outside");
+    fs::write(&outside, b"outside").unwrap();
+    let initial = f
+        .index
+        .scan(&f.root, |_| ControlFlow::Continue(()))
+        .unwrap();
+    f.index.commit(&[initial]).unwrap().unwrap();
+    let read = f.index.read().unwrap();
+    let selected_id = read.by_path(&f.root, &selected).unwrap().unwrap().entry.id;
+    let outside_id = read.by_path(&f.root, &outside).unwrap().unwrap().entry.id;
+    drop(read);
+    let sql = rusqlite::Connection::open(&f.database).unwrap();
+    sql.execute(
+        "UPDATE entries SET data=x'00' WHERE id=?",
+        [outside_id.0 as i64],
+    )
+    .unwrap();
+    fs::write(selected.join("new"), b"inside").unwrap();
+    let scan = f
+        .index
+        .scan_subtree(&f.root, selected_id, |_| ControlFlow::Continue(()))
+        .unwrap();
+    f.index.commit(&[scan]).unwrap().unwrap();
+    assert!(
+        f.index
+            .read()
+            .unwrap()
+            .by_path(&f.root, &selected.join("new"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn subtree_refresh_skips_unrelated_rows_and_merges_disjoint_scans_in_one_revision() {
     let f = Fixture::new();
     for dir in ["left", "right", "untouched"] {
@@ -1199,6 +1326,10 @@ fn subtree_refresh_retains_unavailable_children_and_rejects_changed_enclosing_di
     fs::create_dir_all(&branch).unwrap();
     let child = branch.join("present");
     fs::write(&child, b"data").unwrap();
+    let nested_dir = branch.join("nested");
+    let nested_child = nested_dir.join("deep");
+    fs::create_dir(&nested_dir).unwrap();
+    fs::write(&nested_child, b"nested data").unwrap();
     let initial = f
         .index
         .scan(&f.root, |_| ControlFlow::Continue(()))
@@ -1207,6 +1338,12 @@ fn subtree_refresh_retains_unavailable_children_and_rejects_changed_enclosing_di
     let read = f.index.read().unwrap();
     let branch_id = read.by_path(&f.root, &branch).unwrap().unwrap().entry.id;
     let child_id = read.by_path(&f.root, &child).unwrap().unwrap().entry.id;
+    let nested_child_id = read
+        .by_path(&f.root, &nested_child)
+        .unwrap()
+        .unwrap()
+        .entry
+        .id;
     fs::rename(&branch, outer.join("offline")).unwrap();
     let scan = || {
         f.index
@@ -1217,6 +1354,9 @@ fn subtree_refresh_retains_unavailable_children_and_rejects_changed_enclosing_di
     let retained = read.entry(&f.root, child_id).unwrap().unwrap();
     assert!(retained.entry.stale);
     assert_eq!(retained.entry.coverage, Coverage::Unobserved);
+    let nested_retained = read.entry(&f.root, nested_child_id).unwrap().unwrap();
+    assert!(nested_retained.entry.stale);
+    assert_eq!(nested_retained.entry.coverage, Coverage::Unobserved);
     assert_eq!(
         read.snapshot(&f.root).unwrap().unwrap().issues()[0].kind,
         io::ErrorKind::NotFound
@@ -1225,6 +1365,14 @@ fn subtree_refresh_retains_unavailable_children_and_rejects_changed_enclosing_di
     f.index.commit(&[scan().unwrap()]).unwrap().unwrap();
     let read = f.index.read().unwrap();
     assert!(!read.entry(&f.root, child_id).unwrap().unwrap().entry.stale);
+    assert!(
+        !read
+            .entry(&f.root, nested_child_id)
+            .unwrap()
+            .unwrap()
+            .entry
+            .stale
+    );
     assert!(read.snapshot(&f.root).unwrap().unwrap().issues().is_empty());
     fs::rename(&outer, f.root.join("prior-outer")).unwrap();
     fs::create_dir_all(&branch).unwrap();

@@ -7,8 +7,7 @@ use std::{
 
 use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
 
-pub(super) const RELAUNCH: &str =
-    "Choose a readable path, or rerun from an Administrator terminal if you have permission.";
+pub(super) const RELAUNCH: &str = "Choose a readable path, or press Windows+X, then A, approve the Administrator terminal, and rerun if you have permission.";
 
 pub(super) fn is_volume_root(path: &Path, _: &fs::Metadata) -> io::Result<bool> {
     if is_path_root(path) {

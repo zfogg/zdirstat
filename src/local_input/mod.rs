@@ -48,6 +48,56 @@ pub(super) fn open_with_options(
     )
 }
 
+/// Render provisional root pages while the same filesystem scan runs.
+pub(super) fn open_with_preview(
+    requested: &Path,
+    ntfs_mft: bool,
+    unicode: bool,
+    apparent_only: bool,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    expected_directory: bool,
+    publish: &mut dyn FnMut(Option<Snapshot>) -> ControlFlow<()>,
+) -> Result<Snapshot, FrameError> {
+    use zdirstat::loading::SnapshotSource;
+    let expanded = expand_home(requested)?;
+    let path =
+        fs::canonicalize(&expanded).map_err(|error| path_error("resolve", &expanded, error))?;
+    let metadata = fs::metadata(&path).map_err(|error| path_error("inspect", &path, error))?;
+    if !metadata.is_dir() {
+        if expected_directory {
+            return Err(format!("scan {path:?}: the resolved root changed before scanning").into());
+        }
+        return open_with_options(requested, ntfs_mft, unicode, apparent_only);
+    }
+    if !expected_directory {
+        return open_with_options(requested, ntfs_mft, unicode, apparent_only);
+    }
+    let volume_root = platform::is_volume_root(&path, &metadata)
+        .map_err(|error| path_error("check filesystem root for", &path, error))?;
+    check_root_access(&path, volume_root, zdirstat::util::elevation::is_elevated)?;
+    let tracker = zdirstat::loading::LoadingTracker::with_cancellation(
+        zdirstat::loading::LoadingKind::Files,
+        cancelled,
+    );
+    let tracker = std::sync::Arc::new(tracker);
+    let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
+    let mut source = zdirstat::scan::progressive::LoadingScanSource {
+        root: path.clone(),
+        ntfs_mft,
+        allow_partial_root: cfg!(windows) && volume_root,
+        apparent_only,
+    };
+    let result = source.load_with_invalidation(tracker.as_ref(), publish);
+    drop(_animation);
+    match result {
+        Ok(snapshot) => Ok(snapshot),
+        Err(error) => match error.downcast::<io::Error>() {
+            Ok(error) => Err(path_error("scan", &path, *error)),
+            Err(error) => Err(format!("scan {path:?}: {error}").into()),
+        },
+    }
+}
+
 pub(super) fn open_observed(
     requested: &Path,
     observe: impl FnMut(&Observation),
@@ -59,7 +109,9 @@ pub(super) fn open_observed(
         },
         observe,
         true,
-        cfg!(windows),
+        // Candidate grouping and reclaim estimates need complete observations
+        // when they are available; the Windows fast fallback is provisional.
+        false,
         true,
         false,
     )
@@ -98,7 +150,18 @@ fn open_input(
             if !observed && !ntfs_mft {
                 let provider = DustSnapshotProvider;
                 let snapshot = if progress.enabled {
-                    provider.dust_open_with_progress(&path, apparent_only, || {})?
+                    use zdirstat::loading::LoadingProgressReporter;
+                    let counts = std::sync::Mutex::new(zdirstat::loading::ScanCounts::default());
+                    let tracker = progress.tracker.clone();
+                    provider.dust_open_reporting(&path, apparent_only, &|event| {
+                        if let Some(update) = counts
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .observe(&event)
+                        {
+                            tracker.report(update);
+                        }
+                    })?
                 } else if apparent_only {
                     provider.dust_open_apparent(&path)?
                 } else {
@@ -137,9 +200,10 @@ fn open_input(
 pub(super) struct ScanProgress {
     tracker: std::sync::Arc<zdirstat::loading::LoadingTracker>,
     animation: Option<zdirstat::loading::TerminalLoading>,
-    found: u64,
-    sized: u64,
+    counts: zdirstat::loading::ScanCounts,
     used_mft: bool,
+    fallback_reason: Option<&'static str>,
+    provider: Option<&'static str>,
     enabled: bool,
 }
 
@@ -153,45 +217,28 @@ impl ScanProgress {
         Self {
             tracker,
             animation: Some(animation),
-            found: 0,
-            sized: 0,
+            counts: zdirstat::loading::ScanCounts::default(),
             used_mft: false,
+            fallback_reason: None,
+            provider: None,
             enabled,
         }
     }
 
     pub(super) fn observe(&mut self, event: &ScanEvent<'_>) {
-        use zdirstat::loading::LoadingKind;
         match event {
-            ScanEvent::MftProgress {
-                processed, total, ..
-            } => self
-                .tracker
-                .update(LoadingKind::Mft, *processed, Some(*total)),
-            ScanEvent::Started(_) => {
-                self.tracker
-                    .update(LoadingKind::Files, self.sized, Some(self.found))
+            ScanEvent::Provider(provider) => {
+                self.provider = Some(*provider);
+                self.used_mft = *provider == "ntfs-mft";
             }
-            ScanEvent::Provider("ntfs-mft") => self.used_mft = true,
-            ScanEvent::FileFound => {
-                self.found += 1;
-                self.tracker
-                    .update(LoadingKind::Files, self.sized, Some(self.found));
-            }
-            ScanEvent::Observed(observation) if observation.kind == EntryKind::File => {
-                self.sized += 1;
-                self.tracker.update(
-                    LoadingKind::Files,
-                    self.sized,
-                    Some(self.found.max(self.sized)),
-                );
-            }
-            ScanEvent::Fallback => {
-                self.found = 0;
-                self.sized = 0;
-                self.tracker.update(LoadingKind::Files, 0, Some(0));
-            }
+            ScanEvent::ProviderStarting(provider) => self.provider = Some(*provider),
+            ScanEvent::FallbackReason(reason) => self.fallback_reason = Some(reason),
+            ScanEvent::Fallback => self.provider = None,
             _ => {}
+        }
+        if let Some(progress) = self.counts.observe(event) {
+            self.tracker
+                .update(progress.kind, progress.completed, progress.total);
         }
     }
 }
@@ -199,6 +246,13 @@ impl ScanProgress {
 impl Drop for ScanProgress {
     fn drop(&mut self) {
         drop(self.animation.take());
+        if let Some(reason) = self.fallback_reason {
+            if let Some(provider) = self.provider {
+                eprintln!("NTFS MFT fallback: {reason}; scanner: {provider}");
+            } else {
+                eprintln!("NTFS MFT fallback: {reason}");
+            }
+        }
         if self.enabled && self.used_mft && io::stderr().is_terminal() {
             eprintln!("Scanned using NTFS MFT");
         }
@@ -235,6 +289,31 @@ pub(super) fn resolve_directory(requested: &Path) -> Result<PathBuf, FrameError>
         .map_err(|error| path_error("check filesystem root for", &path, error))?;
     check_root_access(&path, volume_root, zdirstat::util::elevation::is_elevated)?;
     Ok(path)
+}
+
+/// Fail before creating index state when the selected root cannot be scanned.
+/// A read-only server that serves an existing index does not need this access.
+pub(super) fn check_scan_root(path: &Path) -> Result<(), FrameError> {
+    #[cfg(windows)]
+    zdirstat::scan::check_directory_access(path)
+        .map_err(|error| path_error("read scan root", path, error))?;
+    #[cfg(not(windows))]
+    {
+        let mut entries =
+            fs::read_dir(path).map_err(|error| path_error("read scan root", path, error))?;
+        check_first_directory_entry(&mut entries)
+            .map_err(|error| path_error("read scan root", path, error))?;
+        fs::metadata(path.join("."))
+            .map_err(|error| path_error("traverse scan root", path, error))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn check_first_directory_entry<T>(
+    entries: &mut impl Iterator<Item = io::Result<T>>,
+) -> io::Result<()> {
+    entries.next().transpose().map(drop)
 }
 
 fn check_root_access(
@@ -313,6 +392,22 @@ mod windows_security;
 mod tests {
     use super::*;
 
+    #[cfg(not(windows))]
+    #[test]
+    fn scan_root_preflight_surfaces_first_enumeration_error() {
+        let mut empty = std::iter::empty::<io::Result<()>>();
+        assert!(check_first_directory_entry(&mut empty).is_ok());
+        let mut entry = std::iter::once(Ok(()));
+        assert!(check_first_directory_entry(&mut entry).is_ok());
+        let mut failed = std::iter::once(Err::<(), _>(io::Error::from(
+            io::ErrorKind::PermissionDenied,
+        )));
+        assert_eq!(
+            check_first_directory_entry(&mut failed).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
     #[test]
     fn scan_progress_keeps_record_and_file_counts_separate() {
         use zdirstat::loading::{LoadingKind, LoadingSource};
@@ -336,6 +431,29 @@ mod tests {
         );
         progress.observe(&ScanEvent::Fallback);
         assert_eq!(progress.tracker.progress().total, Some(0));
+        // A provider may publish observations before discovery catches up.
+        let mut observation = zdirstat::scan::Observation {
+            path: PathBuf::from("file"),
+            kind: EntryKind::File,
+            object: None,
+            links: None,
+            bytes: zdirstat::snapshot::ByteSizes {
+                apparent: zdirstat::snapshot::Bytes::Unknown,
+                allocated: zdirstat::snapshot::Bytes::Unknown,
+            },
+            observed_at: std::time::SystemTime::UNIX_EPOCH,
+            modified_at: None,
+            created_at: None,
+        };
+        progress.observe(&ScanEvent::Observed(&observation));
+        assert_eq!(progress.tracker.progress().completed, 0);
+        observation.bytes.apparent = zdirstat::snapshot::Bytes::Known(4);
+        for _ in 0..3 {
+            progress.observe(&ScanEvent::Observed(&observation));
+        }
+        progress.observe(&ScanEvent::FileFound);
+        let files = progress.tracker.progress();
+        assert_eq!((files.completed, files.total), (3, Some(3)));
     }
 
     fn open_with_archive(

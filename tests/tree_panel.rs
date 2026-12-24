@@ -449,6 +449,9 @@ fn terminal_entry_point_draws_tree_and_captures_search_and_review_input() {
         let matched = screen(&mut app, &mut terminal);
         assert!(matched.contains("1 matches"));
         assert!(!matched.contains('\u{1b}'));
+        // Keep the matching tree entry selected for review when focus returns
+        // to the map, whose current selection may be the unmarkable root.
+        key(&mut app, KeyCode::Char(' '));
         key(&mut app, KeyCode::Tab);
         key(
             &mut app,
@@ -476,6 +479,7 @@ fn terminal_entry_point_draws_tree_and_captures_search_and_review_input() {
         );
         assert!(review.contains("[No]"));
         key(&mut app, KeyCode::Esc);
+        key(&mut app, KeyCode::Tab);
         assert!(screen(&mut app, &mut terminal).contains("> Tree"));
         key(&mut app, KeyCode::BackTab);
         let viewport = app.state().viewport();

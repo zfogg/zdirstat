@@ -90,3 +90,42 @@ fn snapshot_rejects_duplicate_ids_in_unsorted_input() {
         Err(InvalidSnapshot::DuplicateId(fixture::DOCS)),
     );
 }
+
+#[test]
+fn snapshot_rejects_duplicate_paths_and_non_directory_parents() {
+    let snapshot = fixture::snapshot(Path::new("seed"));
+    let mut entries: Vec<_> = snapshot.entries().cloned().collect();
+    let duplicate = snapshot.entry(fixture::RECENT).unwrap().path.clone();
+    entries
+        .iter_mut()
+        .find(|entry| entry.id == fixture::OLD)
+        .unwrap()
+        .path = duplicate.clone();
+    assert_eq!(
+        Snapshot::new(
+            snapshot.root().id,
+            entries,
+            snapshot.times(),
+            snapshot.attribution(),
+            vec![]
+        ),
+        Err(InvalidSnapshot::DuplicatePath(duplicate)),
+    );
+
+    let mut entries: Vec<_> = snapshot.entries().cloned().collect();
+    entries
+        .iter_mut()
+        .find(|entry| entry.id == fixture::DOCS)
+        .unwrap()
+        .kind = zdirstat::snapshot::EntryKind::File;
+    assert_eq!(
+        Snapshot::new(
+            snapshot.root().id,
+            entries,
+            snapshot.times(),
+            snapshot.attribution(),
+            vec![]
+        ),
+        Err(InvalidSnapshot::InvalidParent(fixture::RECENT)),
+    );
+}

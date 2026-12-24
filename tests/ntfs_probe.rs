@@ -1,5 +1,59 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
+fn fenced_direct_query_reads_an_immutable_ntfs_fixture() {
+    use std::{io, ops::ControlFlow};
+    use zdirstat::api::direct_mft::{Checkpoint, Guarded, Raw, children};
+
+    let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+    let volume = ntfs_mft::Volume::from_device_path(image).unwrap();
+    let mft = volume.raw_mft().unwrap();
+    let root = mft.read_record(5).unwrap().unwrap().file_reference.get();
+    // The test owns an immutable image for this read. This is not a live
+    // journal-continuity proof and must not be used for a mounted volume.
+    let source = Guarded::new(
+        Raw(&mft),
+        || {
+            Ok(Checkpoint {
+                instance: [1; 16],
+                volume: [2; 16],
+                journal: 3,
+                generation: 4,
+                continuity: zdirstat::api::direct_mft::DirectContinuity::Fenced,
+            })
+        },
+        |parent, path: &std::path::Path| {
+            if parent == root && path == std::path::Path::new("/") {
+                Ok(())
+            } else {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            }
+        },
+    );
+    let mut cursor = None;
+    let mut sample_found = false;
+    loop {
+        let page = children(
+            &source,
+            root,
+            std::path::Path::new("/"),
+            cursor.as_ref(),
+            4_096,
+            64,
+            || ControlFlow::Continue(()),
+        )
+        .unwrap();
+        sample_found |= page.children.iter().any(|child| child.name == "sample");
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert!(sample_found);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn rejects_a_non_ntfs_image() {
     let path = tempfile::NamedTempFile::new().unwrap();
     path.as_file().set_len(1024 * 1024).unwrap();
@@ -68,6 +122,7 @@ fn directory_index_streams_scoped_sequence_verified_children() {
                 root,
                 || false,
                 |child| {
+                    assert_ne!(child.name, [b'.' as u16], "root self-link is not a child");
                     if child.name == "sample".encode_utf16().collect::<Vec<_>>()
                         && child.namespace != Namespace::Dos
                     {
@@ -556,13 +611,11 @@ fn unfenced_mft_scan_retains_missing_prior_entries() {
                 .arg(&self.mount)
                 .status()
                 .is_ok_and(|status| status.success());
-            if !unmounted {
-                if let Some(directory) = self.directory.take() {
-                    eprintln!(
-                        "could not unmount NTFS test fixture; retained {:?}",
-                        directory.keep()
-                    );
-                }
+            if !unmounted && let Some(directory) = self.directory.take() {
+                eprintln!(
+                    "could not unmount NTFS test fixture; retained {:?}",
+                    directory.keep()
+                );
             }
         }
     }
@@ -652,6 +705,56 @@ fn unfenced_mft_scan_retains_missing_prior_entries() {
     assert!(
         indexed.entry.stale,
         "unfenced refresh deleted the prior index entry"
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+#[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and access to its backing device"]
+fn staged_mft_retains_a_file_removed_during_discovery() {
+    use std::ops::ControlFlow;
+    let mount = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+    let root = tempfile::tempdir_in(mount).unwrap();
+    for number in 0..300 {
+        std::fs::write(root.path().join(format!("item-{number:03}")), b"data").unwrap();
+    }
+    let target = root.path().join("item-255");
+    let db = tempfile::tempdir().unwrap();
+    let index = zdirstat::index::Index::open(db.path().join("index.sqlite3")).unwrap();
+    let first = index
+        .scan_with_method(root.path(), true, |_| ControlFlow::Continue(()))
+        .unwrap();
+    index.commit(&[first]).unwrap();
+    let mut deleted = false;
+    let second = index
+        .scan_with_method(root.path(), true, |event| {
+            if matches!(
+                event,
+                zdirstat::scan::ScanEvent::MftProgress {
+                    processed: 256,
+                    verifying: false,
+                    ..
+                }
+            ) && !deleted
+            {
+                std::fs::remove_file(&target).unwrap();
+                deleted = true;
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert!(deleted);
+    index.commit(&[second]).unwrap();
+    let reader = index.read().unwrap();
+    assert!(reader.by_path(root.path(), &target).unwrap().is_some());
+    assert_eq!(
+        reader
+            .by_path(root.path(), root.path())
+            .unwrap()
+            .unwrap()
+            .entry
+            .coverage,
+        zdirstat::snapshot::Coverage::Partial
     );
 }
 

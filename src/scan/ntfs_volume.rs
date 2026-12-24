@@ -14,6 +14,7 @@ pub struct AlignedReader<R> {
     inner: R,
     position: u64,
     alignment: usize,
+    buffer: Vec<u8>,
 }
 
 impl<R: Read + Seek> AlignedReader<R> {
@@ -29,6 +30,7 @@ impl<R: Read + Seek> AlignedReader<R> {
             inner,
             position,
             alignment,
+            buffer: Vec::new(),
         })
     }
 }
@@ -40,6 +42,70 @@ impl AlignedReader<File> {
     pub(crate) fn pin_device(&self) -> io::Result<File> {
         self.inner.try_clone()
     }
+
+    /// Anchor the selected handle and preserve the device's alignment for
+    /// independently positioned directory readers.
+    #[allow(dead_code)] // Used when the direct service source is connected.
+    pub(crate) fn pinned_reader(&self) -> io::Result<AlignedReader<PinnedReader>> {
+        AlignedReader::new(PinnedReader::new(self.pin_device()?), self.alignment)
+    }
+}
+
+/// Independent logical cursors over one pinned device handle. Reads use a
+/// positional syscall, so one worker cannot move another worker's cursor.
+/// This anchors the index reader only; callers must separately prove that the
+/// MFT reader and the mounted root refer to the same volume.
+#[cfg(unix)]
+#[allow(dead_code)] // The direct service source is not wired into startup yet.
+#[derive(Clone)]
+pub(crate) struct PinnedReader {
+    file: std::sync::Arc<File>,
+    position: u64,
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+impl PinnedReader {
+    pub(crate) fn new(file: File) -> Self {
+        Self {
+            file: std::sync::Arc::new(file),
+            position: 0,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Read for PinnedReader {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        use std::os::unix::fs::FileExt;
+        let count = self.file.read_at(output, self.position)?;
+        self.position = self.position.checked_add(count as u64).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "device position overflow")
+        })?;
+        Ok(count)
+    }
+}
+
+#[cfg(unix)]
+impl Seek for PinnedReader {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let position = match from {
+            SeekFrom::Start(position) => Some(position),
+            SeekFrom::Current(delta) => self.position.checked_add_signed(delta),
+            // A block device's metadata length may be zero. Seek on a cloned
+            // descriptor instead; positional reads never use its shared offset.
+            SeekFrom::End(delta) => {
+                return self
+                    .file
+                    .try_clone()?
+                    .seek(SeekFrom::End(delta))
+                    .inspect(|&position| self.position = position);
+            }
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek"))?;
+        self.position = position;
+        Ok(position)
+    }
 }
 
 impl<R: Read + Seek> Read for AlignedReader<R> {
@@ -47,7 +113,7 @@ impl<R: Read + Seek> Read for AlignedReader<R> {
         if output.is_empty() {
             return Ok(0);
         }
-        let requested = output.len().min(1024 * 1024);
+        let requested = output.len().min(4 * 1024 * 1024);
         let mask = (self.alignment - 1) as u64;
         let start = self.position & !mask;
         let skip = (self.position - start) as usize;
@@ -56,11 +122,11 @@ impl<R: Read + Seek> Read for AlignedReader<R> {
             .and_then(|n| n.checked_add(self.alignment - 1))
             .map(|n| n & !(self.alignment - 1))
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "device read too large"))?;
-        let mut buffer = vec![0; needed];
+        self.buffer.resize(needed, 0);
         self.inner.seek(SeekFrom::Start(start))?;
         let mut count = 0;
-        while count <= skip && count < buffer.len() {
-            match self.inner.read(&mut buffer[count..]) {
+        while count <= skip && count < self.buffer.len() {
+            match self.inner.read(&mut self.buffer[count..]) {
                 Ok(0) => break,
                 Ok(read) => count += read,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -68,7 +134,7 @@ impl<R: Read + Seek> Read for AlignedReader<R> {
             }
         }
         let copied = count.saturating_sub(skip).min(requested);
-        output[..copied].copy_from_slice(&buffer[skip..skip + copied]);
+        output[..copied].copy_from_slice(&self.buffer[skip..skip + copied]);
         self.position = self.position.checked_add(copied as u64).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "device position overflow")
         })?;
@@ -96,6 +162,76 @@ impl<R: Read + Seek> Seek for AlignedReader<R> {
 pub fn open(volume: &ntfs_mft::Volume) -> io::Result<AlignedReader<File>> {
     let (file, alignment) = open_platform(volume)?;
     AlignedReader::new(file, alignment)
+}
+
+/// Use parallel extent reads only when Windows positively reports no seek
+/// penalty. Unknown devices retain the sequential, physical-order path.
+#[cfg(windows)]
+pub(super) fn has_no_seek_penalty(volume: &ntfs_mft::Volume) -> bool {
+    use std::{mem::size_of, os::windows::io::AsRawHandle, ptr};
+    use windows_sys::Win32::System::{
+        IO::DeviceIoControl,
+        Ioctl::{
+            IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery, STORAGE_PROPERTY_QUERY,
+            StorageDeviceSeekPenaltyProperty,
+        },
+    };
+    let Ok((file, _)) = open_platform(volume) else {
+        return false;
+    };
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    // Use bytes instead of the FFI descriptor's bool, since a malformed driver
+    // response must not create an invalid Rust bool value.
+    let mut output = [0u8; 12];
+    let mut returned = 0u32;
+    // SAFETY: the synchronous file handle and both buffers remain valid for
+    // the call; returned records the initialized portion of output.
+    let ok = unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+            size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+            output.as_mut_ptr().cast(),
+            output.len() as u32,
+            &mut returned,
+            ptr::null_mut(),
+        )
+    };
+    ok != 0 && seek_penalty_reports_none(&output, returned)
+}
+
+#[cfg(windows)]
+fn seek_penalty_reports_none(output: &[u8; 12], returned: u32) -> bool {
+    let version = u32::from_ne_bytes(output[..4].try_into().unwrap());
+    let declared = u32::from_ne_bytes(output[4..8].try_into().unwrap());
+    (9..=12).contains(&returned)
+        && (9..=returned).contains(&version)
+        && (9..=returned).contains(&declared)
+        && output[8] == 0
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn seek_penalty_requires_complete_known_negative_answer() {
+    let mut descriptor = [0u8; 12];
+    descriptor[..4].copy_from_slice(&12u32.to_ne_bytes());
+    descriptor[4..8].copy_from_slice(&12u32.to_ne_bytes());
+    assert!(seek_penalty_reports_none(&descriptor, 12));
+    assert!(!seek_penalty_reports_none(&descriptor, 8));
+    descriptor[8] = 1;
+    assert!(!seek_penalty_reports_none(&descriptor, 12));
+    descriptor[8] = 2;
+    assert!(!seek_penalty_reports_none(&descriptor, 12));
+    descriptor[8] = 0;
+    descriptor[4..8].copy_from_slice(&8u32.to_ne_bytes());
+    assert!(!seek_penalty_reports_none(&descriptor, 12));
+    descriptor[4..8].copy_from_slice(&13u32.to_ne_bytes());
+    assert!(!seek_penalty_reports_none(&descriptor, 12));
 }
 
 #[cfg(windows)]
@@ -306,6 +442,41 @@ fn open_platform(_volume: &ntfs_mft::Volume) -> io::Result<(File, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn pinned_readers_keep_independent_positions_after_unlink() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"0123456789").unwrap();
+        let mut first = PinnedReader::new(file.reopen().unwrap());
+        let mut second = first.clone();
+        file.close().unwrap();
+        first.seek(SeekFrom::Start(2)).unwrap();
+        second.seek(SeekFrom::End(-2)).unwrap();
+        let mut bytes = [0; 2];
+        first.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"23");
+        second.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"89");
+        assert!(first.seek(SeekFrom::Current(-5)).is_err());
+        assert_eq!(first.stream_position().unwrap(), 4);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn aligned_pinned_reader_keeps_the_selected_handle_and_alignment() {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"0123456789abcdef").unwrap();
+        let source = AlignedReader::new(file.reopen().unwrap(), 8).unwrap();
+        let mut pinned = source.pinned_reader().unwrap();
+        drop(source);
+        file.close().unwrap();
+        pinned.seek(SeekFrom::Start(3)).unwrap();
+        let mut bytes = [0; 4];
+        pinned.read_exact(&mut bytes).unwrap();
+        assert_eq!(&bytes, b"3456");
+    }
     #[test]
     fn aligned_reader_preserves_unaligned_offsets_and_end_of_file() {
         let mut reader =
@@ -323,10 +494,10 @@ mod tests {
         assert!(AlignedReader::new(io::Cursor::new(Vec::<u8>::new()), 0).is_err());
         assert!(AlignedReader::new(io::Cursor::new(Vec::<u8>::new()), 2 * 1024 * 1024).is_err());
         let mut reader =
-            AlignedReader::new(io::Cursor::new(vec![7u8; 2 * 1024 * 1024]), 4096).unwrap();
-        let mut output = vec![0; 2 * 1024 * 1024];
-        assert_eq!(reader.read(&mut output).unwrap(), 1024 * 1024);
-        assert!(output[..1024 * 1024].iter().all(|&byte| byte == 7));
+            AlignedReader::new(io::Cursor::new(vec![7u8; 8 * 1024 * 1024]), 4096).unwrap();
+        let mut output = vec![0; 8 * 1024 * 1024];
+        assert_eq!(reader.read(&mut output).unwrap(), 4 * 1024 * 1024);
+        assert!(output[..4 * 1024 * 1024].iter().all(|&byte| byte == 7));
     }
 
     #[test]

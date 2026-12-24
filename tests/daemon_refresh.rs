@@ -46,6 +46,265 @@ fn apparent(index: &Index, root: &Path) -> Option<Bytes> {
 }
 
 #[test]
+fn resumable_initial_batches_report_commit_then_resume_scanning() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let settings = Settings {
+        roots: vec![root],
+        ntfs_mft: false,
+        resumable_initial_walk: true,
+        observations_per_second: NonZeroU32::new(100_000).unwrap(),
+        ..Settings::default()
+    };
+    let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index,
+        settings,
+        handle,
+        |_| Ok(()),
+        move |progress| {
+            let _ = send.send(progress);
+        },
+    )
+    .unwrap();
+    let committing = until(&receive, |progress| progress.active && progress.committing);
+    let scanning = until(&receive, |progress| progress.active && !progress.committing);
+    assert_eq!(committing.root, scanning.root);
+    assert!(scanning.observed >= committing.observed);
+    drop(runtime);
+}
+
+#[test]
+fn resumed_initial_walk_reports_its_catch_up_pass() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    for number in 0..80 {
+        fs::write(root.join(format!("file-{number:03}")), b"x").unwrap();
+    }
+    let settings = Settings {
+        roots: vec![root],
+        ntfs_mft: false,
+        resumable_initial_walk: true,
+        observations_per_second: NonZeroU32::new(30).unwrap(),
+        ..Settings::default()
+    };
+    let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings.clone(),
+        handle,
+        |_| Ok(()),
+        move |progress| {
+            let _ = send.send(progress);
+        },
+    )
+    .unwrap();
+    until(&receive, |progress| {
+        progress.active && progress.observed >= 5
+    });
+    drop(runtime);
+
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index,
+        settings,
+        handle,
+        |_| Ok(()),
+        move |progress| {
+            let _ = send.send(progress);
+        },
+    )
+    .unwrap();
+    let progress = until(&receive, |progress| progress.active && progress.catch_up);
+    assert_eq!(progress.loading.unwrap().completed, 0);
+    let api_progress: zdirstat::api::Progress = progress.into();
+    assert_eq!(
+        api_progress.message.as_deref(),
+        Some("Rechecking previously visited directories")
+    );
+    let display = api_progress.display_loading().unwrap();
+    assert_eq!(
+        display.kind,
+        zdirstat::loading::LoadingKind::RecheckingFiles
+    );
+    assert!(zdirstat::loading::progress_line(display, 0, true).contains("Rechecking files 0/0"));
+    assert_eq!(
+        serde_json::to_value(&api_progress).unwrap()["loading"]["kind"],
+        "files"
+    );
+    assert!(
+        serde_json::to_value(display).is_err(),
+        "the display-only phase must never be sent on the wire"
+    );
+    drop(runtime);
+}
+
+#[cfg(unix)]
+#[test]
+fn initial_scan_reports_issue_examples_while_still_active() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let blocked = root.join("blocked");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let settings = Settings {
+        roots: vec![root.clone()],
+        ntfs_mft: false,
+        resumable_initial_walk: true,
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(settings.roots.clone()).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index,
+        settings,
+        handle,
+        |_| Ok(()),
+        move |status| {
+            let _ = send.send(status);
+        },
+    )
+    .unwrap();
+    let progress = until(&receive, |status| {
+        status.active && status.issue_examples.is_some()
+    });
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(progress.error.is_none());
+    assert!(progress.issues > 0);
+    let mut failed = progress.clone();
+    failed.active = false;
+    failed.error = Some("scan stopped".into());
+    let failed: zdirstat::api::Progress = failed.into();
+    assert_eq!(failed.phase, zdirstat::api::RefreshPhase::Failed);
+    let failed_message = failed.message.unwrap();
+    assert!(failed_message.contains("scan stopped"), "{failed_message}");
+    assert!(
+        failed_message.contains("PermissionDenied"),
+        "{failed_message}"
+    );
+    let api_progress: zdirstat::api::Progress = progress.into();
+    assert_eq!(api_progress.phase, zdirstat::api::RefreshPhase::Scanning);
+    let examples = api_progress.message.unwrap();
+    assert!(examples.contains("blocked"), "{examples}");
+    assert!(examples.contains("PermissionDenied"), "{examples}");
+    drop(runtime);
+}
+
+#[cfg(unix)]
+#[test]
+fn reconciliation_reports_issue_examples_through_runtime() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let blocked = root.join("blocked");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join("retained"), b"data").unwrap();
+    let handle = RefreshHandle::new(vec![root]).unwrap();
+    let root = handle.roots().remove(0);
+    let blocked = root.join("blocked");
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let update = index
+        .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+        .unwrap();
+    index.commit_revision(&[update]).unwrap();
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _restore = Restore(blocked.clone());
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+    let settings = Settings {
+        roots: vec![root],
+        ntfs_mft: false,
+        resumable_initial_walk: false,
+        observations_per_second: NonZeroU32::new(100_000).unwrap(),
+        ..Settings::default()
+    };
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index,
+        settings,
+        handle,
+        |_| Ok(()),
+        move |status| {
+            let _ = send.send(status);
+        },
+    )
+    .unwrap();
+    let progress = until(&receive, |status| {
+        status.active && status.issue_examples.is_some()
+    });
+    fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(progress.issues > 0);
+    let api: zdirstat::api::Progress = progress.into();
+    let message = api.message.unwrap();
+    assert!(
+        message.contains("blocked") && message.contains("PermissionDenied"),
+        "{message}"
+    );
+    drop(runtime);
+}
+
+#[test]
+fn a_root_added_after_start_is_scanned_and_watched() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("tree");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("one"), b"123").unwrap();
+    let settings = Settings {
+        ntfs_mft: false,
+        ..Settings::default()
+    };
+    let handle = RefreshHandle::new(Vec::new()).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let (send, receive) = mpsc::channel();
+    let runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle.clone(),
+        |_| Ok(()),
+        move |progress| {
+            let _ = send.send(progress);
+        },
+    )
+    .unwrap();
+    assert!(handle.add_root(root.clone()).unwrap());
+    assert!(!handle.add_root(root).unwrap());
+    let root = handle.roots().remove(0);
+    until(&receive, |progress| {
+        progress.root == root && complete(progress)
+    });
+    assert_eq!(apparent(&index, &root), Some(Bytes::Known(3)));
+    fs::write(root.join("two"), b"45").unwrap();
+    until(&receive, |progress| {
+        progress.root == root
+            && complete(progress)
+            && apparent(&index, &root) == Some(Bytes::Known(5))
+    });
+    drop(runtime);
+}
+
+#[test]
 fn watches_changed_branch_and_preserves_fresh_sibling_across_indexed_reads() {
     let temporary = tempfile::tempdir().unwrap();
     let root = temporary.path().join("scan me");

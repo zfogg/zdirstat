@@ -23,7 +23,7 @@ pub fn run_volumes(
     palette: TerminalPalette,
     vim: bool,
 ) -> Result<(), FrameError> {
-    run_volumes_at(report, glyphs, palette, vim, NonZeroU16::new(60).unwrap())
+    run_volumes_at(report, glyphs, palette, vim, NonZeroU16::new(20).unwrap())
 }
 
 pub fn run_volumes_at(

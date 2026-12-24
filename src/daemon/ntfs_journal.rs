@@ -3,7 +3,10 @@ use std::{
     collections::HashMap,
     ffi::OsString,
     io,
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -12,18 +15,42 @@ use notify::{
     event::{CreateKind, ModifyKind, RemoveKind, RenameMode},
 };
 use ntfs_reader::{Journal, JournalOptions, Reason, Volume};
+use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumeNameForVolumeMountPointW,
+    GetVolumePathNameW,
 };
 
 const MAX_RENAMES: usize = 4096;
 const MAX_PAGES: usize = 4;
+const OBJECT_HINT: &str = "zdirstat-usn-object-v1:";
 
-pub(super) struct JournalWatch {
+pub(super) fn object_hint(event: &Event) -> Option<(crate::snapshot::ObjectId, u64)> {
+    let value = event.info()?.strip_prefix(OBJECT_HINT)?;
+    let mut parts = value.split(':');
+    let volume = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let file = u128::from_str_radix(parts.next()?, 16).ok()?;
+    let links = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() || links < 2 {
+        return None;
+    }
+    Some((crate::snapshot::ObjectId { volume, file }, links))
+}
+
+fn external_object_event(root: &Path, outside: &Path, volume: u64, id: u128, links: u64) -> Event {
+    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+        .add_path(root.to_owned())
+        .add_path(outside.to_owned())
+        .set_info(&format!("{OBJECT_HINT}{volume:x}:{id:x}:{links}"))
+}
+
+pub(crate) struct JournalWatch {
     journal: Journal,
     device: PathBuf,
     mount: PathBuf,
     root: PathBuf,
+    root_volume: Option<u64>,
     events: Events,
 }
 
@@ -40,6 +67,91 @@ impl Events {
 
     fn relevant(reason: Reason) -> bool {
         reason.bits() & !Reason::CLOSE.bits() != 0
+    }
+
+    fn outside_file_fallback(root: &Path, attributes: u32) -> Option<Event> {
+        // A journal record identifies one name, not every hard link. A file
+        // named outside the scope can still share an object with a path in
+        // the scope, including when its data or metadata changes. Directory
+        // hard links are not supported by Windows.
+        (attributes & 0x10 == 0).then(|| {
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(root.to_owned())
+        })
+    }
+
+    fn may_probe_outside(reason: Reason) -> bool {
+        let data = Reason::DATA_OVERWRITE
+            | Reason::DATA_EXTEND
+            | Reason::DATA_TRUNCATION
+            | Reason::BASIC_INFO_CHANGE
+            | Reason::NAMED_DATA_OVERWRITE
+            | Reason::NAMED_DATA_EXTEND
+            | Reason::NAMED_DATA_TRUNCATION;
+        reason.intersects(data) && reason.bits() & !(data | Reason::CLOSE).bits() == 0
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scope, journal fields and verification are independent"
+    )]
+    fn translate_scoped(
+        &mut self,
+        root: &Path,
+        reason: Reason,
+        id: u128,
+        attributes: u32,
+        path: Option<PathBuf>,
+        excluded: &impl Fn(&Path) -> bool,
+        link_count: &impl Fn(&Path, u128) -> Option<(u64, u64)>,
+    ) -> io::Result<Option<Event>> {
+        // Keep internal database and log writes from triggering the
+        // conservative outside-file reconciliation below.
+        if !Self::relevant(reason) {
+            return Ok(None);
+        }
+        if path.as_deref().is_some_and(excluded) {
+            // The new name may be internal even though the old name was a
+            // visible entry. Do not discard the removal from the watched root.
+            if reason.contains(Reason::RENAME_NEW_NAME)
+                && let Some(old) = self.old_names.remove(&id)
+            {
+                return Ok(Some(
+                    Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any))).add_path(old),
+                ));
+            }
+            return Ok(None);
+        }
+        if let Some(path) = path.as_deref()
+            && !path.starts_with(root)
+            && possibly_inside_case_insensitive(root, path)?
+        {
+            // Preserve scope when a journal path uses different casing. Do
+            // not rewrite its spelling or assume the directory is case-insensitive.
+            self.old_names.clear();
+            return Ok(Some(
+                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                    .add_path(root.to_owned()),
+            ));
+        }
+        if self.outside_scope(root, path.as_deref(), reason, id) {
+            if attributes & 0x10 == 0
+                && Self::may_probe_outside(reason)
+                && let Some(outside) = path.as_deref()
+                && let Some((volume, links)) = link_count(outside, id)
+            {
+                if links == 1 {
+                    return Ok(None);
+                }
+                if links > 1 {
+                    return Ok(Some(external_object_event(
+                        root, outside, volume, id, links,
+                    )));
+                }
+            }
+            return Ok(Self::outside_file_fallback(root, attributes));
+        }
+        self.translate(reason, id, attributes, path)
     }
 
     fn translate(
@@ -148,8 +260,31 @@ impl Events {
     }
 }
 
+fn possibly_inside_case_insensitive(root: &Path, path: &Path) -> io::Result<bool> {
+    let mut parts = dunce::simplified(path).components();
+    for root_part in dunce::simplified(root).components() {
+        let Some(path_part) = parts.next() else {
+            return Ok(false);
+        };
+        let left: Vec<_> = root_part.as_os_str().encode_wide().collect();
+        let right: Vec<_> = path_part.as_os_str().encode_wide().collect();
+        let left_len = i32::try_from(left.len()).map_err(io::Error::other)?;
+        let right_len = i32::try_from(right.len()).map_err(io::Error::other)?;
+        // SAFETY: both UTF-16 slices remain valid for the supplied lengths.
+        let result =
+            unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) };
+        if result == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if result != CSTR_EQUAL {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 impl JournalWatch {
-    pub(super) fn open(root: &Path) -> io::Result<Self> {
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
         let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
         let mut mount = vec![0u16; 32768];
         // SAFETY: both buffers are valid and the input is NUL terminated.
@@ -185,13 +320,42 @@ impl JournalWatch {
         let device = PathBuf::from(OsString::from_wide(&guid[..end]));
         let volume = Volume::new(&device).map_err(io::Error::other)?;
         let journal = Journal::new(volume, JournalOptions::default()).map_err(io::Error::other)?;
+        let root_volume = crate::scan::observe_file(root)
+            .ok()
+            .filter(|(_, issues)| issues.is_empty())
+            .and_then(|(entry, _)| entry.object.map(|object| object.volume));
         Ok(Self {
             journal,
             device,
             mount: mount_path,
             root: root.to_owned(),
+            root_volume,
             events: Events::default(),
         })
+    }
+
+    pub(super) fn verified_link_count(
+        path: &Path,
+        expected_id: u128,
+        volume: Option<u64>,
+    ) -> Option<(u64, u64)> {
+        let volume = volume?;
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .ok()?;
+        let metadata = file.metadata().ok()?;
+        let object = crate::scan::file_identity(&file).ok().flatten()?;
+        if !metadata.is_file()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            || object.volume != volume
+            || object.file != expected_id
+        {
+            return None;
+        }
+        Some((volume, u64::from(metadata.number_of_links()?)))
     }
 
     fn path(&self, record: &ntfs_reader::UsnRecord) -> Option<PathBuf> {
@@ -204,8 +368,13 @@ impl JournalWatch {
         map_volume_path(&self.device, &self.mount, &path)
     }
 
-    /// Visits up to four pages without blocking; unresolved changes request a rescan.
-    pub(super) fn poll(&mut self, mut visit: impl FnMut(Event)) -> io::Result<()> {
+    /// Visits up to four pages without blocking; returns whether the journal
+    /// was caught up. Unresolved changes request a rescan.
+    pub(crate) fn poll(
+        &mut self,
+        excluded: impl Fn(&Path) -> bool,
+        mut visit: impl FnMut(Event),
+    ) -> io::Result<bool> {
         for _ in 0..MAX_PAGES {
             let page = self
                 .journal
@@ -217,33 +386,36 @@ impl JournalWatch {
                     continue;
                 }
                 let path = self.path(record);
-                if self.events.outside_scope(
-                    &self.root,
-                    path.as_deref(),
-                    reason,
-                    record.file_id.as_u128(),
-                ) {
-                    continue;
-                }
-                if reason.contains(Reason::RENAME_NEW_NAME) {
+                if reason.contains(Reason::RENAME_NEW_NAME)
+                    && !path.as_deref().is_some_and(&excluded)
+                    && !self.events.outside_scope(
+                        &self.root,
+                        path.as_deref(),
+                        reason,
+                        record.file_id.as_u128(),
+                    )
+                {
                     // The crate matcher returns the old leaf name; our state also
                     // retains its old parent, needed for directory moves.
                     let _old_name = self.journal.match_rename(record);
                 }
-                if let Some(event) = self.events.translate(
+                if let Some(event) = self.events.translate_scoped(
+                    &self.root,
                     reason,
                     record.file_id.as_u128(),
                     record.file_attributes,
                     path,
+                    &excluded,
+                    &|path, id| Self::verified_link_count(path, id, self.root_volume),
                 )? {
                     visit(event);
                 }
             }
             if page.caught_up {
-                break;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 
@@ -286,6 +458,52 @@ fn match_root_spelling(root: &Path, mount: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outside_hard_link_event_schedules_the_verified_indexed_alias() {
+        use std::ops::ControlFlow;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let outside = dunce::canonicalize(temp.path()).unwrap().join("outside");
+        let inside = root.join("inside");
+        std::fs::write(&outside, b"data").unwrap();
+        std::fs::hard_link(&outside, &inside).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let object = read
+            .by_path(&root, &inside)
+            .unwrap()
+            .unwrap()
+            .entry
+            .object
+            .unwrap();
+        let event = Events::default()
+            .translate_scoped(
+                &root,
+                Reason::DATA_OVERWRITE,
+                object.file,
+                0,
+                Some(outside),
+                &|_| false,
+                &|path, id| JournalWatch::verified_link_count(path, id, Some(object.volume)),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(object_hint(&event), Some((object, 2)));
+        let mut watch = super::super::RootWatch::new(root.clone());
+        let handle = super::super::RefreshHandle::new(vec![root.clone()]).unwrap();
+        watch.record(event, &handle.0, Some(&read));
+        let states = handle.0.roots.lock().unwrap();
+        assert_eq!(
+            states[&root].pending,
+            std::collections::BTreeSet::from([inside])
+        );
+    }
 
     #[test]
     fn maps_guid_paths_into_mounted_folders() {
@@ -411,6 +629,280 @@ mod tests {
     }
 
     #[test]
+    fn case_equivalent_journal_paths_reconcile_the_configured_root() {
+        let root = Path::new(r"C:\Watched\Ärea");
+        let changed = PathBuf::from(r"c:\watched\ärea\subdir");
+        let sibling = PathBuf::from(r"C:\Watched\Ärea-other\subdir");
+        let mut events = Events::default();
+        let translated = events
+            .translate_scoped(
+                root,
+                Reason::FILE_DELETE,
+                7,
+                0x10,
+                Some(changed),
+                &|_| false,
+                &|_, _| None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(translated.paths, vec![root.to_path_buf()]);
+        assert!(matches!(
+            translated.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        ));
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::FILE_DELETE,
+                    8,
+                    0x10,
+                    Some(sibling),
+                    &|_| false,
+                    &|_, _| None,
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rename_into_excluded_path_invalidates_visible_old_name() {
+        let root = Path::new(r"C:\watched");
+        let old = root.join("visible");
+        let internal = PathBuf::from(r"C:\state\internal");
+        let excluded = |path: &Path| path.starts_with(&internal);
+        let mut events = Events::default();
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::RENAME_OLD_NAME,
+                    42,
+                    0,
+                    Some(old.clone()),
+                    &excluded,
+                    &|_, _| None
+                )
+                .unwrap()
+                .is_none()
+        );
+        let moved = events
+            .translate_scoped(
+                root,
+                Reason::RENAME_NEW_NAME,
+                42,
+                0,
+                Some(internal.join("file")),
+                &excluded,
+                &|_, _| None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            moved.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        );
+        assert_eq!(moved.paths, [old]);
+        assert!(events.old_names.is_empty());
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::RENAME_NEW_NAME,
+                    43,
+                    0,
+                    Some(internal.join("other")),
+                    &excluded,
+                    &|_, _| None
+                )
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn outside_file_changes_reconcile_root_for_possible_hard_links() {
+        let root = Path::new(r"C:\watched");
+        let outside = PathBuf::from(r"C:\other\file");
+        let internal = PathBuf::from(r"C:\state\index.sqlite3");
+        let excluded = |path: &Path| path == internal;
+        let mut events = Events::default();
+        for reason in [
+            Reason::HARD_LINK_CHANGE,
+            Reason::DATA_OVERWRITE,
+            Reason::FILE_DELETE,
+        ] {
+            let fallback = events
+                .translate_scoped(
+                    root,
+                    reason,
+                    1,
+                    0,
+                    Some(outside.clone()),
+                    &excluded,
+                    &|_, _| None,
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(fallback.paths, [root.to_owned()]);
+            assert_eq!(
+                fallback.kind,
+                EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            );
+        }
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::DATA_OVERWRITE,
+                    1,
+                    0,
+                    Some(internal.clone()),
+                    &excluded,
+                    &|_, _| panic!("excluded paths must not be probed")
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::BASIC_INFO_CHANGE,
+                    1,
+                    0x10,
+                    Some(outside.clone()),
+                    &excluded,
+                    &|_, _| None
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::CLOSE,
+                    1,
+                    0,
+                    Some(outside.clone()),
+                    &excluded,
+                    &|_, _| None
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::DATA_OVERWRITE,
+                    1,
+                    0,
+                    None,
+                    &excluded,
+                    &|_, _| None
+                )
+                .is_err()
+        );
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::DATA_OVERWRITE,
+                    1,
+                    0,
+                    Some(outside.clone()),
+                    &excluded,
+                    &|_, _| Some((7, 1))
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            events
+                .translate_scoped(
+                    root,
+                    Reason::HARD_LINK_CHANGE | Reason::DATA_OVERWRITE,
+                    1,
+                    0,
+                    Some(outside.clone()),
+                    &excluded,
+                    &|_, _| Some((7, 1))
+                )
+                .unwrap()
+                .is_some()
+        );
+        let event = events
+            .translate_scoped(
+                root,
+                Reason::DATA_OVERWRITE,
+                1,
+                0,
+                Some(outside.clone()),
+                &excluded,
+                &|_, _| Some((7, 2)),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.paths, [root.to_owned(), outside]);
+        assert_eq!(
+            object_hint(&event),
+            Some((crate::snapshot::ObjectId { volume: 7, file: 1 }, 2))
+        );
+    }
+
+    #[test]
+    fn single_link_probe_checks_identity_volume_and_link_count() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("file");
+        std::fs::write(&path, b"data").unwrap();
+        let (entry, issues) = crate::scan::observe_file(&path).unwrap();
+        assert!(issues.is_empty(), "{issues:?}");
+        let object = entry.object.unwrap();
+        assert_eq!(
+            JournalWatch::verified_link_count(&path, object.file, Some(object.volume)),
+            Some((object.volume, 1))
+        );
+        assert_eq!(
+            JournalWatch::verified_link_count(
+                &path,
+                object.file.wrapping_add(1),
+                Some(object.volume)
+            ),
+            None
+        );
+        assert_eq!(
+            JournalWatch::verified_link_count(&path, object.file, None),
+            None
+        );
+        assert_eq!(
+            JournalWatch::verified_link_count(
+                &path,
+                object.file,
+                Some(object.volume.wrapping_add(1))
+            ),
+            None
+        );
+        std::fs::hard_link(&path, fixture.path().join("second-name")).unwrap();
+        assert_eq!(
+            JournalWatch::verified_link_count(&path, object.file, Some(object.volume)),
+            Some((object.volume, 2))
+        );
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            JournalWatch::verified_link_count(
+                &fixture.path().join("file"),
+                object.file,
+                Some(object.volume)
+            ),
+            None
+        );
+    }
+
+    #[test]
     #[ignore = "requires an Administrator token and an active NTFS USN journal"]
     fn reads_live_create_rename_and_delete() {
         use std::time::{Duration, Instant};
@@ -424,7 +916,9 @@ mod tests {
         let mut wait_for = |journal: &mut JournalWatch, predicate: &dyn Fn(&Event) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(15);
             loop {
-                journal.poll(|event| observed.push(event)).unwrap();
+                journal
+                    .poll(|_| false, |event| observed.push(event))
+                    .unwrap();
                 if observed.iter().any(predicate) {
                     return;
                 }

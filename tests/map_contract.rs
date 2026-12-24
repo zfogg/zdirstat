@@ -6,7 +6,10 @@ mod snapshot;
 use std::path::Path;
 
 use zdirstat::{
-    map::{AgeBand, CellRect, CellTile, LayoutRect, StyleRole, TerminalFrame, TileId},
+    map::{
+        AgeBand, CellRect, CellTile, Glyphs, LayoutRect, StyleRole, TerminalFrame, TerminalText,
+        TileId,
+    },
     snapshot::{ByteMetric, Bytes, Coverage},
 };
 
@@ -67,6 +70,34 @@ fn consumers_can_resolve_fixture_layout_and_metadata_without_scanning() {
             .iter()
             .all(|tile| tile.id != TileId::Entry(snapshot::UNKNOWN))
     );
+}
+
+#[test]
+fn paged_group_shows_total_but_does_not_claim_complete_details() {
+    let snapshot = snapshot::snapshot(Path::new("seed"));
+    let mut layout = map::layout();
+    let group = layout
+        .tiles
+        .iter_mut()
+        .find(|tile| tile.id == map::SMALL_ITEMS)
+        .unwrap();
+    group.member_count = 123;
+    assert!(group.details(&snapshot).is_none());
+    let clip = CellRect {
+        left: 0,
+        top: 0,
+        right: 40,
+        bottom: 6,
+    };
+    let frame = TerminalFrame::new(vec![CellTile {
+        id: map::SMALL_ITEMS,
+        rect: clip,
+    }]);
+    let output = TerminalText {
+        glyphs: Glyphs::Ascii,
+    }
+    .render(&snapshot, &layout, &frame, clip, ByteMetric::Allocated);
+    assert!(output.contains("Other items (123)"), "{output}");
 }
 
 #[test]

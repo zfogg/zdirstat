@@ -76,6 +76,16 @@ impl TreeHost {
         &self.marks
     }
 
+    pub(super) fn take_selection(&mut self) -> CleanupSelection {
+        if let Some(pending) = &mut self.pending
+            && matches!(pending.activity, Activity::Plan)
+        {
+            pending.cancelled = true;
+        }
+        self.marked_ids.clear();
+        std::mem::take(&mut self.marks)
+    }
+
     pub(super) fn cleanup_pending(&self) -> bool {
         self.pending.is_some()
     }

@@ -143,6 +143,9 @@ mod platform;
 pub(crate) use platform::file_identity;
 
 #[cfg(windows)]
+pub(super) use platform::{observe_mft_root, open_mft_root};
+
+#[cfg(windows)]
 pub(super) use platform::dust_ntfs_volume;
 
 #[cfg(windows)]

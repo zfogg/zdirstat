@@ -13,8 +13,16 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+mod logging;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod windows_cpu;
+#[cfg(windows)]
+mod windows_security;
+pub use logging::LogGuard;
+#[cfg(windows)]
+pub use windows_cpu::limit_cpu;
 
 pub type RunError = Box<dyn std::error::Error + Send + Sync>;
 pub type RunResult = Result<(), RunError>;
@@ -27,6 +35,11 @@ pub struct Shutdown {
 }
 
 impl Shutdown {
+    #[cfg(windows)]
+    pub fn is_windows_managed(&self, managed_user: bool) -> bool {
+        self.status.is_some() || managed_user
+    }
+
     pub fn request(&self) {
         self.requested.store(true, Ordering::Release);
     }
@@ -60,27 +73,8 @@ impl Shutdown {
 }
 
 /// Route service output to a process-specific log for the lifetime of the service.
-pub fn redirect_logs(directory: &Path) -> io::Result<fs::File> {
-    #[cfg(windows)]
-    {
-        windows::redirect_logs(directory)
-    }
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        fs::create_dir_all(directory)?;
-        let file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(directory.join(format!("service.{}.log", std::process::id())))?;
-        // SAFETY: the file descriptor remains open while dup2 duplicates it.
-        if unsafe { libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO) } < 0
-            || unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(file)
-    }
+pub fn redirect_logs(directory: &Path, privileged: bool) -> io::Result<LogGuard> {
+    logging::start(directory, privileged)
 }
 
 pub fn supervise(

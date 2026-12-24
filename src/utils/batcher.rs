@@ -80,6 +80,12 @@ impl<Input, Committed> CommitPipeline<Input, Committed> {
         self.closed = true;
     }
 
+    /// Drop only observations whose transaction did not commit. Already
+    /// committed records remain queued for ordered publication.
+    pub(crate) fn discard_uncommitted(&mut self) {
+        self.observations.clear();
+    }
+
     /// Whether admission is closed and both queues are empty.
     pub fn is_finished(&self) -> bool {
         self.closed && self.observations.is_empty() && self.committed.is_empty()
@@ -141,6 +147,12 @@ struct Batcher<T> {
 }
 
 impl<T> Batcher<T> {
+    fn clear(&mut self) {
+        self.queue.clear();
+        self.collection_end = None;
+        self.next_attempt = None;
+        self.retry_len = 0;
+    }
     fn new(capacity: NonZeroUsize, collection: Duration) -> Self {
         Self {
             queue: VecDeque::new(),
@@ -196,5 +208,40 @@ impl<T> Batcher<T> {
             self.retry_len = 0;
         }
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+
+    #[test]
+    fn discard_keeps_committed_publications_and_drops_only_uncommitted_input() {
+        let now = Instant::now();
+        let mut pipeline = CommitPipeline::new(NonZeroUsize::MIN, NonZeroUsize::MIN);
+        pipeline.try_push(1, now).unwrap();
+        let first = pipeline.drive(
+            || now + MIN_BATCH_INTERVAL,
+            |_| Ok::<_, ()>(Some(7)),
+            |_| Err::<(), _>("offline"),
+        );
+        assert!(first.commit.unwrap().is_ok());
+        assert!(first.publish.unwrap().is_err());
+        pipeline.try_push(2, now + MIN_BATCH_INTERVAL).unwrap();
+        pipeline.discard_uncommitted();
+        pipeline.close();
+        let mut delivered = Vec::new();
+        let result = pipeline.drive(
+            || now + MIN_BATCH_INTERVAL * 3,
+            |_| -> Result<Option<i32>, ()> { panic!("uncommitted input was retained") },
+            |values| {
+                delivered.extend_from_slice(values);
+                Ok::<_, ()>(())
+            },
+        );
+        assert!(result.commit.is_none());
+        assert!(result.publish.unwrap().is_ok());
+        assert_eq!(delivered, vec![7]);
+        assert!(pipeline.is_finished());
     }
 }

@@ -235,15 +235,16 @@ impl Snapshot {
         if let Some(duplicate) = ordered.windows(2).find(|pair| pair[0].id == pair[1].id) {
             return Err(InvalidSnapshot::DuplicateId(duplicate[0].id));
         }
-        let by_id: BTreeMap<_, _> = ordered.into_iter().map(|entry| (entry.id, entry)).collect();
-
-        if !by_id.contains_key(&root) {
+        if ordered
+            .binary_search_by_key(&root, |entry| entry.id)
+            .is_err()
+        {
             return Err(InvalidSnapshot::MissingRoot(root));
         }
 
-        let mut paths = HashSet::with_capacity(by_id.len());
+        let mut paths = HashSet::with_capacity(ordered.len());
         let mut children = BTreeMap::<_, Vec<_>>::new();
-        for entry in by_id.values() {
+        for entry in &ordered {
             if !paths.insert(entry.path.as_path()) {
                 return Err(InvalidSnapshot::DuplicatePath(entry.path.clone()));
             }
@@ -253,7 +254,8 @@ impl Snapshot {
             } else {
                 entry
                     .parent
-                    .and_then(|id| by_id.get(&id))
+                    .and_then(|id| ordered.binary_search_by_key(&id, |entry| entry.id).ok())
+                    .map(|index| &ordered[index])
                     .is_some_and(|parent| {
                         parent.kind == EntryKind::Directory
                             && entry.path.parent() == Some(parent.path.as_path())
@@ -266,6 +268,8 @@ impl Snapshot {
                 children.entry(parent).or_default().push(entry.id);
             }
         }
+        drop(paths);
+        let by_id: BTreeMap<_, _> = ordered.into_iter().map(|entry| (entry.id, entry)).collect();
 
         Ok(Self {
             root,
@@ -284,6 +288,11 @@ impl Snapshot {
         ages: impl IntoIterator<Item = (EntryId, IndexedAge)>,
     ) -> Self {
         self.indexed_ages.extend(ages);
+        self
+    }
+
+    pub(crate) fn with_issue(mut self, issue: ScanIssue) -> Self {
+        self.issues.push(issue);
         self
     }
 
@@ -315,12 +324,22 @@ impl Snapshot {
         &self.entries[&self.root]
     }
 
+    /// Retain a previously displayed view without treating any of its
+    /// observations as current after its source generation is invalidated.
+    pub(crate) fn stale_copy(&self) -> Self {
+        let mut snapshot = self.clone();
+        for entry in snapshot.entries.values_mut() {
+            entry.stale = true;
+        }
+        snapshot
+    }
+
     pub fn entry(&self, id: EntryId) -> Option<&Entry> {
         self.entries.get(&id)
     }
 
     /// Copy an already-accounted indexed subtree and retain its age evidence.
-    pub(crate) fn subtree(&self, root: EntryId) -> Option<Self> {
+    pub fn subtree(&self, root: EntryId) -> Option<Self> {
         let root_path = self.entry(root)?.path.clone();
         let mut pending = vec![root];
         let mut entries = Vec::new();

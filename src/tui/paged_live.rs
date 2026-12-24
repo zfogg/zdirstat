@@ -47,6 +47,16 @@ static RECEIVED_REVISION: Level =
     Level::new("zdirstat.tui.live.page.revision.received", "{revision}");
 static DISPLAY_LAG: Level = Level::new("zdirstat.tui.live.page.revision.lag", "{revision}");
 
+type PreviewKey = (u64, Revision, u64, Revision);
+
+fn same_preview_epoch(left: PreviewKey, right: PreviewKey) -> bool {
+    (left.0, left.1, left.2) == (right.0, right.1, right.2)
+}
+
+fn preview_result_eligible(latest: Option<PreviewKey>, request: PreviewKey) -> bool {
+    latest.is_some_and(|latest| same_preview_epoch(latest, request) && request.3 <= latest.3)
+}
+
 pub(super) fn validate_paged_commit(
     previous: Revision,
     root: &std::path::Path,
@@ -991,6 +1001,8 @@ pub(super) struct PagedSnapshot {
 #[derive(Clone, Default)]
 pub(super) struct PagedView {
     pub frame: Option<Arc<PagedSnapshot>>,
+    /// Uncommitted scan data; never used by the committed identity reducer.
+    pub preview: Option<(u64, Arc<Snapshot>)>,
     /// Generation of an explicitly requested fresh-root baseline.
     pub fresh_root_generation: Option<u64>,
     /// Last ordered stream revision received; the displayed frame may lag.
@@ -1036,6 +1048,7 @@ fn mark_disconnected(view: &mut PagedView) {
         view.connection_epoch = view.connection_epoch.saturating_add(1);
     }
     view.connected = false;
+    view.preview = None;
 }
 
 fn update_catchup(view: &mut PagedView, observed: Revision, replay_to: Revision, admitted: bool) {
@@ -1067,7 +1080,6 @@ pub(super) fn projection_reducer(
         identities.push(frame.page.directory.clone());
     }
     super::paged_projection::PagedProjection::new(
-        &std::env::temp_dir(),
         frame.snapshot.root().path.clone(),
         frame.page.watermark,
         frame.page.directory.entry.id,
@@ -1184,6 +1196,7 @@ pub(super) fn retain_offered_baseline(
 
 pub(super) struct PagedFeed {
     pub view: watch::Receiver<PagedView>,
+    follow_previews: bool,
     pub(super) proof_gate: Arc<super::paged_proof::PagedProofGate>,
     request: watch::Sender<DirectoryRequest>,
     fresh_root_generation: Arc<AtomicU64>,
@@ -1294,6 +1307,7 @@ impl PagedFeed {
         (
             Self {
                 view,
+                follow_previews: false,
                 proof_gate: Arc::new(super::paged_proof::PagedProofGate::default()),
                 request,
                 fresh_root_generation: Arc::new(AtomicU64::new(0)),
@@ -1328,7 +1342,7 @@ impl PagedFeed {
         canonical: Option<PathBuf>,
         interval: Duration,
     ) -> io::Result<Self> {
-        Self::start_mode(client, request, canonical, interval, true)
+        Self::start_mode(client, request, canonical, interval, true, true, None)
     }
 
     pub fn start_read_only(
@@ -1337,7 +1351,49 @@ impl PagedFeed {
         canonical: Option<PathBuf>,
         interval: Duration,
     ) -> io::Result<Self> {
-        Self::start_mode(client, request, canonical, interval, false)
+        Self::start_mode(client, request, canonical, interval, false, false, None)
+    }
+
+    /// Admit a first scan when a live server root has no committed page.
+    pub fn start_live(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, request, canonical, interval, true, true, None)
+    }
+
+    /// Follow scans already in progress without requesting another refresh.
+    pub fn start_observing(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+    ) -> io::Result<Self> {
+        Self::start_mode(client, request, canonical, interval, false, true, None)
+    }
+
+    pub fn follows_previews(&self) -> bool {
+        self.follow_previews
+    }
+
+    pub fn start_read_only_pinned(
+        client: Client,
+        request: DirectoryRequest,
+        canonical: Option<PathBuf>,
+        interval: Duration,
+        expected: Revision,
+    ) -> io::Result<Self> {
+        Self::start_mode(
+            client,
+            request,
+            canonical,
+            interval,
+            false,
+            false,
+            Some(expected),
+        )
     }
 
     fn start_mode(
@@ -1346,7 +1402,10 @@ impl PagedFeed {
         canonical: Option<PathBuf>,
         interval: Duration,
         request_refresh: bool,
+        follow_previews: bool,
+        expected_initial: Option<Revision>,
     ) -> io::Result<Self> {
+        let interval = crate::flow::presentation_batch_interval(interval);
         let (request, requests) = watch::channel(request);
         let fresh_root_generation = Arc::new(AtomicU64::new(0));
         let worker_generation = Arc::clone(&fresh_root_generation);
@@ -1379,7 +1438,7 @@ impl PagedFeed {
                     async {
                         tokio::select! {
                             _ = stopped.changed() => {}
-                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, request_refresh, worker_generation, worker_root_lock) => {}
+                            _ = follow(client, requests, acknowledgements, interests, baseline_offers, worker_fence, stage_sender, updates, &worker_gate, canonical, interval, request_refresh, follow_previews, worker_generation, worker_root_lock, expected_initial) => {}
                         }
                     }
                     .with_context(operation.context().clone()),
@@ -1388,6 +1447,7 @@ impl PagedFeed {
             })?;
         Ok(Self {
             view,
+            follow_previews,
             proof_gate,
             request,
             fresh_root_generation,
@@ -1644,8 +1704,10 @@ pub(super) async fn follow(
     canonical: Option<PathBuf>,
     interval: Duration,
     request_refresh: bool,
+    follow_previews: bool,
     fresh_root_generation: Arc<AtomicU64>,
     fresh_root_lock: Arc<Mutex<()>>,
+    mut expected_initial: Option<Revision>,
 ) {
     let mut view = PagedView::default();
     let mut next_load = time::Instant::now();
@@ -1721,6 +1783,14 @@ pub(super) async fn follow(
         let frame = match result {
             None => None,
             Some(Ok((frame, alias))) => {
+                if expected_initial.is_some_and(|expected| frame.page.watermark != expected) {
+                    view.problem = Some(
+                        "The index changed after the refresh; retry the refreshed view".into(),
+                    );
+                    mark_disconnected(&mut view);
+                    proof_gate.publish(&updates, view.clone());
+                    return;
+                }
                 if fresh_root_generation.load(Ordering::SeqCst) != generation
                     || requests.has_changed().unwrap_or(true)
                 {
@@ -1728,6 +1798,7 @@ pub(super) async fn follow(
                     baselines.clear();
                     continue 'reconnect;
                 }
+                expected_initial = None;
                 if alias.is_some() {
                     canonical_alias = alias;
                 }
@@ -1736,19 +1807,37 @@ pub(super) async fn follow(
             Some(Err(error)) => {
                 // A configured root with no committed first page needs an
                 // initial scan before the normal follow loop can subscribe.
+                let mut page_problem = error.to_string();
                 let first_scan = error.downcast_ref::<crate::api::Error>().is_some_and(|error| {
                     matches!(error, crate::api::Error::Response { status, code, .. } if *status == 404 || code == "first_scan")
                 });
-                if first_scan
-                    && admitted_root.as_ref() != Some(&admission_root)
-                    && let Ok(
-                        RefreshReply::Queued | RefreshReply::AlreadyPending | RefreshReply::Fresh,
-                    ) = client.refresh(&admission_root).await
+                if first_scan && request_refresh && admitted_root.as_ref() != Some(&admission_root)
                 {
-                    admitted_root = Some(admission_root.clone());
+                    let result = tokio::select! {
+                        changed = requests.changed() => {
+                            if changed.is_err() { return; }
+                            continue 'reconnect;
+                        }
+                        result = client.refresh(&admission_root) => result,
+                    };
+                    match result {
+                        Ok(
+                            RefreshReply::Queued
+                            | RefreshReply::AlreadyPending
+                            | RefreshReply::Fresh,
+                        ) => {
+                            admitted_root = Some(admission_root.clone());
+                            view.refresh_problem = None;
+                        }
+                        Ok(RefreshReply::Busy) => {}
+                        Err(error) => {
+                            page_problem = format!("Could not request the first scan: {error}");
+                            view.refresh_problem = Some(error.to_string());
+                        }
+                    }
                 }
                 mark_disconnected(&mut view);
-                view.problem = Some(error.to_string());
+                view.problem = Some(page_problem);
                 proof_gate.publish(&updates, view.clone());
                 tokio::select! {
                     changed = requests.changed() => if changed.is_err() { return; },
@@ -1891,7 +1980,12 @@ pub(super) async fn follow(
         reducer_interest = Some(interest.clone());
         #[cfg(test)]
         proof_gate.set_test_phase(5);
-        let mut stream = match client.subscribe_semantic(revision).await {
+        let subscription = if follow_previews {
+            client.subscribe_preview_semantic(revision).await
+        } else {
+            client.subscribe_semantic(revision).await
+        };
+        let mut stream = match subscription {
             Ok(stream) => stream,
             Err(error) => {
                 mark_disconnected(&mut view);
@@ -1925,10 +2019,111 @@ pub(super) async fn follow(
         let mut reconnect_after_frame = false;
         let mut restart_after_frame = false;
         let mut replay_interests = false;
+        let mut preview_latest = None::<PreviewKey>;
+        let mut preview_generation_seen = None::<u64>;
+        let mut preview_closed = None::<u64>;
+        let mut preview_template = None::<crate::api::PreviewDirectoryRequest>;
+        let mut preview_pending = None::<crate::api::PreviewDirectoryRequest>;
+        let mut preview_task = None::<
+            tokio::task::JoinHandle<(
+                crate::api::PreviewDirectoryRequest,
+                PathBuf,
+                Result<Option<crate::api::PreviewDirectoryPage>, crate::api::Error>,
+            )>,
+        >;
+        let mut preview_next = time::Instant::now();
         loop {
             #[cfg(test)]
             proof_gate.set_test_phase(if loading.is_some() { 8 } else { 6 });
             let event = tokio::select! {
+                _ = time::sleep_until(preview_next), if preview_pending.is_some() && preview_task.is_none() && !dirty => {
+                    let request = preview_pending.take().expect("pending preview");
+                    let Some(scope) = view.frame.as_ref().and_then(|frame| crate::query::scope_in_root(&frame.page.directory.entry.path, &request.root)) else {
+                        view.preview = None;
+                        view.refresh_problem = Some("Scan preview scope is unavailable".into());
+                        proof_gate.publish(&updates, view.clone());
+                        continue;
+                    };
+                    let client = client.clone();
+                    #[cfg(test)]
+                    let fetch_gate = Arc::clone(proof_gate);
+                    preview_task = Some(tokio::spawn(async move {
+                        let (request, result) = crate::api::bounded_preview_page(&client, request, Some(&scope)).await;
+                        #[cfg(test)]
+                        fetch_gate.wait_preview_for_test(request.revision).await;
+                        (request, scope, result)
+                    }));
+                    preview_next = time::Instant::now() + interval;
+                    continue;
+                }
+                result = async {
+                    match &mut preview_task {
+                        Some(task) => Some(task.await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    preview_task = None;
+                    if let Some(Ok((request, scope, result))) = result
+                        && preview_result_eligible(preview_latest, (request.generation, observed, request.epoch, request.revision))
+                        && !dirty
+                        && !requests.has_changed().unwrap_or(true)
+                        && !interests.has_changed().unwrap_or(true)
+                        && view.frame.as_ref().is_some_and(|frame| crate::query::scope_in_root(&frame.page.directory.entry.path, &request.root).as_ref() == Some(&scope))
+                    {
+                        // An older in-flight request may finish after a newer
+                        // frame arrived. Its successful page is still useful,
+                        // but its failure says nothing about the newest page.
+                        let latest_result = preview_latest == Some((request.generation, observed, request.epoch, request.revision));
+                        if !latest_result && !matches!(&result, Ok(Some(_))) {
+                            continue;
+                        }
+                        match result {
+                            Ok(Some(page)) if crate::api::valid_preview_batch(&request, &page)
+                                && page.page.directory.entry.path == scope => {
+                                let directory = page.page.directory.entry.id;
+                                if let Ok(snapshot) = super::local_scan::provisional_page_snapshot(page)
+                                    && let Some(snapshot) = snapshot.subtree(directory)
+                                {
+                                    view.preview = Some((request.generation, Arc::new(snapshot)));
+                                    view.refresh_problem = None;
+                                    proof_gate.publish(&updates, view.clone());
+                                } else {
+                                    preview_closed = Some(request.generation);
+                                    preview_latest = None;
+                                    preview_template = None;
+                                    preview_pending = None;
+                                    view.preview = None;
+                                    view.refresh_problem = Some("Invalid scan preview page".into());
+                                    proof_gate.publish(&updates, view.clone());
+                                }
+                            }
+                            Ok(None) => {
+                                view.preview = None;
+                                preview_pending = preview_template.clone();
+                                preview_next = preview_next.max(time::Instant::now() + Duration::from_millis(500));
+                                proof_gate.publish(&updates, view.clone());
+                            }
+                            Err(error) if super::live::retry_preview_page(&error) => {
+                                if preview_pending.is_none() {
+                                    preview_pending = Some(request);
+                                    preview_next = preview_next.max(time::Instant::now() + Duration::from_millis(500));
+                                }
+                                view.refresh_problem = Some(format!("Scan preview unavailable: {error}"));
+                                proof_gate.publish(&updates, view.clone());
+                            }
+                            _ => {
+                                preview_closed = Some(request.generation);
+                                preview_latest = None;
+                                preview_template = None;
+                                preview_pending = None;
+                                view.preview = None;
+                                view.refresh_problem = Some("Scan preview unavailable or invalid".into());
+                                proof_gate.publish(&updates, view.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
                 changed = interests.changed() => {
                     if changed.is_err() { return; }
                     replay_interests = true;
@@ -1968,6 +2163,10 @@ pub(super) async fn follow(
                 changed = requests.changed() => {
                     if changed.is_err() { return; }
                     if let Some(task) = loading.take() { task.abort(); }
+                    if let Some(task) = preview_task.take() { task.abort(); }
+                    preview_pending = preview_template.clone();
+                    view.preview = None;
+                    proof_gate.publish(&updates, view.clone());
                     if fresh_root_generation.load(Ordering::SeqCst) != generation {
                         break;
                     }
@@ -2051,14 +2250,110 @@ pub(super) async fn follow(
                     proof_gate.publish(&updates, view.clone());
                 }
                 Ok(StreamEvent::Progress { roots }) => {
-                    view.progress = roots
-                        .into_iter()
-                        .find(|progress| progress.root == refresh_root);
+                    view.progress = roots.into_iter().find(|progress| {
+                        dunce::simplified(&progress.root) == dunce::simplified(&refresh_root)
+                    });
+                    if view.progress.as_ref().is_some_and(|progress| {
+                        progress.phase == crate::api::RefreshPhase::Complete
+                    }) {
+                        preview_latest = None;
+                        preview_template = None;
+                        preview_pending = None;
+                        if let Some(task) = preview_task.take() {
+                            task.abort();
+                        }
+                        view.preview = None;
+                        preview_closed = preview_generation_seen;
+                    }
                     proof_gate.publish(&updates, view.clone());
                 }
-                // Paged views and cleanup proofs consume committed revisions only.
-                Ok(StreamEvent::Preview { .. }) => {}
+                Ok(StreamEvent::Preview {
+                    generation: preview_generation,
+                    instance,
+                    base,
+                    root,
+                    paged,
+                    snapshot: _,
+                    problem,
+                }) => {
+                    if dunce::simplified(&root) != dunce::simplified(&refresh_root)
+                        || base != observed
+                    {
+                        continue;
+                    }
+                    if preview_generation_seen.is_some_and(|latest| preview_generation < latest)
+                        || preview_closed.is_some_and(|closed| preview_generation <= closed)
+                    {
+                        continue;
+                    }
+                    preview_generation_seen = Some(preview_generation);
+                    if let Some(descriptor) = paged.filter(|_| problem.is_none()) {
+                        if preview_latest.is_some_and(|(old, _, epoch, revision)| {
+                            old == preview_generation
+                                && (descriptor.epoch, descriptor.revision) < (epoch, revision)
+                        }) {
+                            continue;
+                        }
+                        let key = (
+                            preview_generation,
+                            base,
+                            descriptor.epoch,
+                            descriptor.revision,
+                        );
+                        if preview_latest != Some(key) {
+                            if preview_latest.is_none_or(|old| !same_preview_epoch(old, key))
+                                && let Some(task) = preview_task.take()
+                            {
+                                task.abort();
+                            }
+                            if preview_latest.is_none_or(|(old, old_base, epoch, _)| {
+                                old != preview_generation
+                                    || old_base != base
+                                    || epoch != descriptor.epoch
+                            }) {
+                                view.preview = None;
+                                proof_gate.publish(&updates, view.clone());
+                            }
+                        }
+                        preview_latest = Some(key);
+                        #[cfg(test)]
+                        proof_gate.set_preview_revision_for_test(descriptor.revision);
+                        let request = crate::api::PreviewDirectoryRequest {
+                            instance,
+                            root,
+                            generation: preview_generation,
+                            epoch: descriptor.epoch,
+                            revision: descriptor.revision,
+                            directory: None,
+                            after: None,
+                            before: None,
+                            limit: crate::api::MAX_QUERY_PAGE,
+                        };
+                        preview_template = Some(request.clone());
+                        preview_pending = Some(request);
+                    } else {
+                        if problem.is_some() {
+                            preview_closed = Some(preview_generation);
+                        }
+                        preview_latest = None;
+                        preview_template = None;
+                        preview_pending = None;
+                        if let Some(task) = preview_task.take() {
+                            task.abort();
+                        }
+                        view.preview = None;
+                        proof_gate.publish(&updates, view.clone());
+                    }
+                }
                 Ok(event @ (StreamEvent::Commit { .. } | StreamEvent::CommitPaged { .. })) => {
+                    preview_latest = None;
+                    preview_template = None;
+                    preview_pending = None;
+                    if let Some(task) = preview_task.take() {
+                        task.abort();
+                    }
+                    view.preview = None;
+                    preview_closed = preview_generation_seen;
                     #[cfg(test)]
                     proof_gate.set_test_phase(7);
                     let staged = StagedRevision {
@@ -2237,6 +2532,9 @@ pub(super) async fn follow(
         if let Some(task) = loading {
             task.abort();
         }
+        if let Some(task) = preview_task {
+            task.abort();
+        }
         if fresh_root_generation.load(Ordering::SeqCst) != generation {
             baselines.clear();
             retained = None;
@@ -2400,7 +2698,10 @@ async fn fetch_page(
     Err("indexed directory changed repeatedly while loading its page".into())
 }
 
-fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snapshot, FrameError> {
+pub(super) fn projection(
+    page: &DirectoryPage,
+    ancestors: Vec<IndexedEntry>,
+) -> Result<Snapshot, FrameError> {
     let root = ancestors
         .iter()
         .find(|entry| entry.entry.parent.is_none())
@@ -2429,6 +2730,11 @@ fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snap
         })
         .collect();
     let reference = page.reference_at;
+    let mut issues = Vec::new();
+    crate::index::describe_unreported_gaps(
+        entries.values().map(|indexed| &indexed.entry),
+        &mut issues,
+    );
     Ok(Snapshot::new(
         root,
         entries.into_values().map(|entry| entry.entry),
@@ -2438,7 +2744,7 @@ fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snap
             reference_at: reference,
         },
         ByteAttribution::OncePerObject,
-        Vec::new(),
+        issues,
     )?
     .with_indexed_ages(ages))
 }
@@ -2446,6 +2752,110 @@ fn projection(page: &DirectoryPage, ancestors: Vec<IndexedEntry>) -> Result<Snap
 #[cfg(test)]
 mod semantic_fragment_tests {
     use super::{IssueFragment, valid_fragment_length};
+
+    #[tokio::test]
+    async fn oversized_revision_fences_identities_before_resnapshot() {
+        use super::*;
+        use std::{ops::ControlFlow, time::SystemTime};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let directory = read.by_path(&root, &root).unwrap().unwrap();
+        let file = read.by_path(&root, &root.join("file")).unwrap().unwrap();
+        let id = file.entry.id;
+        let mut reducer = super::super::paged_projection::PagedProjection::new(
+            root.clone(),
+            revision,
+            directory.entry.id,
+            vec![file],
+            vec![directory],
+        )
+        .unwrap();
+        reducer.set_test_delta_limit(1);
+        let commit = crate::index::Commit {
+            revision: Revision(revision.0 + 1),
+            roots: vec![crate::index::RootDelta {
+                root,
+                entries: vec![
+                    crate::index::EntryDelta::Remove(id),
+                    crate::index::EntryDelta::Remove(EntryId(u64::MAX)),
+                ],
+                reference_at: SystemTime::UNIX_EPOCH,
+                completed_scan: None,
+                subtree_scans: Vec::new(),
+            }],
+        };
+        assert!(stage_commit(&mut reducer, &commit).is_err());
+        assert_eq!(reducer.revision(), revision);
+        assert!(reducer.verified_entry(id).is_some());
+
+        let mut view = PagedView {
+            connected: true,
+            ..PagedView::default()
+        };
+        let (updates, mut received) = watch::channel(view.clone());
+        let (acknowledge, mut acknowledgements) = watch::channel(None);
+        let gate = super::super::paged_proof::PagedProofGate::default();
+        let barrier = unresolved_barrier(
+            &mut view,
+            &mut reducer,
+            revision,
+            &updates,
+            &gate,
+            &mut acknowledgements,
+        );
+        let terminal = async {
+            received.changed().await.unwrap();
+            let pending = received.borrow_and_update().clone();
+            assert!(!pending.connected);
+            assert_eq!(pending.transition_revision, Some(revision));
+            assert!(
+                pending
+                    .identity_changes
+                    .iter()
+                    .any(|change| change.id == id && change.unresolved)
+            );
+            acknowledge
+                .send(Some((revision, pending.transition_epoch)))
+                .unwrap();
+        };
+        let (completed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(barrier, terminal)
+        })
+        .await
+        .unwrap();
+        assert!(completed);
+        assert_eq!(reducer.revision(), revision);
+        assert!(reducer.verified_entry(id).is_none());
+        assert!(view.identity_changes.is_empty());
+    }
+
+    #[test]
+    fn slow_preview_page_survives_newer_frames_but_not_a_new_epoch() {
+        use super::{preview_result_eligible, same_preview_epoch};
+        use crate::index::Revision;
+
+        let in_flight = (7, Revision(12), 3, Revision(20));
+        let latest = (7, Revision(12), 3, Revision(25));
+        assert!(same_preview_epoch(in_flight, latest));
+        assert!(preview_result_eligible(Some(latest), in_flight));
+        assert!(!preview_result_eligible(Some(in_flight), latest));
+        for replacement in [
+            (8, Revision(12), 3, Revision(25)),
+            (7, Revision(13), 3, Revision(25)),
+            (7, Revision(12), 4, Revision(25)),
+        ] {
+            assert!(!same_preview_epoch(in_flight, replacement));
+            assert!(!preview_result_eligible(Some(replacement), in_flight));
+        }
+        assert!(!preview_result_eligible(None, in_flight));
+    }
 
     #[test]
     fn received_revision_invalidates_before_view_publication() {
