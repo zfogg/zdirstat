@@ -1764,6 +1764,110 @@ mod tests {
     }
 
     #[test]
+    fn missing_directory_identity_retains_stale_data_until_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("branch")).unwrap();
+        std::fs::write(root.join("branch/file"), b"retained").unwrap();
+        let handle = super::super::RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let branch = root.join("branch");
+        let file = branch.join("file");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let previous = index
+            .read()
+            .unwrap()
+            .by_path(&root, &branch)
+            .unwrap()
+            .unwrap();
+        assert!(previous.entry.object.is_some());
+        let root_object = observe_file(&root).unwrap().0.object;
+        let fail = std::cell::Cell::new(true);
+        let observer = |path: &Path| {
+            let (mut observation, issues) = observe_file(path)?;
+            if path == branch && fail.get() {
+                observation.object = None;
+            }
+            Ok((observation, issues))
+        };
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+            ..Settings::default()
+        };
+        let pacer = Pacer::new(settings.observations_per_second);
+        let (sender, receiver) = mpsc::sync_channel::<CommitRequest>(2);
+        std::thread::scope(|scope| {
+            let writer_index = &index;
+            scope.spawn(move || {
+                while let Ok(request) = receiver.recv() {
+                    let result = writer_index
+                        .read()
+                        .and_then(|read| read.root_revision(&request.root))
+                        .and_then(|revision| {
+                            writer_index.commit_revision(&[request
+                                .update
+                                .into_update(request.root, revision)])
+                        })
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
+                    request.reply.send(result).unwrap();
+                }
+            });
+            let mut status = Progress {
+                root: root.clone(),
+                path: root.clone(),
+                active: true,
+                committing: false,
+                observed: 0,
+                issues: 0,
+                last_completed: None,
+                error: None,
+                issue_examples: None,
+                catch_up: false,
+                loading: None,
+                fallback_reason: None,
+                provider: None,
+            };
+            let run_once = |status: &mut Progress| {
+                run_with_observer(
+                    (&index, &root, root_object),
+                    (&handle.0, &pacer, &pacer, &sender, &settings),
+                    status,
+                    &|_| {},
+                    (&|_| {}, false),
+                    &observer,
+                )
+            };
+            assert!(run_once(&mut status).is_err());
+            assert!(
+                status
+                    .issue_examples
+                    .as_deref()
+                    .unwrap()
+                    .contains("directory identity is unavailable")
+            );
+            let read = index.read().unwrap();
+            let retained = read.by_path(&root, &branch).unwrap().unwrap();
+            assert!(retained.entry.stale);
+            assert_eq!(retained.entry.object, previous.entry.object);
+            assert!(read.by_path(&root, &file).unwrap().unwrap().entry.stale);
+            drop(read);
+            fail.set(false);
+            assert!(run_once(&mut status).unwrap());
+            let read = index.read().unwrap();
+            assert!(!read.by_path(&root, &branch).unwrap().unwrap().entry.stale);
+            assert!(!read.by_path(&root, &file).unwrap().unwrap().entry.stale);
+            drop(read);
+            drop(sender);
+        });
+    }
+
+    #[test]
     fn repeated_parent_listing_preserves_unchanged_pending_child_directory() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
