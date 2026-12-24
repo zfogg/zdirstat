@@ -1062,13 +1062,12 @@ impl Replica {
     fn apply_root(&mut self, delta: RootDelta) -> Result<(), FrameError> {
         let mut edits = BTreeMap::new();
         for change in delta.entries {
-            match change {
-                EntryDelta::Remove(id) => {
-                    edits.insert(id, None);
-                }
-                EntryDelta::Upsert(indexed) => {
-                    edits.insert(indexed.entry.id, Some(indexed.entry));
-                }
+            let (id, entry) = match change {
+                EntryDelta::Remove(id) => (id, None),
+                EntryDelta::Upsert(indexed) => (indexed.entry.id, Some(indexed.entry)),
+            };
+            if edits.insert(id, entry).is_some() {
+                return Err("Duplicate entry delta in index revision".into());
             }
         }
         let root = self.validate(&delta.root, &edits)?;

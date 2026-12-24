@@ -2070,6 +2070,32 @@ fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
     assert!(crate::tui::paged_live::validate_paged_commit(Revision(0), &root, &commit).is_err());
 }
 
+#[test]
+fn full_live_commit_rejects_duplicate_entry_deltas_without_advancing() {
+    let (_temp, root, _index, snapshot) = indexed_tree();
+    let file = snapshot
+        .entries()
+        .find(|entry| entry.kind == EntryKind::File)
+        .unwrap()
+        .clone();
+    for changes in [
+        vec![EntryDelta::Remove(file.id), EntryDelta::Remove(file.id)],
+        vec![upsert(file.clone()), EntryDelta::Remove(file.id)],
+        vec![EntryDelta::Remove(file.id), upsert(file.clone())],
+    ] {
+        let mut replica = Replica::default();
+        replica.reset(&root, response(&snapshot, 1)).unwrap();
+        assert!(replica.apply(&root, commit(&root, 2, changes)).is_err());
+        assert_eq!(replica.revision, Revision(1));
+        assert_eq!(replica.entries.get(&file.id), Some(&file));
+        replica
+            .apply(&root, commit(&root, 2, vec![EntryDelta::Remove(file.id)]))
+            .unwrap();
+        assert_eq!(replica.revision, Revision(2));
+        assert!(!replica.entries.contains_key(&file.id));
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn equivalent_windows_roots_apply_live_changes_and_reject_ambiguous_deltas() {
