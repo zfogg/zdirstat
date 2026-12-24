@@ -824,15 +824,20 @@ mod tests {
             let generation = signal.generation().unwrap();
             std::fs::write(root.join(name), b"test").unwrap();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-            while signal.generation().unwrap() == generation {
+            let mut found = false;
+            while !found {
+                let hints = continuous.drain().expect("watcher lost change hints");
+                found |= hints.directories.contains(&root.join(name));
+                if found {
+                    break;
+                }
                 assert!(
                     std::time::Instant::now() < deadline,
                     "watcher did not report creation"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
-            let hints = continuous.drain().unwrap();
-            assert!(hints.directories.contains(&root.join(name)));
+            assert!(signal.generation().unwrap() > generation);
         }
         continuous
             .signal
