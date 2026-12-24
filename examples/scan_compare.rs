@@ -1,7 +1,98 @@
 //! Compare native and MFT scan times on one already-mounted test tree.
 use std::{ops::ControlFlow, path::PathBuf, time::Instant};
 
-use zdirstat::scan::{DustSnapshotProvider, NativeSnapshotProvider};
+use zdirstat::scan::{DustSnapshotProvider, NativeSnapshotProvider, ScanEvent};
+use zdirstat::snapshot::{EntryKind, Snapshot};
+
+#[derive(Default)]
+struct Counts {
+    files: usize,
+    directories: usize,
+    symlinks: usize,
+    other: usize,
+    stale: usize,
+}
+
+fn counts(snapshot: &Snapshot) -> Counts {
+    let mut counts = Counts::default();
+    for entry in snapshot.entries() {
+        match entry.kind {
+            EntryKind::File => counts.files += 1,
+            EntryKind::Directory => counts.directories += 1,
+            EntryKind::Symlink => counts.symlinks += 1,
+            EntryKind::Other => counts.other += 1,
+        }
+        counts.stale += usize::from(entry.stale);
+    }
+    counts
+}
+
+fn report(provider: &str, elapsed: std::time::Duration, snapshot: &Snapshot, iteration: usize) {
+    let counts = counts(snapshot);
+    println!(
+        "{} {:.4}s entries={} apparent={:?} allocated={:?} coverage={:?} iteration={} files={} directories={} symlinks={} other={} stale={} issues={}",
+        provider,
+        elapsed.as_secs_f64(),
+        snapshot.entries().len(),
+        snapshot.root().subtree_bytes.apparent,
+        snapshot.root().subtree_bytes.allocated,
+        snapshot.root().coverage,
+        iteration + 1,
+        counts.files,
+        counts.directories,
+        counts.symlinks,
+        counts.other,
+        counts.stale,
+        snapshot.issues().len(),
+    );
+}
+
+#[derive(Default)]
+struct Progress {
+    used_mft: bool,
+    provider: Option<&'static str>,
+    directories: usize,
+    files: usize,
+    traversal_finished: Option<std::time::Duration>,
+    fallback_at: Option<std::time::Duration>,
+    mft_progress: Option<(u64, u64)>,
+}
+
+impl Progress {
+    fn observe(
+        &mut self,
+        event: ScanEvent<'_>,
+        started: Instant,
+        use_mft: bool,
+        allow_fallback: bool,
+    ) -> ControlFlow<()> {
+        match event {
+            ScanEvent::Provider(name) => {
+                self.used_mft = name == "ntfs-mft";
+                self.provider = Some(name);
+            }
+            ScanEvent::DirectoryFinished { .. } => self.directories += 1,
+            ScanEvent::FileFound => self.files += 1,
+            ScanEvent::TraversalFinished => self.traversal_finished = Some(started.elapsed()),
+            ScanEvent::MftProgress {
+                processed, total, ..
+            } => self.mft_progress = Some((processed, total)),
+            ScanEvent::Fallback => {
+                self.fallback_at.get_or_insert_with(|| started.elapsed());
+                self.directories = 0;
+                self.files = 0;
+                self.traversal_finished = None;
+                self.provider = None;
+                self.used_mft = false;
+                if use_mft && !allow_fallback {
+                    return ControlFlow::Break(());
+                }
+            }
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -26,101 +117,98 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("supply a positive iteration count and no extra arguments".into());
     }
     let root = std::fs::canonicalize(root)?;
-    for _ in 0..iterations {
+    for iteration in 0..iterations {
         if dust_walk {
             let started = Instant::now();
             let snapshot = DustSnapshotProvider
                 .dust_try_open(&root)?
                 .ok_or("Dust-backed scan required fallback")?;
-            println!(
-                "dust-walk {:.4}s entries={} apparent={:?} allocated={:?} coverage={:?}",
-                started.elapsed().as_secs_f64(),
-                snapshot.entries().len(),
-                snapshot.root().subtree_bytes.apparent,
-                snapshot.root().subtree_bytes.allocated,
-                snapshot.root().coverage,
-            );
+            report("dust-walk", started.elapsed(), &snapshot, iteration);
             continue;
         }
-        for &use_mft in providers {
-            let mut used_mft = false;
-            let mut provider = None;
-            let mut last_mft_report = 0;
-            let mut discovery_events = 0usize;
-            let mut directories = 0usize;
-            let mut files = 0usize;
+        let mut run_order = providers.to_vec();
+        if iteration % 2 == 1 {
+            run_order.reverse();
+        }
+        for use_mft in run_order {
+            let mut progress = Progress::default();
             let started = Instant::now();
-            let observe = |event: zdirstat::scan::ScanEvent<'_>| {
-                used_mft |= matches!(event, zdirstat::scan::ScanEvent::Provider("ntfs-mft"));
-                if let zdirstat::scan::ScanEvent::Provider(name) = event {
-                    provider = Some(name);
-                }
-                if matches!(event, zdirstat::scan::ScanEvent::Discovering) {
-                    discovery_events += 1;
-                    if discovery_events.is_multiple_of(100) {
-                        eprintln!(
-                            "discovery checkpoint {discovery_events} after {:.4}s",
-                            started.elapsed().as_secs_f64()
-                        );
-                    }
-                }
-                if matches!(event, zdirstat::scan::ScanEvent::DirectoryFinished { .. }) {
-                    directories += 1;
-                }
-                if matches!(event, zdirstat::scan::ScanEvent::FileFound) {
-                    files += 1;
-                }
-                if matches!(event, zdirstat::scan::ScanEvent::TraversalFinished) {
-                    eprintln!(
-                        "traversal finished after {:.4}s, {directories} directories, {files} files",
-                        started.elapsed().as_secs_f64()
-                    );
-                }
-                if let zdirstat::scan::ScanEvent::MftProgress {
-                    processed, total, ..
-                } = event
-                    && (processed.saturating_sub(last_mft_report) >= 1_000_000
-                        || processed == total)
-                {
-                    eprintln!(
-                        "MFT records {processed}/{total} after {:.4}s",
-                        started.elapsed().as_secs_f64()
-                    );
-                    last_mft_report = processed;
-                }
-                if matches!(event, zdirstat::scan::ScanEvent::Fallback) {
-                    eprintln!(
-                        "NTFS MFT provider fell back after {:.4}s",
-                        started.elapsed().as_secs_f64()
-                    );
-                    if use_mft && !allow_fallback {
-                        return ControlFlow::Break(());
-                    }
-                }
-                ControlFlow::Continue(())
-            };
-            let snapshot = if use_mft {
-                NativeSnapshotProvider.scan_with_ntfs(&root, None, observe)?
+            let observe =
+                |event: ScanEvent<'_>| progress.observe(event, started, use_mft, allow_fallback);
+            let result = if use_mft {
+                NativeSnapshotProvider.scan_with_ntfs(&root, None, observe)
             } else {
-                NativeSnapshotProvider.scan(&root, None, observe)?
+                NativeSnapshotProvider.scan(&root, None, observe)
             };
-            println!(
-                "{} {:.4}s entries={} apparent={:?} allocated={:?} coverage={:?}",
-                if used_mft {
+            let elapsed = started.elapsed();
+            if let Some(at) = progress.fallback_at {
+                eprintln!("NTFS MFT provider fell back after {:.4}s", at.as_secs_f64());
+            }
+            if let Some(at) = progress.traversal_finished {
+                eprintln!(
+                    "traversal finished after {:.4}s, {} directories, {} files",
+                    at.as_secs_f64(),
+                    progress.directories,
+                    progress.files
+                );
+            }
+            if let Some((processed, total)) = progress.mft_progress {
+                eprintln!("last MFT progress {processed}/{total} records");
+            }
+            if use_mft && !allow_fallback && progress.fallback_at.is_some() {
+                return Err("MFT unavailable; comparison would use fallback".into());
+            }
+            let snapshot = result?;
+            report(
+                if progress.used_mft {
                     "mft"
                 } else {
-                    provider.unwrap_or("native")
+                    progress.provider.unwrap_or("native")
                 },
-                started.elapsed().as_secs_f64(),
-                snapshot.entries().len(),
-                snapshot.root().subtree_bytes.apparent,
-                snapshot.root().subtree_bytes.allocated,
-                snapshot.root().coverage,
+                elapsed,
+                &snapshot,
+                iteration,
             );
-            if use_mft && !used_mft && !allow_fallback {
+            if use_mft && !progress.used_mft && !allow_fallback {
                 return Err("MFT unavailable; comparison would use fallback".into());
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zdirstat::snapshot::Coverage;
+
+    #[test]
+    fn fallback_discards_abandoned_counts_and_keeps_first_fallback_time() {
+        let mut progress = Progress::default();
+        let started = Instant::now();
+        let directory = std::path::Path::new("fixture");
+        let observe = |progress: &mut Progress, event| {
+            assert!(progress.observe(event, started, true, true).is_continue());
+        };
+        observe(&mut progress, ScanEvent::FileFound);
+        observe(
+            &mut progress,
+            ScanEvent::DirectoryFinished {
+                path: directory,
+                coverage: Coverage::Partial,
+            },
+        );
+        observe(&mut progress, ScanEvent::Fallback);
+        let first_fallback = progress.fallback_at.unwrap();
+        assert_eq!((progress.files, progress.directories), (0, 0));
+        observe(&mut progress, ScanEvent::FileFound);
+        observe(&mut progress, ScanEvent::Fallback);
+        assert_eq!(progress.fallback_at, Some(first_fallback));
+        assert_eq!((progress.files, progress.directories), (0, 0));
+        observe(&mut progress, ScanEvent::FileFound);
+        observe(&mut progress, ScanEvent::Provider("walk"));
+        assert_eq!(progress.files, 1);
+        assert_eq!(progress.provider, Some("walk"));
+        assert!(!progress.used_mft);
+    }
 }
