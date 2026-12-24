@@ -3,6 +3,94 @@ use std::{io::Write, path::PathBuf, process::Command as ProcessCommand};
 use clap_builder::{Arg, ArgAction, ArgMatches, Command, builder::PathBufValueParser};
 use zdirstat::daemon::service::{RunError, RunResult};
 
+#[cfg(windows)]
+fn powershell_input(source: &str, arguments: &[std::ffi::OsString]) -> String {
+    use std::fmt::Write as _;
+    use std::os::windows::ffi::OsStrExt;
+
+    // The helper and arguments travel over the child's private stdin pipe,
+    // rather than through a script in a user-writable temporary directory.
+    // Numeric UTF-16 code units preserve Windows paths and cannot inject code.
+    let encoded = hex::encode(source.as_bytes());
+    let mut input = format!(
+        "$ErrorActionPreference='Stop';$h='{encoded}';$b=New-Object byte[] ($h.Length / 2);for($i=0;$i -lt $b.Length;$i++){{$b[$i]=[Convert]::ToByte($h.Substring(2*$i,2),16)}};& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b)))"
+    );
+    for argument in arguments {
+        input.push_str(" ([string]::new([char[]]@(");
+        for (index, unit) in argument.encode_wide().enumerate() {
+            if index != 0 {
+                input.push(',');
+            }
+            write!(&mut input, "{unit}").expect("writing to a string cannot fail");
+        }
+        input.push_str(")))");
+    }
+    input.push('\n');
+    input
+}
+
+#[cfg(windows)]
+fn powershell_path() -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // The OS supplies the path; do not search a user-controlled PATH or
+        // current directory for the privileged helper executable.
+        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let length = length as usize;
+        if length < buffer.len() {
+            buffer.truncate(length);
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer))
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"));
+        }
+        if length >= 32_768 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Windows system directory path is too long",
+            ));
+        }
+        buffer.resize(length + 1, 0);
+    }
+}
+
+#[cfg(windows)]
+fn run_powershell(
+    source: &str,
+    arguments: &[std::ffi::OsString],
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::process::Stdio;
+
+    let input = powershell_input(source, arguments);
+    let mut child = ProcessCommand::new(powershell_path()?)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .expect("piped PowerShell stdin")
+        .write_all(input.as_bytes());
+    let status = child.wait()?;
+    if status.success() {
+        written?;
+    }
+    Ok(status)
+}
+
 fn boolean(name: &'static str) -> Arg {
     Arg::new(name)
         .long(name)
@@ -489,9 +577,6 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         file.flush()?;
         config = Some(file.into_temp_path());
     }
-    let mut script = tempfile::Builder::new()
-        .suffix(if cfg!(windows) { ".ps1" } else { ".sh" })
-        .tempfile()?;
     #[cfg(windows)]
     let source = concat!(
         include_str!("../service/windows/permissions.ps1"),
@@ -499,58 +584,54 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         include_str!("../service/windows/service.ps1"),
     );
     #[cfg(not(windows))]
-    let source = include_str!("../scripts/service.sh");
-    script.write_all(source.as_bytes())?;
-    script.flush()?;
-    let script = script.into_temp_path();
+    let script = {
+        let mut file = tempfile::Builder::new().suffix(".sh").tempfile()?;
+        file.write_all(include_str!("../scripts/service.sh").as_bytes())?;
+        file.flush()?;
+        file.into_temp_path()
+    };
     #[cfg(windows)]
-    let mut child = {
-        let mut child = ProcessCommand::new("powershell.exe");
-        child
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&*script);
-        child.arg("-Name").arg(name);
+    let status = {
+        let mut arguments: Vec<std::ffi::OsString> = vec!["-Name".into(), name.into()];
         if verb == "install" {
-            child
-                .arg("-Install")
-                .arg(scope)
-                .arg("-Binary")
-                .arg(std::env::current_exe()?)
-                .arg("-Config")
-                .arg(&**config.as_ref().unwrap())
-                .arg("-ValidateConfig");
+            arguments.extend([
+                "-Install".into(),
+                scope.into(),
+                "-Binary".into(),
+                std::env::current_exe()?.into_os_string(),
+                "-Config".into(),
+                config.as_ref().unwrap().as_os_str().to_owned(),
+                "-ValidateConfig".into(),
+            ]);
             if options.get_one::<PathBuf>("root").is_some() {
-                child.arg("-CheckRoot");
+                arguments.push("-CheckRoot".into());
             }
             if options.get_one::<String>("scan-method").is_some() {
-                child.arg("-CheckMethod");
+                arguments.push("-CheckMethod".into());
             }
             if options.get_one::<std::num::NonZeroU16>("port").is_some() {
-                child.arg("-CheckPort");
+                arguments.push("-CheckPort".into());
             }
             if let Some(directory) = options.get_one::<PathBuf>("system-install-dir") {
-                child.arg("-InstallDir").arg(directory);
+                arguments.push("-InstallDir".into());
+                arguments.push(directory.as_os_str().to_owned());
             }
         } else {
-            child
-                .arg(match verb {
+            arguments.extend([
+                match verb {
                     "start" => "-Start",
                     "stop" => "-Stop",
                     "restart" => "-Restart",
                     _ => "-Remove",
-                })
-                .arg("-Scope")
-                .arg(scope)
-                .arg("-ControlBinary")
-                .arg(std::env::current_exe()?);
+                }
+                .into(),
+                "-Scope".into(),
+                scope.into(),
+                "-ControlBinary".into(),
+                std::env::current_exe()?.into_os_string(),
+            ]);
         }
-        child
+        run_powershell(source, &arguments)?
     };
     #[cfg(not(windows))]
     let mut child = {
@@ -586,6 +667,7 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         }
         child
     };
+    #[cfg(not(windows))]
     let status = child.status()?;
     if !status.success() {
         return Err(format!("service {verb} failed ({status})").into());
@@ -620,6 +702,57 @@ fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
 #[cfg(test)]
 mod scope_tests {
     use super::{command, migrate_index, migrate_index_after_check, scope};
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_pipe_preserves_native_arguments_and_runs_embedded_installer() {
+        use std::os::windows::ffi::OsStringExt;
+
+        let powershell = super::powershell_path().unwrap();
+        assert!(powershell.is_absolute());
+        assert!(powershell.is_file());
+        let argument = std::ffi::OsString::from_wide(&[65, 39, 36, 40, 0xd800, 41]);
+        let check = "if ($args.Count -ne 1 -or $args[0].Length -ne 6) { exit 2 }; $want=@(65,39,36,40,55296,41); for ($i=0; $i -lt 6; $i++) { if ([int][char]$args[0][$i] -ne $want[$i]) { exit 3 } }; exit 0";
+        assert!(super::run_powershell(check, &[argument]).unwrap().success());
+        assert_eq!(
+            super::run_powershell("exit 7", &[]).unwrap().code(),
+            Some(7)
+        );
+        assert!(!super::run_powershell("if (", &[]).unwrap().success());
+
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = temp.path().join("fixture ' $(not-code)");
+        std::fs::create_dir(&fixture).unwrap();
+        let binary = fixture.join("source.exe");
+        let stage = fixture.join("stage");
+        std::fs::write(&binary, b"fixture binary").unwrap();
+        let arguments = vec![
+            "-Install".into(),
+            "user".into(),
+            "-Name".into(),
+            "probe".into(),
+            "-Binary".into(),
+            binary.into_os_string(),
+            "-Stage".into(),
+            stage.as_os_str().to_owned(),
+        ];
+        let source = concat!(
+            include_str!("../service/windows/permissions.ps1"),
+            "\n",
+            include_str!("../service/windows/service.ps1")
+        );
+        assert!(super::run_powershell(source, &arguments).unwrap().success());
+        let bytes = std::fs::read(stage.join("service.json")).unwrap();
+        let definition: serde_json::Value =
+            serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+                .unwrap();
+        assert!(
+            definition["Name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("probe-"))
+        );
+        assert!(stage.join("bin/zdirstat.exe").is_file());
+    }
 
     #[test]
     fn profile_index_migration_requires_matching_roots_and_preserves_source() {
