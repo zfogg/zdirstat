@@ -1186,11 +1186,19 @@ fn refresh_local_index(
     }
     if snapshot {
         progress.loading_index(0, Some(loaded));
+        let mut pending_progress = 0_u64;
         let snapshot = read
             .snapshot_cancellable_with_progress(&root, &cancellation, || {
-                progress.advance_loading(1)
+                pending_progress += 1;
+                if pending_progress == 256 {
+                    progress.advance_loading(pending_progress);
+                    pending_progress = 0;
+                }
             })?
             .ok_or("refresh produced no committed snapshot")?;
+        if pending_progress != 0 {
+            progress.advance_loading(pending_progress);
+        }
         return require_refreshed_entries(snapshot).map(Some);
     }
     Ok(None)
