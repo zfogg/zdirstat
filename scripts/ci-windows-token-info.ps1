@@ -45,3 +45,7 @@ public static class ZdirstatTokenInfo {
 '@
 
 Write-Host "Hosted Windows token diagnostic: $([ZdirstatTokenInfo]::Describe())"
+$policy = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+$enableLua = if ($null -eq $policy.EnableLUA) { 'unset' } else { $policy.EnableLUA }
+$filterAdministrator = if ($null -eq $policy.FilterAdministratorToken) { 'unset' } else { $policy.FilterAdministratorToken }
+Write-Host "Hosted Windows UAC policy: EnableLUA=$enableLua, FilterAdministratorToken=$filterAdministrator"
