@@ -41,6 +41,9 @@ pub(crate) use ntfs_provider::full_volume_record_capacity;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[allow(unused_imports, reason = "direct-MFT service source integration")]
 pub(crate) use ntfs_provider::{PinnedScopedIndex, RootVerificationFlow};
+#[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
+#[doc(hidden)]
+pub use ntfs_provider::{probe_windows_retained_root_path, probe_windows_root_volume_binding};
 pub mod ntfs_volume;
 mod parallel;
 pub use dust_adapter::DustSnapshotProvider;

@@ -99,6 +99,28 @@ fn verify_windows_root_volume(
     Ok(())
 }
 
+/// Exercise the production root/volume binding proof on explicitly supplied
+/// disposable volumes. Available only for the opt-in integration fixture.
+#[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
+#[doc(hidden)]
+pub fn probe_windows_root_volume_binding(root: &Path, volume_root: &Path) -> io::Result<ObjectId> {
+    let retained_root = native::open_mft_root(root)?;
+    let (observation, issues) = native::observe_mft_root(root, &retained_root)?;
+    if !issues.is_empty() || observation.kind != EntryKind::Directory {
+        return Err(io::Error::other("NTFS root observation is incomplete"));
+    }
+    let object = observation
+        .object
+        .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+    let volume = volume_for(volume_root).map_err(io::Error::other)?;
+    let pinned = volume
+        .pinned_source()
+        .and_then(|source| source.open())
+        .map_err(io::Error::other)?;
+    verify_windows_root_volume(&pinned, &retained_root, object)?;
+    Ok(object)
+}
+
 #[cfg(windows)]
 fn verify_windows_root_path(
     root: &std::fs::File,
@@ -113,6 +135,26 @@ fn verify_windows_root_path(
         return Err(io::Error::other("NTFS scan root changed"));
     }
     Ok(())
+}
+
+/// Exercise the production retained-root path check across a test-controlled
+/// change. The callback must only manipulate a disposable fixture.
+#[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
+#[doc(hidden)]
+pub fn probe_windows_retained_root_path(
+    root: &Path,
+    change: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let retained = native::open_mft_root(root)?;
+    let (observation, issues) = native::observe_mft_root(root, &retained)?;
+    if !issues.is_empty() || observation.kind != EntryKind::Directory {
+        return Err(io::Error::other("NTFS root observation is incomplete"));
+    }
+    let object = observation
+        .object
+        .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+    change()?;
+    verify_windows_root_path(&retained, root, object)
 }
 
 #[cfg(windows)]
