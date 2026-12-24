@@ -27,6 +27,8 @@ pub struct TreemapStage {
     metric: ByteMetric,
     max_entries: u32,
     count: u32,
+    total_weight: u128,
+    unknown_children: u32,
     after: Option<EntryId>,
     complete: bool,
 }
@@ -43,6 +45,33 @@ pub struct TreemapPage {
 pub struct TreemapProgress {
     pub processed: u32,
     pub total: Option<u32>,
+}
+
+/// Exact direct-child totals for the selected metric after staging completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TreemapTotals {
+    pub weight: u128,
+    pub unknown_children: u32,
+}
+
+impl TreemapTotals {
+    fn observe(&mut self, weight: Bytes) -> Result<(), Error> {
+        let amount = match weight {
+            Bytes::Known(n) | Bytes::Partial(n) => n,
+            Bytes::Unknown => {
+                self.unknown_children = self
+                    .unknown_children
+                    .checked_add(1)
+                    .ok_or(Error::Invalid("treemap unknown count overflow"))?;
+                0
+            }
+        };
+        self.weight = self
+            .weight
+            .checked_add(u128::from(amount))
+            .ok_or(Error::Invalid("treemap weight overflow"))?;
+        Ok(())
+    }
 }
 
 /// Directory rollup and age reference from the same read as every staged page.
@@ -70,6 +99,14 @@ fn cancelled(cancel: &dyn Fn() -> bool) -> Result<(), Error> {
 }
 
 impl TreemapStage {
+    /// Return totals only after every direct child has been staged.
+    pub fn totals(&self) -> Option<TreemapTotals> {
+        self.complete.then_some(TreemapTotals {
+            weight: self.total_weight,
+            unknown_children: self.unknown_children,
+        })
+    }
+
     /// Return progress without querying or changing the pinned index.
     pub fn progress(&self) -> TreemapProgress {
         TreemapProgress {
@@ -143,6 +180,8 @@ impl TreemapStage {
             metric,
             max_entries,
             count: 0,
+            total_weight: 0,
+            unknown_children: 0,
             after: None,
             complete: false,
         })
@@ -169,8 +208,13 @@ impl TreemapStage {
             });
         }
         let transaction = self.connection.transaction()?;
+        let mut totals = TreemapTotals {
+            weight: self.total_weight,
+            unknown_children: self.unknown_children,
+        };
         for row in &rows {
             cancelled(cancel)?;
+            totals.observe(row.entry.subtree_bytes.get(self.metric))?;
             let id = i64::try_from(row.entry.id.0)
                 .map_err(|_| Error::Invalid("invalid treemap entry ID"))?;
             transaction.execute(
@@ -181,6 +225,8 @@ impl TreemapStage {
         cancelled(cancel)?;
         transaction.commit()?;
         self.count = count;
+        self.total_weight = totals.weight;
+        self.unknown_children = totals.unknown_children;
         self.after = rows.last().map(|row| row.entry.id).or(self.after);
         self.complete = rows.len() < BUILD_PAGE as usize;
         Ok(self.complete)
@@ -258,6 +304,29 @@ mod tests {
     use std::{cell::Cell, fs, ops::ControlFlow};
 
     #[test]
+    fn stage_totals_keep_unknown_distinct_from_partial_and_zero() {
+        let mut totals = TreemapTotals {
+            weight: 0,
+            unknown_children: 0,
+        };
+        for value in [
+            Bytes::Unknown,
+            Bytes::Known(0),
+            Bytes::Partial(2),
+            Bytes::Known(u64::MAX),
+        ] {
+            totals.observe(value).unwrap();
+        }
+        assert_eq!(
+            totals,
+            TreemapTotals {
+                weight: u128::from(u64::MAX) + 2,
+                unknown_children: 1
+            }
+        );
+    }
+
+    #[test]
     fn stage_pages_match_treemap_order_and_keep_a_pinned_read() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -285,6 +354,7 @@ mod tests {
         assert_eq!(stage.context().directory.entry.id, directory);
         assert_eq!(stage.context().reference_at, reference_at);
         assert_eq!(stage.context().revision, revision);
+        assert_eq!(stage.totals(), None);
         assert!(
             matches!(stage.build_step(&|| true), Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
         );
@@ -297,6 +367,13 @@ mod tests {
             matches!(stage.build_step(&cancel_mid_batch), Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
         );
         assert!(stage.build_step(&|| false).unwrap());
+        assert_eq!(
+            stage.totals(),
+            Some(TreemapTotals {
+                weight: 43,
+                unknown_children: 0
+            })
+        );
         let mut observed = Vec::new();
         let mut after = None;
         loop {
@@ -396,6 +473,7 @@ mod tests {
             }
         );
         assert!(!stage.build_step(&|| false).unwrap());
+        assert_eq!(stage.totals(), None);
         assert_eq!(
             stage.progress(),
             TreemapProgress {
@@ -405,6 +483,13 @@ mod tests {
         );
         assert!(stage.page(None, 100, &|| false).is_err());
         assert!(stage.build_step(&|| false).unwrap());
+        assert_eq!(
+            stage.totals(),
+            Some(TreemapTotals {
+                weight: 513,
+                unknown_children: 0
+            })
+        );
         assert_eq!(
             stage.progress(),
             TreemapProgress {
