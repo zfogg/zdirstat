@@ -13,7 +13,9 @@ pub use terminal::{
     Glyphs, TerminalCell, TerminalMetrics, TerminalText, TerminalViewport, escape_label,
 };
 pub(crate) use treemap::effective_metric;
-pub use treemap::{LayoutError, PagedDirectoryLayout, TileDetails, Treemap};
+pub use treemap::{
+    LayoutError, PagedDirectoryLayout, PagedTreeLayout, StagedTreeLimits, TileDetails, Treemap,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GroupId {

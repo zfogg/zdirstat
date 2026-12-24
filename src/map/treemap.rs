@@ -678,9 +678,181 @@ pub struct PagedDirectoryLayout {
     /// Retained direct children; the directory itself comes from stage context.
     /// This is not a complete snapshot of the directory.
     pub entries: Vec<crate::index::IndexedEntry>,
+    partition_parts: usize,
+    remainder_dominates: bool,
+}
+
+/// A bounded projection of the entries actually painted by a staged map.
+/// It is not a complete snapshot and cannot enumerate grouped members.
+pub struct PagedTreeLayout {
+    pub layout: Layout,
+    pub entries: Vec<crate::index::IndexedEntry>,
+}
+
+/// Limits for temporary ordering and the retained map projection.
+#[derive(Debug, Clone, Copy)]
+pub struct StagedTreeLimits {
+    pub max_children: u32,
+    pub max_retained: usize,
 }
 
 impl Treemap {
+    /// Lay out visible descendants using one pinned index revision. Each
+    /// directory's ordering is discarded before opening the next one.
+    /// The temporary directory must be private and excluded from scans in all
+    /// processes. Both directory size and retained projection are bounded.
+    pub fn layout_staged_tree(
+        &self,
+        temp_dir: &std::path::Path,
+        mut read: crate::index::Read,
+        root: std::path::PathBuf,
+        request: LayoutRequest,
+        limits: StagedTreeLimits,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<PagedTreeLayout, crate::index::Error> {
+        use crate::index::{Error, treemap_stage::TreemapStage};
+        let StagedTreeLimits {
+            max_children,
+            max_retained,
+        } = limits;
+        if max_retained == 0 {
+            return Err(Error::Invalid(
+                "staged treemap retention limit must be positive",
+            ));
+        }
+        let root_entry = read
+            .entry(&root, request.root)?
+            .ok_or(Error::Invalid("treemap root missing"))?;
+        let metric = effective_metric(&root_entry.entry, request.metric);
+        let mut stage = TreemapStage::new(
+            temp_dir,
+            read,
+            root.clone(),
+            request.root,
+            metric,
+            max_children,
+        )?;
+        while !stage.build_step(cancel)? {}
+        let first =
+            self.layout_staged_directory_inner(&stage, request, max_retained, cancel, true)?;
+        read = stage.into_read();
+        let mut layout = Layout {
+            root: request.root,
+            metric,
+            age_source: self.age_source,
+            bounds: request.bounds,
+            tiles: Vec::new(),
+        };
+        let mut entries = HashMap::from([(root_entry.entry.id, root_entry)]);
+        let first_ids: std::collections::HashSet<_> = first
+            .layout
+            .tiles
+            .iter()
+            .filter_map(|tile| match tile.id {
+                TileId::Entry(id) if id != request.root => Some(id),
+                _ => None,
+            })
+            .collect();
+        let mut available: HashMap<_, _> = first
+            .entries
+            .into_iter()
+            .filter(|entry| first_ids.contains(&entry.entry.id))
+            .map(|entry| (entry.entry.id, entry))
+            .collect();
+        let mut pending = first.layout.tiles.into_iter().rev().collect::<Vec<_>>();
+        let mut first_root = true;
+        while let Some(tile) = pending.pop() {
+            if cancel() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "staged treemap cancelled",
+                )
+                .into());
+            }
+            let id = match tile.id {
+                TileId::Entry(id) => Some(id),
+                TileId::Group(_) => None,
+            };
+            if let Some(id) = id
+                && id != request.root
+            {
+                let entry = available
+                    .remove(&id)
+                    .ok_or(Error::Invalid("staged treemap entry missing"))?;
+                if entries.len() >= max_retained {
+                    return Err(Error::Invalid("staged treemap retention limit exceeded"));
+                }
+                entries.insert(id, entry);
+            }
+            if first_root {
+                first_root = false;
+            } else if let Some(id) = id
+                && self.recursive
+                && self.fits(tile.rect)
+                && entries
+                    .get(&id)
+                    .is_some_and(|entry| entry.entry.kind == EntryKind::Directory)
+            {
+                let mut stage =
+                    TreemapStage::new(temp_dir, read, root.clone(), id, metric, max_children)?;
+                while !stage.build_step(cancel)? {}
+                let child = self.layout_staged_directory_inner(
+                    &stage,
+                    LayoutRequest {
+                        root: id,
+                        metric,
+                        bounds: tile.rect,
+                    },
+                    max_retained,
+                    cancel,
+                    true,
+                )?;
+                read = stage.into_read();
+                if child.partition_parts > 1 && !child.remainder_dominates {
+                    let child_ids: std::collections::HashSet<_> = child
+                        .layout
+                        .tiles
+                        .iter()
+                        .skip(1)
+                        .filter_map(|tile| match tile.id {
+                            TileId::Entry(id) => Some(id),
+                            TileId::Group(_) => None,
+                        })
+                        .collect();
+                    for entry in child
+                        .entries
+                        .into_iter()
+                        .filter(|entry| child_ids.contains(&entry.entry.id))
+                    {
+                        if available.len() + entries.len() >= max_retained {
+                            return Err(Error::Invalid("staged treemap retention limit exceeded"));
+                        }
+                        available.insert(entry.entry.id, entry);
+                    }
+                    let children = child
+                        .layout
+                        .tiles
+                        .into_iter()
+                        .skip(1)
+                        .rev()
+                        .map(|mut child| {
+                            child.style = StyleRole::SiblingGroup(id);
+                            child
+                        });
+                    pending.extend(children);
+                }
+            }
+            if layout.tiles.len() >= max_retained {
+                return Err(Error::Invalid("staged treemap tile limit exceeded"));
+            }
+            layout.tiles.push(tile);
+        }
+        Ok(PagedTreeLayout {
+            layout,
+            entries: entries.into_values().collect(),
+        })
+    }
+
     /// Lay out one staged directory without retaining the complete sibling set.
     /// The caller can use the returned entry IDs to visit visible directories.
     /// A zero footprint or an exceeded retention limit is an error rather than
@@ -691,6 +863,17 @@ impl Treemap {
         request: LayoutRequest,
         max_retained: usize,
         cancel: &dyn Fn() -> bool,
+    ) -> Result<PagedDirectoryLayout, crate::index::Error> {
+        self.layout_staged_directory_inner(stage, request, max_retained, cancel, false)
+    }
+
+    fn layout_staged_directory_inner(
+        &self,
+        stage: &crate::index::treemap_stage::TreemapStage,
+        request: LayoutRequest,
+        max_retained: usize,
+        cancel: &dyn Fn() -> bool,
+        fixed_metric: bool,
     ) -> Result<PagedDirectoryLayout, crate::index::Error> {
         use crate::index::Error;
         let bounds = request.bounds;
@@ -714,7 +897,11 @@ impl Treemap {
         if parent.id != request.root {
             return Err(Error::Invalid("staged treemap root differs from request"));
         }
-        let metric = effective_metric(parent, request.metric);
+        let metric = if fixed_metric {
+            request.metric
+        } else {
+            effective_metric(parent, request.metric)
+        };
         if metric != stage.metric() {
             return Err(Error::Invalid(
                 "staged treemap metric differs from effective metric",
@@ -735,6 +922,8 @@ impl Treemap {
             return Ok(PagedDirectoryLayout {
                 layout,
                 entries: Vec::new(),
+                partition_parts: 0,
+                remainder_dominates: false,
             });
         }
         let min_area = self.min_width * self.min_height;
@@ -759,6 +948,8 @@ impl Treemap {
             return Ok(PagedDirectoryLayout {
                 layout,
                 entries: Vec::new(),
+                partition_parts: 0,
+                remainder_dominates: false,
             });
         }
         let overhead = parent_weight.saturating_sub(totals.weight.try_into().unwrap_or(u64::MAX));
@@ -871,6 +1062,11 @@ impl Treemap {
             .iter()
             .map(|(entry, age)| (entry.entry.id, *age))
             .collect();
+        let partition_parts = parts.len();
+        let remainder_dominates = parts.iter().any(|part| {
+            matches!(part.id, Some(TileId::Group(_)))
+                && part.area_weight * 2 > u128::from(parent_weight)
+        });
         for (part, rect) in parts.into_iter().zip(rectangles) {
             let Some(id) = part.id else { continue };
             let age = match id {
@@ -916,7 +1112,12 @@ impl Treemap {
             }
             entries.push(entry);
         }
-        Ok(PagedDirectoryLayout { layout, entries })
+        Ok(PagedDirectoryLayout {
+            layout,
+            entries,
+            partition_parts,
+            remainder_dominates,
+        })
     }
 
     pub(crate) fn layout_members(
@@ -1098,6 +1299,100 @@ mod lazy_age_tests {
         assert!(
             treemap
                 .layout_staged_directory(&stage, request, 1, &|| false)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn staged_tree_matches_nested_geometry_and_enforces_limits() {
+        use crate::index::Index;
+        use std::{fs, ops::ControlFlow};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        for directory in ["a", "b", "a/nested"] {
+            fs::create_dir_all(root.join(directory)).unwrap();
+            for i in 0..8 {
+                fs::write(
+                    root.join(directory).join(format!("file-{i}")),
+                    vec![0; (i + 1) * 7],
+                )
+                .unwrap();
+            }
+        }
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let snapshot = index.read().unwrap().snapshot(&root).unwrap().unwrap();
+        let request = LayoutRequest {
+            root: snapshot.root().id,
+            metric: ByteMetric::Apparent,
+            bounds: LayoutRect {
+                left: 0.0,
+                top: 0.0,
+                right: 120.0,
+                bottom: 60.0,
+            },
+        };
+        let treemap = Treemap::with_minimum_footprint(2, 2);
+        let expected = treemap.layout(&snapshot, request).unwrap();
+        let actual = treemap
+            .layout_staged_tree(
+                temp.path(),
+                index.read().unwrap(),
+                root.clone(),
+                request,
+                StagedTreeLimits {
+                    max_children: 100,
+                    max_retained: 100,
+                },
+                &|| false,
+            )
+            .unwrap();
+        let geometry = |layout: &Layout| {
+            layout
+                .tiles
+                .iter()
+                .map(|tile| {
+                    (
+                        tile.id,
+                        tile.rect,
+                        tile.weight,
+                        tile.member_count,
+                        tile.style,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(geometry(&actual.layout), geometry(&expected));
+        assert!(
+            treemap
+                .layout_staged_tree(
+                    temp.path(),
+                    index.read().unwrap(),
+                    root.clone(),
+                    request,
+                    StagedTreeLimits {
+                        max_children: 100,
+                        max_retained: 1
+                    },
+                    &|| false,
+                )
+                .is_err()
+        );
+        assert!(
+            treemap
+                .layout_staged_tree(
+                    temp.path(),
+                    index.read().unwrap(),
+                    root,
+                    request,
+                    StagedTreeLimits {
+                        max_children: 100,
+                        max_retained: 100
+                    },
+                    &|| true,
+                )
                 .is_err()
         );
     }
