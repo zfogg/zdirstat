@@ -978,6 +978,71 @@ impl Read {
 #[cfg(test)]
 mod staged_scan_tests {
     #[test]
+    fn reused_root_object_with_changed_creation_invalidates_scan_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = super::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let (mut observation, issues) = crate::scan::observe_file(&root).unwrap();
+        assert!(issues.is_empty());
+        assert!(observation.object.is_some());
+        let created = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        observation.created_at = Some(created);
+        index
+            .commit_revision(&[super::Update::changes(
+                root.clone(),
+                super::Revision(0),
+                vec![super::Change::Put {
+                    observation: observation.clone(),
+                    coverage: crate::snapshot::Coverage::Complete,
+                }],
+            )])
+            .unwrap();
+        let now = std::time::SystemTime::now();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        index
+            .commit_revision(&[super::Update::completed_initial_walk(
+                root.clone(),
+                revision,
+                crate::snapshot::SnapshotTimes {
+                    started_at: now,
+                    finished_at: now,
+                    reference_at: now,
+                },
+            )])
+            .unwrap();
+        observation.created_at = Some(created + std::time::Duration::from_secs(1));
+        observation.observed_at += std::time::Duration::from_secs(2);
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let commit = index
+            .commit(&[super::Update::changes(
+                root.clone(),
+                revision,
+                vec![super::Change::Put {
+                    observation,
+                    coverage: crate::snapshot::Coverage::Unobserved,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_some_and(|scan| !scan.issues.is_empty())
+        );
+        assert!(
+            commit.roots[0]
+                .completed_scan
+                .as_ref()
+                .is_some_and(|scan| !scan.issues.is_empty())
+        );
+    }
+
+    #[test]
     fn replaced_root_does_not_retain_clean_scan_evidence() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");

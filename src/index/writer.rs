@@ -1045,6 +1045,10 @@ impl<'a> Writer<'a> {
                     || old
                         .object
                         .zip(metadata.object)
+                        .is_some_and(|(old, new)| old != new)
+                    || old
+                        .created
+                        .zip(metadata.created)
                         .is_some_and(|(old, new)| old != new))
         });
         let recreated = old.is_none()
