@@ -99,6 +99,11 @@ fn cancelled(cancel: &dyn Fn() -> bool) -> Result<(), Error> {
 }
 
 impl TreemapStage {
+    /// The metric used by the ordering and direct-child totals.
+    pub fn metric(&self) -> ByteMetric {
+        self.metric
+    }
+
     /// Return totals only after every direct child has been staged.
     pub fn totals(&self) -> Option<TreemapTotals> {
         self.complete.then_some(TreemapTotals {

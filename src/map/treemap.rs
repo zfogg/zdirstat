@@ -153,6 +153,30 @@ impl GroupAge {
     fn finish(self) -> AgeEvidence {
         self.summary.evidence(self.reference, self.source)
     }
+
+    fn append(&mut self, other: &Self) {
+        self.summary.include(other.summary, self.source);
+    }
+}
+
+fn indexed_age_summary(
+    indexed: &crate::index::IndexedEntry,
+    reference: std::time::SystemTime,
+    source: AgeSource,
+) -> AgeSummary {
+    let mut summary = AgeSummary::for_entry(&indexed.entry, reference, source);
+    if indexed.entry.kind == EntryKind::Directory {
+        summary.mark_incomplete();
+        summary.observe(
+            match source {
+                AgeSource::Modification => indexed.newest_file_mtime,
+                AgeSource::Birth => indexed.earliest_file_birth,
+            },
+            reference,
+            source,
+        );
+    }
+    summary
 }
 
 impl<'a> Tree<'a> {
@@ -348,6 +372,7 @@ pub(super) fn amount(bytes: Bytes) -> u64 {
     }
 }
 
+#[derive(Clone)]
 struct ByteSum {
     sum: u64,
     complete: bool,
@@ -393,7 +418,7 @@ fn sum_bytes(values: impl Iterator<Item = Bytes>) -> Bytes {
 
 /// Aggregates already ordered group members without retaining their IDs.
 /// The first member is the same stable anchor used by the interactive map.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct GroupSummary {
     anchor: Option<EntryId>,
     count: usize,
@@ -407,6 +432,18 @@ impl GroupSummary {
         self.count += 1;
         self.area_weight += u128::from(amount(weight));
         self.weight.push(weight);
+    }
+
+    fn append(&mut self, other: &Self) {
+        if other.count == 0 {
+            return;
+        }
+        if self.anchor.is_none() {
+            self.anchor = other.anchor;
+        }
+        self.count += other.count;
+        self.area_weight += other.area_weight;
+        self.weight.push(other.weight.finish());
     }
 }
 
@@ -633,7 +670,255 @@ impl MapLayout for Treemap {
     }
 }
 
+/// A single directory's layout and the bounded entries retained for painting.
+/// Group IDs are intentionally omitted; `member_count` remains exact.
+pub struct PagedDirectoryLayout {
+    /// Geometry and age evidence for the staged directory and its children.
+    pub layout: Layout,
+    /// Retained direct children; the directory itself comes from stage context.
+    /// This is not a complete snapshot of the directory.
+    pub entries: Vec<crate::index::IndexedEntry>,
+}
+
 impl Treemap {
+    /// Lay out one staged directory without retaining the complete sibling set.
+    /// The caller can use the returned entry IDs to visit visible directories.
+    /// A zero footprint or an exceeded retention limit is an error rather than
+    /// silently changing the geometry.
+    pub fn layout_staged_directory(
+        &self,
+        stage: &crate::index::treemap_stage::TreemapStage,
+        request: LayoutRequest,
+        max_retained: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<PagedDirectoryLayout, crate::index::Error> {
+        use crate::index::Error;
+        let bounds = request.bounds;
+        if ![
+            bounds.left,
+            bounds.top,
+            bounds.right,
+            bounds.bottom,
+            bounds.width(),
+            bounds.height(),
+            bounds.width() * bounds.height(),
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+            || bounds.width() < 0.0
+            || bounds.height() < 0.0
+        {
+            return Err(Error::Invalid("invalid staged treemap bounds"));
+        }
+        let parent = &stage.context().directory.entry;
+        if parent.id != request.root {
+            return Err(Error::Invalid("staged treemap root differs from request"));
+        }
+        let metric = effective_metric(parent, request.metric);
+        if metric != stage.metric() {
+            return Err(Error::Invalid(
+                "staged treemap metric differs from effective metric",
+            ));
+        }
+        let totals = stage
+            .totals()
+            .ok_or(Error::Invalid("treemap stage is incomplete"))?;
+        let mut layout = Layout {
+            root: parent.id,
+            metric,
+            age_source: self.age_source,
+            bounds,
+            tiles: Vec::new(),
+        };
+        let parent_weight = amount(parent.subtree_bytes.get(metric));
+        if bounds.width() == 0.0 || bounds.height() == 0.0 || parent_weight == 0 {
+            return Ok(PagedDirectoryLayout {
+                layout,
+                entries: Vec::new(),
+            });
+        }
+        let min_area = self.min_width * self.min_height;
+        if min_area <= 0.0 || max_retained == 0 {
+            return Err(Error::Invalid(
+                "staged treemap requires a positive footprint and retention limit",
+            ));
+        }
+        let reference = stage.context().reference_at;
+        layout.tiles.push(Tile {
+            id: TileId::Entry(parent.id),
+            weight: parent.subtree_bytes.get(metric),
+            age: indexed_age_summary(&stage.context().directory, reference, self.age_source)
+                .evidence(reference, self.age_source)
+                .age,
+            style: StyleRole::SiblingGroup(parent.id),
+            rect: bounds,
+            members: Vec::new(),
+            member_count: 0,
+        });
+        if totals.weight == 0 || (self.recursive && !self.fits(bounds)) {
+            return Ok(PagedDirectoryLayout {
+                layout,
+                entries: Vec::new(),
+            });
+        }
+        let overhead = parent_weight.saturating_sub(totals.weight.try_into().unwrap_or(u64::MAX));
+        let total = totals.weight + u128::from(overhead);
+        let canvas_area = bounds.width() * bounds.height();
+        let mut visible = Vec::<(crate::index::IndexedEntry, AgeSummary)>::new();
+        let mut remainder = GroupSummary::default();
+        let mut remainder_age = GroupAge::new(reference, self.age_source);
+        let mut first_remainder = None;
+        let mut after = None;
+        loop {
+            let page = stage.page(after, 512, cancel)?;
+            for entry in page.entries {
+                let weight = entry.entry.subtree_bytes.get(metric);
+                let age = indexed_age_summary(&entry, reference, self.age_source);
+                let qualifies = amount(weight) > 0
+                    && amount(weight) as f64 / total as f64 * canvas_area >= min_area;
+                if visible.is_empty() || (qualifies && visible.len() < self.limit) {
+                    if visible.len() == max_retained {
+                        return Err(Error::Invalid("staged treemap retention limit exceeded"));
+                    }
+                    visible.push((entry, age));
+                } else {
+                    remainder.push(entry.entry.id, weight);
+                    remainder_age.push(&entry.entry, age);
+                    if remainder.count == 1 {
+                        first_remainder = Some(entry);
+                    } else {
+                        first_remainder = None;
+                    }
+                }
+            }
+            after = page.next;
+            if after.is_none() {
+                break;
+            }
+        }
+        if visible.is_empty() {
+            return Err(Error::Invalid("nonempty treemap totals without children"));
+        }
+        let mut standalone = visible.len();
+        let (parts, rectangles, group_age) = loop {
+            let mut summary = GroupSummary::default();
+            let mut age = GroupAge::new(reference, self.age_source);
+            for (entry, evidence) in &visible[standalone..] {
+                summary.push(entry.entry.id, entry.entry.subtree_bytes.get(metric));
+                age.push(&entry.entry, *evidence);
+            }
+            summary.append(&remainder);
+            age.append(&remainder_age);
+            let mut parts: Vec<Part> = visible[..standalone]
+                .iter()
+                .map(|(entry, _)| {
+                    let weight = entry.entry.subtree_bytes.get(metric);
+                    Part {
+                        id: Some(TileId::Entry(entry.entry.id)),
+                        weight,
+                        area_weight: u128::from(amount(weight)),
+                        members: Vec::new(),
+                        member_count: 0,
+                    }
+                })
+                .collect();
+            if summary.area_weight > 0 {
+                let anchor = summary.anchor.expect("nonempty group");
+                parts.push(Part {
+                    id: Some(if summary.count == 1 {
+                        TileId::Entry(anchor)
+                    } else {
+                        TileId::Group(GroupId {
+                            parent: parent.id,
+                            anchor,
+                        })
+                    }),
+                    weight: summary.weight.finish(),
+                    area_weight: summary.area_weight,
+                    members: Vec::new(),
+                    member_count: if summary.count == 1 { 0 } else { summary.count },
+                });
+            }
+            if overhead > 0 {
+                parts.push(Part {
+                    id: None,
+                    weight: Bytes::Known(overhead),
+                    area_weight: u128::from(overhead),
+                    members: Vec::new(),
+                    member_count: 0,
+                });
+            }
+            parts.sort_by_key(|part| std::cmp::Reverse(part.area_weight));
+            let rectangles = pack(&parts, bounds, total);
+            let failed = parts.iter().zip(&rectangles).find_map(|(part, rect)| {
+                let Some(TileId::Entry(id)) = part.id else {
+                    return None;
+                };
+                if self.fits(*rect) {
+                    return None;
+                }
+                visible[..standalone]
+                    .iter()
+                    .position(|(entry, _)| entry.entry.id == id)
+                    .filter(|index| *index > 0)
+            });
+            match failed {
+                Some(index) => standalone = index,
+                None => break (parts, rectangles, age.finish()),
+            }
+        };
+        let visible_ages: HashMap<_, _> = visible
+            .iter()
+            .map(|(entry, age)| (entry.entry.id, *age))
+            .collect();
+        for (part, rect) in parts.into_iter().zip(rectangles) {
+            let Some(id) = part.id else { continue };
+            let age = match id {
+                TileId::Group(_) => group_age.age,
+                TileId::Entry(id) => visible_ages
+                    .get(&id)
+                    .map(|age| age.evidence(reference, self.age_source).age)
+                    .or_else(|| {
+                        first_remainder
+                            .as_ref()
+                            .filter(|entry| entry.entry.id == id)
+                            .map(|entry| {
+                                indexed_age_summary(entry, reference, self.age_source)
+                                    .evidence(reference, self.age_source)
+                                    .age
+                            })
+                    })
+                    .ok_or(Error::Invalid("staged treemap entry was not retained"))?,
+            };
+            let style_id = match id {
+                TileId::Entry(id) => id,
+                TileId::Group(group) => group.anchor,
+            };
+            layout.tiles.push(Tile {
+                id,
+                weight: part.weight,
+                age,
+                style: StyleRole::SiblingGroup(style_id),
+                rect,
+                members: Vec::new(),
+                member_count: part.member_count,
+            });
+        }
+        let mut entries: Vec<_> = visible.into_iter().map(|(entry, _)| entry).collect();
+        if let Some(entry) = first_remainder
+            && layout
+                .tiles
+                .iter()
+                .any(|tile| tile.id == TileId::Entry(entry.entry.id))
+        {
+            if entries.len() == max_retained {
+                return Err(Error::Invalid("staged treemap retention limit exceeded"));
+            }
+            entries.push(entry);
+        }
+        Ok(PagedDirectoryLayout { layout, entries })
+    }
+
     pub(crate) fn layout_members(
         &self,
         snapshot: &Snapshot,
@@ -746,6 +1031,76 @@ mod lazy_age_tests {
     use super::*;
     use crate::snapshot::{ByteAttribution, IndexedAge, SnapshotTimes};
     use std::time::SystemTime;
+
+    #[test]
+    fn staged_directory_matches_regular_sibling_layout() {
+        use crate::index::{Index, treemap_stage::TreemapStage};
+        use std::{fs, ops::ControlFlow};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for i in 0..513 {
+            fs::write(root.join(format!("file-{i:04}")), vec![0; i % 7]).unwrap();
+        }
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let read = index.read().unwrap();
+        let snapshot = read.snapshot(&root).unwrap().unwrap();
+        let root_id = snapshot.root().id;
+        let mut stage =
+            TreemapStage::new(temp.path(), read, root, root_id, ByteMetric::Apparent, 600).unwrap();
+        while !stage.build_step(&|| false).unwrap() {}
+        let request = LayoutRequest {
+            root: root_id,
+            metric: ByteMetric::Apparent,
+            bounds: LayoutRect {
+                left: 0.0,
+                top: 0.0,
+                right: 80.0,
+                bottom: 40.0,
+            },
+        };
+        let geometry = |layout: &Layout| {
+            layout
+                .tiles
+                .iter()
+                .map(|tile| (tile.id, tile.rect, tile.weight, tile.member_count))
+                .collect::<Vec<_>>()
+        };
+        for treemap in [
+            Treemap::with_minimum_footprint(8, 4).one_level(),
+            Treemap::with_minimum_footprint(1, 1),
+            Treemap::with_minimum_footprint(16, 8),
+            Treemap::with_minimum_footprint(100, 100),
+        ] {
+            let expected = treemap.layout(&snapshot, request).unwrap();
+            let actual = treemap
+                .layout_staged_directory(&stage, request, 600, &|| false)
+                .unwrap();
+            assert_eq!(geometry(&actual.layout), geometry(&expected));
+            for (actual_tile, expected_tile) in
+                actual.layout.tiles.iter().zip(&expected.tiles).skip(1)
+            {
+                assert_eq!(actual_tile.age, expected_tile.age);
+            }
+            assert!(
+                actual
+                    .layout
+                    .tiles
+                    .iter()
+                    .filter(|tile| matches!(tile.id, TileId::Group(_)))
+                    .all(|tile| tile.members.is_empty() && tile.member_count > 1)
+            );
+        }
+        let treemap = Treemap::with_minimum_footprint(1, 1).one_level();
+        assert!(
+            treemap
+                .layout_staged_directory(&stage, request, 1, &|| false)
+                .is_err()
+        );
+    }
 
     #[test]
     fn streamed_group_summary_preserves_anchor_and_partial_overflow() {
