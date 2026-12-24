@@ -93,7 +93,7 @@ pub fn run(
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(" ");
-    let query = Query {
+    let mut query = Query {
         view,
         text: args
             .get_one::<OsString>("query")
@@ -116,6 +116,9 @@ pub fn run(
     if explicit == Some(false) {
         return Err("indexed search cannot run with --indexed=false".into());
     }
+    if args.get_flag("refresh-index") && explicit != Some(true) {
+        return Err("--refresh-index requires --indexed=true".into());
+    }
     let local_existing = explicit == Some(true)
         && args.get_one::<String>("server").is_none()
         && args.get_one::<String>("endpoint").is_none();
@@ -134,6 +137,36 @@ pub fn run(
         .is_none()
         .then(|| crate::api_cli::client(config.as_ref().expect("managed configuration"), args))
         .transpose()?;
+    if args.get_flag("refresh-index") {
+        let requested = match &query.scope {
+            Some(scope) => scope.clone(),
+            None => std::env::current_dir()?,
+        };
+        // A refresh applies to one root. An unscoped search must not mix
+        // other roots' older committed entries into the refreshed results.
+        if query.scope.is_none() {
+            query.scope = Some(requested.clone());
+        }
+        if let Some(client) = &client {
+            let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+            if crate::api_cli::direct_service_supports(client, &requested)
+                || (canonical != requested
+                    && crate::api_cli::direct_service_supports(client, &canonical))
+            {
+                return Err("refreshing a direct-MFT search is not yet supported; use a walk-indexed scope for search".into());
+            }
+            crate::api_cli::open_server_refreshed(
+                config.as_ref().expect("managed configuration"),
+                args,
+                &requested,
+                None,
+                None,
+                true,
+            )?;
+        } else {
+            crate::api_cli::open_local_refreshed(args, &requested)?;
+        }
+    }
     let backend: Box<dyn Backend> = if let Some(database) = database {
         Box::new(query::Local(database.clone()))
     } else if interactive && explicit == Some(true) {

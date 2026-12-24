@@ -109,7 +109,7 @@ fn command() -> Command {
                 .long("refresh-index")
                 .action(ArgAction::SetTrue)
                 .requires("indexed")
-                .conflicts_with_all(["view", "volumes"])
+                .conflicts_with("volumes")
                 .help("Force a full refresh before using indexed data"),
             Arg::new("local-file-actions")
                 .long("local-file-actions")

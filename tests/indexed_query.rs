@@ -984,3 +984,80 @@ fn explicit_indexed_query_uses_the_selected_local_database() {
         .unwrap();
     assert!(output.status.success(), "{output:?}");
 }
+
+#[test]
+fn refresh_index_search_returns_fresh_local_entries() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.first.join("logs/other.log")).unwrap();
+    fs::write(fixture.first.join("new-after-index.txt"), b"new").unwrap();
+    let output = fixture
+        .cli()
+        .args([
+            "--indexed",
+            "--refresh-index",
+            "--scan-method",
+            "walk",
+            "--view",
+            "list",
+            "--results",
+            "json",
+        ])
+        .arg(&fixture.first)
+        .output()
+        .unwrap();
+    let page = json(output);
+    let paths: Vec<_> = page["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|hit| hit["path"]["text"].as_str())
+        .collect();
+    assert!(
+        paths
+            .iter()
+            .any(|path| path.ends_with("new-after-index.txt")),
+        "{paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|path| path.ends_with("other.log")),
+        "{paths:?}"
+    );
+    let unscoped = fixture
+        .cli()
+        .current_dir(&fixture.first)
+        .args([
+            "--indexed",
+            "--refresh-index",
+            "--scan-method",
+            "walk",
+            "--view",
+            "list",
+            "--results",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let page = json(unscoped);
+    let paths: Vec<_> = page["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|hit| hit["path"]["text"].as_str())
+        .collect();
+    assert!(
+        !paths.iter().any(|path| path.ends_with("future.log")),
+        "{paths:?}"
+    );
+}
+
+#[test]
+fn refresh_search_requires_explicit_indexed_mode() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .cli()
+        .args(["--refresh-index", "--view", "list"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--indexed"));
+}
