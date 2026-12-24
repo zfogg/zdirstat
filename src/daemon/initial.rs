@@ -119,8 +119,9 @@ impl IssueExamples {
 
 // Keep an unchanged stale directory stale until enumeration succeeds; a
 // failed retry should not publish a spurious fresh-then-stale transition.
-fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bool {
+fn same_directory(prior: &IndexedEntry, observed: &Observation) -> bool {
     prior.entry.kind == EntryKind::Directory
+        && observed.kind == EntryKind::Directory
         && prior.entry.object.is_some()
         && prior.entry.object == observed.object
         && prior
@@ -128,7 +129,10 @@ fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bo
             .created_at
             .zip(observed.created_at)
             .is_none_or(|(old, new)| old == new)
-        && prior.direct_coverage == Coverage::Unobserved
+}
+
+fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bool {
+    same_directory(prior, observed) && prior.direct_coverage == Coverage::Unobserved
 }
 
 // A retry may rediscover a directory that is already explicitly unobserved.
@@ -160,6 +164,9 @@ fn should_record_child(
         // The failed parent is marked stale after its listing, including this
         // entry, until a later complete observation can replace it safely.
         Some(_) if incomplete => false,
+        // Retain a known directory's last committed view until its listing
+        // finishes. A changed identity still replaces it immediately.
+        Some(prior) if same_directory(prior, observed) => false,
         Some(prior) => !unchanged_child(prior, observed),
         None => true,
     }
@@ -879,7 +886,7 @@ fn run_with_observer(
         let already_pending = index
             .read()?
             .by_path(root, &directory)?
-            .is_some_and(|prior| already_pending_directory(&prior, &observation));
+            .is_some_and(|prior| same_directory(&prior, &observation));
         let mut changes = if already_pending {
             Vec::new()
         } else {
@@ -1778,15 +1785,17 @@ mod tests {
         let mut modified = observed.clone();
         modified.modified_at = Some(SystemTime::UNIX_EPOCH);
         assert!(!unchanged_child(&prior, &modified));
-        assert!(should_record_child(Some(&prior), &modified, false));
+        assert!(!should_record_child(Some(&prior), &modified, false));
         let mut replaced = observed.clone();
         replaced.object = None;
         assert!(!unchanged_child(&prior, &replaced));
         assert!(!should_record_child(Some(&prior), &replaced, true));
+        assert!(should_record_child(Some(&prior), &replaced, false));
         assert!(should_record_child(None, &replaced, true));
         let mut complete = prior.clone();
         complete.direct_coverage = Coverage::Complete;
         assert!(!unchanged_child(&complete, &observed));
+        assert!(!should_record_child(Some(&complete), &observed, false));
     }
 
     #[test]
