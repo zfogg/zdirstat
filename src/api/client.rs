@@ -73,6 +73,8 @@ pub enum Error {
     DirectRestartFailed(String),
     #[error("direct MFT stream requires a fresh snapshot")]
     DirectResnapshot,
+    #[error("direct MFT snapshot exceeds its memory limits")]
+    DirectSnapshotLimit,
     #[error("post-mutation reconciliation: {0}")]
     Reconcile(String),
     #[error("post-mutation reconciliation is still running")]

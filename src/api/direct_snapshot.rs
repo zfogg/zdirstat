@@ -312,6 +312,8 @@ pub async fn load_existing(
 
 /// Display provisional pages while reading an existing direct-MFT scope.
 /// A restart clears the preceding generation before another frame is shown.
+/// If a provisional snapshot exceeds its entry or path budget, return
+/// `DirectSnapshotLimit` so the caller can switch to a paged view.
 pub async fn load_existing_with_preview(
     client: &Client,
     requested: &Path,
@@ -689,15 +691,11 @@ async fn load_mode(
                 }
                 path_bytes = path_bytes
                     .checked_add(entry.path.as_os_str().len().saturating_mul(8))
-                    .ok_or_else(|| {
-                        Error::Protocol("direct MFT snapshot path limit exceeded".into())
-                    })?;
+                    .ok_or(Error::DirectSnapshotLimit)?;
                 if entries.len().saturating_add(offset) >= MAX_ENTRIES
                     || path_bytes > MAX_PATH_BYTES
                 {
-                    return Err(Error::Protocol(
-                        "direct MFT snapshot exceeds its memory limits".into(),
-                    ));
+                    return Err(Error::DirectSnapshotLimit);
                 }
             }
             if let Some((observer, publish, gate)) = preview.as_mut() {

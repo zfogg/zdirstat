@@ -21,6 +21,24 @@ use std::{
     time::SystemTime,
 };
 
+const MAX_PREVIEW_ENTRIES: usize = 100_000;
+const MAX_PREVIEW_PATH_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+#[error("direct MFT preview exceeds its memory limits")]
+struct PreviewSnapshotLimit;
+
+fn preview_error(error: io::Error) -> super::Error {
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<PreviewSnapshotLimit>())
+    {
+        super::Error::DirectSnapshotLimit
+    } else {
+        super::Error::Protocol(format!("direct MFT preview: {error}"))
+    }
+}
+
 pub(crate) struct DirectPreview {
     // Close the identity database before the temporary preview directory.
     identities: Connection,
@@ -78,8 +96,8 @@ impl ReadPreview {
             .as_mut()
             .ok_or(super::Error::DirectResnapshot)?;
         let snapshot = preview
-            .snapshot()
-            .map_err(|error| super::Error::Protocol(format!("direct MFT preview: {error}")))?;
+            .snapshot_bounded(MAX_PREVIEW_ENTRIES, MAX_PREVIEW_PATH_BYTES)
+            .map_err(preview_error)?;
         Ok(Some((key.0, key.1, handle, snapshot)))
     }
 }
@@ -565,6 +583,14 @@ impl DirectPreview {
     /// Materialize the selected scope for a noninteractive renderer. The
     /// temporary index is read in pages; allocation failures are explicit.
     pub(crate) fn snapshot(&mut self) -> io::Result<Snapshot> {
+        self.snapshot_bounded(usize::MAX, usize::MAX)
+    }
+
+    fn snapshot_bounded(
+        &mut self,
+        max_entries: usize,
+        max_path_bytes: usize,
+    ) -> io::Result<Snapshot> {
         if !self.publish()? {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -579,6 +605,7 @@ impl DirectPreview {
             .entry;
         let mut entries = Vec::new();
         let mut after = None;
+        let mut path_bytes = 0usize;
         loop {
             let page = read
                 .entries_after(&self.root, after, 512)
@@ -592,6 +619,17 @@ impl DirectPreview {
                 let mut entry = indexed.entry;
                 if !entry.path.starts_with(&self.scope) {
                     continue;
+                }
+                path_bytes = path_bytes
+                    .checked_add(entry.path.as_os_str().len().saturating_mul(8))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::OutOfMemory, PreviewSnapshotLimit)
+                    })?;
+                if entries.len() >= max_entries || path_bytes > max_path_bytes {
+                    return Err(io::Error::new(
+                        io::ErrorKind::OutOfMemory,
+                        PreviewSnapshotLimit,
+                    ));
                 }
                 if entry.id == root.id {
                     entry.parent = None;
@@ -687,6 +725,31 @@ mod tests {
             1
         );
         assert_ne!(snapshot.root().coverage, Coverage::Complete);
+    }
+
+    #[test]
+    fn existing_preview_reports_entry_and_path_limits_for_paged_handoff() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let mut preview = DirectPreview::new_at(root.clone(), root.clone(), EntryId(42)).unwrap();
+        preview
+            .ingest(&[entry(2, 42, root.join("file"), EntryKind::File)], &[])
+            .unwrap();
+        let entries = preview.snapshot_bounded(1, usize::MAX).unwrap_err();
+        assert!(matches!(
+            preview_error(entries),
+            super::super::Error::DirectSnapshotLimit
+        ));
+        let bytes = preview.snapshot_bounded(10, 0).unwrap_err();
+        assert!(matches!(
+            preview_error(bytes),
+            super::super::Error::DirectSnapshotLimit
+        ));
+        assert_eq!(preview.snapshot().unwrap().entries().count(), 2);
+        assert!(matches!(
+            preview_error(io::Error::other("unrelated")),
+            super::super::Error::Protocol(_)
+        ));
     }
 
     #[test]

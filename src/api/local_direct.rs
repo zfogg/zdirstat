@@ -116,6 +116,9 @@ impl LocalDirectMftSource {
             }
         });
         result.map_err(|error| {
+            if matches!(error, super::Error::DirectSnapshotLimit) {
+                return Box::new(error) as Box<dyn std::error::Error + Send + Sync>;
+            }
             if matches!(error, super::Error::Cancelled) {
                 return io::Error::new(io::ErrorKind::Interrupted, "local MFT read cancelled").into();
             }

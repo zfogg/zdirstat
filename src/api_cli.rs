@@ -753,14 +753,14 @@ pub(super) fn open_existing(
                         publish,
                     ),
                 ))?
-                .map_err(|error| connect_error(&client, error).into());
+                .map_err(|error| existing_direct_error(&client, error));
         }
         return runtime()?
             .block_on(api::source::cancel_remote(
                 tracker.as_ref(),
                 api::direct_snapshot::load_existing(&client, &direct_root, tracker.as_ref()),
             ))?
-            .map_err(|error| connect_error(&client, error).into());
+            .map_err(|error| existing_direct_error(&client, error));
     }
     if let Some(preview) = preview.as_deref_mut() {
         use zdirstat::loading::SnapshotSource;
@@ -1296,6 +1296,14 @@ fn loading_with_cancellation(
     (tracker, animation)
 }
 
+fn existing_direct_error(client: &Client, error: api::Error) -> FrameError {
+    if matches!(error, api::Error::DirectSnapshotLimit) {
+        Box::new(error)
+    } else {
+        connect_error(client, error).into()
+    }
+}
+
 fn connect_error(client: &Client, error: api::Error) -> String {
     match error {
         api::Error::Transport(_)
@@ -1476,6 +1484,18 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use zdirstat::api::{Progress, SnapshotResponse};
+
+    #[test]
+    fn direct_preview_limit_keeps_its_type_for_handoff() {
+        let client = Client::new("http://127.0.0.1:8118", None, None).unwrap();
+        let limit = existing_direct_error(&client, api::Error::DirectSnapshotLimit);
+        assert!(matches!(
+            limit.downcast_ref::<api::Error>(),
+            Some(api::Error::DirectSnapshotLimit)
+        ));
+        let other = existing_direct_error(&client, api::Error::DirectUnavailable);
+        assert!(other.downcast_ref::<api::Error>().is_none());
+    }
 
     #[tokio::test]
     async fn commit_work_extends_deadline_only_when_it_advances() {

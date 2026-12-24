@@ -617,6 +617,24 @@ struct DirectRender<'a> {
     appearance: Appearance,
 }
 
+fn select_direct_server(
+    config: &zdirstat::config::Config,
+    options: &ArgMatches,
+    root: &Path,
+) -> Result<Option<(zdirstat::api::Client, PathBuf)>, FrameError> {
+    let client = api_cli::client(config, options)?;
+    let requested = std::path::absolute(local_input::expand_home(root)?)?;
+    let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+    let selected = if api_cli::direct_service_supports(&client, &requested) {
+        Some(requested)
+    } else if canonical != requested && api_cli::direct_service_supports(&client, &canonical) {
+        Some(canonical)
+    } else {
+        None
+    };
+    Ok(selected.map(|root| (client, root)))
+}
+
 fn build_direct_map(
     client: &zdirstat::api::Client,
     root: &Path,
@@ -769,6 +787,20 @@ fn local_index_snapshot_limit(error: &(dyn std::error::Error + 'static)) -> bool
             })
         ) || zdirstat::scan::preview::is_index_preview_limit(cause)
         {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+fn direct_snapshot_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if matches!(
+            cause.downcast_ref::<zdirstat::api::Error>(),
+            Some(zdirstat::api::Error::DirectSnapshotLimit)
+        ) {
             return true;
         }
         current = cause.source();
@@ -1404,21 +1436,7 @@ fn dispatch(
         appearance
     };
     if mode == ScanMode::ServerExisting && !show_cli_preview && output.is_some() {
-        let direct = (|| -> Result<Option<(zdirstat::api::Client, PathBuf)>, FrameError> {
-            let client = api_cli::client(config.as_ref().expect("indexed config"), options)?;
-            let requested = std::path::absolute(local_input::expand_home(root)?)?;
-            let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
-            let selected = if api_cli::direct_service_supports(&client, &requested) {
-                Some(requested)
-            } else if canonical != requested
-                && api_cli::direct_service_supports(&client, &canonical)
-            {
-                Some(canonical)
-            } else {
-                None
-            };
-            Ok(selected.map(|root| (client, root)))
-        })();
+        let direct = select_direct_server(config.as_ref().expect("indexed config"), options, root);
         match direct {
             Ok(Some((client, root))) => {
                 return finish(
@@ -1606,6 +1624,51 @@ fn dispatch(
         }
     };
     if show_cli_preview
+        && matches!(mode, ScanMode::LocalExisting | ScanMode::ServerExisting)
+        && matches!(output, Some(Output::Stdout))
+        && snapshot
+            .as_ref()
+            .err()
+            .is_some_and(|error| direct_snapshot_limit(error.as_ref()))
+    {
+        if mode == ScanMode::LocalExisting {
+            return finish(
+                render_local_mft_streamed(
+                    options,
+                    root,
+                    output.take().expect("stdout selected"),
+                    metric,
+                    age_source,
+                    glyphs,
+                    appearance,
+                ),
+                appearance,
+            );
+        }
+        return match select_direct_server(config.as_ref().expect("indexed config"), options, root) {
+            Ok(Some((client, scope))) => finish(
+                render_remote_mft_streamed(
+                    options,
+                    &scope,
+                    &client,
+                    DirectRender {
+                        output: output.take().expect("stdout selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    },
+                ),
+                appearance,
+            ),
+            Ok(None) => finish(
+                Err("direct MFT scope is no longer available".into()),
+                appearance,
+            ),
+            Err(error) => finish(Err(error), appearance),
+        };
+    }
+    if show_cli_preview
         && mode == ScanMode::LocalExisting
         && snapshot
             .as_ref()
@@ -1730,6 +1793,19 @@ mod automatic_index_tests {
         assert!(!local_index_snapshot_limit(&io::Error::new(
             io::ErrorKind::OutOfMemory,
             "unrelated"
+        )));
+    }
+
+    #[test]
+    fn direct_stream_handoff_requires_the_typed_snapshot_limit() {
+        assert!(direct_snapshot_limit(
+            &zdirstat::api::Error::DirectSnapshotLimit
+        ));
+        assert!(!direct_snapshot_limit(
+            &zdirstat::api::Error::DirectResnapshot
+        ));
+        assert!(!direct_snapshot_limit(&io::Error::other(
+            "direct MFT snapshot exceeds its memory limits"
         )));
     }
 
