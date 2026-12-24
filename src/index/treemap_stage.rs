@@ -54,6 +54,12 @@ fn cancelled(cancel: &dyn Fn() -> bool) -> Result<(), Error> {
 }
 
 impl TreemapStage {
+    /// Release the temporary ordering and return the same pinned read so a
+    /// renderer can order another directory without changing snapshots.
+    pub fn into_read(self) -> Read {
+        self.read
+    }
+
     /// Start a stage for an existing directory in a pinned index read.
     /// The caller must supply a private directory excluded by any concurrent
     /// scanner, including scanners in other processes.
@@ -297,9 +303,21 @@ mod tests {
         let stage_path = stage._file.to_path_buf();
         assert!(stage_path.exists());
         assert!(crate::scan::internal_paths::contains(&stage_path));
-        drop(stage);
+        let original_read = stage.into_read();
         assert!(!stage_path.exists());
         assert!(!crate::scan::internal_paths::contains(&stage_path));
+        assert_ne!(original_read.watermark(), newer.watermark());
+        let mut second = TreemapStage::new(
+            temp.path(),
+            original_read,
+            root.clone(),
+            directory,
+            ByteMetric::Apparent,
+            100,
+        )
+        .unwrap();
+        assert!(second.build_step(&|| false).unwrap());
+        assert_eq!(second.page(None, 4, &|| false).unwrap().total, 23);
     }
 
     #[test]
