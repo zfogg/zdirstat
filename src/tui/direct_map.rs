@@ -952,6 +952,28 @@ mod tests {
                 .unwrap(),
             Some(7)
         );
+        let invalidated = std::future::ready(Err::<u8, _>(api::Error::DirectResnapshot));
+        assert!(matches!(
+            event_or_preview_deadline(invalidated, Some(Duration::ZERO)).await,
+            Err(api::Error::DirectResnapshot)
+        ));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = cancelled.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            signal.store(true, Ordering::Release);
+        });
+        let waiting =
+            event_or_preview_deadline(std::future::pending::<Result<u8, api::Error>>(), None);
+        assert!(matches!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                cancellable(&|| cancelled.load(Ordering::Acquire), waiting)
+            )
+            .await
+            .unwrap(),
+            Err(api::Error::Cancelled)
+        ));
     }
 
     struct FakeReplay {
