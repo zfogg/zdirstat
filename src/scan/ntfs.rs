@@ -126,6 +126,32 @@ pub(crate) struct MftInspector {
     cluster_size: u64,
 }
 
+#[cfg(all(test, windows))]
+type BatchInspectionHook = Box<dyn FnMut(&mut RawMftEntry) -> io::Result<()>>;
+#[cfg(all(test, windows))]
+thread_local! {
+    static BEFORE_BATCH_INSPECTION: std::cell::RefCell<Option<BatchInspectionHook>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn with_test_batch_inspection<T>(
+    hook: impl FnMut(&mut RawMftEntry) -> io::Result<()> + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_BATCH_INSPECTION.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    BEFORE_BATCH_INSPECTION.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _reset = Reset;
+    run()
+}
+
 /// Preserve allocation evidence when a fast batched reader did not retain the
 /// raw runlist. Ordinary records remain on the single-read fast path.
 pub(crate) fn batched_evidence(
@@ -135,6 +161,17 @@ pub(crate) fn batched_evidence(
     inspector: &mut Option<MftInspector>,
 ) -> io::Result<MftEvidence> {
     if entry.is_sparse || entry.is_compressed {
+        #[cfg(all(test, windows))]
+        let mut test_entry = entry.clone();
+        #[cfg(all(test, windows))]
+        BEFORE_BATCH_INSPECTION.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().as_mut() {
+                hook(&mut test_entry)?;
+            }
+            Ok::<(), io::Error>(())
+        })?;
+        #[cfg(all(test, windows))]
+        let entry = &test_entry;
         if inspector.is_none() {
             *inspector = Some(MftInspector::new(mft)?);
         }

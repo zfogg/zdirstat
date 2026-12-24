@@ -951,9 +951,8 @@ mod tests {
                 .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
         );
 
-        // Change the shared sparse object after its initial MFT read. The
-        // common evidence helper must reject the stale record shared by both
-        // hard-link paths; collectors propagate this error as scan failure.
+        // Inject a mismatched record into the actual collectors before their
+        // verification read. Both hard-link paths share the affected record.
         let sparse_path = accounting.join("sparse.bin");
         let sparse_alias = accounting.join("sparse-alias.bin");
         let sparse_object = native::observe(&sparse_path).unwrap().0.object.unwrap();
@@ -961,13 +960,60 @@ mod tests {
             native::observe(&sparse_alias).unwrap().0.object,
             Some(sparse_object)
         );
+        let reference = u64::try_from(sparse_object.file).unwrap();
+        for staged in [false, true] {
+            let called = std::rc::Rc::new(std::cell::Cell::new(false));
+            let hook_called = called.clone();
+            let staging = tempfile::tempdir().unwrap();
+            let mut observed = Vec::new();
+            let mut finished = false;
+            let result = super::ntfs::with_test_batch_inspection(
+                move |entry| {
+                    if entry.file_reference.get() == reference && !hook_called.replace(true) {
+                        entry.real_size = entry.real_size.checked_add(1).unwrap();
+                    }
+                    Ok(())
+                },
+                || {
+                    let mut event = |event: ScanEvent<'_>| {
+                        match event {
+                            ScanEvent::Observed(value) => observed.push(value.path.clone()),
+                            ScanEvent::TraversalFinished => finished = true,
+                            _ => {}
+                        }
+                        ControlFlow::Continue(())
+                    };
+                    if staged {
+                        scan_staged_verified(&accounting, 2, staging.path(), &mut event).map(|_| ())
+                    } else {
+                        scan_verified(&accounting, None, 2, &mut event).map(|_| ())
+                    }
+                },
+            );
+            assert!(called.get(), "the mutation hook was not reached");
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("changed during verification")
+            );
+            assert!(!finished);
+            assert!(!observed.contains(&sparse_path));
+            assert!(!observed.contains(&sparse_alias));
+            if staged {
+                assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+            }
+        }
+
+        // Integration probe: a normal filesystem write may not be visible
+        // immediately to a raw MFT reader, even after a flush. Treat lack of
+        // visibility as a failed probe rather than proof of no change.
         let raw_mft = first_volume.raw_mft().unwrap();
         let options = ntfs_mft::MftStreamOptions::new(raw_mft.file_record_size())
             .unwrap()
             .resolve_extensions(true);
         let mut stream =
             ntfs_mft::MftStream::from_reader(raw_mft.byte_reader().unwrap(), options).unwrap();
-        let reference = u64::try_from(sparse_object.file).unwrap();
         let old = stream
             .read_record(reference & 0x0000_ffff_ffff_ffff)
             .unwrap();
@@ -979,10 +1025,11 @@ mod tests {
             .unwrap();
         file.set_len(4 * 1024 * 1024 + 1).unwrap();
         file.sync_all().unwrap();
+        drop(file);
         let mut inspector = None;
         let error =
             super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector)
-                .unwrap_err();
+                .expect_err("raw MFT did not expose the flushed file change");
         assert!(error.to_string().contains("changed during verification"));
 
         let first_device = device_for_immediate_child(&first_root).unwrap();
