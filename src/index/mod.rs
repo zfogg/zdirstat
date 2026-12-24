@@ -19,6 +19,7 @@ pub(crate) mod staging;
 mod storage;
 pub(crate) use storage::MAX_ENTRIES as MAX_SNAPSHOT_ENTRIES;
 pub(crate) use storage::describe_unreported_gaps;
+pub mod treemap_stage;
 pub mod type_stage;
 mod writer;
 
