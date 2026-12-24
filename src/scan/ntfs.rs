@@ -431,7 +431,7 @@ fn record_difference_except_names(
 }
 
 #[cfg(all(test, windows))]
-type FreshEnrichmentHook = Box<dyn FnMut(&mut RawMftEntry)>;
+type FreshEnrichmentHook = Box<dyn FnMut(&mut RawMftEntry, &mut Vec<u8>)>;
 #[cfg(all(test, windows))]
 thread_local! {
     static FRESH_ENRICHMENT_HOOK: std::cell::RefCell<Option<FreshEnrichmentHook>> = std::cell::RefCell::new(None);
@@ -439,7 +439,7 @@ thread_local! {
 
 #[cfg(all(test, windows))]
 pub(crate) fn with_test_fresh_enrichment<T>(
-    hook: impl FnMut(&mut RawMftEntry) + 'static,
+    hook: impl FnMut(&mut RawMftEntry, &mut Vec<u8>) + 'static,
     run: impl FnOnce() -> T,
 ) -> T {
     struct Reset;
@@ -463,20 +463,22 @@ pub(crate) fn with_test_fresh_enrichment<T>(
 pub(super) fn fresh_enriched_record(
     mft: &RawMft<'_>,
     stream_entry: &RawMftEntry,
+    stream_base: &[u8],
 ) -> io::Result<RawMftEntry> {
     #[allow(unused_mut, reason = "test hook simulates incomplete enrichment")]
-    let mut enriched = mft
-        .read_record(stream_entry.record_number)
+    let (mut enriched, mut base) = mft
+        .read_record_with_base_bytes(stream_entry.record_number)
         .map_err(io::Error::other)?
         .ok_or_else(|| io::Error::other("NTFS enriched base record is unavailable"))?;
     #[cfg(test)]
     FRESH_ENRICHMENT_HOOK.with(|slot| {
         if let Some(hook) = slot.borrow_mut().as_mut() {
-            hook(&mut enriched);
+            hook(&mut enriched, &mut base);
         }
     });
     if enriched.base_reference().is_some()
-        || record_difference_except_names(stream_entry, &enriched).is_some()
+        || enriched.file_reference != stream_entry.file_reference
+        || base != stream_base
     {
         return Err(io::Error::other(
             "NTFS base record changed during link verification",
@@ -557,14 +559,19 @@ pub(super) fn verify_fresh_bulk_records(
                         "filesystem scan cancelled",
                     ));
                 }
-                let enriched = fresh_enriched_record(&fresh, &current.entry)?;
+                let stream_base = stream.last_base_record_bytes().ok_or_else(|| {
+                    io::Error::other("NTFS stream did not retain the base record")
+                })?;
+                let enriched = fresh_enriched_record(&fresh, &current.entry, stream_base)?;
                 if progress().is_break() {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "filesystem scan cancelled",
                     ));
                 }
-                if same_names(entry, &enriched) && metadata_preserved(metadata, current.metadata) {
+                if enriched_names_consistent(entry, &current.entry, &enriched)
+                    && metadata_preserved(metadata, current.metadata)
+                {
                     continue;
                 }
                 return Err(io::Error::other(format!(
@@ -629,6 +636,29 @@ fn same_names(first: &RawMftEntry, second: &RawMftEntry) -> bool {
         && first.file_name == second.file_name
         && first.links == second.links)
         || names(first) == names(second)
+}
+
+#[cfg(any(windows, test))]
+fn enriched_names_consistent(
+    expected: &RawMftEntry,
+    stream: &RawMftEntry,
+    enriched: &RawMftEntry,
+) -> bool {
+    let enriched = names(enriched);
+    enriched_sets_match(names(expected) == enriched, names(stream), |name| {
+        enriched.contains(&name)
+    })
+}
+
+/// Check an exact prior/enriched set and ensure the fresh stream contributes no
+/// conflicting name. Callers use their existing set or sorted-array storage.
+#[cfg(any(windows, test))]
+pub(super) fn enriched_sets_match<T>(
+    equal: bool,
+    stream: impl IntoIterator<Item = T>,
+    mut contains: impl FnMut(T) -> bool,
+) -> bool {
+    equal && stream.into_iter().all(&mut contains)
 }
 
 /// One path reconstructed from an MFT record and its parent link.
@@ -1000,6 +1030,17 @@ mod scoped_record_tests {
         let volume = ntfs_mft::Volume::from_device_path(image).unwrap();
         let mft = volume.raw_mft().unwrap();
         let original = mft.read_record(5).unwrap().unwrap();
+        let mut stream = ntfs_mft::MftStream::from_reader(
+            mft.byte_reader().unwrap(),
+            ntfs_mft::MftStreamOptions::new(mft.file_record_size()).unwrap(),
+        )
+        .unwrap();
+        stream.read_record(5).unwrap();
+        let (_, captured_base) = mft.read_record_with_base_bytes(5).unwrap().unwrap();
+        assert_eq!(
+            stream.last_base_record_bytes(),
+            Some(captured_base.as_slice())
+        );
         assert_eq!(record_difference(&original, &original), None);
         let mut changed = original.clone();
         changed.real_size ^= 1;
@@ -1010,6 +1051,8 @@ mod scoped_record_tests {
         let mut changed = original.clone();
         changed.file_name = ntfs_mft::NtfsName::from("changed-name");
         assert_eq!(record_difference(&original, &changed), Some("link names"));
+        assert!(!enriched_names_consistent(&original, &changed, &original));
+        assert!(enriched_names_consistent(&original, &original, &original));
     }
 
     #[test]
@@ -1068,5 +1111,19 @@ mod scoped_record_tests {
                 .kind(),
             io::ErrorKind::NotFound
         );
+    }
+}
+
+#[cfg(test)]
+mod enriched_name_tests {
+    use super::enriched_sets_match;
+
+    #[test]
+    fn rejects_conflicting_fresh_names_and_unequal_enrichment() {
+        let enriched = [(1u64, "old"), (2, "alias")];
+        assert!(enriched_sets_match(true, [(1, "old")], |name| enriched.contains(&name)));
+        assert!(!enriched_sets_match(true, [(1, "new")], |name| enriched.contains(&name)));
+        assert!(!enriched_sets_match(false, [(1, "old")], |name| enriched.contains(&name)));
+        assert!(!enriched_sets_match(true, [(3, "old")], |name| enriched.contains(&name)));
     }
 }

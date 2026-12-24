@@ -578,7 +578,10 @@ impl Records {
                 if progress(position as u64, total).is_break() {
                     return Err(cancelled());
                 }
-                let enriched = super::ntfs::fresh_enriched_record(&fresh, entry)?;
+                let stream_base = stream.last_base_record_bytes().ok_or_else(|| {
+                    io::Error::other("NTFS stream did not retain the base record")
+                })?;
+                let enriched = super::ntfs::fresh_enriched_record(&fresh, entry, stream_base)?;
                 if progress(position as u64, total).is_break() {
                     return Err(cancelled());
                 }
@@ -602,7 +605,9 @@ impl Records {
                 }
                 enriched_names.sort_unstable();
                 enriched_names.dedup();
-                if expected != enriched_names {
+                if !super::ntfs::enriched_sets_match(expected == enriched_names, &actual, |name| {
+                    enriched_names.binary_search(name).is_ok()
+                }) {
                     return Err(io::Error::other(
                         "NTFS link names changed during fresh verification",
                     ));

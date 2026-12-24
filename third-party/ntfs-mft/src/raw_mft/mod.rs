@@ -65,7 +65,7 @@ use crate::{
     raw_mft::{
         entry_build::EntryBuildOptions,
         layout::{boot::BootSector, extent::ExtentMap},
-        reader::read_record_at,
+        reader::{read_record_at, read_record_with_base_at},
         volume_reader::VolumeReader,
     },
     volume::Volume,
@@ -178,6 +178,26 @@ impl<'a> RawMft<'a> {
     pub fn read_record(&self, number: u64) -> Result<Option<RawMftEntry>, MftError> {
         let mut reader = self.volume_reader(DEFAULT_BUFFER_BYTES)?;
         read_record_at(
+            &mut reader,
+            &self.boot,
+            self.extent_map.as_ref(),
+            number,
+            EntryBuildOptions::full(),
+        )
+    }
+
+    /// Read and enrich a record, returning the fixed-up base bytes from the
+    /// same read used to construct the entry. Enrichment may be incomplete;
+    /// this method does not establish a live filesystem snapshot.
+    ///
+    /// # Errors
+    /// Returns I/O, record-validation, allocation, and extent errors.
+    pub fn read_record_with_base_bytes(
+        &self,
+        number: u64,
+    ) -> Result<Option<(RawMftEntry, Vec<u8>)>, MftError> {
+        let mut reader = self.volume_reader(DEFAULT_BUFFER_BYTES)?;
+        read_record_with_base_at(
             &mut reader,
             &self.boot,
             self.extent_map.as_ref(),
