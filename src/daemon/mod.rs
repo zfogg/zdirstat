@@ -3628,6 +3628,51 @@ mod tests {
     }
 
     #[test]
+    fn changed_guard_does_not_drop_already_committed_publication() {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        let guard: Arc<dyn ScanRootGuard> = {
+            let valid = valid.clone();
+            Arc::new(move || {
+                if valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("selected root changed"))
+                }
+            })
+        };
+        handle.add_guarded_root(root, false, guard).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let publication = Publication::Revisions(Box::new({
+            let attempts = attempts.clone();
+            let valid = valid.clone();
+            move |_| {
+                if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                    valid.store(false, Ordering::Release);
+                    Err(io::Error::other("temporary publication failure").into())
+                } else {
+                    Ok(())
+                }
+            }
+        }));
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
+        submit(&mut writer, update, &handle.0, &publication, None, None).unwrap();
+        assert_eq!(index.read().unwrap().watermark(), Revision(1));
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
+        assert!(!valid.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn transient_scan_lock_retries_with_a_terminal_preview_and_stops_on_shutdown() {
         use super::*;
         let temp = tempfile::tempdir().unwrap();
