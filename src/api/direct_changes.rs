@@ -216,6 +216,23 @@ impl ContinuousHints {
         })
     }
 
+    /// Exercise the real scoped notification watcher without unrelated
+    /// volume-wide journal activity invalidating deterministic tests. Journal
+    /// delivery and failure handling are tested separately.
+    #[cfg(all(test, windows))]
+    pub(super) fn open_notification_test(root: &Path) -> io::Result<Self> {
+        let pending = Arc::new(PendingChanges::new(root));
+        let watch =
+            ProvisionalChangeWatch::open_with_change_flag(root, None, Some(pending.clone()))?;
+        let signal = watch.signal();
+        Ok(Self {
+            _journal: None,
+            _watch: Mutex::new(watch),
+            signal,
+            pending,
+        })
+    }
+
     pub(super) fn signal(&self) -> ProvisionalChangeSignal {
         self.signal.clone()
     }
