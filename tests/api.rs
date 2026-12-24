@@ -5052,6 +5052,25 @@ async fn automatic_index_detection_uses_service_but_explicit_false_never_probes(
     assert!(auto.status.success(), "{auto:?}");
     assert!(String::from_utf8_lossy(&auto.stdout).contains("Apparent: 7 B"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let indexed_cwd = current.clone();
+    let indexed_root = root.clone();
+    let indexed_endpoint = endpoint.clone();
+    let local_indexed = tokio::task::spawn_blocking(move || {
+        binary(&indexed_cwd)
+            .env("ZDIRSTAT_ENDPOINT", indexed_endpoint)
+            .args(["--indexed", "--scan-method", "walk", "--metric", "apparent"])
+            .arg(indexed_root)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!local_indexed.status.success(), "{local_indexed:?}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "explicit local indexed mode must not probe the service"
+    );
     let direct = tokio::task::spawn_blocking(move || {
         binary(&current)
             .env("ZDIRSTAT_ENDPOINT", endpoint)
@@ -5140,15 +5159,19 @@ async fn explicit_server_refresh_waits_for_new_committed_data() {
 #[tokio::test]
 async fn explicit_server_indexed_search_does_not_request_catch_up() {
     use axum::{Json, Router, routing::post};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let catch_up = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
     let routes = Router::new().route(
         "/v1/search",
         post({
             let catch_up = catch_up.clone();
+            let calls = calls.clone();
             move |Json(request): Json<zdirstat::api::SearchRequest>| {
                 let catch_up = catch_up.clone();
+                let calls = calls.clone();
                 async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
                     catch_up.store(request.catch_up, Ordering::SeqCst);
                     Json(zdirstat::query::Page {
                         revision: Revision(1),
@@ -5176,6 +5199,7 @@ async fn explicit_server_indexed_search_does_not_request_catch_up() {
     .await
     .unwrap();
     assert!(output.status.success(), "{output:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(!catch_up.load(Ordering::SeqCst));
     server.abort();
 }
