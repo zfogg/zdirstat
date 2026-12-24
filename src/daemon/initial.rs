@@ -826,7 +826,7 @@ fn run_with_observer(
                 io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
             );
         }
-        let (observation, errors) = match observe(&directory) {
+        let (observation, mut errors) = match observe(&directory) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => {
                 live.remove(&directory);
@@ -858,6 +858,17 @@ fn run_with_observer(
                 continue;
             }
         };
+        if observation.kind == EntryKind::Directory
+            && observation.object.is_none()
+            && index
+                .read()?
+                .by_path(root, &directory)?
+                .is_some_and(|prior| {
+                    prior.entry.kind == EntryKind::Directory && prior.entry.object.is_some()
+                })
+        {
+            errors.push(io::Error::other("directory identity is unavailable"));
+        }
         if observation.kind != EntryKind::Directory || !errors.is_empty() {
             status.issues += 1;
             if let Some(issue) = errors.first() {
@@ -960,7 +971,7 @@ fn run_with_observer(
             ) {
                 continue;
             }
-            let (child, issues) = match observe(&path) {
+            let (child, mut issues) = match observe(&path) {
                 Ok(child) => child,
                 Err(error) => {
                     failed = true;
@@ -974,6 +985,15 @@ fn run_with_observer(
                     continue;
                 }
             };
+            let prior = read.by_path(root, &child.path)?;
+            if child.kind == EntryKind::Directory
+                && child.object.is_none()
+                && prior.as_ref().is_some_and(|prior| {
+                    prior.entry.kind == EntryKind::Directory && prior.entry.object.is_some()
+                })
+            {
+                issues.push(io::Error::other("directory identity is unavailable"));
+            }
             observed_child = true;
             status.observed += 1;
             if child.kind == EntryKind::File {
@@ -1016,7 +1036,6 @@ fn run_with_observer(
             if directory_child && same_volume {
                 children.push(path);
             }
-            let prior = read.by_path(root, &child.path)?;
             if !issues.is_empty()
                 && let Some(prior) = prior.as_ref()
                 && (prior.entry.kind == EntryKind::Directory
