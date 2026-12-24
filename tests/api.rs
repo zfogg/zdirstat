@@ -1213,7 +1213,9 @@ async fn standalone_fast_refresh_returns_the_committed_snapshot() {
         loop {
             match zdirstat::api::stream_forced_refresh(&client, &root, |_| {}).await {
                 Ok(snapshot) => break snapshot,
-                Err(error) if error.contains("force_refresh_busy") => {
+                Err(error)
+                    if error == "API returned 429: forced refresh is busy or unavailable" =>
+                {
                     tokio::time::sleep(Duration::from_millis(100)).await
                 }
                 Err(error) => panic!("forced refresh failed: {error}"),

@@ -93,6 +93,10 @@ pub struct ClientOverrides {
 pub trait Refresh: Send + Sync + 'static {
     fn roots(&self) -> Vec<PathBuf>;
     fn request(&self, root: &Path) -> RefreshReply;
+    /// The authorized roots, or None while the backend cannot advertise them.
+    fn roots_if_available(&self) -> Option<Vec<PathBuf>> {
+        Some(self.roots())
+    }
     /// Read a bounded provisional page from a separate indexer, if present.
     fn preview_page(
         &self,

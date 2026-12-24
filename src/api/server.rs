@@ -3372,7 +3372,26 @@ async fn force_refresh(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ForceRefreshTicket>), Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    let root = matching_root(&api.inner.refresh.roots(), &root)?.ok_or(Failure::RefreshScope)?;
+    let roots = if let Some(roots) = api.inner.refresh.roots_if_available() {
+        roots
+    } else {
+        let requested = root.clone();
+        if api
+            .read(move |read| match indexed_root(&read, &requested) {
+                Ok(_) => Ok(true),
+                Err(Failure::MissingRoot) => Ok(false),
+                Err(error) => Err(error),
+            })
+            .await?
+        {
+            // An indexer bridge can still be connecting. Indexed data is not
+            // authorization to refresh, but a retryable response avoids
+            // misreporting its temporarily unavailable scope as forbidden.
+            return Err(Failure::ForceBusy);
+        }
+        return Err(Failure::RefreshScope);
+    };
+    let root = matching_root(&roots, &root)?.ok_or(Failure::RefreshScope)?;
     let (completion, completed) = tokio::sync::oneshot::channel();
     let generation = {
         let mut requests = api.inner.forced.lock().unwrap();
@@ -6486,6 +6505,56 @@ mod tests {
         root: PathBuf,
         next: std::sync::atomic::AtomicU64,
         completions: std::sync::Mutex<Vec<crate::api::ReconcileCompletion>>,
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_waits_for_disconnected_indexer_scope_without_authorizing_it() {
+        struct Disconnected;
+        impl Refresh for Disconnected {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn roots_if_available(&self) -> Option<Vec<PathBuf>> {
+                None
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[scan]).unwrap();
+        let api = Api::new(index.clone(), Arc::new(Disconnected)).unwrap();
+        assert!(matches!(
+            force_refresh(
+                State(api.clone()),
+                Ok(Json(RootRequest { root: root.clone() }))
+            )
+            .await,
+            Err(Failure::ForceBusy)
+        ));
+        assert!(matches!(
+            force_refresh(
+                State(api.clone()),
+                Ok(Json(RootRequest {
+                    root: temp.path().join("other")
+                }))
+            )
+            .await,
+            Err(Failure::RefreshScope)
+        ));
+        assert!(api.inner.forced.lock().unwrap().is_empty());
+        let unconfigured = Api::new(index, Arc::new(NoRoots)).unwrap();
+        assert!(matches!(
+            force_refresh(State(unconfigured), Ok(Json(RootRequest { root }))).await,
+            Err(Failure::RefreshScope)
+        ));
     }
 
     impl Refresh for HeldForcedRefreshes {

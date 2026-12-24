@@ -70,6 +70,7 @@ pub struct Proxy {
     roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     commands: async_mpsc::Sender<Command>,
     session: Arc<RwLock<Option<(String, u64)>>>,
+    requires_session: bool,
     direct_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -1283,6 +1284,16 @@ impl DirectExpectation {
 }
 
 impl Refresh for Proxy {
+    fn roots_if_available(&self) -> Option<Vec<PathBuf>> {
+        // Pair the session and root snapshot with RootGuard's disconnect lock.
+        let session = self.session.read().ok()?;
+        let roots = (self.roots)();
+        if session.is_none() && (self.requires_session || roots.is_empty()) {
+            None
+        } else {
+            Some(roots)
+        }
+    }
     fn reconcile(&self, root: &Path, completion: ReconcileCompletion) -> bool {
         self.request_reconciliation(root, None, completion)
     }
@@ -1374,6 +1385,7 @@ pub fn channel_dynamic(
             roots: roots.clone(),
             commands,
             session: session.clone(),
+            requires_session: false,
             direct_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         }),
         ProxyCommands {
@@ -1394,8 +1406,11 @@ pub fn channel_discovered(
 ) -> (Arc<Proxy>, ProxyCommands) {
     let roots = Arc::new(RwLock::new(Vec::new()));
     let shared = Arc::clone(&roots);
-    let (proxy, mut commands) =
+    let (mut proxy, mut commands) =
         channel_dynamic(move || shared.read().map(|roots| roots.clone()).unwrap_or_default());
+    Arc::get_mut(&mut proxy)
+        .expect("new proxy has one owner")
+        .requires_session = true;
     commands.discovered = Some(DiscoveredRoots {
         shared: roots,
         fallback: Arc::new(fallback),
@@ -1550,13 +1565,14 @@ where
     }
     impl Drop for RootGuard {
         fn drop(&mut self) {
+            let mut session = self.session.write().ok();
             if let Some(roots) = &self.roots
                 && let Ok(mut roots) = roots.write()
             {
                 roots.clear();
             }
-            if let Ok(mut session) = self.session.write() {
-                *session = None;
+            if let Some(session) = session.as_mut() {
+                **session = None;
             }
         }
     }
@@ -1836,6 +1852,36 @@ mod tests {
     use super::*;
     use crate::api::bridge::{IndexerControl, serve_indexer};
     use std::sync::Mutex;
+
+    #[test]
+    fn unavailable_scope_differs_from_connected_empty_scope() {
+        let (proxy, commands) = channel_discovered(Vec::new);
+        assert!(proxy.roots_if_available().is_none());
+        *commands
+            .discovered
+            .as_ref()
+            .unwrap()
+            .shared
+            .write()
+            .unwrap() = vec![PathBuf::from("root")];
+        assert!(proxy.roots_if_available().is_none());
+        *proxy.session.write().unwrap() = Some(("fixture".into(), 1));
+        assert_eq!(
+            proxy.roots_if_available(),
+            Some(vec![PathBuf::from("root")])
+        );
+        commands
+            .discovered
+            .as_ref()
+            .unwrap()
+            .shared
+            .write()
+            .unwrap()
+            .clear();
+        assert_eq!(proxy.roots_if_available(), Some(Vec::new()));
+        *proxy.session.write().unwrap() = None;
+        assert!(proxy.roots_if_available().is_none());
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bridged_direct_stream_invalidates_after_discovery() {
