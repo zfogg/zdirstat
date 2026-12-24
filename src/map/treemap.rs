@@ -686,7 +686,8 @@ pub struct PagedDirectoryLayout {
 /// It is not a complete snapshot and cannot enumerate grouped members.
 pub struct PagedTreeLayout {
     pub layout: Layout,
-    pub entries: Vec<crate::index::IndexedEntry>,
+    pub entries: HashMap<EntryId, crate::index::IndexedEntry>,
+    pub reference_at: std::time::SystemTime,
 }
 
 /// Limits for temporary ordering and the retained map projection.
@@ -733,6 +734,7 @@ impl Treemap {
             max_children,
         )?;
         while !stage.build_step(cancel)? {}
+        let reference_at = stage.context().reference_at;
         let first =
             self.layout_staged_directory_inner(&stage, request, max_retained, cancel, true)?;
         read = stage.into_read();
@@ -849,7 +851,8 @@ impl Treemap {
         }
         Ok(PagedTreeLayout {
             layout,
-            entries: entries.into_values().collect(),
+            entries,
+            reference_at,
         })
     }
 
@@ -1365,6 +1368,24 @@ mod lazy_age_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(geometry(&actual.layout), geometry(&expected));
+        let clip = super::super::CellRect {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 24,
+        };
+        let metrics = super::super::TerminalMetrics::default();
+        let frame = super::super::TerminalFrame::quantize(
+            &actual.layout,
+            metrics,
+            super::super::TerminalViewport::new(clip),
+        );
+        let output = super::super::TerminalText {
+            glyphs: super::super::Glyphs::Ascii,
+        }
+        .render(&actual, &actual.layout, &frame, clip, ByteMetric::Apparent);
+        assert!(output.contains("Unknown apparent bytes: count unavailable"));
+        assert!(output.contains("file-"));
         assert!(
             treemap
                 .layout_staged_tree(

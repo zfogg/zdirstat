@@ -7,7 +7,54 @@ use super::{
     AgeBand, AgeSource, CellRect, CellTile, Layout, LayoutRect, StyleRole, TerminalFrame, TileId,
     Treemap,
 };
-use crate::snapshot::{ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Snapshot};
+use crate::snapshot::{
+    ARCHIVE_METRIC_LABEL, ByteMetric, Bytes, Entry, EntryId, Snapshot, SnapshotTimes,
+};
+
+/// Data needed to label a map, including whether its unknown count is complete.
+pub trait TerminalMapView {
+    fn entry(&self, id: EntryId) -> Option<&Entry>;
+    fn display_path<'a>(&'a self, entry: &'a Entry) -> &'a std::path::Path;
+    fn reference_at(&self) -> std::time::SystemTime;
+    fn archive_bytes(&self) -> Option<u64>;
+    fn unknown_count(&self, layout: &Layout) -> Option<usize>;
+}
+
+impl TerminalMapView for Snapshot {
+    fn entry(&self, id: EntryId) -> Option<&Entry> {
+        Snapshot::entry(self, id)
+    }
+    fn display_path<'a>(&'a self, entry: &'a Entry) -> &'a std::path::Path {
+        Snapshot::display_path(self, entry)
+    }
+    fn reference_at(&self) -> std::time::SystemTime {
+        self.times().reference_at
+    }
+    fn archive_bytes(&self) -> Option<u64> {
+        self.archive().map(|archive| archive.container_bytes())
+    }
+    fn unknown_count(&self, layout: &Layout) -> Option<usize> {
+        Some(layout.entries_without_bytes(self).count())
+    }
+}
+
+impl TerminalMapView for super::PagedTreeLayout {
+    fn entry(&self, id: EntryId) -> Option<&Entry> {
+        self.entries.get(&id).map(|row| &row.entry)
+    }
+    fn display_path<'a>(&'a self, entry: &'a Entry) -> &'a std::path::Path {
+        &entry.path
+    }
+    fn reference_at(&self) -> std::time::SystemTime {
+        self.reference_at
+    }
+    fn archive_bytes(&self) -> Option<u64> {
+        None
+    }
+    fn unknown_count(&self, _layout: &Layout) -> Option<usize> {
+        None
+    }
+}
 
 /// Physical geometry normalized to a cell width of one.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -334,7 +381,7 @@ impl TerminalText {
     /// are relative to the clip, while frame rectangles use absolute cells.
     pub fn paint(
         self,
-        snapshot: &Snapshot,
+        snapshot: &dyn TerminalMapView,
         layout: &Layout,
         frame: &TerminalFrame,
         clip: CellRect,
@@ -344,7 +391,7 @@ impl TerminalText {
 
     pub(crate) fn paint_tile_cells(
         self,
-        snapshot: &Snapshot,
+        snapshot: &dyn TerminalMapView,
         layout: &Layout,
         frame: &TerminalFrame,
         clip: CellRect,
@@ -458,7 +505,7 @@ impl TerminalText {
     /// Plain terminal text with root metadata and the snapshot age reference.
     pub fn render(
         self,
-        snapshot: &Snapshot,
+        snapshot: &dyn TerminalMapView,
         layout: &Layout,
         frame: &TerminalFrame,
         clip: CellRect,
@@ -477,7 +524,7 @@ impl TerminalText {
     /// Terminal text with optional ANSI styles from the shared semantic palette.
     pub fn render_styled(
         self,
-        snapshot: &Snapshot,
+        snapshot: &dyn TerminalMapView,
         layout: &Layout,
         frame: &TerminalFrame,
         clip: CellRect,
@@ -517,15 +564,16 @@ impl TerminalText {
                     writeln!(output, "{label}: {text}").unwrap();
                 }
             }
-            if let Some(archive) = snapshot.archive() {
-                let number = archive.container_bytes();
+            if let Some(number) = snapshot.archive_bytes() {
                 let color = crate::util::format::size_color(Bytes::Known(number)).unwrap();
                 let ink = size_style(color);
                 writeln!(output, "Container file length: {ink}{number}{ink:#} B",).unwrap();
             }
             writeln!(output, "Coverage: {}", root.coverage.as_str()).unwrap();
-            let unknown = layout.entries_without_bytes(snapshot).count();
-            if unknown > 0 {
+            let unknown_count = snapshot.unknown_count(layout);
+            if let Some(unknown) = unknown_count
+                && unknown > 0
+            {
                 writeln!(
                     output,
                     "Unknown {} bytes: {unknown} {}",
@@ -533,12 +581,24 @@ impl TerminalText {
                     if unknown == 1 { "entry" } else { "entries" }
                 )
                 .unwrap();
+            } else if unknown_count.is_none() {
+                writeln!(
+                    output,
+                    "Unknown {} bytes: count unavailable",
+                    metric_name(layout.metric)
+                )
+                .unwrap();
             }
         }
         writeln!(
             output,
             "Snapshot time: {}",
-            snapshot.times().format_reference_utc()
+            SnapshotTimes {
+                started_at: snapshot.reference_at(),
+                finished_at: snapshot.reference_at(),
+                reference_at: snapshot.reference_at()
+            }
+            .format_reference_utc()
         )
         .unwrap();
 
@@ -602,7 +662,8 @@ impl TerminalText {
                 writeln!(output, "{active:#}").unwrap();
             }
         }
-        let legend = if snapshot.archive().is_some() && layout.metric == ByteMetric::Apparent {
+        let legend = if snapshot.archive_bytes().is_some() && layout.metric == ByteMetric::Apparent
+        {
             self.legend_with_area(
                 requested,
                 layout.age_source,
