@@ -505,6 +505,129 @@ impl<T: io::Read + io::Seek + Send> ScopedReader for T {}
 mod tests {
     use super::*;
 
+    fn query_dos_device(name: &[u16]) -> io::Result<Option<Vec<u16>>> {
+        use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
+        let mut buffer = vec![0u16; 32768];
+        // SAFETY: name is NUL-terminated and buffer is writable for its length.
+        let length =
+            unsafe { QueryDosDeviceW(name.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(2) {
+                Ok(None)
+            } else {
+                Err(error)
+            };
+        }
+        let end = buffer
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(length as usize);
+        buffer.truncate(end);
+        Ok(Some(buffer))
+    }
+
+    struct TemporaryDosAlias {
+        name: Vec<u16>,
+        targets: Vec<Vec<u16>>,
+    }
+
+    impl TemporaryDosAlias {
+        fn unused() -> io::Result<(Self, char)> {
+            for letter in (b'D'..=b'Z').rev() {
+                let name: Vec<_> = format!("{}:\0", char::from(letter))
+                    .encode_utf16()
+                    .collect();
+                if query_dos_device(&name)?.is_none() {
+                    return Ok((
+                        Self {
+                            name,
+                            targets: Vec::new(),
+                        },
+                        char::from(letter),
+                    ));
+                }
+            }
+            Err(io::Error::other("no unused DOS drive alias"))
+        }
+
+        fn push(&mut self, mut target: Vec<u16>) -> io::Result<()> {
+            use windows_sys::Win32::Storage::FileSystem::{
+                DDD_NO_BROADCAST_SYSTEM, DDD_RAW_TARGET_PATH, DefineDosDeviceW,
+            };
+            if query_dos_device(&self.name)?.is_some() {
+                return Err(io::Error::other("DOS drive alias is already occupied"));
+            }
+            target.push(0);
+            // SAFETY: name and target are NUL-terminated and live for the call.
+            if unsafe {
+                DefineDosDeviceW(
+                    DDD_RAW_TARGET_PATH | DDD_NO_BROADCAST_SYSTEM,
+                    self.name.as_ptr(),
+                    target.as_ptr(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.targets.push(target);
+            Ok(())
+        }
+
+        fn remove_last(&mut self) -> io::Result<()> {
+            use windows_sys::Win32::Storage::FileSystem::{
+                DDD_EXACT_MATCH_ON_REMOVE, DDD_NO_BROADCAST_SYSTEM, DDD_RAW_TARGET_PATH,
+                DDD_REMOVE_DEFINITION, DefineDosDeviceW,
+            };
+            let Some(target) = self.targets.last() else {
+                return Ok(());
+            };
+            // SAFETY: this NUL-terminated mapping was created by the test;
+            // exact matching avoids removing an unrelated mapping.
+            if unsafe {
+                DefineDosDeviceW(
+                    DDD_REMOVE_DEFINITION
+                        | DDD_EXACT_MATCH_ON_REMOVE
+                        | DDD_RAW_TARGET_PATH
+                        | DDD_NO_BROADCAST_SYSTEM,
+                    self.name.as_ptr(),
+                    target.as_ptr(),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            self.targets.pop();
+            Ok(())
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            while !self.targets.is_empty() {
+                self.remove_last()?;
+            }
+            if query_dos_device(&self.name)?.is_some() {
+                return Err(io::Error::other("DOS drive alias remains occupied"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Drop for TemporaryDosAlias {
+        fn drop(&mut self) {
+            let _ = self.clear();
+        }
+    }
+
+    fn device_for_immediate_child(root: &std::fs::File) -> io::Result<Vec<u16>> {
+        let mut path = windows_device_path(root)?;
+        let separator = path
+            .iter()
+            .rposition(|unit| *unit == u16::from(b'\\'))
+            .ok_or_else(|| io::Error::other("NTFS root device path has no parent"))?;
+        path.truncate(separator);
+        Ok(path)
+    }
+
     #[test]
     fn root_device_proof_rejects_a_different_file_reference() {
         let temp = tempfile::tempdir().unwrap();
@@ -556,10 +679,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires two mounted NTFS clones and raw volume access"]
+    #[ignore = "requires two mounted NTFS clones, raw access, and an unused DOS drive alias"]
     fn live_root_device_proof_rejects_cloned_volume() {
         let first_path = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_CLONE_A").unwrap());
         let second_path = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_CLONE_B").unwrap());
+        assert_eq!(
+            first_path.file_name(),
+            Some(std::ffi::OsStr::new("fixture"))
+        );
         assert_eq!(first_path.file_name(), second_path.file_name());
         assert!(
             first_path
@@ -607,6 +734,41 @@ mod tests {
                 "NTFS root and volume identities disagree"
             );
         }
+
+        let first_device = device_for_immediate_child(&first_root).unwrap();
+        let second_device = device_for_immediate_child(&second_root).unwrap();
+        assert_ne!(first_device, second_device);
+        let (mut alias, letter) = TemporaryDosAlias::unused().unwrap();
+        let name = alias.name.clone();
+        let alias_path = PathBuf::from(format!("{letter}:\\fixture"));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            alias.push(first_device.clone()).unwrap();
+            assert_eq!(query_dos_device(&name).unwrap(), Some(first_device));
+            verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
+            alias.remove_last().unwrap();
+            assert!(query_dos_device(&name).unwrap().is_none());
+            alias.push(second_device.clone()).unwrap();
+            assert_eq!(query_dos_device(&name).unwrap(), Some(second_device));
+            let remapped = native::open_mft_root(&alias_path).unwrap();
+            assert_eq!(
+                native::file_identity(&remapped).unwrap(),
+                Some(first_object)
+            );
+            assert_eq!(
+                verify_windows_root_path(&first_root, &alias_path, first_object)
+                    .unwrap_err()
+                    .to_string(),
+                "NTFS scan root changed"
+            );
+        }));
+        let cleanup = alias.clear();
+        if let Err(panic) = result {
+            if let Err(error) = cleanup {
+                eprintln!("DOS drive alias cleanup failed: {error}");
+            }
+            std::panic::resume_unwind(panic);
+        }
+        cleanup.unwrap();
     }
 
     #[test]
