@@ -2,6 +2,8 @@ name: zdirstat-telemetry
 
 services:
   spaniel:
+    labels:
+      wud.trigger.docker.local.enabled: "true"
     image: ${ZDIRSTAT_SPANIEL_IMAGE:-ghcr.io/zfogg/spaniel:latest}
     command:
       - --db-path
@@ -18,8 +20,8 @@ services:
       - "127.0.0.1:29463:4317"
     volumes:
       - spaniel-data:/data
-      - ./.spaniel/dashboards:/etc/spaniel/dashboards:ro
-      - ./.spaniel/alerts:/etc/spaniel/alerts:ro
+      - ${ZDIRSTAT_SPANIEL_CONFIG_DIR:-./.spaniel}/dashboards:/etc/spaniel/dashboards:ro
+      - ${ZDIRSTAT_SPANIEL_CONFIG_DIR:-./.spaniel}/alerts:/etc/spaniel/alerts:ro
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
       interval: 10s
