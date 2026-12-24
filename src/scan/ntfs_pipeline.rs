@@ -176,6 +176,8 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     let mut extended_index = None;
     let extended_mft = volume.raw_mft().map_err(io::Error::other)?;
     let mut allocation_inspector = None;
+    #[cfg(windows)]
+    let mut expensive_checks = 0;
     const INDEX_BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16 * 1024).unwrap();
     super::ntfs_parallel_records::visit(
         &references,
@@ -211,6 +213,12 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                 Err(error) => return Err(error),
             };
             let entry = &record.entry;
+            #[cfg(windows)]
+            super::ntfs::poll_expensive_verification(
+                &mut expensive_checks,
+                entry.is_sparse || entry.is_compressed,
+                || publish(Event::Processed(ScanOutput::Progress)),
+            )?;
             let evidence = super::ntfs::batched_evidence(
                 &extended_mft,
                 entry,

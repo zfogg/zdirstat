@@ -192,6 +192,8 @@ pub(super) fn collect(
     let total = stream.record_count();
     let mut entries = Vec::<RawMftEntry>::new();
     let mut allocation_inspector = None;
+    #[cfg(windows)]
+    let mut expensive_checks = 0;
     let mut evidence = Vec::new();
     let mut extensions = Vec::new();
     let mut unaccounted_count = 0u64;
@@ -240,6 +242,12 @@ pub(super) fn collect(
         } else {
             super::ntfs::reserve_record_batch(&mut entries, 1)?;
             evidence.try_reserve(1).map_err(io::Error::other)?;
+            #[cfg(windows)]
+            super::ntfs::poll_expensive_verification(
+                &mut expensive_checks,
+                entry.is_sparse || entry.is_compressed,
+                || progress(processed - 1, total),
+            )?;
             evidence.push(super::ntfs::batched_evidence(
                 mft,
                 &entry,

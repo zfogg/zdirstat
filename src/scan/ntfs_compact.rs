@@ -449,6 +449,8 @@ pub(super) fn collect(
     };
     let mut extensions = Vec::new();
     let mut allocation_inspector = None;
+    #[cfg(windows)]
+    let mut expensive_checks = 0;
     let mut processed = 0u64;
     let ranges = ranges.unwrap_or_else(|| std::iter::once(0..total).collect());
     for number in ranges.into_iter().flatten() {
@@ -495,6 +497,12 @@ pub(super) fn collect(
             }
             reserve_growth(&mut records.bases, 1)?;
             *position = records.bases.len();
+            #[cfg(windows)]
+            super::ntfs::poll_expensive_verification(
+                &mut expensive_checks,
+                entry.is_sparse || entry.is_compressed,
+                || progress(processed - 1, total),
+            )?;
             let evidence = super::ntfs::batched_evidence(
                 mft,
                 &entry,
@@ -567,6 +575,8 @@ where
     };
     let mut extensions = Vec::new();
     let mut allocation_inspector = None;
+    #[cfg(windows)]
+    let mut expensive_checks = 0;
     let mut processed = 0u64;
     super::ntfs_parallel_full::visit(
         total,
@@ -614,6 +624,12 @@ where
                 }
                 reserve_growth(&mut records.bases, 1)?;
                 *position = records.bases.len();
+                #[cfg(windows)]
+                super::ntfs::poll_expensive_verification(
+                    &mut expensive_checks,
+                    entry.is_sparse || entry.is_compressed,
+                    || progress(processed - 1, total),
+                )?;
                 let evidence = super::ntfs::batched_evidence(
                     mft,
                     &entry,

@@ -126,6 +126,51 @@ pub(crate) struct MftInspector {
     cluster_size: u64,
 }
 
+/// Poll cancellation at most sixteen expensive allocation checks apart.
+#[cfg(windows)]
+pub(super) fn poll_expensive_verification(
+    counter: &mut u8,
+    expensive: bool,
+    poll: impl FnOnce() -> std::ops::ControlFlow<()>,
+) -> io::Result<()> {
+    if expensive {
+        if *counter == 0 && poll().is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "NTFS scan cancelled",
+            ));
+        }
+        *counter = (*counter + 1) % 16;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, windows))]
+mod expensive_verification_tests {
+    use super::poll_expensive_verification;
+    use std::ops::ControlFlow;
+
+    #[test]
+    fn cancellation_is_checked_before_each_batch_of_expensive_verifications() {
+        let mut counter = 0;
+        let mut polls = 0;
+        for _ in 0..16 {
+            poll_expensive_verification(&mut counter, true, || {
+                polls += 1;
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            poll_expensive_verification(&mut counter, false, || panic!("ordinary record polled"))
+                .unwrap();
+        }
+        assert_eq!(polls, 1);
+        let error =
+            poll_expensive_verification(&mut counter, true, || ControlFlow::Break(())).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(counter, 0);
+    }
+}
+
 #[cfg(all(test, windows))]
 type BatchInspectionHook = Box<dyn FnMut(&mut RawMftEntry) -> io::Result<()>>;
 #[cfg(all(test, windows))]
