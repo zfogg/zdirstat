@@ -773,6 +773,13 @@ pub struct PagedDirectoryLayout {
     remainder_dominates: bool,
 }
 
+impl PagedDirectoryLayout {
+    /// Whether nested children would be expanded by the standard treemap.
+    pub fn expands_nested(&self) -> bool {
+        self.partition_parts > 1 && !self.remainder_dominates
+    }
+}
+
 /// A bounded projection of the entries actually painted by a staged map.
 /// It is not a complete snapshot and cannot enumerate grouped members.
 pub struct PagedTreeLayout {
@@ -789,6 +796,34 @@ pub struct StagedTreeLimits {
     pub max_retained: usize,
 }
 
+/// Supplies all direct children from one stable source generation.
+/// Implementations must reject duplicate identities and paths, preserve the
+/// parent relationship, propagate visitor errors immediately, and fail if
+/// their generation changes between visits. Equal counts and byte totals do
+/// not establish that two visits observed the same entries.
+/// Potentially blocking implementations must run outside the UI thread.
+pub trait MapDirectorySource {
+    fn visit_children(
+        &self,
+        directory: &crate::index::IndexedEntry,
+        cancel: &dyn Fn() -> bool,
+        visit: &mut dyn FnMut(crate::index::IndexedEntry) -> Result<(), crate::index::Error>,
+    ) -> Result<(), crate::index::Error>;
+}
+
+/// A directory and its fixed age reference for a streamed map pass.
+pub struct SourceDirectory<'a> {
+    pub directory: crate::index::IndexedEntry,
+    pub reference_at: std::time::SystemTime,
+    pub source: &'a dyn MapDirectorySource,
+    pub max_children: u32,
+}
+
+struct DirectoryContext {
+    directory: crate::index::IndexedEntry,
+    reference_at: std::time::SystemTime,
+}
+
 struct TreeWalk<'a> {
     limits: StagedTreeLimits,
     cancel: &'a dyn Fn() -> bool,
@@ -801,13 +836,15 @@ enum DirectorySource<'a> {
         read: &'a crate::index::Read,
         root: &'a std::path::Path,
     },
+    External(&'a dyn MapDirectorySource),
 }
 
 struct DirectoryInput<'a> {
-    context: crate::index::treemap_stage::TreemapContext,
+    context: DirectoryContext,
     metric: ByteMetric,
     totals: crate::index::treemap_stage::TreemapTotals,
     source: DirectorySource<'a>,
+    child_count: u32,
 }
 
 impl<'a> DirectoryInput<'a> {
@@ -815,12 +852,16 @@ impl<'a> DirectoryInput<'a> {
         stage: &'a crate::index::treemap_stage::TreemapStage,
     ) -> Result<Self, crate::index::Error> {
         Ok(Self {
-            context: stage.context().clone(),
+            context: DirectoryContext {
+                directory: stage.context().directory.clone(),
+                reference_at: stage.context().reference_at,
+            },
             metric: stage.metric(),
             totals: stage
                 .totals()
                 .ok_or(crate::index::Error::Invalid("treemap stage is incomplete"))?,
             source: DirectorySource::Staged(stage),
+            child_count: stage.progress().processed,
         })
     }
 
@@ -829,6 +870,39 @@ impl<'a> DirectoryInput<'a> {
         cancel: &dyn Fn() -> bool,
         visit: &mut dyn FnMut(crate::index::IndexedEntry) -> Result<(), crate::index::Error>,
     ) -> Result<(), crate::index::Error> {
+        if let DirectorySource::External(source) = &self.source {
+            let mut count = 0_u32;
+            let mut totals = crate::index::treemap_stage::TreemapTotals {
+                weight: 0,
+                unknown_children: 0,
+            };
+            source.visit_children(&self.context.directory, cancel, &mut |row| {
+                validate_source_child(&self.context.directory, &row, cancel)?;
+                count = count
+                    .checked_add(1)
+                    .ok_or(crate::index::Error::Invalid("treemap child count overflow"))?;
+                if count > self.child_count {
+                    return Err(crate::index::Error::Invalid(
+                        "treemap source changed between passes",
+                    ));
+                }
+                totals.observe(row.entry.subtree_bytes.get(self.metric))?;
+                visit(row)
+            })?;
+            if cancel() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "treemap ordering cancelled",
+                )
+                .into());
+            }
+            if count != self.child_count || totals != self.totals {
+                return Err(crate::index::Error::Invalid(
+                    "treemap source changed between passes",
+                ));
+            }
+            return Ok(());
+        }
         let mut after = None;
         loop {
             if cancel() {
@@ -853,6 +927,7 @@ impl<'a> DirectoryInput<'a> {
                     };
                     (rows, next)
                 }
+                DirectorySource::External(_) => unreachable!("external source returned above"),
             };
             for row in rows {
                 if cancel() {
@@ -880,10 +955,7 @@ impl<'a> DirectoryInput<'a> {
         max_children: u32,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Self, crate::index::Error> {
-        use crate::index::{
-            Error,
-            treemap_stage::{TreemapContext, TreemapTotals},
-        };
+        use crate::index::{Error, treemap_stage::TreemapTotals};
         if max_children == 0 {
             return Err(Error::Invalid("treemap stage limit must be positive"));
         }
@@ -893,12 +965,11 @@ impl<'a> DirectoryInput<'a> {
         if entry.entry.kind != EntryKind::Directory {
             return Err(Error::Invalid("treemap target is not a directory"));
         }
-        let context = TreemapContext {
+        let context = DirectoryContext {
             directory: entry,
             reference_at: read
                 .root_reference(root)?
                 .ok_or(Error::Invalid("treemap root has no reference time"))?,
-            revision: read.watermark(),
         };
         let mut input = Self {
             context,
@@ -908,6 +979,7 @@ impl<'a> DirectoryInput<'a> {
                 unknown_children: 0,
             },
             source: DirectorySource::Pinned { read, root },
+            child_count: 0,
         };
         let mut totals = input.totals;
         let mut count = 0_u32;
@@ -925,8 +997,81 @@ impl<'a> DirectoryInput<'a> {
             totals.observe(row.entry.subtree_bytes.get(metric))
         })?;
         input.totals = totals;
+        input.child_count = count;
         Ok(input)
     }
+
+    fn external(
+        source: SourceDirectory<'a>,
+        metric: ByteMetric,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Self, crate::index::Error> {
+        use crate::index::{Error, treemap_stage::TreemapTotals};
+        if source.max_children == 0 || source.directory.entry.kind != EntryKind::Directory {
+            return Err(Error::Invalid("invalid streamed treemap directory"));
+        }
+        let mut totals = TreemapTotals {
+            weight: 0,
+            unknown_children: 0,
+        };
+        let mut count = 0_u32;
+        source
+            .source
+            .visit_children(&source.directory, cancel, &mut |row| {
+                validate_source_child(&source.directory, &row, cancel)?;
+                count = count
+                    .checked_add(1)
+                    .ok_or(Error::Invalid("treemap child count overflow"))?;
+                if count > source.max_children {
+                    return Err(Error::LimitExceeded {
+                        operation: "treemap ordering",
+                        limit: source.max_children,
+                        unit: "entries",
+                    });
+                }
+                totals.observe(row.entry.subtree_bytes.get(metric))
+            })?;
+        if cancel() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "treemap ordering cancelled",
+            )
+            .into());
+        }
+        Ok(Self {
+            context: DirectoryContext {
+                directory: source.directory,
+                reference_at: source.reference_at,
+            },
+            metric,
+            totals,
+            source: DirectorySource::External(source.source),
+            child_count: count,
+        })
+    }
+}
+
+fn validate_source_child(
+    parent: &crate::index::IndexedEntry,
+    row: &crate::index::IndexedEntry,
+    cancel: &dyn Fn() -> bool,
+) -> Result<(), crate::index::Error> {
+    if cancel() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "treemap ordering cancelled",
+        )
+        .into());
+    }
+    if row.entry.id == parent.entry.id
+        || row.entry.parent != Some(parent.entry.id)
+        || row.entry.path.parent() != Some(parent.entry.path.as_path())
+    {
+        return Err(crate::index::Error::Invalid(
+            "treemap source returned an invalid child",
+        ));
+    }
+    Ok(())
 }
 
 impl Treemap {
@@ -1225,6 +1370,56 @@ impl Treemap {
             cancel,
             false,
         )
+    }
+
+    /// Lay out an arbitrary stable paged source using bounded selection.
+    /// The source is visited twice and must fence both visits to one generation.
+    pub fn layout_source_directory(
+        &self,
+        source: SourceDirectory<'_>,
+        request: LayoutRequest,
+        max_retained: usize,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<PagedDirectoryLayout, crate::index::Error> {
+        if source.directory.entry.id != request.root {
+            return Err(crate::index::Error::Invalid(
+                "treemap source root differs from request",
+            ));
+        }
+        let bounds = request.bounds;
+        if ![
+            bounds.left,
+            bounds.top,
+            bounds.right,
+            bounds.bottom,
+            bounds.width(),
+            bounds.height(),
+            bounds.width() * bounds.height(),
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+            || bounds.width() < 0.0
+            || bounds.height() < 0.0
+        {
+            return Err(crate::index::Error::Invalid(
+                "invalid staged treemap bounds",
+            ));
+        }
+        if max_retained == 0 || self.min_width * self.min_height <= 0.0 {
+            return Err(crate::index::Error::Invalid(
+                "staged treemap requires a positive footprint and retention limit",
+            ));
+        }
+        if cancel() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "treemap ordering cancelled",
+            )
+            .into());
+        }
+        let metric = effective_metric(&source.directory.entry, request.metric);
+        let input = DirectoryInput::external(source, metric, cancel)?;
+        self.layout_staged_directory_inner(&input, request, max_retained, cancel, false)
     }
 
     fn layout_staged_directory_inner(
@@ -1713,6 +1908,99 @@ mod lazy_age_tests {
         assert!(
             treemap
                 .layout_staged_directory(&stage, request, 1, &|| false)
+                .is_err()
+        );
+        struct Source<'a> {
+            read: &'a crate::index::Read,
+            root: &'a std::path::Path,
+            calls: std::cell::Cell<usize>,
+            change_second_pass: bool,
+        }
+        impl MapDirectorySource for Source<'_> {
+            fn visit_children(
+                &self,
+                directory: &crate::index::IndexedEntry,
+                cancel: &dyn Fn() -> bool,
+                visit: &mut dyn FnMut(
+                    crate::index::IndexedEntry,
+                ) -> Result<(), crate::index::Error>,
+            ) -> Result<(), crate::index::Error> {
+                let call = self.calls.get();
+                self.calls.set(call + 1);
+                let mut after = None;
+                loop {
+                    let rows =
+                        self.read
+                            .children_after(self.root, directory.entry.id, after, 256)?;
+                    let len = rows.len();
+                    after = rows.last().map(|row| row.entry.id);
+                    for (index, row) in rows.into_iter().enumerate() {
+                        if cancel() {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "cancelled",
+                            )
+                            .into());
+                        }
+                        if self.change_second_pass && call == 1 && after.is_some() && index == 0 {
+                            continue;
+                        }
+                        visit(row)?;
+                    }
+                    if len < 256 {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let read = index.read().unwrap();
+        let source = Source {
+            read: &read,
+            root: &root,
+            calls: std::cell::Cell::new(0),
+            change_second_pass: false,
+        };
+        let streamed = Treemap::with_minimum_footprint(1, 1)
+            .one_level()
+            .layout_source_directory(
+                SourceDirectory {
+                    directory: stage.context().directory.clone(),
+                    reference_at: stage.context().reference_at,
+                    source: &source,
+                    max_children: 600,
+                },
+                request,
+                600,
+                &|| false,
+            )
+            .unwrap();
+        let expected = Treemap::with_minimum_footprint(1, 1)
+            .one_level()
+            .layout_staged_directory(&stage, request, 600, &|| false)
+            .unwrap();
+        assert_eq!(geometry(&streamed.layout), geometry(&expected.layout));
+        assert_eq!(streamed.expands_nested(), expected.expands_nested());
+        let changed = Source {
+            read: &read,
+            root: &root,
+            calls: std::cell::Cell::new(0),
+            change_second_pass: true,
+        };
+        assert!(
+            Treemap::with_minimum_footprint(1, 1)
+                .one_level()
+                .layout_source_directory(
+                    SourceDirectory {
+                        directory: stage.context().directory.clone(),
+                        reference_at: stage.context().reference_at,
+                        source: &changed,
+                        max_children: 600
+                    },
+                    request,
+                    600,
+                    &|| false,
+                )
                 .is_err()
         );
     }

@@ -14,7 +14,8 @@ pub use terminal::{
 };
 pub(crate) use treemap::effective_metric;
 pub use treemap::{
-    LayoutError, PagedDirectoryLayout, PagedTreeLayout, StagedTreeLimits, TileDetails, Treemap,
+    LayoutError, MapDirectorySource, PagedDirectoryLayout, PagedTreeLayout, SourceDirectory,
+    StagedTreeLimits, TileDetails, Treemap,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
