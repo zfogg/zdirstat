@@ -2,7 +2,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
-    io,
+    fmt, io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
@@ -25,6 +25,17 @@ use windows_sys::Win32::Storage::FileSystem::{
 const MAX_RENAMES: usize = 4096;
 const MAX_PAGES: usize = 4;
 const OBJECT_HINT: &str = "zdirstat-usn-object-v1:";
+
+#[derive(Debug)]
+struct UnresolvedJournalEntry;
+
+impl fmt::Display for UnresolvedJournalEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("cannot resolve journal entry")
+    }
+}
+
+impl std::error::Error for UnresolvedJournalEntry {}
 
 pub(super) fn object_hint(event: &Event) -> Option<(crate::snapshot::ObjectId, u64)> {
     let value = event.info()?.strip_prefix(OBJECT_HINT)?;
@@ -60,6 +71,23 @@ struct Events {
 }
 
 impl Events {
+    /// A single unresolvable path loses scope and rename evidence, but the
+    /// journal itself remains usable. Invalidate the whole root before
+    /// processing subsequent records and discard any unmatched rename halves.
+    fn recover_unresolved(&mut self, root: &Path, error: io::Error) -> io::Result<Option<Event>> {
+        if !error
+            .get_ref()
+            .is_some_and(|source| source.is::<UnresolvedJournalEntry>())
+        {
+            return Err(error);
+        }
+        self.old_names.clear();
+        Ok(Some(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(root.to_owned()),
+        ))
+    }
+
     fn outside_scope(&self, root: &Path, path: Option<&Path>, reason: Reason, id: u128) -> bool {
         path.is_some_and(|path| !path.starts_with(root))
             && !(reason.contains(Reason::RENAME_NEW_NAME) && self.old_names.contains_key(&id))
@@ -201,7 +229,7 @@ impl Events {
         if reason.bits() & !(relevant | Reason::CLOSE).bits() != 0 {
             return Err(io::Error::other("unsupported journal change reason"));
         }
-        let path = path.ok_or_else(|| io::Error::other("cannot resolve journal entry"))?;
+        let path = path.ok_or_else(|| io::Error::other(UnresolvedJournalEntry))?;
         // CLOSE repeats reasons accumulated over the lifetime of a handle. A
         // rename in that summary is not another half of a rename pair. Its
         // earlier records may predate this watcher, so reconcile the root.
@@ -404,18 +432,18 @@ impl JournalWatch {
                     // retains its old parent, needed for directory moves.
                     let _old_name = self.journal.match_rename(record);
                 }
-                let event = self
-                    .events
-                    .translate_scoped(
-                        &self.root,
-                        reason,
-                        record.file_id.as_u128(),
-                        record.file_attributes,
-                        path,
-                        &excluded,
-                        &|path, id| Self::verified_link_count(path, id, self.root_volume),
-                    )
-                    .inspect_err(|_| {
+                let translated = self.events.translate_scoped(
+                    &self.root,
+                    reason,
+                    record.file_id.as_u128(),
+                    record.file_attributes,
+                    path,
+                    &excluded,
+                    &|path, id| Self::verified_link_count(path, id, self.root_volume),
+                );
+                let event = match translated {
+                    Ok(event) => event,
+                    Err(error) => self.events.recover_unresolved(&self.root, error).inspect_err(|_| {
                         // Do not log filenames or identifiers. The reason and
                         // attributes distinguish unresolvable deletion, rename,
                         // and metadata records without weakening invalidation.
@@ -423,7 +451,8 @@ impl JournalWatch {
                             "zdirstat: NTFS journal record rejected (reason={:#x}, attributes={:#x}, path_resolved={resolved})",
                             reason.bits(), record.file_attributes
                         );
-                    })?;
+                    })?,
+                };
                 if let Some(event) = event {
                     visit(event);
                 }
@@ -737,6 +766,49 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn unresolvable_record_invalidates_root_without_losing_the_watcher() {
+        let root = Path::new(r"C:\watched");
+        let mut events = Events::default();
+        events.old_names.insert(42, root.join("old"));
+        let error = events
+            .translate_scoped(
+                root,
+                Reason::FILE_DELETE,
+                1,
+                0,
+                None,
+                &|_| false,
+                &|_, _| None,
+            )
+            .unwrap_err();
+        let event = events.recover_unresolved(root, error).unwrap().unwrap();
+        assert_eq!(event.paths, [root.to_owned()]);
+        assert_eq!(
+            event.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        );
+        assert!(events.old_names.is_empty());
+        assert!(
+            events
+                .recover_unresolved(root, io::Error::other("journal failure"))
+                .is_err()
+        );
+        let next = events
+            .translate_scoped(
+                root,
+                Reason::FILE_CREATE,
+                2,
+                0,
+                Some(root.join("new")),
+                &|_| false,
+                &|_, _| None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.paths, [root.join("new")]);
     }
 
     #[test]

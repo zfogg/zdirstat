@@ -596,6 +596,28 @@ mod tests {
     use super::*;
     use notify::event::CreateKind;
 
+    #[test]
+    fn whole_root_reconciliation_invalidates_hints_but_keeps_watcher_usable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let pending = Arc::new(PendingChanges::new(&root));
+        let state = State {
+            pending: Some(pending.clone()),
+            ..State::default()
+        };
+        state.record(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Any,
+        )))
+        .add_path(root.to_owned())));
+        assert_eq!(state.generation().unwrap(), 1);
+        assert!(pending.drain().is_none());
+        state.record(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("later"))
+        ));
+        assert_eq!(state.generation().unwrap(), 2);
+        assert!(pending.drain().unwrap().paths.contains(&root.join("later")));
+    }
+
     #[cfg(windows)]
     #[test]
     fn journal_hints_report_changes_and_invalidate_on_read_failure() {
