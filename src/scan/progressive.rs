@@ -77,6 +77,294 @@ pub struct LoadingScan {
     worker: Option<JoinHandle<()>>,
 }
 
+/// A filesystem scan that publishes bounded root pages. The final snapshot
+/// comes from the scanner itself.
+pub struct LoadingScanSource {
+    pub root: PathBuf,
+    pub ntfs_mft: bool,
+    pub allow_partial_root: bool,
+    pub apparent_only: bool,
+}
+
+/// A memory-only preview omits file sizes when identity or its budget is unavailable.
+pub const MEMORY_PREVIEW_PARTIAL_MESSAGE: &str = super::root_preview::PARTIAL_MESSAGE;
+
+enum ScanPreview {
+    Disk(Box<crate::index::preview::PreviewIndex>),
+    Memory(Box<super::root_preview::RootPreview>),
+}
+
+impl ScanPreview {
+    fn new(root: &std::path::Path) -> io::Result<Self> {
+        let parent = crate::index::preview::PreviewIndex::default_staging_parent()?;
+        if preview_is_inside_root(root, &parent)? {
+            return Ok(Self::Memory(Box::new(
+                super::root_preview::RootPreview::new(root.to_owned()),
+            )));
+        }
+        let preview = crate::index::preview::PreviewIndex::new(root.to_owned())?;
+        if preview_is_inside_root(root, &preview.database())? {
+            return Ok(Self::Memory(Box::new(
+                super::root_preview::RootPreview::new(root.to_owned()),
+            )));
+        }
+        Ok(Self::Disk(Box::new(preview)))
+    }
+
+    fn accept(&mut self, event: ScanEvent<'_>) -> io::Result<bool> {
+        match self {
+            Self::Disk(preview) => {
+                preview.accept(event)?;
+                Ok(true)
+            }
+            Self::Memory(preview) => preview.accept(event),
+        }
+    }
+
+    fn snapshot(&mut self, generation: u64) -> io::Result<Option<Snapshot>> {
+        match self {
+            Self::Disk(preview) => preview.root_snapshot(generation),
+            Self::Memory(preview) => preview.snapshot(),
+        }
+    }
+}
+
+fn preview_is_inside_root(root: &std::path::Path, database: &std::path::Path) -> io::Result<bool> {
+    let root = std::fs::canonicalize(root)?;
+    let database = std::fs::canonicalize(database)?;
+    #[cfg(windows)]
+    {
+        let root = PathBuf::from(dunce::simplified(&root).to_string_lossy().to_lowercase());
+        let database = PathBuf::from(
+            dunce::simplified(&database)
+                .to_string_lossy()
+                .to_lowercase(),
+        );
+        Ok(database.starts_with(root))
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(database.starts_with(root))
+    }
+}
+
+impl crate::loading::SnapshotSource for LoadingScanSource {
+    fn load(
+        &mut self,
+        progress: &dyn crate::loading::LoadingReporter,
+        _: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
+    ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        self.load_with_invalidation(progress, &mut |_| ControlFlow::Continue(()))
+    }
+
+    fn load_with_invalidation(
+        &mut self,
+        progress: &dyn crate::loading::LoadingReporter,
+        publish: &mut dyn FnMut(Option<Snapshot>) -> ControlFlow<()>,
+    ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+        let result = self.run(progress, publish);
+        if result.is_err() {
+            let _ = publish(None);
+        }
+        result.map_err(Into::into)
+    }
+}
+
+impl LoadingScanSource {
+    fn run(
+        &self,
+        progress: &dyn crate::loading::LoadingReporter,
+        publish: &mut dyn FnMut(Option<Snapshot>) -> ControlFlow<()>,
+    ) -> io::Result<Snapshot> {
+        use crate::{
+            flow::{InputFlowThrottle, TimedGate},
+            loading::{LoadingKind, LoadingProgress},
+        };
+        if progress.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+        let mut preview = ScanPreview::new(&self.root)?;
+        if progress.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+        let scan = LoadingScan::start_with_apparent(
+            self.root.clone(),
+            self.ntfs_mft,
+            self.apparent_only,
+            4096,
+        );
+        let mut gate = TimedGate::new(Duration::from_millis(500), std::time::Instant::now());
+        let mut generation = 0;
+        let mut found = 0u64;
+        let mut sized = 0u64;
+        let mut invalid = false;
+        loop {
+            if progress.is_cancelled() {
+                scan.cancel();
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+            }
+            let event = match scan.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if gate.take_ready(std::time::Instant::now())
+                        && let Some(snapshot) = preview.snapshot(generation)?
+                        && publish(Some(snapshot)).is_break()
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "scan preview cancelled",
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(io::Error::other("scan worker stopped before completion"));
+                }
+            };
+            let borrowed = match &event {
+                LoadingEvent::Reset { generation: next } => {
+                    generation = *next;
+                    found = 0;
+                    sized = 0;
+                    preview = ScanPreview::new(&self.root)?;
+                    invalid = false;
+                    if publish(None).is_break() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "scan preview cancelled",
+                        ));
+                    }
+                    progress.set_progress(LoadingProgress {
+                        kind: LoadingKind::Files,
+                        completed: 0,
+                        total: Some(0),
+                    });
+                    None
+                }
+                LoadingEvent::Records {
+                    generation: current,
+                    completed,
+                    total,
+                    ..
+                } if *current == generation => {
+                    progress.set_progress(LoadingProgress {
+                        kind: LoadingKind::Mft,
+                        completed: *completed,
+                        total: *total,
+                    });
+                    None
+                }
+                LoadingEvent::FileFound {
+                    generation: current,
+                } if *current == generation => {
+                    found = found.saturating_add(1);
+                    progress.set_progress(LoadingProgress {
+                        kind: LoadingKind::Files,
+                        completed: sized,
+                        total: Some(found.max(sized)),
+                    });
+                    Some(ScanEvent::FileFound)
+                }
+                LoadingEvent::DiscoveryFinished {
+                    generation: current,
+                } if *current == generation => Some(ScanEvent::DiscoveryFinished),
+                LoadingEvent::Observation {
+                    generation: current,
+                    observation,
+                } if *current == generation => {
+                    if observation.kind == crate::snapshot::EntryKind::File {
+                        sized = sized.saturating_add(1);
+                    }
+                    progress.set_progress(LoadingProgress {
+                        kind: LoadingKind::Files,
+                        completed: sized,
+                        total: Some(found.max(sized)),
+                    });
+                    Some(ScanEvent::Observed(observation))
+                }
+                LoadingEvent::Issue {
+                    generation: current,
+                    issue,
+                } if *current == generation => {
+                    if issue.kind == io::ErrorKind::PermissionDenied
+                        && (!self.allow_partial_root || issue.path == self.root)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!("{:?}: {}", issue.path, issue.message),
+                        ));
+                    }
+                    Some(ScanEvent::Issue(issue))
+                }
+                LoadingEvent::DirectoryFinished {
+                    generation: current,
+                    path,
+                    coverage,
+                } if *current == generation => Some(ScanEvent::DirectoryFinished {
+                    path,
+                    coverage: *coverage,
+                }),
+                _ => None,
+            };
+            if let Some(event) = borrowed {
+                let changed = matches!(
+                    event,
+                    ScanEvent::Observed(_)
+                        | ScanEvent::DirectoryFinished { .. }
+                        | ScanEvent::Issue(_)
+                );
+                let valid = preview.accept(event)?;
+                if !valid && !invalid {
+                    invalid = true;
+                    if publish(None).is_break() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "scan preview cancelled",
+                        ));
+                    }
+                }
+                if changed {
+                    gate.changed();
+                }
+                if gate.take_ready(std::time::Instant::now())
+                    && let Some(snapshot) = preview.snapshot(generation)?
+                    && publish(Some(snapshot)).is_break()
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "scan preview cancelled",
+                    ));
+                }
+            }
+            if let LoadingEvent::Finished {
+                generation: current,
+                result,
+            } = event
+                && current == generation
+            {
+                let snapshot = result?;
+                if let Some(issue) = snapshot.issues().iter().find(|issue| {
+                    issue.kind == io::ErrorKind::PermissionDenied
+                        && (!self.allow_partial_root || issue.path == self.root)
+                }) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("{:?}: {}", issue.path, issue.message),
+                    ));
+                }
+                if snapshot.root().kind != crate::snapshot::EntryKind::Directory {
+                    return Err(io::Error::other(
+                        "the resolved root changed before scanning",
+                    ));
+                }
+                progress.finish();
+                return Ok(snapshot);
+            }
+        }
+    }
+}
+
 fn send(
     sender: &SyncSender<LoadingEvent>,
     cancelled: &AtomicBool,
@@ -99,6 +387,15 @@ fn send(
 
 impl LoadingScan {
     pub fn start(root: PathBuf, ntfs_mft: bool, capacity: usize) -> Self {
+        Self::start_with_apparent(root, ntfs_mft, false, capacity)
+    }
+
+    pub fn start_with_apparent(
+        root: PathBuf,
+        ntfs_mft: bool,
+        apparent_only: bool,
+        capacity: usize,
+    ) -> Self {
         let (sender, receiver) = mpsc::sync_channel(capacity.max(1));
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
@@ -204,6 +501,7 @@ impl LoadingScan {
                 };
                 match DustSnapshotProvider.dust_try_open_progressive(
                     &root,
+                    !apparent_only,
                     &worker_cancelled,
                     &progress,
                 ) {
@@ -259,6 +557,107 @@ impl Drop for LoadingScan {
 mod tests {
     use super::*;
     use crate::snapshot::EntryKind;
+
+    #[test]
+    fn staging_guard_detects_a_database_under_the_scan_root() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        let nested = root.join("temporary");
+        std::fs::create_dir_all(&nested).unwrap();
+        let inside = nested.join("preview.db");
+        let outside = fixture.path().join("other.db");
+        std::fs::write(&inside, []).unwrap();
+        std::fs::write(&outside, []).unwrap();
+        assert!(preview_is_inside_root(&root, &root).unwrap());
+        assert!(preview_is_inside_root(&root, &inside).unwrap());
+        assert!(!preview_is_inside_root(&root, &outside).unwrap());
+    }
+
+    #[test]
+    fn local_scan_source_publishes_provisional_pages_and_final_snapshot() {
+        use crate::loading::{LoadingKind, LoadingTracker, SnapshotSource};
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir(root.join("nested")).unwrap();
+        std::fs::write(root.join("nested/file"), b"hello").unwrap();
+        let mut source = LoadingScanSource {
+            root: root.clone(),
+            ntfs_mft: false,
+            allow_partial_root: false,
+            apparent_only: false,
+        };
+        let tracker = LoadingTracker::new(LoadingKind::Files);
+        let mut frames = Vec::new();
+        let snapshot = source
+            .load_with_invalidation(&tracker, &mut |frame| {
+                if let Some(frame) = frame {
+                    frames.push(frame);
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(!frames.is_empty());
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame.root().coverage != Coverage::Complete)
+        );
+        assert!(
+            snapshot
+                .entries()
+                .any(|entry| entry.path == root.join("nested/file"))
+        );
+    }
+
+    #[test]
+    fn local_scan_source_cancels_when_preview_is_rejected() {
+        use crate::loading::{LoadingKind, LoadingTracker, SnapshotSource};
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let mut source = LoadingScanSource {
+            root,
+            ntfs_mft: false,
+            allow_partial_root: false,
+            apparent_only: false,
+        };
+        let tracker = LoadingTracker::new(LoadingKind::Files);
+        let error = source
+            .load_with_invalidation(&tracker, &mut |frame| {
+                if frame.is_some() {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+    }
+
+    #[test]
+    fn local_scan_source_honors_cooperative_cancellation() {
+        use crate::loading::{LoadingKind, LoadingTracker, SnapshotSource};
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let tracker = LoadingTracker::with_cancellation(LoadingKind::Files, cancelled.clone());
+        let mut source = LoadingScanSource {
+            root,
+            ntfs_mft: false,
+            allow_partial_root: false,
+            apparent_only: false,
+        };
+        let error = source
+            .load_with_invalidation(&tracker, &mut |frame| {
+                if frame.is_some() {
+                    cancelled.store(true, Ordering::Release);
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+    }
 
     #[test]
     fn bounded_dust_stream_reports_parent_first_preview_and_completion() {

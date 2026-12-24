@@ -84,6 +84,51 @@ The Make runners use nightly libtest for `--shuffle`, request pretty output, and
 
 The [M1 performance baseline](m1-performance.md) has workloads for the production scanner, first map and interactive terminal transport.
 
+`uv run tests/local_loading_console.py BINARY` checks that an in-process walk
+opens the TUI immediately and displays a partial map with file counts and
+changing UTF-8 animation frames before scanning finishes. It uses a temporary
+fixture and does not connect to the managed service. An optional second argument
+sets the number of small files (1–1200) for a constrained host. The earlier
+Windows-specific entry point remains available.
+`uv run tests/process_logging_console.py BINARY` verifies CLI and TUI PID-named
+logs and clean exit messages in an isolated temporary log directory.
+`uv run tests/windows_index_loading_console.py target/debug/zdirstat.exe`
+checks CLI and TUI loading animations for an existing index, both directly and
+through a real local service. It uses a temporary SQLite lock and a delayed
+loopback proxy to make loading visible, and verifies intermediate download-byte
+counts; it is not a performance benchmark.
+`uv run tests/windows_live_subdirectory.py target/debug/zdirstat.exe` uses a
+temporary server and observes its loopback traffic to check that live TUI
+subdirectories request refresh while `--indexed` remains read-only.
+`uv run tests/managed_live_console.py BINARY ENDPOINT ROOT` connects a TUI to
+an already-running managed service and checks file creation, resize, rename, and
+deletion. Use a disposable indexed root containing `sample.txt`; the test creates
+and removes `managed-live-update.bin` and `managed-live-renamed.bin` and refuses
+to overwrite an existing file.
+`uv run tests/separate_index_server_smoke.py BINARY --preview --reconnect`
+exercises separate indexer/server live updates, forced refresh, and recovery.
+On a fixture volume where raw MFT is unavailable, add `--expect-mft-fallback`
+to request MFT and verify the fallback diagnostic before those checks.
+`uv run tests/live_first_scan_console.py target/debug/zdirstat.exe` (use
+`target/debug/zdirstat` on Unix) checks that a paced first service scan displays progress and a partial TUI map before
+commit, then follows a file created after the handoff. Pass `--subdirectory`
+to exercise the scoped preview and verify that it does not force another scan;
+add `--separate` to run the indexer and server as independent processes,
+`--inject-conflict` to check recovery from a directory revision conflict, or
+`--disconnect-stream` to interrupt and reconnect the preview WebSocket. With
+`--separate --restart-indexer`, it restarts its temporary indexer mid-scan and
+checks the view and later updates recover through the local bridge. Add
+`--small` to use a smaller, more slowly paced tree for constrained hosts, and
+`--expect-catch-up` with `--restart-indexer` to check the rechecking label.
+Adding `--hold-preview-until-catch-up` verifies that label and counts before
+the first committed-page handoff.
+With `--restart-indexer`, `--cli-catch-up` temporarily hides snapshot responses
+through the fixture proxy, then checks the CLI's changing catch-up animation
+and its rendered result after the responses are released.
+On Linux, `python tests/partial_index_probe.py target/debug/zdirstat --automatic`
+checks recovery after a denied directory becomes readable and verifies that
+later changes in that directory are indexed. Run it as a non-root user.
+
 ## Compiler cache
 
 Install sccache on PATH. [Cargo's repository config](../.cargo/config.toml) enables incremental compilation and uses sccache as the rustc wrapper, with `SCCACHE_ALLOW_INCREMENTAL=cache` so eligible incremental crates can also use the shared cache. Reuse the same target directory for subsequent builds. An sccache hit does not populate the incremental directory, so the first rebuild after an edit may be slower. CI sets `RUSTC_WRAPPER` to an empty value to use rustc directly. For a local one-off without sccache, use `RUSTC_WRAPPER= cargo build --locked` in POSIX shells or `$env:RUSTC_WRAPPER = ''; cargo build --locked` in PowerShell 7.5 or later.
@@ -95,6 +140,24 @@ To verify sccache across clean targets, set `CARGO_INCREMENTAL=0` and run `cargo
 `make setup` calls the pinned submodule's `scripts/install.ps1` on Windows and `scripts/install.sh` on POSIX. The installer uses the checkout's effective Git hooks directory. If it reports a conflict, retain the existing hook and follow the installer diagnostic for chaining. The shared hook formats the staged snapshot and keeps unstaged edits separate. Stage your files, then run `git commit` without path arguments.
 
 Run `make format` for repository-wide formatting, `dprint file-paths` to see its coverage, and `make format-check` to verify it. Pinned plugins cover Rust via `rustfmt --edition 2024`, TOML, YAML, Markdown, Python, JSON, and `.gitmodules`. Cargo fmt independently checks Rust. The hook submodule, lockfile, generated images, and build output are excluded. [dprint configuration](https://dprint.dev/config/), [Exec rustfmt setup](https://github.com/dprint/dprint-plugin-exec#example---rustfmt)
+
+## Direct MFT update fixture
+
+On Linux, an NTFS image containing a `sample` directory and the `ntfscp` utility can exercise the provisional file-update reader without mounting the image:
+
+```sh
+ZDIRSTAT_NTFS_TEST_IMAGE=/path/to/fixture.img cargo test --locked --lib observed_file_updates_read_changed_ntfs_image -- --ignored
+```
+
+The test copies the image to a temporary directory before modifying it. Its watcher observes a separate temporary directory, so this verifies the image reader and update pipeline, not live mounted-volume behavior or journal continuity.
+
+The smaller direct-query integration test reads an unmounted, unchanged image containing `sample/hello.txt`. It checks bounded paging and rejects a continuation after a synthetic generation change:
+
+```sh
+ZDIRSTAT_NTFS_TEST_IMAGE=/path/to/fixture.img cargo test --locked --test direct_mft_image -- --ignored
+```
+
+Do not modify or mount the image while this test runs. Its synthetic checkpoint is not evidence of live-volume continuity.
 
 ## M1 contracts and lane handoff
 

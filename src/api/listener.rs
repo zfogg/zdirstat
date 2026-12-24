@@ -42,22 +42,32 @@ pub struct WriterLease {
     _database: Option<File>,
 }
 
+fn create_private_directories(path: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn open_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
 impl WriterLease {
     pub fn acquire(data_dir: &Path) -> io::Result<Self> {
-        let mut create_dir = fs::DirBuilder::new();
-        create_dir.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            create_dir.mode(0o700);
-        }
-        create_dir.create(data_dir)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(data_dir.join("writer.lock"))?;
+        create_private_directories(data_dir)?;
+        let file = open_private_file(&data_dir.join("writer.lock"))?;
         match file.try_lock() {
             Ok(()) => Ok(Self {
                 _files: vec![file],
@@ -74,13 +84,13 @@ impl WriterLease {
     /// Lock both the state directory and the database's canonical parent.
     /// Writers must open the returned path, so SQLite uses one WAL path.
     pub fn acquire_for_index(data_dir: &Path, database: &Path) -> io::Result<(Self, PathBuf)> {
-        fs::create_dir_all(data_dir)?;
+        create_private_directories(data_dir)?;
         let data_dir = dunce::canonicalize(data_dir)?;
         let parent = database
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
+        create_private_directories(parent)?;
         let parent = dunce::canonicalize(parent)?;
         let name = database.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "index file needs a filename")
@@ -104,12 +114,7 @@ impl WriterLease {
         for dir in dirs {
             files.extend(Self::acquire(&dir)?._files);
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&resolved)?;
+        let file = open_private_file(&resolved)?;
         if dunce::canonicalize(&candidate)? != resolved {
             return Err(io::Error::other(
                 "index file changed while acquiring its writer lease",
@@ -428,19 +433,20 @@ impl BoundApi {
     pub async fn serve(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         tokio::pin!(shutdown);
         let mut connections = JoinSet::new();
+        let mut prefer_ipv6 = false;
         let result = loop {
             let incoming = tokio::select! {
                 biased;
                 _ = &mut shutdown => break Ok(()),
                 _ = connections.join_next(), if !connections.is_empty() => continue,
-                incoming = self.ipv4.accept() => incoming,
-                incoming = accept_optional(self.ipv6.as_ref()) => incoming,
+                incoming = accept_fair(&self.ipv4, self.ipv6.as_ref(), prefer_ipv6) => incoming,
             };
             let (stream, _) = match incoming {
                 Ok(incoming) => incoming,
                 Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => continue,
                 Err(error) => break Err(error),
             };
+            prefer_ipv6 = !prefer_ipv6;
             if connections.len() >= 64 {
                 continue;
             }
@@ -472,6 +478,19 @@ impl BoundApi {
     }
 }
 
+async fn accept_fair(
+    ipv4: &TcpListener,
+    ipv6: Option<&TcpListener>,
+    prefer_ipv6: bool,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    tokio::select! {
+        biased;
+        incoming = accept_optional(ipv6), if prefer_ipv6 => incoming,
+        incoming = ipv4.accept() => incoming,
+        incoming = accept_optional(ipv6), if !prefer_ipv6 => incoming,
+    }
+}
+
 async fn accept_optional(listener: Option<&TcpListener>) -> io::Result<(TcpStream, SocketAddr)> {
     match listener {
         Some(listener) => listener.accept().await,
@@ -497,6 +516,59 @@ pub(super) async fn serve_connection(
 #[cfg(test)]
 mod writer_lease_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn new_state_and_custom_database_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let existing = temp.path().join("existing");
+        fs::create_dir(&existing).unwrap();
+        fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+        let state_parent = existing.join("state-parent");
+        let state = state_parent.join("state");
+        let db_parent = existing.join("database-parent");
+        let database_dir = db_parent.join("database");
+        let (_lease, _) =
+            WriterLease::acquire_for_index(&state, &database_dir.join("index.db")).unwrap();
+        for directory in [&state_parent, &state, &db_parent, &database_dir] {
+            assert_eq!(
+                fs::metadata(directory).unwrap().permissions().mode() & 0o077,
+                0,
+                "{directory:?}"
+            );
+        }
+        assert_eq!(
+            fs::metadata(existing).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_database_and_lease_files_are_private_in_existing_shared_directories() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let shared = temp.path().join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        let database = shared.join("index.db");
+        let (_lease, _) = WriterLease::acquire_for_index(&shared, &database).unwrap();
+        let _index = crate::index::Index::open(&database).unwrap();
+        for path in [&database, &shared.join("writer.lock")] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                0,
+                "{path:?}"
+            );
+        }
+        assert_eq!(
+            fs::metadata(shared).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
 
     #[test]
     fn shared_database_parent_excludes_other_writers_and_preserves_state_lock() {
@@ -536,5 +608,36 @@ mod writer_lease_tests {
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read(alias).unwrap(), b"keep me");
+    }
+}
+
+#[cfg(test)]
+mod listener_fairness_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn alternates_ready_ipv4_and_ipv6_listeners() {
+        let ipv4 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let Ok(ipv6) = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await else {
+            return; // IPv6 is optional when the platform has no loopback support.
+        };
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            clients.push(
+                TcpStream::connect(ipv4.local_addr().unwrap())
+                    .await
+                    .unwrap(),
+            );
+            clients.push(
+                TcpStream::connect(ipv6.local_addr().unwrap())
+                    .await
+                    .unwrap(),
+            );
+        }
+        for prefer_ipv6 in [false, true, false, true] {
+            let (_, peer) = accept_fair(&ipv4, Some(&ipv6), prefer_ipv6).await.unwrap();
+            assert_eq!(peer.is_ipv6(), prefer_ipv6);
+        }
+        drop(clients);
     }
 }

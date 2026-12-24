@@ -7,13 +7,28 @@ zdirstat --server 127.0.0.1 --tui /path/to/tree
 zdirstat --server 127.0.0.1 --indexed /path/to/tree
 ```
 
-Use `server --index` to run the indexer alongside the listener. Without `--index`, the server opens an existing database without acquiring a writer lease and follows committed updates from its writer; it cannot request scans itself. Use `--index-file PATH` to select the database. Provisional scan frames are currently available only when the indexer and server run together.
+Use `server --index` to run the indexer alongside the listener. Without `--index`, the server opens an existing database without acquiring a writer lease and follows committed updates from its writer. A separate `zdirstat index` process can supply scan requests, progress, and provisional frames through the local indexer bridge. Use `--index-file PATH` to select the database; both processes must select the same file.
+
+For foreground `index` and `server`, an explicit `--index-file` selects a `.zdirstat-state` directory beside the database for process state. Pass `--data-dir` to place process state elsewhere. Without an explicit database or state directory, both commands use the scope-dependent default.
+
+The database, state directory, and logs are excluded from scans. A scan root cannot be inside its own state or log directory: choose a separate `--data-dir` or log location so excluding internal files does not hide the requested root or its changes.
+
+With `server --index --scan-method mft`, supported roots use the provisional
+direct-MFT source. If it cannot be established, the server uses the walk
+indexer on demand. A separate `index --scan-method mft` process also attempts
+the direct-MFT source and makes its provisional pages and live stream available
+to the server over the authenticated local bridge. For separate processes, the
+server takes configured-root information from the indexer connection. On
+disconnect, those roots lose refresh authority and direct-MFT views must be
+reopened; any committed snapshots remain readable.
 
 Use `--root` repeatedly to allow refreshes of several directories. The working directory is the default
 refresh root. The foreground process scans on demand. A cached open renders the committed snapshot
 and asks the server to catch up. An open without a cached snapshot waits for the first committed scan.
 The indexed TUI opens the same committed map. Live redraw is covered by [#14](https://github.com/zfogg/zdirstat/issues/14).
-Ordinary opens first check the configured service for the requested root and fall back to an in-process scan if it is unavailable. `--indexed` without `--server` reads an existing local database without refreshing; add `--index-file PATH` to choose that database. Without `--indexed`, `--index-file PATH` scans and updates the selected local database. With `--server`, `--indexed` reads the server's existing snapshot without refreshing. `--indexed --refresh-index` forces a full refresh before using the new committed data. Ctrl+C stops the foreground listener.
+Ordinary opens first check the configured service for the requested root and fall back to an in-process scan if it is unavailable. `--indexed` without `--server` reads an existing local database without refreshing; add `--index-file PATH` to choose that database. When MFT mode is selected and no explicit index file or matching default database scope exists, it reads an accessible local NTFS MFT through a socket-free, provisional query worker. It does not refresh an index or silently walk when raw access is unavailable. Without `--indexed`, `--index-file PATH` scans and updates the selected local database. With `--server`, `--indexed` reads the server's existing snapshot without refreshing. `--indexed --refresh-index` forces a full refresh before using the new committed data. Ctrl+C stops the foreground listener.
+
+The local direct-MFT TUI opens directory pages while a separate read-only traversal calculates subtree totals. It shows provisional lower bounds at most twice per second while loading: files with multiple or unknown links count as files but do not contribute bytes until final attribution. The view validates the source and directory identity before publishing a partial update and checks visible observations against the completed traversal before applying final totals. A failed or restarted traversal immediately clears its old provisional directory totals. A protected, disposable disk stage holds traversal identities, observation digests, pending directory paths, evicted directory aggregates, and metadata for objects with multiple or unknown links; it is removed with the view. Directory aggregation and hard-link settlement use bounded memory and require sufficient temporary disk space. After a traversal finishes, directories with usable timestamp evidence carry provisional descendant age summaries; missing or future timestamps retain the partial page-based age view. The TUI does not retain a full per-file snapshot. For a local or server-backed read-only MFT view, a directory that exceeds the bounded in-memory view is re-read into a private temporary provisional index and exposed as pages, with each displayed page pinned and source-checked. Restaging requires temporary disk space and can take time; the handoff restores the nested directory when its identity can be verified and otherwise returns to the scan root. Live-following direct-MFT views also switch to this paged preview at their visible-directory limit. They subscribe before traversal, apply bounded ordered file updates after discovery, and discard and rebuild the preview on stream gaps, identity conflicts, or directory summaries that do not match the staged directory totals. Matching summaries are checked against the pinned preview and do not require a rebuild. A reconnect can return to the scan root. Direct text snapshots retain their separate entry and path limits. This does not write per-file data to a persistent index or establish an atomic live-volume snapshot.
 
 The foreground state directory defaults to `$XDG_STATE_HOME/zdirstat/foreground` (or
 `~/.local/state/zdirstat/foreground`) on Linux, `~/Library/Application Support/zdirstat/foreground`
@@ -92,6 +107,12 @@ counts are unsigned 64-bit JSON integers.
 | `POST /v1/reconcile`       | Reconcile a configured root after a mutation. The request includes the native `root` and an optional native `path` strictly below it. A path request re-observes that name or a containing branch, including deletion and atomic replacement. Omitting the path requests a full root scan. Returns `complete` after the commit and publication, `busy` if admission was unavailable, or `still_running` when the 20-second wait expires. An out-of-scope root returns 403. |
 | `GET /v1/stream?after=N`   | WebSocket upgrade and global journal subscription after revision N.                                                                                                                                                                                                                                                                                                                                                                                                        |
 
+`POST /v1/scoped-snapshot` accepts `root`, `scope`, and an optional global
+`watermark`. When supplied, a different current watermark returns HTTP 409
+`watermark_changed`; otherwise the response contains a same-read watermark and
+the scoped snapshot. Older servers can ignore the optional field, so clients
+that require a pinned result must compare the response watermark themselves.
+
 The `query.op` value is `entry` with `id`, `by_path` with `path`, `ancestry` with `id`,
 or `page` with `after`, `limit`, and `filter`. Ancestry starts with the hit and walks toward
 the root. Pages range from 1 to 512 entries in ascending ID order. The filter is
@@ -165,7 +186,11 @@ branch reports in completion order, starting with the whole-root issues.
 
 `{"type":"progress","roots":[...]}` is a coalesced view of provisional refreshes. Progress
 does not change the resume watermark or imply a write committed. A connection starts with the
-current progress view. Reconnect from your last applied revision after disconnection. A
+current progress view. When available, a root's optional `loading` object has a `kind`,
+`completed` count and nullable `total`. `files` counts sized files over files discovered
+so far in the current pass; `mft` counts volume-wide records separately. A resumed managed
+walk starts a new pass count. Older peers may omit `loading`.
+Reconnect from your last applied revision after disconnection. A
 `resnapshot` event followed by close means the resume point is ahead, a journal revision is
 missing, replay is over 2,048 revisions behind, or the next commit exceeds 16 MiB in the journal
 or on the wire and bounded semantic replay is unavailable. Open a fresh
@@ -350,3 +375,72 @@ partial results as complete. Expired sessions and superseded tokens have distinc
 invalid inputs return 400. Sessions expire after 30 minutes idle, are capped at 64 simultaneous reports,
 and are removed with `/v1/candidate-session/close` or server shutdown. Page requests rescan the staged
 report in bounded steps, so latency grows with report size even though memory does not.
+
+The experimental direct-MFT API advertises configured scopes at `GET /v2/mft/roots`. Its directory
+pages are provisional and carry a process-scoped instance identifier. `POST /v2/mft/verify` accepts
+the root and instance and checks the worker's established root identity and continuity checkpoint;
+a changed checkpoint or replaced instance is rejected. Startup status and the stream ready frame
+also report `continuity`: `fenced` requires a continuity proof, `observed` means only best-effort
+change detection, and `unknown` makes no claim. Older advertisements default to `unknown`. A
+fenced worker requires independent proof; an observed worker uses pinned-volume and identity
+checks plus a watcher, but may miss changes. Text snapshots surface that limitation as a scan issue.
+The managed service and foreground indexed server attempt this backend for eligible MFT roots,
+and use the walk index when it is unavailable. Observed continuity remains provisional: a watcher
+can miss a change, and polling detects a reported change only after the next successful check.
+
+`GET /v2/mft/stream` upgrades to a WebSocket using the same authentication and origin rules as the
+other API routes. The first client message is the JSON body accepted by `/v2/mft/verify`. A `ready`
+frame identifies the instance and requires a fresh directory snapshot. Subscribe before loading
+pages, buffer subsequent events during that load, and deduplicate observations by entry ID. Each
+`batch` event carries a monotonically increasing sequence, provisional entries and coalesced
+provisional directory totals; the first
+sequence may be greater than one for a late subscriber. A sequence gap, `resnapshot` frame,
+`invalidated` event, unexpected disconnect, or instance change requires discarding the provisional
+view and starting again. `finished` marks the end of initial discovery, not a durable revision or
+proof that future filesystem changes will be observed. The connection remains open and the server
+checks the source periodically, sending `invalidated` if its provisional view can no longer be used.
+Older servers close after `finished`; the TUI falls back to periodic verification for those peers.
+The server bounds each batch and disconnects lagging
+clients rather than silently dropping observations. `Client::subscribe_direct_mft` validates the
+instance, batch sequence, scope and provisional coverage; callers must still buffer and reconcile
+the initial snapshot. The live-server TUI selects this adapter when the service advertises a
+matching direct scope. It buffers ordered updates within bounded item and byte limits, coalesces
+compatible observations of the same identity, and materializes the view at most twice per second.
+An identity conflict, unverified change, buffer overflow, or stream failure invalidates the provisional view.
+Explicit existing-index
+mode reads direct directory pages without starting a background scan. A forced refresh consumes the
+reserved stream into temporary, paged preview databases and does not preload earlier observations.
+The TUI clears an invalidated preview and retries with a fresh source generation, with bounded
+backoff. The live-server text CLI reads a bounded provisional tree through directory
+pages while checking the stream. It applies bounded post-discovery file updates received while
+loading; conflicting identities, excessive buffered updates, or a newer update during final
+materialization require a fresh snapshot. The client retries an invalidated snapshot at most twice,
+discarding the earlier attempt and resetting its loading progress. Its current limits are one million entries and 256 MiB
+of native paths. Stream delivery and filesystem notifications do not prove atomic live continuity.
+Aggregation runs separately from the stream reader, so invalidation can cancel an in-progress build.
+Cancellation is cooperative; sorting and final snapshot construction finish their current operation first.
+After the requested tree has been read, its text snapshot attributes each verified filesystem
+object to one lexical hard-link path. Conflicting observations invalidate the attempt; all
+resulting totals remain provisional.
+The direct worker supervisor can restart a failed source with a fresh instance while retaining an
+unavailable advertisement during recovery. A fenced source factory requires independent
+continuity evidence; supervision and filesystem notifications do not establish that evidence.
+An observed candidate distinguishes a still-running startup from a failed probe; only a ready
+candidate is adopted, without reopening its pinned root. Managed startup can retire an exact legacy
+root only after a complete direct traversal with complete metadata and independently fenced continuity.
+The currently available observed source does not establish that fence, so the legacy index is retained;
+ambiguous overlaps remain on walk. Retirement preserves other roots' journal records and inserts a
+replay gap so connected clients resnapshot.
+`POST /v2/mft/restart` accepts an exact root and current source instance, and returns a bounded
+ticket. `/v2/mft/restart/status` reports pending, failure, or a new verified instance. Only one
+restart per root is admitted at a time. A ready ticket means the source is ready; it does not
+mean a scan has completed or that a committed index revision exists. Tickets expire on service
+restart or bounded-history eviction.
+The ready ticket reserves the restarted source's first WebSocket receiver for 30 seconds. Its
+holder supplies `restart_ticket` in the stream opening message; other subscribers cannot start
+that source's scan first. The reservation is single-use and expires if it is not claimed.
+An already-open live direct TUI switches to the walk index if its direct candidate is withdrawn.
+It clears the provisional MFT view first and resolves the selected directory path in the walk
+index, without reusing an instance-scoped MFT ID. The walk live
+feed switches to paged indexed reads when the root exceeds the live snapshot limit, after resolving
+the requested directory against the walk index.

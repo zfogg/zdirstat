@@ -3,18 +3,23 @@
 pub mod candidate_stage;
 #[allow(clippy::type_complexity)] // sqlc encodes unset builder fields in the type.
 mod generated;
-pub(crate) mod preview;
+pub mod initial_scan;
 mod queries;
 mod replay;
+mod retire;
 pub mod source;
 pub(crate) use replay::SemanticCursor;
 
 pub use replay::{SemanticEvent, SemanticSubtree};
 pub(crate) mod mft_staging;
+#[doc(hidden)]
+pub mod preview;
 pub mod selection;
 pub(crate) mod staging;
 mod storage;
 pub(crate) use storage::MAX_ENTRIES as MAX_SNAPSHOT_ENTRIES;
+pub(crate) use storage::describe_unreported_gaps;
+pub mod treemap_stage;
 pub mod type_stage;
 mod writer;
 
@@ -291,6 +296,10 @@ impl IndexWriter {
         self.pipeline.close();
     }
 
+    pub(crate) fn discard_uncommitted(&mut self) {
+        self.pipeline.discard_uncommitted();
+    }
+
     pub fn is_finished(&self) -> bool {
         self.pipeline.is_finished()
     }
@@ -302,12 +311,37 @@ impl IndexWriter {
         clock: impl Fn() -> Instant,
         publish: impl FnOnce(&[Commit]) -> Result<(), PublishError>,
     ) -> WriterResult<PublishError> {
+        self.drive_with_cancel(clock, publish, None)
+    }
+
+    pub(crate) fn drive_with_cancel<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Commit]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> WriterResult<PublishError> {
+        self.drive_with_activity(clock, publish, cancelled, None)
+    }
+
+    pub(crate) fn drive_with_activity<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Commit]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> WriterResult<PublishError> {
         let mut rejected = Vec::new();
         let stages = self.pipeline.drive(
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit(&self.index.database, updates, true) {
+                match writer::commit_with_activity(
+                    &self.index.database,
+                    updates,
+                    true,
+                    cancelled,
+                    activity,
+                ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
                         Ok(commit)
@@ -369,6 +403,10 @@ impl RevisionIndexWriter {
         self.pipeline.close();
     }
 
+    pub(crate) fn discard_uncommitted(&mut self) {
+        self.pipeline.discard_uncommitted();
+    }
+
     pub fn is_finished(&self) -> bool {
         self.pipeline.is_finished()
     }
@@ -380,12 +418,37 @@ impl RevisionIndexWriter {
         clock: impl Fn() -> Instant,
         publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
     ) -> WriterResult<PublishError> {
+        self.drive_with_cancel(clock, publish, None)
+    }
+
+    pub(crate) fn drive_with_cancel<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> WriterResult<PublishError> {
+        self.drive_with_activity(clock, publish, cancelled, None)
+    }
+
+    pub(crate) fn drive_with_activity<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> WriterResult<PublishError> {
         let mut rejected = Vec::new();
         let stages = self.pipeline.drive(
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit_revision(&self.index.database, updates, true) {
+                match writer::commit_revision_with_activity(
+                    &self.index.database,
+                    updates,
+                    true,
+                    cancelled,
+                    activity,
+                ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
                         Ok(commit)
@@ -530,6 +593,10 @@ impl Index {
             .unwrap_or_else(|| Path::new("."))
     }
 
+    pub(crate) fn database_path(&self) -> &Path {
+        &self.database
+    }
+
     pub fn read(&self) -> Result<Read, Error> {
         self.check_pinned()?;
         let mut read = storage::read(&self.database)?;
@@ -556,6 +623,17 @@ impl Index {
         progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
         self.prepare_scan_mode(root, None, usize::MAX, ntfs_mft, progress)
+    }
+
+    /// Like `scan_with_method`, but also stop while reconciling staged data.
+    pub(crate) fn scan_with_method_cancellable(
+        &self,
+        root: &Path,
+        ntfs_mft: bool,
+        cancelled: impl Fn() -> bool,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        self.prepare_scan_mode_cancellable(root, None, usize::MAX, ntfs_mft, cancelled, progress)
     }
 
     /// Scan an indexed directory within an existing root and prepare a scoped
@@ -585,7 +663,26 @@ impl Index {
         subtree: Option<EntryId>,
         worker_limit: usize,
         ntfs_mft: bool,
-        mut progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        self.prepare_scan_mode_cancellable(
+            root,
+            subtree,
+            worker_limit,
+            ntfs_mft,
+            || false,
+            progress,
+        )
+    }
+
+    fn prepare_scan_mode_cancellable(
+        &self,
+        root: &Path,
+        subtree: Option<EntryId>,
+        worker_limit: usize,
+        ntfs_mft: bool,
+        cancelled: impl Fn() -> bool,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
         let root = storage::normalized(root)?;
         let read = self.read()?;
@@ -608,6 +705,33 @@ impl Index {
         };
         drop(read);
 
+        let staged = self.scan_staged(&path, &ancestors, worker_limit, ntfs_mft, progress)?;
+        let staging = self
+            .database
+            .parent()
+            .ok_or(Error::Invalid("index has no staging directory"))?;
+        let read = self.read()?;
+        let refresh = writer::Refresh::prepare_staged(
+            staged, &read, &root, &path, subtree, parent, staging, &cancelled,
+        )?;
+        Ok(Update {
+            root,
+            expected,
+            changes: writer::Changes::Refresh(Box::new(refresh)),
+        })
+    }
+
+    /// Collect a bounded staged scan independently of the index that will
+    /// later reconcile it. The caller must still prepare and commit an update.
+    pub(crate) fn scan_staged(
+        &self,
+        path: &Path,
+        ancestors: &[Entry],
+        worker_limit: usize,
+        ntfs_mft: bool,
+        mut progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<crate::scan::StagedScan, Error> {
+        let path = storage::normalized(path)?;
         let staging = self
             .database
             .parent()
@@ -616,7 +740,7 @@ impl Index {
         let mut limit_error = None;
         let staged = NativeSnapshotProvider.scan_index_staged(
             &path,
-            &ancestors,
+            ancestors,
             worker_limit,
             ntfs_mft,
             staging,
@@ -638,10 +762,27 @@ impl Index {
         if let Some(error) = limit_error {
             return Err(error);
         }
-        let staged = staged?;
+        staged.map_err(Error::from)
+    }
+
+    /// Reconcile a completed scan into an exclusively owned temporary index.
+    /// The caller must serialize all writes to this index while scanning.
+    pub(crate) fn prepare_private_staged_root(
+        &self,
+        root: &Path,
+        staged: crate::scan::StagedScan,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Update, Error> {
+        let root = storage::normalized(root)?;
         let read = self.read()?;
-        let refresh =
-            writer::Refresh::prepare_staged(staged, &read, &root, &path, subtree, parent, staging)?;
+        let expected = read.root_revision(&root)?;
+        let staging = self
+            .database
+            .parent()
+            .ok_or(Error::Invalid("index has no staging directory"))?;
+        let refresh = writer::Refresh::prepare_staged(
+            staged, &read, &root, &root, None, None, staging, &cancelled,
+        )?;
         Ok(Update {
             root,
             expected,
@@ -670,6 +811,59 @@ impl Index {
             updates.iter().map(|update| (0, update)),
             false,
         )?;
+        self.check_pinned()?;
+        Ok(revision)
+    }
+
+    pub(crate) fn commit_revision_cancellable(
+        &self,
+        updates: &[Update],
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<Revision>, Error> {
+        self.check_pinned()?;
+        let revision = writer::commit_revision_cancellable(
+            &self.database,
+            updates.iter().map(|update| (0, update)),
+            cancelled,
+        )?;
+        self.check_pinned()?;
+        Ok(revision)
+    }
+
+    /// Retire one indexed root and invalidate retained journal replay. The
+    /// caller must hold the index writer lease and serialize this operation
+    /// with both commits and publication of the returned reset watermark.
+    #[doc(hidden)]
+    pub fn retire_root(&self, root: &Path, expected: Revision) -> Result<Revision, Error> {
+        self.retire_root_cancellable(
+            root,
+            expected,
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+    }
+
+    /// Like `retire_root`, but rolls back when cancellation is requested.
+    #[doc(hidden)]
+    pub fn retire_root_cancellable(
+        &self,
+        root: &Path,
+        expected: Revision,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<Revision, Error> {
+        self.retire_root_guarded(root, expected, cancelled, None)
+    }
+
+    /// Cancel an in-progress retirement when a synchronous source guard fails.
+    #[doc(hidden)]
+    pub fn retire_root_guarded(
+        &self,
+        root: &Path,
+        expected: Revision,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        guard: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
+    ) -> Result<Revision, Error> {
+        self.check_pinned()?;
+        let revision = retire::root(&self.database, root, expected, cancelled, guard)?;
         self.check_pinned()?;
         Ok(revision)
     }
@@ -1049,6 +1243,186 @@ mod staged_scan_tests {
     }
 
     #[test]
+    fn staged_reconciliation_stops_when_cancelled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let staged = NativeSnapshotProvider
+            .scan_walk_staged(&root, &[], 1, temp.path(), |_| ControlFlow::Continue(()))
+            .unwrap();
+        let read = index.read().unwrap();
+        let checks = AtomicUsize::new(0);
+        let result = writer::Refresh::prepare_staged(
+            staged,
+            &read,
+            &root,
+            &root,
+            None,
+            None,
+            temp.path(),
+            &|| checks.fetch_add(1, Ordering::Relaxed) >= 1,
+        );
+        assert!(
+            matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        assert!(read.snapshot(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn commit_activity_counts_sqlite_work_and_preserves_commit() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        for n in 0..30 {
+            fs::write(root.join(format!("file-{n}")), b"data").unwrap();
+        }
+        let root = fs::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let activity = Arc::new(AtomicU64::new(0));
+        let (revision, rejected) = writer::commit_revision_with_activity(
+            &database,
+            [(0, &update)],
+            true,
+            None,
+            Some(activity.clone()),
+        )
+        .unwrap();
+        assert!(activity.load(Ordering::Relaxed) > 0);
+        assert!(revision.is_some());
+        assert!(rejected.is_empty());
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_some());
+    }
+
+    #[test]
+    fn cancelled_commit_rolls_back_already_written_entries() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        // The second update is produced only after the first has written its
+        // entries in the same transaction. Cancellation must roll them back.
+        for mode in 0..3 {
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let trigger = Arc::clone(&cancelled);
+            let updates =
+                [(0, &update), (1, &update)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(position, update)| {
+                        if position == 1 {
+                            trigger.store(true, Ordering::Release);
+                        }
+                        update
+                    });
+            let result = match mode {
+                0 => writer::commit_revision_cancellable(&database, updates, cancelled).map(|_| ()),
+                1 => writer::commit_revision_with_cancel(&database, updates, true, Some(cancelled))
+                    .map(|_| ()),
+                _ => writer::commit_with_cancel(&database, updates, true, Some(cancelled))
+                    .map(|_| ()),
+            };
+            assert!(
+                matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
+            );
+            let read = index.read().unwrap();
+            assert_eq!(read.watermark(), Revision(0));
+            assert!(read.snapshot(&root).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn cancelled_commit_does_not_wait_for_busy_timeout() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let lock = rusqlite::Connection::open(&database).unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_flag = cancelled.clone();
+        let (started, ready) = mpsc::sync_channel(1);
+        let (done, result) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let value = writer::commit_revision_with_cancel(
+                &database,
+                [(0, &update)],
+                true,
+                Some(worker_flag),
+            );
+            done.send(value).unwrap();
+        });
+        ready.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        cancelled.store(true, Ordering::Release);
+        let result = result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("cancelled commit waited for the ordinary busy timeout");
+        assert!(
+            matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+        worker.join().unwrap();
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(index.read().unwrap().watermark(), Revision(0));
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
+
+        // The cancellable handler must still wait and commit normally when
+        // another writer releases the lock without a stop request.
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let database = index.database_path().to_owned();
+        let worker = std::thread::spawn(move || {
+            writer::commit_revision_with_cancel(
+                &database,
+                [(0, &update)],
+                true,
+                Some(Arc::new(AtomicBool::new(false))),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        lock.execute_batch("ROLLBACK").unwrap();
+        assert!(worker.join().unwrap().unwrap().0.is_some());
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_some());
+    }
+
+    #[test]
     fn staged_partial_directory_retains_old_child_but_replacement_does_not() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -1089,6 +1463,7 @@ mod staged_scan_tests {
                 None,
                 None,
                 temp.path(),
+                &|| false,
             )
             .unwrap();
             drop(read);

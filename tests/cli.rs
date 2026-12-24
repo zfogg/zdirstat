@@ -24,6 +24,119 @@ fn zdirstat() -> Command {
     Command::new(env!("CARGO_BIN_EXE_zdirstat"))
 }
 
+#[test]
+fn foreground_indexer_records_its_startup_diagnostic() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"fixture").unwrap();
+    let mut command = zdirstat();
+    command
+        .args(["index", "--scan-method", "walk", "--root"])
+        .arg(&root)
+        .arg("--data-dir")
+        .arg(temp.path().join("data"))
+        .env("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND", "100")
+        .env("XDG_STATE_HOME", temp.path().join("state"))
+        .env("TEMP", temp.path())
+        .env("TMP", temp.path())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let pid = child.id();
+    #[cfg(windows)]
+    let log = temp.path().join("zdirstat").join(format!("cli.{pid}.log"));
+    #[cfg(not(windows))]
+    let log = temp
+        .path()
+        .join("state/zdirstat/logs")
+        .join(format!("cli.{pid}.log"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut text = String::new();
+    while std::time::Instant::now() < deadline {
+        text = fs::read_to_string(&log).unwrap_or_default();
+        if text.contains("diagnostic: zdirstat indexing") || child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    assert!(text.contains("diagnostic: zdirstat indexing"), "{text}");
+    assert!(text.contains("database"), "{text}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("zdirstat indexing"));
+}
+
+#[cfg(windows)]
+#[test]
+fn local_cli_and_tui_write_pid_named_logs_to_user_temp() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("file"), b"fixture").unwrap();
+    for (label, tui) in [("cli", false), ("tui", true)] {
+        let mut command = zdirstat();
+        command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command.env("TEMP", temp.path()).env("TMP", temp.path());
+        command.args(["--indexed=false", "--scan-method=walk"]);
+        if tui {
+            command.arg("--tui");
+        }
+        let child = command.arg(&root).spawn().unwrap();
+        let pid = child.id();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.success(), !tui);
+        let path = temp
+            .path()
+            .join("zdirstat")
+            .join(format!("{label}.{pid}.log"));
+        let log = fs::read_to_string(path).unwrap();
+        assert!(log.contains("started:"), "{log}");
+        assert!(
+            log.contains(if tui {
+                "completed: failure"
+            } else {
+                "completed: success"
+            }),
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn foreground_indexers_reject_an_invalid_rate_before_creating_state() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    fs::create_dir(&root).unwrap();
+    for (command, extra) in [("index", None), ("server", Some("--index"))] {
+        let state = temp.path().join(command);
+        let mut process = zdirstat();
+        process.arg(command);
+        if let Some(flag) = extra {
+            process.arg(flag);
+        }
+        let output = process
+            .arg("--root")
+            .arg(&root)
+            .arg("--data-dir")
+            .arg(&state)
+            .current_dir(temp.path())
+            .env("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND", "0")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("must be a positive integer"),
+            "{output:?}"
+        );
+        assert!(!state.exists(), "invalid rate created index state");
+    }
+}
+
 fn render(root: &Path) -> Command {
     let mut command = zdirstat();
     // Rendering acceptance checks use the deterministic walk provider, even
@@ -113,6 +226,8 @@ fn help_lists_positional_commands_and_flags() {
         "--no-mouse",
         "--scan-method",
         "--vim-bindings[=<true|false>]",
+        "capped at 20",
+        "[default: 20]",
     ] {
         assert!(help.contains(expected), "{help}");
     }
@@ -1045,7 +1160,7 @@ fn explicit_local_index_uses_existing_data_until_refresh_is_requested() {
     fs::create_dir(&root).unwrap();
     fs::write(root.join("file"), b"old").unwrap();
     let root = fs::canonicalize(root).unwrap();
-    let db = temp.path().join("selected.sqlite3");
+    let db = temp.path().join("selected.txt");
     let index = Index::open(&db).unwrap();
     let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
     index.commit(&[update]).unwrap();
@@ -1066,9 +1181,133 @@ fn explicit_local_index_uses_existing_data_until_refresh_is_requested() {
     let old = run(false);
     assert_success(&old);
     assert!(String::from_utf8_lossy(&old.stdout).contains("Apparent: 3 B"));
+    let image = temp.path().join("indexed.png");
+    let png_output = zdirstat()
+        .args(["--indexed", "--index-file"])
+        .arg(&db)
+        .args([
+            "--metric",
+            "apparent",
+            "--width",
+            "480",
+            "--height",
+            "240",
+            "--output-file",
+        ])
+        .arg(&image)
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_success(&png_output);
+    let mut reader = png::Decoder::new(BufReader::new(fs::File::open(&image).unwrap()))
+        .read_info()
+        .unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (480, 240));
+    let total = reader
+        .info()
+        .utf8_text
+        .iter()
+        .find(|text| text.keyword == "Total")
+        .unwrap()
+        .get_text()
+        .unwrap();
+    assert_eq!(total, "Apparent bytes / 3 B");
+    let overwrite = zdirstat()
+        .args(["--indexed", "--index-file"])
+        .arg(&db)
+        .arg("--output-file")
+        .arg(&db)
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!overwrite.status.success());
+    assert!(
+        String::from_utf8_lossy(&overwrite.stderr)
+            .contains("output path refers to the index database")
+    );
+    assert_success(&run(false));
     let refreshed = run(true);
     assert!(refreshed.status.success(), "{refreshed:?}");
     assert!(String::from_utf8_lossy(&refreshed.stdout).contains("Apparent: 11 B"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn local_indexed_mft_uses_matching_database_or_reports_unavailable_without_walking() {
+    use std::ops::ControlFlow;
+    use zdirstat::index::Index;
+
+    // The test redirects the user-scope database and needs a non-NTFS root.
+    // SAFETY: geteuid has no arguments or side effects.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let filesystem = Command::new("stat")
+        .args(["-f", "-c", "%T"])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    let filesystem = String::from_utf8_lossy(&filesystem.stdout).to_lowercase();
+    if filesystem.contains("fuse") || filesystem.contains("ntfs") {
+        return;
+    }
+    let root = temp.path().join("root");
+    let other = temp.path().join("other");
+    let state = temp.path().join("state");
+    let home = temp.path().join("home");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(root.join("file"), b"old").unwrap();
+    let database = state.join("zdirstat/zdirstat/index.sqlite3");
+    let run = |scope: &Path, explicit: Option<&Path>| {
+        let mut command = zdirstat();
+        command
+            .args(["--indexed", "--scan-method", "mft", "--metric", "apparent"])
+            .arg(scope)
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", &state)
+            .current_dir(temp.path());
+        if let Some(path) = explicit {
+            command.arg("--index-file").arg(path);
+        }
+        command.output().unwrap()
+    };
+
+    let unavailable = run(&root, None);
+    assert!(!unavailable.status.success());
+    let error = String::from_utf8_lossy(&unavailable.stderr);
+    assert!(
+        error.contains("cannot read local MFT") && error.contains("--server"),
+        "{error}"
+    );
+    assert!(!database.exists());
+
+    let explicit = run(&root, Some(&temp.path().join("missing.sqlite3")));
+    assert!(!explicit.status.success());
+    let error = String::from_utf8_lossy(&explicit.stderr);
+    assert!(
+        error.contains("cannot read local index") && !error.contains("cannot read local MFT"),
+        "{error}"
+    );
+
+    fs::create_dir_all(database.parent().unwrap()).unwrap();
+    let index = Index::open(&database).unwrap();
+    let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+    let revision = index.commit(&[update]).unwrap().unwrap().revision;
+    fs::write(root.join("file"), b"new contents").unwrap();
+    let existing = run(&root, None);
+    assert_success(&existing);
+    assert!(String::from_utf8_lossy(&existing.stdout).contains("Apparent: 3 B"));
+
+    let unmatched = run(&other, None);
+    assert!(!unmatched.status.success());
+    assert!(String::from_utf8_lossy(&unmatched.stderr).contains("cannot read local MFT"));
+    assert_eq!(index.read().unwrap().watermark(), revision);
 }
 
 #[test]

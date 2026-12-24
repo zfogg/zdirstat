@@ -955,6 +955,93 @@ fn rollup_processes_multiple_disk_backed_leaf_pages_before_parents() {
 }
 
 #[test]
+fn rollup_revisits_earlier_parents_across_broad_leaf_pages() {
+    let f = Fixture::new();
+    let mut changes = vec![f.directory("")];
+    changes.extend((0..300).map(|directory| f.directory(&format!("dir-{directory:03}"))));
+    for directory in 0..300 {
+        for file in 0..4 {
+            changes.push(f.file(
+                &format!("dir-{directory:03}/file-{file}"),
+                (directory * 4 + file + 1) as u128,
+                1,
+                11,
+                1,
+            ));
+        }
+    }
+    f.commit(changes);
+    let read = f.index.read().unwrap();
+    let root = read.by_path(&f.root, &f.root).unwrap().unwrap().entry;
+    assert_eq!(root.descendants.files, 1200);
+    assert_eq!(root.descendants.directories, 300);
+    assert_eq!(root.subtree_bytes.apparent, Bytes::Known(1200));
+    drop(read);
+
+    f.commit(vec![
+        f.remove("dir-000", 30),
+        f.remove("dir-299", 30),
+        f.file("dir-001/file-0", 5, 5, 30, 2),
+    ]);
+    let read = f.index.read().unwrap();
+    let root = read.by_path(&f.root, &f.root).unwrap().unwrap().entry;
+    assert_eq!(root.descendants.files, 1192);
+    assert_eq!(root.descendants.directories, 298);
+    assert_eq!(root.subtree_bytes.apparent, Bytes::Known(1196));
+    let child = read
+        .by_path(&f.root, &f.root.join("dir-001"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    assert_eq!(child.subtree_bytes.apparent, Bytes::Known(8));
+}
+
+#[test]
+fn rollup_rejects_a_mismatched_object_key_without_partial_commit() {
+    let f = Fixture::new();
+    let revision = f.commit(vec![
+        f.directory(""),
+        f.directory("dir"),
+        f.file("dir/file", 7, 1, 11, 1),
+    ]);
+    let read = f.index.read().unwrap();
+    let directory = read
+        .by_path(&f.root, &f.root.join("dir"))
+        .unwrap()
+        .unwrap()
+        .entry
+        .id;
+    drop(read);
+    let connection = rusqlite::Connection::open(&f.database).unwrap();
+    connection
+        .execute(
+            "UPDATE entries SET object = ?1 WHERE id = ?2",
+            rusqlite::params![vec![0u8], directory.0 as i64],
+        )
+        .unwrap();
+    drop(connection);
+
+    let error = f
+        .index
+        .commit(&[f.update(vec![f.file("dir/file", 7, 5, 30, 2)])]);
+    assert!(matches!(
+        error,
+        Err(Error::Invalid("index object key does not match entry"))
+    ));
+    let read = f.index.read().unwrap();
+    assert_eq!(read.watermark(), revision);
+    assert_eq!(
+        read.by_path(&f.root, &f.root.join("dir/file"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_bytes
+            .apparent,
+        Bytes::Known(1)
+    );
+}
+
+#[test]
 fn hard_link_owner_is_preserved_across_alias_pages_and_removal() {
     let f = Fixture::new();
     let mut changes = vec![f.directory(""), f.directory("a"), f.directory("b")];

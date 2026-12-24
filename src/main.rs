@@ -17,8 +17,8 @@ use clap_builder::{
 use zdirstat::{
     appearance::Appearance,
     map::{
-        AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame,
-        TerminalMetrics, TerminalText, TerminalViewport, Treemap,
+        AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, StagedTreeLimits, StyleRole,
+        TerminalFrame, TerminalMetrics, TerminalText, TerminalViewport, Treemap,
     },
     palette::{ColorChoice, PngStyle, Theme},
     png_export::{PngOptions, write_png_file},
@@ -32,6 +32,7 @@ use zdirstat::{
 mod api_cli;
 mod candidate_cli;
 mod cleanup_cli;
+mod cli_preview;
 mod config_cli;
 mod daemon_cli;
 mod index_cli;
@@ -39,6 +40,10 @@ mod local_input;
 mod process_log;
 mod query_cli;
 mod service_cli;
+
+fn default_scan_method(windows: bool) -> &'static str {
+    if windows { "mft" } else { "walk" }
+}
 
 fn ntfs_flag(default: bool) -> Arg {
     let arg = Arg::new("scan-method")
@@ -48,7 +53,7 @@ fn ntfs_flag(default: bool) -> Arg {
         .value_parser(PossibleValuesParser::new(["walk", "mft"]))
         .help("Scan by filesystem walk or NTFS MFT");
     if default {
-        arg.default_value("walk")
+        arg.default_value(default_scan_method(cfg!(windows)))
     } else {
         arg
     }
@@ -99,7 +104,7 @@ fn command() -> Command {
                 .value_name("FPS")
                 .value_parser(clap_builder::value_parser!(std::num::NonZeroU16))
                 .requires("tui")
-                .help("Maximum TUI frames per second [default: 60]"),
+                .help("Maximum TUI frames per second (capped at 20) [default: 20]"),
             Arg::new("refresh-index")
                 .long("refresh-index")
                 .action(ArgAction::SetTrue)
@@ -246,6 +251,7 @@ fn appearance(args: &[OsString]) -> Appearance {
     appearance
 }
 
+#[derive(Clone, Copy)]
 enum Output<'a> {
     Stdout,
     Text(&'a Path),
@@ -346,8 +352,8 @@ fn escape_controls(message: &str) -> String {
 }
 
 fn diagnostic(appearance: Appearance, role: StyleRole, message: &str) {
-    process_log::record(&format!("error: {message}"));
     let safe_message = escape_controls(message);
+    process_log::record(&format!("error: {safe_message}"));
     let stderr = io::stderr();
     let palette = appearance.palette(&stderr);
     let style = palette.anstyle(role);
@@ -404,19 +410,7 @@ fn render_inner(
                 },
             )?;
         write_png_file(path, snapshot, &layout, options, |role| {
-            let style = appearance.theme.unwrap_or_default().png_style(role);
-            if appearance.color == ColorChoice::Never {
-                let gray = |[r, g, b]: [u8; 3]| {
-                    [(u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19).div_euclid(256)
-                        as u8; 3]
-                };
-                PngStyle {
-                    ink: gray(style.ink),
-                    fill: gray(style.fill),
-                }
-            } else {
-                style
-            }
+            png_style(appearance, role)
         })?;
         return Ok(telemetry::enabled()
             .then(|| std::fs::metadata(path).ok())
@@ -477,6 +471,474 @@ fn render_inner(
     }
 }
 
+/// Render an existing local index without materializing its full snapshot.
+fn render_local_index_streamed(
+    options: &ArgMatches,
+    requested: &Path,
+    output: Output<'_>,
+    metric: ByteMetric,
+    age_source: AgeSource,
+    glyphs: Glyphs,
+    appearance: Appearance,
+) -> Result<(), FrameError> {
+    use zdirstat::{
+        index::source::LocalIndexSource,
+        loading::{LoadingKind, LoadingSource},
+    };
+    let (progress, animation) = api_cli::loading(options, LoadingKind::LocalIndex);
+    let source = LocalIndexSource {
+        database: api_cli::local_database(options)?,
+        requested: local_input::expand_home(requested)?,
+    };
+    if let Output::Text(path) | Output::Png(path, _) = &output
+        && std::fs::canonicalize(path)
+            .ok()
+            .zip(std::fs::canonicalize(&source.database).ok())
+            .is_some_and(|(destination, database)| destination == database)
+    {
+        return Err("output path refers to the index database".into());
+    }
+    let cancelled = || LoadingSource::is_cancelled(progress.as_ref());
+    let (read, root, entry) = source.open_pinned(&cancelled)?;
+    let issues = read.scoped_scan_issues(&root, &entry.entry.path, &cancelled)?;
+    let (size, pixels) = if matches!(output, Output::Stdout) && io::stdout().is_terminal() {
+        terminal_viewport()
+    } else {
+        ((80, 24), None)
+    };
+    let metrics = TerminalMetrics::from_viewport(size.0, size.1, pixels);
+    let clip = CellRect {
+        left: 0,
+        top: 0,
+        right: size.0,
+        bottom: size.1,
+    };
+    let (treemap, bounds) = match &output {
+        Output::Png(_, options) => (
+            Treemap::with_minimum_footprint(48, 30),
+            options.map_bounds(),
+        ),
+        _ => (metrics.treemap(), metrics.bounds(size.0, size.1)),
+    };
+    let request = LayoutRequest {
+        root: entry.entry.id,
+        metric,
+        bounds,
+    };
+    let projection = treemap
+        .with_age_source(age_source)
+        .layout_streamed_tree_reporting(
+            read,
+            root,
+            request,
+            StagedTreeLimits {
+                max_children: u32::MAX,
+                max_retained: 100_000,
+            },
+            &cancelled,
+            progress.as_ref(),
+        )?;
+    progress.finish();
+    drop(animation);
+    if entry.entry.coverage != Coverage::Complete {
+        diagnostic(
+            appearance,
+            StyleRole::Warning,
+            &format!(
+                "scan of {:?} has {} coverage",
+                entry.entry.path,
+                entry.entry.coverage.as_str()
+            ),
+        );
+    }
+    for issue in issues {
+        diagnostic(
+            appearance,
+            StyleRole::Warning,
+            &format!("{:?}: {}", issue.path, issue.message),
+        );
+    }
+    render_paged_map(
+        projection, output, metric, glyphs, appearance, metrics, clip,
+    )
+}
+
+/// Render local direct-MFT data without building a full per-file snapshot.
+fn render_local_mft_streamed(
+    options: &ArgMatches,
+    requested: &Path,
+    output: Output<'_>,
+    metric: ByteMetric,
+    age_source: AgeSource,
+    glyphs: Glyphs,
+    appearance: Appearance,
+) -> Result<(), FrameError> {
+    use zdirstat::loading::LoadingKind;
+    let (progress, animation) = api_cli::loading(options, LoadingKind::LocalMftRoot);
+    let database = api_cli::local_database(options)?;
+    if let Output::Text(path) | Output::Png(path, _) = &output
+        && std::fs::canonicalize(path)
+            .ok()
+            .zip(std::fs::canonicalize(&database).ok())
+            .is_some_and(|(destination, database)| destination == database)
+    {
+        return Err("output path refers to the index database".into());
+    }
+    let root = std::path::absolute(local_input::expand_home(requested)?)?;
+    let mut direct = zdirstat::api::LocalDirectMft::open(&root)
+        .map_err(|error| format!("cannot open local MFT for {root:?}: {error}"))?;
+    let result = build_direct_map(
+        &direct.client(),
+        direct.root(),
+        &output,
+        metric,
+        age_source,
+        progress.as_ref(),
+    );
+    let (projection, metrics, clip) = result.map_err(|error| {
+        let reason = direct.failure().unwrap_or_else(|| error.to_string());
+        format!("cannot read local MFT for {root:?}: {reason}. If raw volume access requires elevated privileges, use --server HOST --indexed with an elevated service")
+    })?;
+    drop(animation);
+    diagnostic(
+        appearance,
+        StyleRole::Warning,
+        &format!("scan of {root:?} has partial coverage"),
+    );
+    render_paged_map(
+        projection, output, metric, glyphs, appearance, metrics, clip,
+    )
+}
+
+struct DirectRender<'a> {
+    output: Output<'a>,
+    metric: ByteMetric,
+    age_source: AgeSource,
+    glyphs: Glyphs,
+    appearance: Appearance,
+}
+
+fn select_direct_server(
+    config: &zdirstat::config::Config,
+    options: &ArgMatches,
+    root: &Path,
+) -> Result<Option<(zdirstat::api::Client, PathBuf)>, FrameError> {
+    let client = api_cli::client(config, options)?;
+    let requested = std::path::absolute(local_input::expand_home(root)?)?;
+    let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+    let selected = if api_cli::direct_service_supports(&client, &requested) {
+        Some(requested)
+    } else if canonical != requested && api_cli::direct_service_supports(&client, &canonical) {
+        Some(canonical)
+    } else {
+        None
+    };
+    Ok(selected.map(|root| (client, root)))
+}
+
+fn build_direct_map(
+    client: &zdirstat::api::Client,
+    root: &Path,
+    output: &Output<'_>,
+    metric: ByteMetric,
+    age_source: AgeSource,
+    progress: &dyn zdirstat::loading::LoadingReporter,
+) -> Result<(zdirstat::map::PagedTreeLayout, TerminalMetrics, CellRect), FrameError> {
+    let (treemap, bounds, metrics, clip) = direct_geometry(output);
+    let projection = tui::layout_direct_existing(
+        client,
+        root,
+        &treemap.with_age_source(age_source),
+        tui::DirectMapOptions {
+            metric,
+            bounds,
+            limits: StagedTreeLimits {
+                max_children: u32::MAX,
+                max_retained: 100_000,
+            },
+        },
+        progress,
+    )?;
+    Ok((projection, metrics, clip))
+}
+
+fn direct_geometry(
+    output: &Output<'_>,
+) -> (
+    Treemap,
+    zdirstat::map::LayoutRect,
+    TerminalMetrics,
+    CellRect,
+) {
+    let (size, pixels) = if matches!(output, Output::Stdout) && io::stdout().is_terminal() {
+        terminal_viewport()
+    } else {
+        ((80, 24), None)
+    };
+    let metrics = TerminalMetrics::from_viewport(size.0, size.1, pixels);
+    let clip = CellRect {
+        left: 0,
+        top: 0,
+        right: size.0,
+        bottom: size.1,
+    };
+    let (treemap, bounds) = match output {
+        Output::Png(_, options) => (
+            Treemap::with_minimum_footprint(48, 30),
+            options.map_bounds(),
+        ),
+        _ => (metrics.treemap(), metrics.bounds(size.0, size.1)),
+    };
+    (treemap, bounds, metrics, clip)
+}
+
+fn render_remote_fresh_mft(
+    options: &ArgMatches,
+    root: &Path,
+    client: &zdirstat::api::Client,
+    render: DirectRender<'_>,
+    interactive: bool,
+) -> Result<(), FrameError> {
+    let DirectRender {
+        output,
+        metric,
+        age_source,
+        glyphs,
+        appearance,
+    } = render;
+    let mut preview = interactive
+        .then(|| {
+            cli_preview::CliPreview::new(
+                metric,
+                age_source,
+                glyphs,
+                appearance,
+                zdirstat::loading::LoadingKind::Files,
+                true,
+            )
+        })
+        .flatten();
+    let cancellation = preview.as_ref().map(|preview| preview.cancellation_token());
+    let (progress, animation) = api_cli::loading_with_cancellation(
+        options,
+        zdirstat::loading::LoadingKind::RemoteMftRoot,
+        cancellation,
+    );
+    let (treemap, bounds, metrics, clip) = direct_geometry(&output);
+    let map_options = tui::DirectMapOptions {
+        metric,
+        bounds,
+        limits: StagedTreeLimits {
+            max_children: u32::MAX,
+            max_retained: 100_000,
+        },
+    };
+    let treemap = treemap.with_age_source(age_source);
+    let mut preview_error = None;
+    let projection = if let Some(preview) = preview.as_mut() {
+        let mut publish = |frame: Option<tui::FreshPreviewFrame>| match match frame {
+            Some(tui::FreshPreviewFrame::Snapshot(snapshot)) => preview.draw(&snapshot),
+            Some(tui::FreshPreviewFrame::Paged(projection)) => preview.draw_paged(&projection),
+            None => preview.clear(),
+        } {
+            Ok(()) => std::ops::ControlFlow::Continue(()),
+            Err(error) => {
+                preview_error = Some(error);
+                std::ops::ControlFlow::Break(())
+            }
+        };
+        tui::layout_direct_fresh_with_preview(
+            client,
+            root,
+            &treemap,
+            map_options,
+            progress.as_ref(),
+            metrics.bounds(clip.right, clip.bottom.saturating_sub(1)),
+            &mut publish,
+        )
+    } else {
+        tui::layout_direct_fresh(client, root, &treemap, map_options, progress.as_ref())
+    };
+    drop(preview);
+    drop(animation);
+    if let Some(error) = preview_error {
+        return Err(error);
+    }
+    let projection = projection?;
+    diagnostic(
+        appearance,
+        StyleRole::Warning,
+        &format!("scan of {root:?} has partial coverage"),
+    );
+    render_paged_map(
+        projection, output, metric, glyphs, appearance, metrics, clip,
+    )
+}
+
+fn render_remote_mft_streamed(
+    options: &ArgMatches,
+    root: &Path,
+    client: &zdirstat::api::Client,
+    render: DirectRender<'_>,
+) -> Result<(), FrameError> {
+    let DirectRender {
+        output,
+        metric,
+        age_source,
+        glyphs,
+        appearance,
+    } = render;
+    let (progress, animation) =
+        api_cli::loading(options, zdirstat::loading::LoadingKind::RemoteMftRoot);
+    let (projection, metrics, clip) =
+        build_direct_map(client, root, &output, metric, age_source, progress.as_ref())?;
+    drop(animation);
+    diagnostic(
+        appearance,
+        StyleRole::Warning,
+        &format!("scan of {root:?} has partial coverage"),
+    );
+    render_paged_map(
+        projection, output, metric, glyphs, appearance, metrics, clip,
+    )
+}
+
+fn render_paged_map(
+    projection: zdirstat::map::PagedTreeLayout,
+    output: Output<'_>,
+    metric: ByteMetric,
+    glyphs: Glyphs,
+    appearance: Appearance,
+    metrics: TerminalMetrics,
+    clip: CellRect,
+) -> Result<(), FrameError> {
+    let frame = TerminalFrame::quantize(&projection.layout, metrics, TerminalViewport::new(clip));
+    let text = TerminalText { glyphs };
+    match output {
+        Output::Text(path) => {
+            let content = text.render(&projection, &projection.layout, &frame, clip, metric);
+            write_text_file(path, &content)
+                .map_err(|error| format!("write text {path:?}: {error}"))?;
+        }
+        Output::Stdout => {
+            let stdout = io::stdout();
+            let appearance = Appearance {
+                theme: Some(appearance.resolve_cli()),
+                ..appearance
+            };
+            let palette = appearance.palette(&stdout);
+            let content = text.render_styled(
+                &projection,
+                &projection.layout,
+                &frame,
+                clip,
+                metric,
+                (
+                    |role| palette.anstyle(role),
+                    |color| palette.size_anstyle(color),
+                ),
+            );
+            let mut stream = palette.stream(stdout.lock(), appearance.color);
+            match stream
+                .write_all(content.as_bytes())
+                .and_then(|()| stream.flush())
+            {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                Err(error) => return Err(format!("write stdout: {error}").into()),
+            }
+        }
+        Output::Png(path, options) => {
+            write_png_file(path, &projection, &projection.layout, options, |role| {
+                png_style(appearance, role)
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn png_style(appearance: Appearance, role: StyleRole) -> PngStyle {
+    let style = appearance.theme.unwrap_or_default().png_style(role);
+    if appearance.color == ColorChoice::Never {
+        let gray = |[r, g, b]: [u8; 3]| {
+            [(u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19).div_euclid(256) as u8; 3]
+        };
+        PngStyle {
+            ink: gray(style.ink),
+            fill: gray(style.fill),
+        }
+    } else {
+        style
+    }
+}
+
+fn local_index_snapshot_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if matches!(
+            cause.downcast_ref::<zdirstat::index::Error>(),
+            Some(zdirstat::index::Error::LimitExceeded {
+                operation: "scoped snapshot",
+                ..
+            })
+        ) || zdirstat::scan::preview::is_index_preview_limit(cause)
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+fn direct_snapshot_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if matches!(
+            cause.downcast_ref::<zdirstat::api::Error>(),
+            Some(zdirstat::api::Error::DirectSnapshotLimit)
+        ) {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+fn direct_refresh_can_fallback(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if matches!(
+            cause.downcast_ref::<zdirstat::api::Error>(),
+            Some(
+                zdirstat::api::Error::DirectUnavailable
+                    | zdirstat::api::Error::DirectRestartFailed(_)
+                    | zdirstat::api::Error::DirectResnapshot
+            )
+        ) {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+fn direct_refresh_cancelled(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if matches!(
+            cause.downcast_ref::<zdirstat::api::Error>(),
+            Some(zdirstat::api::Error::Cancelled)
+        ) || cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
 type Dimensions = (u16, u16);
 
 fn terminal_viewport() -> (Dimensions, Option<Dimensions>) {
@@ -532,6 +994,7 @@ fn main() -> ExitCode {
                 .styles(error_palette.clap_styles())
                 .try_get_matches_from(&args)
                 .expect_err("same command with different styles must return the same error");
+            let error_kind = error.kind();
             // Escape user input before Clap adds styles and diagnostic newlines.
             let escaped: Vec<_> = error
                 .context()
@@ -556,7 +1019,10 @@ fn main() -> ExitCode {
                 "{}",
                 error.render().ansi()
             );
-            return launch(Mode::Cli, "argument_error", started, || ExitCode::from(2));
+            return launch(Mode::Cli, "argument_error", started, || {
+                process_log::record(&format!("argument error: {error_kind:?}"));
+                ExitCode::from(2)
+            });
         }
     };
     let (mode, route) = route(&matches);
@@ -766,7 +1232,7 @@ fn dispatch(
     let fps = options
         .get_one::<std::num::NonZeroU16>("fps")
         .copied()
-        .unwrap_or(std::num::NonZeroU16::new(60).unwrap());
+        .unwrap_or(std::num::NonZeroU16::new(20).unwrap());
     if let Some(roots) = options.get_many::<PathBuf>("root") {
         let result = (|| {
             let config = config_cli::startup(options)?;
@@ -915,29 +1381,48 @@ fn dispatch(
         let result = (|| {
             let config = config_cli::startup(options)?;
             let database = api_cli::local_database(options)?;
-            let local = zdirstat::api::LocalIndex::open(&database)?;
             let requested = std::path::absolute(local_input::expand_home(root)?)?;
-            let initial = local.resolve_directory(&requested)?;
-            let local_files = options
-                .get_flag("local-file-actions")
-                .then(|| local_input::resolve_directory(&initial.directory.path))
-                .transpose()?;
-            let cleanup_root = options
-                .get_flag("trust-local-cleanup-index")
-                .then(|| local_input::resolve_directory(&initial.source.path))
-                .transpose()?;
+            if api_cli::use_local_mft(options, &requested)? {
+                if options.get_flag("local-file-actions")
+                    || options.get_flag("trust-local-cleanup-index")
+                    || options
+                        .get_many::<PathBuf>("trust-local-cleanup-root")
+                        .is_some()
+                {
+                    return Err("local direct MFT views do not support file or cleanup actions; use a committed index".into());
+                }
+                let direct = zdirstat::api::LocalDirectMft::open(&requested)?;
+                return tui::run_direct_appearance(
+                    direct.client(),
+                    direct.root().to_owned(),
+                    false,
+                    map_options,
+                    TerminalMapSource::new(output_palette),
+                    config,
+                    config_cli::scope(options),
+                    output_palette,
+                    fps,
+                    appearance,
+                );
+            }
             let cleanup_roots = options
                 .get_many::<PathBuf>("trust-local-cleanup-root")
                 .into_iter()
                 .flatten()
                 .map(|path| std::path::absolute(local_input::expand_home(path)?))
                 .collect::<std::io::Result<Vec<_>>>()?;
-            tui::run_local_indexed_paged_appearance(
-                local.client(),
-                initial,
-                local_files,
-                cleanup_root,
+            let access = tui::LocalIndexAccess {
+                file_actions: options.get_flag("local-file-actions"),
+                trust_index: options.get_flag("trust-local-cleanup-index"),
                 cleanup_roots,
+                resolve: |path| {
+                    local_input::resolve_directory(path).map_err(|error| error.to_string())
+                },
+            };
+            tui::run_local_existing(
+                requested,
+                database,
+                access,
                 map_options,
                 TerminalMapSource::new(output_palette),
                 config,
@@ -982,12 +1467,12 @@ fn dispatch(
         })();
         return finish(result, appearance);
     }
-    if options.get_flag("tui") && indexed {
+    if options.get_flag("tui") && (indexed || mode == ScanMode::ServerExisting) {
         let result = (|| {
             let config = config_cli::startup(options)?;
             let client = api_cli::client(&config, options)?;
             let root = std::path::absolute(local_input::expand_home(root)?)?;
-            let canonical = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+            let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
             let local_files = options
                 .get_flag("local-file-actions")
                 .then(|| local_input::resolve_directory(&root))
@@ -1002,7 +1487,24 @@ fn dispatch(
                 .flatten()
                 .map(|path| std::path::absolute(local_input::expand_home(path)?))
                 .collect::<std::io::Result<Vec<_>>>()?;
-            tui::run_indexed_appearance_with_cleanup_roots(
+            if mode == ScanMode::ServerExisting {
+                return tui::run_remote_existing(
+                    client,
+                    root,
+                    canonical,
+                    local_files,
+                    cleanup_root,
+                    cleanup_roots,
+                    map_options,
+                    TerminalMapSource::new(output_palette),
+                    config,
+                    config_cli::scope(options),
+                    output_palette,
+                    fps,
+                    appearance,
+                );
+            }
+            tui::run_remote_live(
                 client,
                 root,
                 canonical,
@@ -1020,7 +1522,7 @@ fn dispatch(
         })();
         return finish(result, appearance);
     }
-    let output = if !options.get_flag("tui") {
+    let mut output = if !options.get_flag("tui") {
         match Output::resolve(options, metric) {
             Ok(output) => Some(output),
             Err(error) => {
@@ -1046,34 +1548,324 @@ fn dispatch(
     } else {
         None
     };
+    let show_cli_preview = matches!(output, Some(Output::Stdout))
+        && matches!(
+            mode,
+            ScanMode::ServerExisting
+                | ScanMode::LocalExisting
+                | ScanMode::ServerRefresh
+                | ScanMode::LocalScan
+        )
+        && io::stdout().is_terminal()
+        && std::env::var_os("TERM").is_none_or(|term| term != "dumb");
+    let appearance = if show_cli_preview {
+        Appearance {
+            theme: Some(appearance.resolve_cli()),
+            ..appearance
+        }
+    } else {
+        appearance
+    };
+    let mut skip_direct_refresh = false;
+    if mode == ScanMode::ServerRefresh
+        && let Some(selected_output) = output
+    {
+        match select_direct_server(config.as_ref().expect("indexed config"), options, root) {
+            Ok(Some((client, scope))) => {
+                let result = render_remote_fresh_mft(
+                    options,
+                    &scope,
+                    &client,
+                    DirectRender {
+                        output: selected_output,
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    },
+                    show_cli_preview,
+                );
+                match result {
+                    Ok(()) => return ExitCode::SUCCESS,
+                    Err(error) if show_cli_preview && direct_refresh_cancelled(error.as_ref()) => {
+                        return ExitCode::from(130);
+                    }
+                    Err(error) if direct_refresh_can_fallback(error.as_ref()) => {
+                        match api_cli::configured_walk_supports(&client, &scope) {
+                            Ok(true) => skip_direct_refresh = true,
+                            Ok(false) => return finish(Err(error), appearance),
+                            Err(error) => return finish(Err(error), appearance),
+                        }
+                    }
+                    Err(error) => return finish(Err(error), appearance),
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return finish(Err(error), appearance),
+        }
+    }
+    if mode == ScanMode::ServerExisting && !show_cli_preview && output.is_some() {
+        let direct = select_direct_server(config.as_ref().expect("indexed config"), options, root);
+        match direct {
+            Ok(Some((client, root))) => {
+                return finish(
+                    render_remote_mft_streamed(
+                        options,
+                        &root,
+                        &client,
+                        DirectRender {
+                            output: output.take().expect("text output selected"),
+                            metric,
+                            age_source,
+                            glyphs,
+                            appearance,
+                        },
+                    ),
+                    appearance,
+                );
+            }
+            Ok(None) => {}
+            Err(error) => return finish(Err(error), appearance),
+        }
+    }
+    if mode == ScanMode::LocalExisting
+        && !show_cli_preview
+        && matches!(
+            output,
+            Some(Output::Stdout | Output::Text(_) | Output::Png(_, _))
+        )
+    {
+        match api_cli::use_local_mft(options, root) {
+            Ok(false) => {
+                return finish(
+                    render_local_index_streamed(
+                        options,
+                        root,
+                        output.take().expect("text output selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    ),
+                    appearance,
+                );
+            }
+            Ok(true) => {
+                return finish(
+                    render_local_mft_streamed(
+                        options,
+                        root,
+                        output.take().expect("text output selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    ),
+                    appearance,
+                );
+            }
+            Err(error) => return finish(Err(error), appearance),
+        }
+    }
     let snapshot = match mode {
         ScanMode::ServerLive => {
             api_cli::open(config.as_ref().expect("indexed config"), options, root)
         }
-        ScanMode::ServerExisting => {
-            api_cli::open_existing(config.as_ref().expect("indexed config"), options, root)
-                .map(|snapshot| (snapshot, None))
-        }
-        ScanMode::LocalExisting => {
-            api_cli::open_local_existing(options, root).map(|snapshot| (snapshot, None))
+        ScanMode::ServerExisting
+        | ScanMode::LocalExisting
+        | ScanMode::ServerRefresh
+        | ScanMode::LocalScan => {
+            let cooperative_cancel = show_cli_preview
+                && (matches!(
+                    mode,
+                    ScanMode::LocalExisting | ScanMode::ServerExisting | ScanMode::ServerRefresh
+                ) || (mode == ScanMode::LocalScan
+                    && local_input::expand_home(root).is_ok_and(|path| path.is_dir())));
+            let preview = show_cli_preview
+                .then(|| {
+                    cli_preview::CliPreview::new(
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                        if matches!(mode, ScanMode::LocalScan | ScanMode::ServerRefresh) {
+                            zdirstat::loading::LoadingKind::Files
+                        } else {
+                            zdirstat::loading::LoadingKind::RemoteIndex
+                        },
+                        cooperative_cancel,
+                    )
+                })
+                .flatten();
+            let result = if let Some(mut preview) = preview {
+                let mut preview_error = None;
+                let cancellation = preview.cancellation_token();
+                let result = {
+                    let mut publish = |snapshot: Option<Snapshot>| match match snapshot {
+                        Some(snapshot) => preview.draw(&snapshot),
+                        None => preview.clear(),
+                    } {
+                        Ok(()) => std::ops::ControlFlow::Continue(()),
+                        Err(error) => {
+                            preview_error = Some(error);
+                            std::ops::ControlFlow::Break(())
+                        }
+                    };
+                    if mode == ScanMode::ServerRefresh {
+                        api_cli::open_server_refreshed(
+                            config.as_ref().expect("indexed config"),
+                            options,
+                            root,
+                            Some(&mut publish),
+                            Some(cancellation.clone()),
+                            skip_direct_refresh,
+                        )
+                    } else if mode == ScanMode::ServerExisting {
+                        api_cli::open_existing(
+                            config.as_ref().expect("indexed config"),
+                            options,
+                            root,
+                            Some(&mut publish),
+                            Some(cancellation.clone()),
+                        )
+                    } else if mode == ScanMode::LocalExisting {
+                        api_cli::open_local_existing_with_preview(
+                            options,
+                            root,
+                            Some(&mut publish),
+                            Some(cancellation.clone()),
+                        )
+                    } else {
+                        local_input::open_with_preview(
+                            root,
+                            options
+                                .get_one::<String>("scan-method")
+                                .is_some_and(|v| v == "mft"),
+                            glyphs == Glyphs::Utf8,
+                            metric == ByteMetric::Apparent,
+                            cancellation.clone(),
+                            cooperative_cancel,
+                            &mut publish,
+                        )
+                    }
+                };
+                drop(preview);
+                if cancellation.load(std::sync::atomic::Ordering::Acquire) {
+                    return ExitCode::from(130);
+                }
+                match preview_error {
+                    Some(error) => Err(error),
+                    None => result,
+                }
+            } else {
+                if mode == ScanMode::ServerRefresh {
+                    api_cli::open_server_refreshed(
+                        config.as_ref().expect("indexed config"),
+                        options,
+                        root,
+                        None,
+                        None,
+                        skip_direct_refresh,
+                    )
+                } else if mode == ScanMode::ServerExisting {
+                    api_cli::open_existing(
+                        config.as_ref().expect("indexed config"),
+                        options,
+                        root,
+                        None,
+                        None,
+                    )
+                } else if mode == ScanMode::LocalExisting {
+                    api_cli::open_local_existing_with_preview(options, root, None, None)
+                } else {
+                    local_input::open_with_options(
+                        root,
+                        options
+                            .get_one::<String>("scan-method")
+                            .is_some_and(|v| v == "mft"),
+                        glyphs == Glyphs::Utf8,
+                        output.is_some() && metric == ByteMetric::Apparent,
+                    )
+                }
+            };
+            result.map(|snapshot| (snapshot, None))
         }
         ScanMode::LocalRefresh => {
             api_cli::open_local_refreshed(options, root).map(|snapshot| (snapshot, None))
         }
-        ScanMode::ServerRefresh => {
-            api_cli::open_server_refreshed(config.as_ref().expect("indexed config"), options, root)
-                .map(|snapshot| (snapshot, None))
-        }
-        ScanMode::LocalScan => local_input::open_with_options(
-            root,
-            options
-                .get_one::<String>("scan-method")
-                .is_some_and(|v| v == "mft"),
-            glyphs == Glyphs::Utf8,
-            output.is_some() && metric == ByteMetric::Apparent,
-        )
-        .map(|snapshot| (snapshot, None)),
     };
+    if show_cli_preview
+        && matches!(mode, ScanMode::LocalExisting | ScanMode::ServerExisting)
+        && matches!(output, Some(Output::Stdout))
+        && snapshot
+            .as_ref()
+            .err()
+            .is_some_and(|error| direct_snapshot_limit(error.as_ref()))
+    {
+        if mode == ScanMode::LocalExisting {
+            return finish(
+                render_local_mft_streamed(
+                    options,
+                    root,
+                    output.take().expect("stdout selected"),
+                    metric,
+                    age_source,
+                    glyphs,
+                    appearance,
+                ),
+                appearance,
+            );
+        }
+        return match select_direct_server(config.as_ref().expect("indexed config"), options, root) {
+            Ok(Some((client, scope))) => finish(
+                render_remote_mft_streamed(
+                    options,
+                    &scope,
+                    &client,
+                    DirectRender {
+                        output: output.take().expect("stdout selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    },
+                ),
+                appearance,
+            ),
+            Ok(None) => finish(
+                Err("direct MFT scope is no longer available".into()),
+                appearance,
+            ),
+            Err(error) => finish(Err(error), appearance),
+        };
+    }
+    if show_cli_preview
+        && mode == ScanMode::LocalExisting
+        && snapshot
+            .as_ref()
+            .err()
+            .is_some_and(|error| local_index_snapshot_limit(error.as_ref()))
+        && matches!(output, Some(Output::Stdout))
+    {
+        match api_cli::use_local_mft(options, root) {
+            Ok(false) => {
+                return finish(
+                    render_local_index_streamed(
+                        options,
+                        root,
+                        output.take().expect("stdout selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    ),
+                    appearance,
+                );
+            }
+            Ok(true) => {}
+            Err(error) => return finish(Err(error), appearance),
+        }
+    }
     let result = snapshot.and_then(|(snapshot, catch_up)| {
         let rendered = || -> Result<(), FrameError> {
             if let Some(archive) = snapshot.archive()
@@ -1156,11 +1948,73 @@ mod automatic_index_tests {
     use std::cell::Cell;
 
     #[test]
-    fn foreground_defaults_to_the_dust_walk() {
+    fn local_stream_fallback_only_accepts_snapshot_limits() {
+        let limit = zdirstat::index::Error::LimitExceeded {
+            operation: "scoped snapshot",
+            limit: 100,
+            unit: "entries",
+        };
+        assert!(local_index_snapshot_limit(&limit));
+        let unrelated = zdirstat::index::Error::LimitExceeded {
+            operation: "index page",
+            limit: 100,
+            unit: "entries",
+        };
+        assert!(!local_index_snapshot_limit(&unrelated));
+        assert!(!local_index_snapshot_limit(&io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "unrelated"
+        )));
+    }
+
+    #[test]
+    fn direct_stream_handoff_requires_the_typed_snapshot_limit() {
+        assert!(direct_snapshot_limit(
+            &zdirstat::api::Error::DirectSnapshotLimit
+        ));
+        assert!(!direct_snapshot_limit(
+            &zdirstat::api::Error::DirectResnapshot
+        ));
+        assert!(!direct_snapshot_limit(&io::Error::other(
+            "direct MFT snapshot exceeds its memory limits"
+        )));
+    }
+
+    #[test]
+    fn fresh_direct_walk_fallback_only_accepts_source_failures() {
+        assert!(direct_refresh_can_fallback(
+            &zdirstat::api::Error::DirectUnavailable
+        ));
+        assert!(direct_refresh_can_fallback(
+            &zdirstat::api::Error::DirectResnapshot
+        ));
+        assert!(direct_refresh_can_fallback(
+            &zdirstat::api::Error::DirectRestartFailed("failed".into())
+        ));
+        assert!(!direct_refresh_can_fallback(
+            &zdirstat::api::Error::Cancelled
+        ));
+        assert!(!direct_refresh_can_fallback(
+            &zdirstat::api::Error::DirectSnapshotLimit
+        ));
+        assert!(!direct_refresh_can_fallback(&io::Error::other("unrelated")));
+        assert!(direct_refresh_cancelled(&zdirstat::api::Error::Cancelled));
+        assert!(direct_refresh_cancelled(&io::Error::from(
+            io::ErrorKind::Interrupted
+        )));
+        assert!(!direct_refresh_cancelled(
+            &zdirstat::api::Error::DirectSnapshotLimit
+        ));
+    }
+
+    #[test]
+    fn foreground_defaults_to_platform_scan_method() {
+        assert_eq!(default_scan_method(true), "mft");
+        assert_eq!(default_scan_method(false), "walk");
         let options = command().try_get_matches_from(["zdirstat"]).unwrap();
         assert_eq!(
             options.get_one::<String>("scan-method").map(String::as_str),
-            Some("walk")
+            Some(if cfg!(windows) { "mft" } else { "walk" })
         );
         let options = command()
             .try_get_matches_from(["zdirstat", "--scan-method", "mft"])
@@ -1169,6 +2023,21 @@ mod automatic_index_tests {
             options.get_one::<String>("scan-method").map(String::as_str),
             Some("mft")
         );
+        for (arguments, expected) in [
+            (
+                vec!["zdirstat", "index"],
+                if cfg!(windows) { "mft" } else { "walk" },
+            ),
+            (vec!["zdirstat", "index", "--scan-method", "walk"], "walk"),
+            (vec!["zdirstat", "index", "--scan-method", "mft"], "mft"),
+        ] {
+            let options = command().try_get_matches_from(arguments).unwrap();
+            let index = options.subcommand_matches("index").unwrap();
+            assert_eq!(
+                index.get_one::<String>("scan-method").map(String::as_str),
+                Some(expected)
+            );
+        }
     }
 
     #[test]

@@ -28,6 +28,16 @@ pub(super) struct PagedProofGate {
     phase: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     fetch_pause: Mutex<Option<TestFetchPause>>,
+    #[cfg(test)]
+    preview_pause: Mutex<Option<TestPreviewPause>>,
+    #[cfg(test)]
+    preview_revision: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(test)]
+struct TestPreviewPause {
+    entered: std::sync::mpsc::Sender<crate::index::Revision>,
+    release: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[cfg(test)]
@@ -50,6 +60,10 @@ impl Default for PagedProofGate {
             phase: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             fetch_pause: Mutex::new(None),
+            #[cfg(test)]
+            preview_pause: Mutex::new(None),
+            #[cfg(test)]
+            preview_revision: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -64,6 +78,36 @@ impl DisplayGuard<'_> {
 }
 
 impl PagedProofGate {
+    #[cfg(test)]
+    pub(super) fn pause_preview_for_test(
+        &self,
+        entered: std::sync::mpsc::Sender<crate::index::Revision>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    ) {
+        *self.preview_pause.lock().unwrap() = Some(TestPreviewPause { entered, release });
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_preview_for_test(&self, revision: crate::index::Revision) {
+        let pause = self.preview_pause.lock().unwrap().take();
+        if let Some(pause) = pause {
+            let _ = pause.entered.send(revision);
+            let _ = pause.release.await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_preview_revision_for_test(&self, revision: crate::index::Revision) {
+        self.preview_revision
+            .store(revision.0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn preview_revision_for_test(&self) -> u64 {
+        self.preview_revision
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn display_guard(&self) -> DisplayGuard<'_> {
         DisplayGuard(self.state.lock().unwrap_or_else(|error| error.into_inner()))
     }

@@ -5,12 +5,10 @@
 //! remove record has no old parent, so treating it as unrelated is unsafe.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     io,
     path::{Path, PathBuf},
 };
-
-use rusqlite::{Connection, params};
 
 use crate::{
     index::{EntryDelta, IndexedEntry, Revision},
@@ -19,6 +17,26 @@ use crate::{
 
 pub const MAX_PAGE: usize = 256;
 pub const MAX_TRACKED: usize = 4353; // page, ancestry and focused entry
+const MAX_REVISION_ROOTS: usize = 4096;
+const MAX_ROOT_KEY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ROOT_DELTAS: usize = 1_000_000;
+
+#[derive(Clone, Copy)]
+struct RevisionLimits {
+    roots: usize,
+    root_bytes: usize,
+    deltas_per_root: usize,
+}
+
+impl Default for RevisionLimits {
+    fn default() -> Self {
+        Self {
+            roots: MAX_REVISION_ROOTS,
+            root_bytes: MAX_ROOT_KEY_BYTES,
+            deltas_per_root: MAX_ROOT_DELTAS,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Tracked {
@@ -45,8 +63,10 @@ pub struct IdentityChange {
 /// A page plus a bounded set of ancestor and focused identities.
 ///
 /// Before replacing this projection after a page refresh or an interest
-/// change, the host must consume its sticky identity changes. Run transactions
-/// on a worker: duplicate checking uses a temporary on-disk SQLite database.
+/// change, the host must consume its sticky identity changes. Duplicate
+/// checking is bounded to one million deltas per root and 16 MiB of root keys;
+/// exceeding a limit rejects the revision so the host can invalidate its
+/// evidence and resnapshot.
 pub struct PagedProjection {
     root: PathBuf,
     revision: Revision,
@@ -54,13 +74,11 @@ pub struct PagedProjection {
     page_ids: BTreeSet<EntryId>,
     page_dirty: bool,
     metadata_dirty: bool,
-    seen: Connection,
-    _seen_file: tempfile::TempPath,
+    limits: RevisionLimits,
 }
 
 impl PagedProjection {
     pub fn new(
-        directory: &Path,
         root: PathBuf,
         revision: Revision,
         page_directory: EntryId,
@@ -94,13 +112,6 @@ impl PagedProjection {
         {
             return Err(invalid("page directory is not tracked"));
         }
-        let file = tempfile::Builder::new()
-            .prefix("zdirstat-projection-")
-            .suffix(".sqlite")
-            .tempfile_in(directory)?
-            .into_temp_path();
-        let seen = Connection::open(&file).map_err(database)?;
-        seen.execute_batch("CREATE TABLE roots(path BLOB PRIMARY KEY); CREATE TABLE entries(root BLOB NOT NULL, id BLOB NOT NULL, PRIMARY KEY(root,id));").map_err(database)?;
         Ok(Self {
             root,
             revision,
@@ -108,8 +119,7 @@ impl PagedProjection {
             page_ids,
             page_dirty: false,
             metadata_dirty: false,
-            seen,
-            _seen_file: file,
+            limits: RevisionLimits::default(),
         })
     }
 
@@ -288,18 +298,10 @@ impl PagedProjection {
         if self.revision.0.checked_add(1) != Some(revision.0) {
             return Err(invalid("nonconsecutive revision"));
         }
-        if let Err(error) = self
-            .seen
-            .execute_batch("BEGIN IMMEDIATE; DELETE FROM entries; DELETE FROM roots;")
-        {
-            // BEGIN may already have succeeded when a later statement fails.
-            // Leave the connection reusable for a retry of this revision.
-            let _ = self.seen.execute_batch("ROLLBACK");
-            return Err(database(error));
-        }
         let tracked = self.tracked.clone();
         let dirty = self.page_dirty;
         let metadata_dirty = self.metadata_dirty;
+        let limits = self.limits;
         Ok(ProjectionTransaction {
             owner: self,
             revision,
@@ -307,9 +309,17 @@ impl PagedProjection {
             dirty,
             metadata_dirty,
             root: None,
+            seen_roots: HashSet::new(),
+            root_key_bytes: 0,
+            seen_ids: HashSet::new(),
+            limits,
             poisoned: false,
-            committed: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_delta_limit(&mut self, limit: usize) {
+        self.limits.deltas_per_root = limit;
     }
 }
 
@@ -355,8 +365,11 @@ pub struct ProjectionTransaction<'a> {
     dirty: bool,
     metadata_dirty: bool,
     root: Option<PathBuf>,
+    seen_roots: HashSet<Vec<u8>>,
+    root_key_bytes: usize,
+    seen_ids: HashSet<EntryId>,
+    limits: RevisionLimits,
     poisoned: bool,
-    committed: bool,
 }
 
 impl ProjectionTransaction<'_> {
@@ -381,10 +394,20 @@ impl ProjectionTransaction<'_> {
             return Err(invalid("invalid root boundary"));
         }
         let key = crate::index::native_path_key(root);
-        self.owner
-            .seen
-            .execute("INSERT INTO roots(path) VALUES (?1)", [key])
-            .map_err(database)?;
+        let bytes = self
+            .root_key_bytes
+            .checked_add(key.len())
+            .ok_or_else(|| invalid("revision root keys exceed limit"))?;
+        if self.seen_roots.len() >= self.limits.roots || bytes > self.limits.root_bytes {
+            return Err(invalid("revision root keys exceed limit"));
+        }
+        self.seen_roots
+            .try_reserve(1)
+            .map_err(|_| io::Error::other("cannot allocate revision root keys"))?;
+        if !self.seen_roots.insert(key) {
+            return Err(invalid("duplicate revision root"));
+        }
+        self.root_key_bytes = bytes;
         if root == self.owner.root {
             self.metadata_dirty = true;
             self.dirty = true;
@@ -409,16 +432,15 @@ impl ProjectionTransaction<'_> {
             EntryDelta::Upsert(entry) => entry.entry.id,
             EntryDelta::Remove(id) => *id,
         };
-        self.owner
-            .seen
-            .execute(
-                "INSERT INTO entries(root,id) VALUES (?1,?2)",
-                params![
-                    crate::index::native_path_key(root),
-                    id.0.to_be_bytes().as_slice()
-                ],
-            )
-            .map_err(database)?;
+        if self.seen_ids.len() >= self.limits.deltas_per_root {
+            return Err(invalid("revision entries exceed per-root limit"));
+        }
+        self.seen_ids
+            .try_reserve(1)
+            .map_err(|_| io::Error::other("cannot allocate revision entry keys"))?;
+        if !self.seen_ids.insert(id) {
+            return Err(invalid("duplicate revision entry"));
+        }
         if let EntryDelta::Upsert(entry) = delta
             && (!entry.entry.path.starts_with(root)
                 || entry
@@ -465,27 +487,18 @@ impl ProjectionTransaction<'_> {
             self.poisoned = true;
             return Err(invalid("missing root boundary"));
         }
+        self.seen_ids.clear();
         Ok(())
     }
     pub fn finish(mut self) -> io::Result<()> {
         if self.poisoned || self.root.is_some() {
             return Err(invalid("incomplete projection transaction"));
         }
-        self.owner.seen.execute_batch("COMMIT").map_err(database)?;
         self.owner.revision = self.revision;
         self.owner.tracked = std::mem::take(&mut self.tracked);
         self.owner.page_dirty = self.dirty;
         self.owner.metadata_dirty = self.metadata_dirty;
-        self.committed = true;
         Ok(())
-    }
-}
-
-impl Drop for ProjectionTransaction<'_> {
-    fn drop(&mut self) {
-        if !self.committed {
-            let _ = self.owner.seen.execute_batch("ROLLBACK");
-        }
     }
 }
 
@@ -499,6 +512,48 @@ fn same_object(old: &Entry, new: &Entry) -> bool {
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn database(error: rusqlite::Error) -> io::Error {
-    io::Error::other(error)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ops::ControlFlow;
+
+    #[test]
+    fn bounded_revision_failure_keeps_previous_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let directory = read.by_path(&root, &root).unwrap().unwrap();
+        let file = read.by_path(&root, &root.join("file")).unwrap().unwrap();
+        let mut projection = PagedProjection::new(
+            root.clone(),
+            revision,
+            directory.entry.id,
+            vec![file.clone()],
+            vec![directory],
+        )
+        .unwrap();
+        {
+            let mut tx = projection.begin(Revision(revision.0 + 1)).unwrap();
+            tx.limits.deltas_per_root = 1;
+            tx.begin_root(&root).unwrap();
+            tx.push(&EntryDelta::Remove(file.entry.id)).unwrap();
+            assert!(tx.push(&EntryDelta::Remove(EntryId(u64::MAX))).is_err());
+            assert!(tx.finish().is_err());
+        }
+        assert_eq!(projection.revision(), revision);
+        assert_eq!(projection.entry(file.entry.id), Some(&file));
+        assert!(!projection.page_dirty());
+        let mut tx = projection.begin(Revision(revision.0 + 1)).unwrap();
+        tx.limits.roots = 0;
+        assert!(tx.begin_root(&root).is_err());
+        assert!(tx.finish().is_err());
+        assert_eq!(projection.revision(), revision);
+    }
 }

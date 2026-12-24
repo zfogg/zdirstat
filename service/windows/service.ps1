@@ -9,7 +9,7 @@ function Show-Help {
     @'
 Usage: service.ps1 -Install system|user [-Binary PATH] [-Config PATH]
        service.ps1 -Install=system|user [-Stage DIR] [install options]
-       service.ps1 -Start|-Stop|-Restart|-Status|-Remove [-Scope system|user]
+       service.ps1 -Start|-Stop|-Restart|-Status|-Remove [-Scope system|user] [-ControlBinary PATH]
 
 User scope is the default. User installations use an interactive logon task
 with limited privileges. System installations use the Windows Service Control
@@ -17,6 +17,7 @@ Manager with LocalSystem and require an elevated PowerShell.
 Use -Name NAME for a separate instance (default: zdirstat).
 -Stage generates an inspectable definition without registration or elevation.
 -Remove unregisters the service and preserves its config and index.
+-ControlBinary supplies zdirstat for a writer-lease check if the installed executable is missing.
 '@
 }
 
@@ -32,6 +33,66 @@ function Absolute-Path([string] $Value) {
     [IO.Path]::GetFullPath($Value)
 }
 
+function Get-UserStateDirectory([string] $ProfileData, [string] $Name, [string] $LegacyData) {
+    $nested = Join-Path (Join-Path (Join-Path $ProfileData 'service') 'user') "$Name\state"
+    if ($Name -ne 'zdirstat') { return $nested }
+    $currentIndex = Join-Path $ProfileData 'index.sqlite3'
+    $nestedIndex = Join-Path $nested 'index.sqlite3'
+    $legacyIndex = Join-Path $LegacyData 'index.sqlite3'
+    foreach ($directory in @($nested, $LegacyData)) {
+        if ((Test-Path -LiteralPath $directory) -and !(Test-Path -LiteralPath $directory -PathType Container)) {
+            throw "Index state path is not a directory: $directory"
+        }
+    }
+    foreach ($candidateIndex in @($nestedIndex, $currentIndex, $legacyIndex)) {
+        if ((Test-Path -LiteralPath $candidateIndex) -and !(Test-Path -LiteralPath $candidateIndex -PathType Leaf)) {
+            throw "Index path is not a regular file: $candidateIndex"
+        }
+    }
+    if (Test-Path -LiteralPath $nestedIndex -PathType Leaf) { return $nested }
+    if (Test-Path -LiteralPath $currentIndex -PathType Leaf) { return $ProfileData }
+    if ((Test-Path -LiteralPath $legacyIndex -PathType Leaf) -or
+        (Test-Path -LiteralPath $nested -PathType Container) -or
+        (Test-Path -LiteralPath $LegacyData -PathType Container)) { return $nested }
+    return $ProfileData
+}
+
+function Test-LegacyStateMigration([string] $LegacyData, [string] $Data) {
+    if (!(Test-Path -LiteralPath $LegacyData -PathType Container)) { return $false }
+    if (Test-Path -LiteralPath (Join-Path $Data 'index.sqlite3') -PathType Leaf) { return $false }
+    if (Test-Path -LiteralPath $Data) {
+        if (!(Test-Path -LiteralPath $Data -PathType Container) -or
+            (Get-ChildItem -LiteralPath $Data -Force | Select-Object -First 1)) {
+            throw "The new state directory '$Data' is not empty; preserving both locations."
+        }
+    }
+    return $true
+}
+
+function Copy-LegacyUserState([string] $Binary, [string] $LegacyData, [string] $Data, [string] $LegacyConfig) {
+    $database = Join-Path $LegacyData 'index.sqlite3'
+    if (Test-Path -LiteralPath $database) { Assert-RegularFile $database }
+    if (!(Test-Path -LiteralPath $database -PathType Leaf) -and
+        (Test-Path -LiteralPath "$database-wal")) {
+        throw "The legacy index has a WAL but no database; preserving '$LegacyData' for recovery."
+    }
+    Ensure-Directory $Data
+    $sqliteFiles = @('index.sqlite3', 'index.sqlite3-wal', 'index.sqlite3-shm', 'index.sqlite3-journal', 'writer.lock')
+    Get-ChildItem -LiteralPath $LegacyData -Force | Where-Object { $sqliteFiles -notcontains $_.Name } | ForEach-Object {
+        if (Test-Path -LiteralPath (Join-Path $Data $_.Name)) {
+            throw "The destination already contains '$($_.Name)'; preserving both locations."
+        }
+        Copy-Item -LiteralPath $_.FullName -Destination $Data -Recurse -Force
+    }
+    if (Test-Path -LiteralPath $database -PathType Leaf) {
+        Assert-RegularFile $database
+        $migration = @('service', '__migrate-index', '--source-data', $LegacyData, '--target-data', $Data)
+        if (Test-Path -LiteralPath $LegacyConfig -PathType Leaf) { $migration += @('--source-config', $LegacyConfig) }
+        & $Binary @migration
+        if ($LASTEXITCODE -ne 0) { throw "Could not migrate the legacy index at '$LegacyData'; the original was retained." }
+    }
+}
+
 function Test-Elevated {
     $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
     $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -44,13 +105,32 @@ function Ensure-Directory([string] $Path) {
     }
 }
 
+function Find-ConfigRoot([string[]] $Candidates, [string] $Scope, [string] $Name) {
+    # Prefer a location with real configuration over an empty directory, while
+    # honoring the requested priority when several configurations exist.
+    foreach ($candidate in $Candidates) {
+        $serviceConfig = Join-Path (Join-Path (Join-Path (Join-Path $candidate 'service') $Scope) $Name) 'config.toml'
+        if ((Test-Path -LiteralPath (Join-Path $candidate 'config.toml') -PathType Leaf) -or
+            (Test-Path -LiteralPath $serviceConfig -PathType Leaf)) { return $candidate }
+    }
+    # Empty legacy directories are not configuration and must not override
+    # the preferred AppData location for a new service.
+    return $Candidates[0]
+}
+
+function Get-ProgramDirectory([string] $Base, [string] $Name) {
+    if ($Name -eq 'zdirstat') { return Join-Path $Base 'bin' }
+    return Join-Path (Join-Path (Join-Path $Base 'instances') $Name) 'bin'
+}
+
 function Replace-InstalledExecutable([string] $Temporary, [string] $Destination, [string] $Backup) {
     [IO.File]::Replace($Temporary, $Destination, $Backup)
 }
 
 # A name collision must not delete a file this invocation did not create.
 # As with the rest of installation, the destination directory must be trusted.
-function Install-ExecutableAtomically([string] $Source, [string] $Destination, [string] $Temporary, [string] $Backup) {
+function Install-ExecutableAtomically([string] $Source, [string] $Destination, [string] $Temporary, [string] $Backup, [string] $ExpectedHash) {
+    if (!$ExpectedHash) { $ExpectedHash = Get-BinaryHash $Source }
     $temporaryCreated = $false
     $backupCreated = $false
     $replacementAttempted = $false
@@ -62,6 +142,9 @@ function Install-ExecutableAtomically([string] $Source, [string] $Destination, [
             $temporaryCreated = $true
             try { $sourceStream.CopyTo($temporaryStream) } finally { $temporaryStream.Dispose() }
         } finally { $sourceStream.Dispose() }
+        if ((Get-BinaryHash $Temporary) -cne $ExpectedHash) {
+            throw 'The copied service executable did not match the source; the previous executable was retained.'
+        }
         if (Test-Path -LiteralPath $Destination) {
             $backupStream = [IO.File]::Open($Backup, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
             $backupCreated = $true
@@ -92,6 +175,48 @@ function Assert-RegularFile([string] $Path) {
     if ((Test-Path -LiteralPath $Path) -and
         ((Get-Item -LiteralPath $Path -Force).Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory))) {
         throw "Service file '$Path' must be a regular file."
+    }
+}
+
+function Copy-SystemIndexIfNeeded([string] $Binary, [string] $Target, [string] $ProgramDataState, [string] $ProgramDataConfig, [string] $ProfileData, [string] $Config, [string] $LegacyData, [string] $LegacyConfig) {
+    $candidates = @(
+        @{ Data = $ProgramDataState; Config = $ProgramDataConfig; Protected = $true; Profile = $false },
+        @{ Data = $LegacyData; Config = $LegacyConfig; Protected = $true; Profile = $false }
+    )
+    if ($ProfileData) { $candidates += @{ Data = $ProfileData; Config = $Config; Protected = $false; Profile = $true } }
+    foreach ($candidate in $candidates) {
+        $oldIndex = Join-Path $candidate.Data 'index.sqlite3'
+        if (!(Test-Path -LiteralPath $oldIndex -PathType Leaf)) { continue }
+        Assert-RegularFile $oldIndex
+        if ($candidate.Protected) {
+            Assert-AdminOnlyInstallPath $candidate.Data
+            Assert-AdminOnlyInstallPath $oldIndex $true
+        }
+        if (Test-Path -LiteralPath (Join-Path $Target 'index.sqlite3')) {
+            Write-Warning "An existing index remains at '$($candidate.Data)'; the destination index was not overwritten."
+            return
+        }
+        $migration = @('service', '__migrate-index', '--source-data', $candidate.Data, '--target-data', $Target)
+        if (Test-Path -LiteralPath $candidate.Config -PathType Leaf) {
+            Assert-RegularFile $candidate.Config
+            if ($candidate.Protected) { Assert-AdminOnlyInstallPath $candidate.Config $true }
+            $migration += @('--source-config', $candidate.Config)
+        }
+        if ($candidate.Profile) {
+            $expectedConfig = if (Test-Path -LiteralPath $Config -PathType Leaf) { $Config }
+                elseif (Test-Path -LiteralPath $ProgramDataConfig -PathType Leaf) { $ProgramDataConfig }
+                elseif (Test-Path -LiteralPath $LegacyConfig -PathType Leaf) { $LegacyConfig }
+                elseif ($options.ContainsKey('Config')) { $options['Config'] }
+                else { '' }
+            if (!$expectedConfig -or !(Test-Path -LiteralPath $expectedConfig -PathType Leaf)) {
+                Write-Warning "The profile index at '$($candidate.Data)' was retained; its roots cannot be matched to a system configuration."
+                return
+            }
+            $migration += @('--expected-config', $expectedConfig)
+        }
+        & $Binary @migration
+        if ($LASTEXITCODE -ne 0) { throw "Could not migrate the existing index at '$($candidate.Data)'; the original was retained." }
+        return
     }
 }
 
@@ -136,13 +261,14 @@ namespace Zdirstat {
 }
 
 function Assert-WritableDirectory([string] $Path) {
-    Ensure-Directory $Path
-    $probe = Join-Path $Path ([IO.Path]::GetRandomFileName())
+    $probe = $null
     try {
+        Ensure-Directory $Path
+        $probe = Join-Path $Path ([IO.Path]::GetRandomFileName())
         $handle = [IO.File]::Open($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         $handle.Dispose()
     } catch { throw "Cannot install to '$Path': $($_.Exception.Message). Check elevation and filesystem permissions." }
-    finally { if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Force } }
+    finally { if ($probe -and (Test-Path -LiteralPath $probe)) { Remove-Item -LiteralPath $probe -Force } }
 }
 
 function Find-Task {
@@ -155,11 +281,24 @@ function Test-TaskRunning {
     $scheduler.GetFolder('\').GetTask($backendName).GetInstances(0).Count -gt 0
 }
 
+function Get-ControlExecutable {
+    if (Test-Path -LiteralPath $executable -PathType Leaf) { return $executable }
+    if ($options.ContainsKey('ControlBinary')) {
+        $fallback = Absolute-Path $options['ControlBinary']
+        if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
+    }
+    if ($action -eq 'Install' -and $options.ContainsKey('Binary')) {
+        $fallback = Absolute-Path $options['Binary']
+        if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
+    }
+    throw "The installed executable is missing at '$executable'; provide a zdirstat executable to check the writer lease."
+}
+
 function Run-Control([string] $Verb, [switch] $Quiet) {
     $arguments = @('daemon', $Verb, '--data-dir', $data)
     if ($Verb -eq 'probe') { $arguments += @('--config', $config) }
     $info = [Diagnostics.ProcessStartInfo]::new()
-    $info.FileName = $executable
+    $info.FileName = Get-ControlExecutable
     $info.Arguments = ($arguments | ForEach-Object { Quote-Argument $_ }) -join ' '
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -196,8 +335,8 @@ function Get-AccountSid([string] $Account) {
     ([Security.Principal.NTAccount]::new($Account)).Translate([Security.Principal.SecurityIdentifier]).Value
 }
 
-function Assert-Installed {
-    if (!(Test-Path -LiteralPath $executable -PathType Leaf)) { throw "No $scope installation for $name." }
+function Assert-Installed([switch] $RequireExecutable) {
+    if ($RequireExecutable -and !(Test-Path -LiteralPath $executable -PathType Leaf)) { throw "Installed executable is missing at '$executable'." }
     if ($scope -eq 'system') {
         $service = Find-Service
         if (!$service -or $service.PathName -cne $commandLine -or $service.StartName -notmatch '^(LocalSystem|\.\\LocalSystem)$') {
@@ -211,6 +350,16 @@ function Assert-Installed {
             throw "No matching Scheduled Task registration for $backendName."
         }
     }
+}
+
+function Update-SystemRegistration([object] $Existing, [string] $Desired) {
+    if ($Existing.PathName -ceq $Desired) { return }
+    $current = Find-Service
+    if (!$current -or $current.PathName -cne $Existing.PathName -or $current.StartName -notmatch '^(LocalSystem|\.\\LocalSystem)$') {
+        throw 'The SCM registration changed during reinstall; retry after inspecting it.'
+    }
+    $result = Invoke-CimMethod -InputObject $current -MethodName Change -Arguments @{ PathName = $Desired }
+    if ($result.ReturnValue -ne 0) { throw "SCM registration update failed with code $($result.ReturnValue)." }
 }
 
 function Start-Instance {
@@ -243,16 +392,17 @@ function Stop-Instance {
     Wait-State 'the writer lease to be released' { Run-Control 'stopped' -Quiet } 45
 }
 
+$restoreServiceOnError = $false
 try {
     $options = @{}
     for ($index = 0; $index -lt $args.Count; $index++) {
         $argument = [string] $args[$index]
-        if ($argument -notmatch '^-(Help|Install|Start|Stop|Restart|Status|Remove|Scope|Name|Binary|Config|Stage|InstallDir|ValidateConfig|CheckRoot|CheckMethod)(?:=(.*))?$') {
+        if ($argument -notmatch '^-(Help|Install|Start|Stop|Restart|Status|Remove|Scope|Name|Binary|ControlBinary|Config|Stage|InstallDir|ValidateConfig|CheckRoot|CheckMethod|CheckPort)(?:=(.*))?$') {
             throw "Unknown option '$argument'. See -Help."
         }
         $key = $Matches[1]
         if ($options.ContainsKey($key)) { throw "Option '-$key' was given twice." }
-        if ($key -in @('Install', 'Scope', 'Name', 'Binary', 'Config', 'Stage', 'InstallDir')) {
+        if ($key -in @('Install', 'Scope', 'Name', 'Binary', 'ControlBinary', 'Config', 'Stage', 'InstallDir')) {
             if ($Matches.ContainsKey(2)) {
                 $value = $Matches[2]
             } else {
@@ -279,11 +429,11 @@ try {
     if ($action -eq 'Install') {
         if ($options.ContainsKey('Scope') -and $scope -ne $options['Install']) { throw '-Scope disagrees with -Install.' }
         $scope = $options['Install']
-    } elseif ($options.ContainsKey('Binary') -or $options.ContainsKey('Config') -or $options.ContainsKey('Stage') -or $options.ContainsKey('InstallDir') -or $options.ContainsKey('ValidateConfig') -or $options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod')) {
+    } elseif ($options.ContainsKey('Binary') -or $options.ContainsKey('Config') -or $options.ContainsKey('Stage') -or $options.ContainsKey('InstallDir') -or $options.ContainsKey('ValidateConfig') -or $options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) {
         throw 'Install options require -Install.'
     }
     if ($scope -notin @('system', 'user')) { throw "Invalid service scope '$scope'." }
-    if (($options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod')) -and !$options.ContainsKey('ValidateConfig')) { throw 'Config checks require -ValidateConfig.' }
+    if (($options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) -and !$options.ContainsKey('ValidateConfig')) { throw 'Config checks require -ValidateConfig.' }
     if ($options.ContainsKey('ValidateConfig') -and !$options.ContainsKey('Config')) { throw 'Config validation requires -Config.' }
     $scope = $scope.ToLowerInvariant()
     $stage = $options['Stage']
@@ -295,7 +445,7 @@ try {
     $sid = $windowsIdentity.User.Value
     if ($scope -eq 'system') {
         $backend = 'Windows Service Control Manager'
-        $backendName = "$name-system"
+        $backendName = $name
         $identity = 'LocalSystem'
         $base = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'zdirstat'
         $legacyBase = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'zdirstat-service'
@@ -310,11 +460,15 @@ try {
     $legacyExecutable = Join-Path (Join-Path $legacyHome 'bin') 'zdirstat.exe'
     $legacyConfigDirectory = Join-Path $legacyHome 'config'
     $legacyData = Join-Path $legacyHome 'state'
-    $program = if ($stage) { Join-Path (Absolute-Path $stage) 'bin' } else { Join-Path $base 'bin' }
+    $programDataHome = Join-Path (Join-Path (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'zdirstat') 'service') $name
+    $programDataState = Join-Path $programDataHome 'state'
+    $programDataConfig = Join-Path (Join-Path $programDataHome 'config') 'config.toml'
+    $program = if ($stage) { Join-Path (Absolute-Path $stage) 'bin' } else { Get-ProgramDirectory $base $name }
     if ($options.ContainsKey('InstallDir')) {
         if ($scope -ne 'system') { throw '-InstallDir applies only to system scope.' }
         $program = Absolute-Path $options['InstallDir']
     }
+    $requestedProgram = $program
     $executable = Join-Path $program 'zdirstat.exe'
     $configDirectory = if ($stage) { Join-Path (Absolute-Path $stage) 'config' } else { '' }
     $data = if ($stage) { Join-Path (Absolute-Path $stage) 'state' } else { '' }
@@ -324,24 +478,23 @@ try {
         $appConfig = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'zdirstat'
         $profile = [Environment]::GetFolderPath('UserProfile')
         $candidates = @($appConfig, (Join-Path $profile '.config\zdirstat'), (Join-Path $profile '.zdirstat'))
-        $configRoot = $appConfig
-        foreach ($candidate in $candidates) {
-            if (Test-Path -LiteralPath (Join-Path $candidate 'config.toml') -PathType Leaf) { $configRoot = $candidate; break }
-        }
+        $configRoot = Find-ConfigRoot $candidates $scope $name
         $configDirectory = Join-Path (Join-Path (Join-Path $configRoot 'service') $scope) $name
         if ($scope -eq 'system') {
             $systemProfile = Join-Path $env:WINDIR 'System32\config\systemprofile\AppData\Local'
             $data = Join-Path $systemProfile 'zdirstat'
             if ($name -ne 'zdirstat') { $data = Join-Path $data $name }
+            $logDirectory = Join-Path $data 'logs'
         } else {
-            $data = Join-Path (Join-Path (Join-Path $profileData 'service') $scope) "$name\state"
+            $data = Get-UserStateDirectory $profileData $name $legacyData
         }
     }
     $config = Join-Path $configDirectory 'config.toml'
     $approvedHash = ''
-    # The OS registration retains custom paths and the approved config hash.
+    # Preserve the registered state paths and approved config hash.
     $registration = if (!$stage -and $scope -eq 'system') { Find-Service } else { $null }
     $task = if (!$stage -and $scope -eq 'user') { Find-Task } else { $null }
+    $relocateProgram = $null
     if ($registration -or $task) {
         $registeredLine = if ($registration) { $registration.PathName } else { (Quote-Argument $task.Actions[0].Execute) + ' ' + $task.Actions[0].Arguments }
         $parts = Split-CommandLine $registeredLine
@@ -351,13 +504,22 @@ try {
         if ($values['--service-manager'] -ne 'windows' -or $values['--service-scope'] -ne $scope -or $values['--service-name'] -ne $backendName) { throw "Existing registration does not match $backendName." }
         $executable = Absolute-Path $parts[0]
         $program = Split-Path -Parent $executable
+        if ($action -eq 'Install' -and $scope -eq 'system') {
+            if (!( [StringComparer]::OrdinalIgnoreCase.Equals($requestedProgram.TrimEnd('\'), $program.TrimEnd('\')) )) {
+                $relocateProgram = $requestedProgram
+            }
+        }
         $config = Absolute-Path $values['--config']
         $configDirectory = Split-Path -Parent $config
         $data = Absolute-Path $values['--data-dir']
         $logDirectory = Absolute-Path $values['--log-dir']
         if ($values.ContainsKey('--config-sha256')) { $approvedHash = $values['--config-sha256'] }
     }
-    $log = Join-Path $logDirectory 'service.<pid>.log'
+    $log = if ($registration -or $task) {
+        "$logDirectory (existing registration; filename depends on installed version)"
+    } else {
+        Join-Path $logDirectory 'service.<pid>.log'
+    }
     function Set-CommandLine {
         $arguments = @('service', '--service-manager', 'windows', '--service-scope', $scope,
             '--service-name', $backendName, '--config', $config, '--data-dir', $data, '--log-dir', $logDirectory)
@@ -379,44 +541,57 @@ try {
             }
             $source = Absolute-Path $options['Binary']
             if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Executable unavailable at '$source'." }
-            if ($registration -or $task) { throw 'Uninstall the existing registration before reinstalling.' }
+            if ($registration -or $task) { Assert-Installed }
+            if ($scope -eq 'system' -and !$stage -and
+                (Get-CimInstance -ClassName Win32_Service -Filter "Name='$name-system'")) {
+                throw "The legacy $name-system service is still registered. Stop and remove it before installing $name; preserve its configuration and index."
+            }
+            if ($scope -eq 'system' -and !$stage) {
+                Assert-AdminOnlyInstallPath $systemProfile
+                if (Test-Path -LiteralPath $data) { Assert-AdminOnlyInstallPath $data }
+            }
             Assert-WritableDirectory $program
+            if ($relocateProgram) {
+                Assert-WritableDirectory $relocateProgram
+                Assert-AdminOnlyInstallPath $relocateProgram
+                $relocatedExecutable = Join-Path $relocateProgram 'zdirstat.exe'
+                Assert-RegularFile $relocatedExecutable
+                if (Test-Path -LiteralPath $relocatedExecutable -PathType Leaf) { Assert-AdminOnlyInstallPath $relocatedExecutable $true }
+            }
             if ($scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))) {
                 Assert-AdminOnlyInstallPath $program
                 if (Test-Path -LiteralPath $executable -PathType Leaf) { Assert-AdminOnlyInstallPath $executable $true }
             }
             Ensure-Directory $configDirectory
-            if (!$stage -and $scope -eq 'system' -and $name -eq 'zdirstat' -and
-                !(Test-Path -LiteralPath $data) -and (Test-Path -LiteralPath (Join-Path $profileData 'index.sqlite3') -PathType Leaf)) {
-                & $source daemon stopped --data-dir $profileData 2>$null | Out-Null
-                if ($LASTEXITCODE -ne 0) { throw "The previous index at '$profileData' is still in use." }
+            if (!$stage -and $scope -eq 'system') {
                 Ensure-Directory $data
-                foreach ($filename in @('index.sqlite3', 'index.sqlite3-wal', 'index.sqlite3-shm')) {
-                    $oldFile = Join-Path $profileData $filename
-                    if (Test-Path -LiteralPath $oldFile -PathType Leaf) {
-                        Assert-RegularFile $oldFile
-                        $newFile = Join-Path $data $filename
-                        [IO.File]::Copy($oldFile, $newFile)
-                        if ((Get-BinaryHash $oldFile) -cne (Get-BinaryHash $newFile)) { throw "Could not verify migrated index file '$oldFile'." }
-                    }
-                }
-            }
-            if (!$stage -and (Test-Path -LiteralPath $legacyData -PathType Container) -and !(Test-Path -LiteralPath $data)) {
+                Assert-AdminOnlyInstallPath $data
+                $profileCandidate = if ($name -eq 'zdirstat') { $profileData } else { '' }
+                if (!$registration) { Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $config $legacyData (Join-Path $legacyConfigDirectory 'config.toml') }
+            } elseif (!$stage -and !$registration -and !$task -and (Test-LegacyStateMigration $legacyData $data)) {
                 if (($scope -eq 'system' -and (Find-Service)) -or ($scope -eq 'user' -and (Find-Task))) {
                     throw 'Uninstall the existing service before migrating its state to the new locations.'
                 }
-                if ((Test-Path -LiteralPath $data) -and (Get-ChildItem -LiteralPath $data -Force | Select-Object -First 1)) {
-                    throw "The new state directory '$data' is not empty; preserving both locations."
-                }
-                if (Test-Path -LiteralPath $legacyExecutable -PathType Leaf) {
-                    & $legacyExecutable daemon stopped --data-dir $legacyData 2>$null | Out-Null
-                    if ($LASTEXITCODE -ne 0) { throw "The old state directory '$legacyData' is still in use." }
-                }
-                Ensure-Directory $data
-                Get-ChildItem -LiteralPath $legacyData -Force | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $data -Recurse -Force }
+                $control = if (Test-Path -LiteralPath $legacyExecutable -PathType Leaf) { $legacyExecutable } else { $source }
+                & $control daemon stopped --data-dir $legacyData 2>$null | Out-Null
+                if ($LASTEXITCODE -ne 0) { throw "The old state directory '$legacyData' is still in use." }
+                Copy-LegacyUserState $source $legacyData $data (Join-Path $legacyConfigDirectory 'config.toml')
             } else { Ensure-Directory $data }
-            if (!$stage -and !(Test-Path -LiteralPath $config) -and (Test-Path -LiteralPath (Join-Path $legacyConfigDirectory 'config.toml') -PathType Leaf)) {
-                [IO.File]::Copy((Join-Path $legacyConfigDirectory 'config.toml'), $config)
+            # Creating the log directory also creates its state-directory
+            # parent. Do it only after checking for old state to migrate.
+            if ($scope -eq 'system' -and !$stage) {
+                Assert-AdminOnlyInstallPath $data
+                Ensure-Directory $logDirectory
+                Assert-AdminOnlyInstallPath $logDirectory
+            }
+            if (!$stage -and !(Test-Path -LiteralPath $config)) {
+                if ($scope -eq 'system' -and (Test-Path -LiteralPath $programDataConfig -PathType Leaf)) {
+                    Assert-RegularFile $programDataConfig
+                    Assert-AdminOnlyInstallPath $programDataConfig $true
+                    [IO.File]::Copy($programDataConfig, $config)
+                } elseif (Test-Path -LiteralPath (Join-Path $legacyConfigDirectory 'config.toml') -PathType Leaf) {
+                    [IO.File]::Copy((Join-Path $legacyConfigDirectory 'config.toml'), $config)
+                }
             }
             Assert-RegularFile $config
             Assert-RegularFile $executable
@@ -425,6 +600,7 @@ try {
                     $validationArgs = @('service', '__validate-install-config', '--existing', $config, '--candidate', (Absolute-Path $options['Config']), '--scope', $scope)
                     if ($options.ContainsKey('CheckRoot')) { $validationArgs += '--check-root' }
                     if ($options.ContainsKey('CheckMethod')) { $validationArgs += '--check-method' }
+                    if ($options.ContainsKey('CheckPort')) { $validationArgs += '--check-port' }
                     & $source @validationArgs
                     if ($LASTEXITCODE -ne 0) { throw "Existing configuration at '$config' cannot be used for this install." }
                 } elseif ((Get-BinaryHash (Absolute-Path $options['Config'])) -cne (Get-BinaryHash $config)) {
@@ -438,19 +614,31 @@ try {
                     [IO.File]::WriteAllText($config, "[daemon]`nroots = []`n`n[api]`nport = 8118`n")
                 }
             }
+            if ($relocateProgram -and $registration) {
+                $previousState = (Get-Service -Name $backendName).Status
+                $restoreServiceOnError = $previousState -in @('Running', 'StartPending')
+            }
+            if ($registration -or $task) { Stop-Instance }
+            if ($relocateProgram) {
+                # Keep the original executable and registration intact until
+                # the replacement is copied and the SCM update is fenced.
+                $program = $relocateProgram
+                $executable = Join-Path $program 'zdirstat.exe'
+            }
             if ($scope -eq 'system') {
                 $hash = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $config))).Replace('-', '')
                 $approvedHash = $hash
                 Set-CommandLine
             }
+            $sourceHash = Get-BinaryHash $source
             if (!(Test-Path -LiteralPath $executable) -or
-                (Get-BinaryHash $source) -cne (Get-BinaryHash $executable)) {
+                $sourceHash -cne (Get-BinaryHash $executable)) {
                 if (!$stage -and (Test-Path -LiteralPath $executable) -and !(Run-Control 'stopped' -Quiet)) {
                     throw 'Stop the installed instance before replacing its executable.'
                 }
                 $temporary = Join-Path $program ([IO.Path]::GetRandomFileName())
                 $backup = Join-Path $program ([IO.Path]::GetRandomFileName())
-                Install-ExecutableAtomically $source $executable $temporary $backup
+                Install-ExecutableAtomically $source $executable $temporary $backup $sourceHash
             }
             if ($scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))) {
                 Assert-AdminOnlyInstallPath $executable $true
@@ -469,11 +657,13 @@ try {
             if ($scope -eq 'system') {
                 if (!(Find-Service)) {
                     $result = Invoke-CimMethod -ClassName Win32_Service -MethodName Create -Arguments @{
-                        Name = $backendName; DisplayName = "zdirstat ($name)"; PathName = $commandLine
+                        Name = $backendName; DisplayName = $(if ($name -eq 'zdirstat') { 'zdirstat' } else { "zdirstat ($name)" }); PathName = $commandLine
                         ServiceType = [byte] 16; ErrorControl = [byte] 1; StartMode = 'Automatic'
                         StartName = $identity; StartPassword = ''; DesktopInteract = $false
                     }
                     if ($result.ReturnValue -ne 0) { throw "SCM registration failed with code $($result.ReturnValue)." }
+                } else {
+                    Update-SystemRegistration $registration $commandLine
                 }
             } elseif (!(Find-Task)) {
                 $taskAction = New-ScheduledTaskAction -Execute $executable -Argument $daemonArguments -WorkingDirectory $data
@@ -481,13 +671,15 @@ try {
                 $principal = New-ScheduledTaskPrincipal -UserId $identity -LogonType Interactive -RunLevel Limited
                 $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
                 Register-ScheduledTask -TaskName $backendName -Action $taskAction -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
+            } else {
+                Enable-ScheduledTask -TaskName $backendName | Out-Null
             }
-            Assert-Installed
+            Assert-Installed -RequireExecutable
             Write-Host 'State installed'
         }
-        Start { Assert-Installed; Start-Instance }
+        Start { Assert-Installed -RequireExecutable; Start-Instance }
         Stop { Assert-Installed; Stop-Instance; Write-Host 'State stopped' }
-        Restart { Assert-Installed; Stop-Instance; Start-Instance }
+        Restart { Assert-Installed -RequireExecutable; Stop-Instance; Start-Instance }
         Status {
             Assert-Installed
             if ($scope -eq 'system') {
@@ -511,6 +703,22 @@ try {
     }
     exit 0
 } catch {
-    [Console]::Error.WriteLine($_.Exception.Message)
+    $failure = $_.Exception.Message
+    if ($restoreServiceOnError) {
+        try {
+            $current = Find-Service
+            if ($current -and $current.PathName -ceq $registeredLine -and
+                $current.StartName -match '^(LocalSystem|\.\\LocalSystem)$') {
+                $state = (Get-Service -Name $backendName).Status
+                if ($state -notin @('Running', 'StartPending')) { Start-Service -Name $backendName }
+                [Console]::Error.WriteLine('The original service registration was retained; restart was requested if needed.')
+            } else {
+                [Console]::Error.WriteLine('The service registration changed; the installer did not restart it automatically.')
+            }
+        } catch {
+            [Console]::Error.WriteLine("Could not restart the original service: $($_.Exception.Message)")
+        }
+    }
+    [Console]::Error.WriteLine($failure)
     exit 1
 }

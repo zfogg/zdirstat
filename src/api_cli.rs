@@ -150,19 +150,37 @@ pub(super) fn server(
     matches: &ArgMatches,
     password: Option<Zeroizing<Vec<u8>>>,
 ) -> Result<(), FrameError> {
+    let runs_indexer = matches.get_flag("index");
+    let observation_rate = if runs_indexer {
+        crate::daemon_cli::foreground_observation_rate()?
+    } else {
+        None
+    };
     let roots = match matches.get_many::<PathBuf>("root") {
         Some(roots) => roots
             .map(PathBuf::as_path)
             .map(crate::local_input::resolve_directory)
             .collect::<Result<Vec<_>, _>>()?,
-        None => vec![crate::local_input::resolve_directory(
+        None if runs_indexer => vec![crate::local_input::resolve_directory(
             &crate::index_cli::default_root()?,
         )?],
+        None => Vec::new(),
     };
-    let data_dir = match matches.get_one::<PathBuf>("data-dir") {
-        Some(path) => crate::local_input::expand_home(path)?,
-        None => crate::index_cli::default_data_dir()?,
-    };
+    if runs_indexer {
+        for root in &roots {
+            crate::local_input::check_scan_root(root)?;
+        }
+    }
+    let selected_database = matches
+        .get_one::<PathBuf>("index-file")
+        .map(|path| crate::local_input::expand_home(path))
+        .transpose()?;
+    let explicit_data = matches
+        .get_one::<PathBuf>("data-dir")
+        .map(|path| crate::local_input::expand_home(path))
+        .transpose()?;
+    let data_dir =
+        crate::index_cli::data_dir_for_index(explicit_data, selected_database.as_deref())?;
     let listener = ListenerConfig {
         ipv4: matches.get_one("address").copied(),
         ipv6: matches.get_one("address6").copied(),
@@ -186,12 +204,7 @@ pub(super) fn server(
         token_file: matches.get_one::<PathBuf>("token-file").cloned(),
     };
 
-    let database = matches
-        .get_one::<PathBuf>("index-file")
-        .map(|path| crate::local_input::expand_home(path))
-        .transpose()?
-        .unwrap_or_else(|| data_dir.join("index.sqlite3"));
-    let runs_indexer = matches.get_flag("index");
+    let database = selected_database.unwrap_or_else(|| data_dir.join("index.sqlite3"));
     let (lease, database) = if runs_indexer {
         let (lease, path) = WriterLease::acquire_for_index(&data_dir, &database)?;
         (Some(lease), path)
@@ -206,14 +219,61 @@ pub(super) fn server(
         })?
     };
     let start_revision = index.read()?.watermark();
-    let refresh = runs_indexer
-        .then(|| RefreshHandle::new_on_demand(roots.clone()))
-        .transpose()?;
+    let wants_direct = runs_indexer
+        && matches
+            .get_one::<String>("scan-method")
+            .is_some_and(|v| v == "mft")
+        && cfg!(any(windows, target_os = "linux", target_os = "macos"));
+    let internal_paths = if runs_indexer {
+        Some(
+            zdirstat::daemon::ServiceInternalPaths::register(
+                &data_dir,
+                &crate::process_log::directory(),
+                &database,
+                &roots,
+            )?
+            .ok_or(
+                "index state or log directory contains a scan root; choose a separate --data-dir",
+            )?,
+        )
+    } else {
+        None
+    };
+    let classify = wants_direct && internal_paths.is_some();
+    let mut candidates = Vec::new();
+    let configured = if classify {
+        RefreshHandle::new_on_demand(roots.clone())?.roots()
+    } else {
+        roots.clone()
+    };
+    let mut walk_roots = Vec::new();
+    if classify {
+        let read = index.read()?;
+        let indexed = read.roots()?;
+        for root in &configured {
+            match crate::daemon_cli::direct_candidate(root, &indexed, &configured) {
+                Some(legacy) => {
+                    let legacy = legacy
+                        .map(|path| read.root_revision(&path).map(|revision| (path, revision)))
+                        .transpose()?;
+                    candidates.push((root.clone(), legacy));
+                }
+                None => walk_roots.push(root.clone()),
+            }
+        }
+    } else {
+        walk_roots.clone_from(&roots);
+    }
+    let refresh = if runs_indexer {
+        Some(RefreshHandle::new(walk_roots)?)
+    } else {
+        None
+    };
     let bridge = if runs_indexer {
         None
     } else {
         let roots_index = index.clone();
-        Some(api::bridge::proxy::channel_dynamic(move || {
+        Some(api::bridge::proxy::channel_discovered(move || {
             roots_index
                 .read()
                 .and_then(|read| read.roots())
@@ -221,6 +281,10 @@ pub(super) fn server(
         }))
     };
     let refresh_api: Arc<dyn api::Refresh> = match &refresh {
+        Some(handle) if classify => Arc::new(crate::daemon_cli::ClassifiedRefresh {
+            roots: configured,
+            walk: crate::daemon_cli::ManagedRefresh(handle.clone()),
+        }),
         Some(handle) => Arc::new(crate::daemon_cli::ManagedRefresh(handle.clone())),
         None => bridge.as_ref().expect("standalone bridge").0.clone(),
     };
@@ -228,48 +292,63 @@ pub(super) fn server(
     runtime()?.block_on(async {
         let bound = listener.bind(api.clone()).await?;
         let mut interrupt = interrupt_signal()?;
-        let bridge_thread = bridge.map(|(_, commands)| {
+        let bridge_thread = bridge.map(|(proxy, commands)| {
             let bridge_api = api.clone();
             let bridge_index = index.clone();
             let disconnect_api = api.clone();
-            let active = Arc::new(std::sync::Mutex::new(None));
+            let active = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
             let disconnect_active = active.clone();
+            let progress_roots = Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+            let disconnect_progress_roots = progress_roots.clone();
             let bridge_database = database.clone();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
             let thread = thread::spawn(move || {
                 let Ok(runtime) = Builder::new_current_thread().enable_all().build() else { return; };
                 runtime.block_on(async move {
+                    let direct = tokio::spawn(api::bridge::proxy::supervise_remote_direct(
+                        proxy, bridge_database.clone(), bridge_api.clone(),
+                    ));
                     tokio::select! {
                         _ = stopped => {},
                         _ = api::bridge::proxy::supervise(bridge_database, commands, move |event| {
                             use zdirstat::daemon::Preview;
                             match event {
-                                StreamEvent::Progress { roots } => for progress in roots { bridge_api.progress(progress); },
-                                StreamEvent::Preview { generation, base, root, snapshot, problem, .. } => {
+                                StreamEvent::Progress { roots } => for progress in roots {
+                                    progress_roots.lock().expect("bridge progress lock").insert(progress.root.clone());
+                                    bridge_api.bridged_progress(progress);
+                                },
+                                StreamEvent::Preview { generation, base, root, snapshot, problem, paged, .. } => {
                                     let current = bridge_index.read().map(|read| read.watermark());
                                     if current.ok() != Some(base) { return; }
-                                    if let Some(snapshot) = snapshot {
+                                    if let Some(paged) = paged {
+                                        active.lock().expect("preview lock").insert(root.clone(), generation);
+                                        bridge_api.preview(Preview::RemotePaged { generation, base, root, paged });
+                                    } else if let Some(snapshot) = snapshot {
                                         let Ok(snapshot) = snapshot.into_snapshot() else { return; };
                                         if snapshot.root().path != root { return; }
-                                        *active.lock().expect("preview lock") = Some(generation);
+                                        active.lock().expect("preview lock").insert(root.clone(), generation);
                                         bridge_api.preview(Preview::Snapshot { generation, base, root, snapshot });
                                     } else if let Some(message) = problem {
-                                        *active.lock().expect("preview lock") = Some(generation);
+                                        active.lock().expect("preview lock").insert(root.clone(), generation);
                                         bridge_api.preview(Preview::Failed { generation, base, root, message });
                                     } else {
                                         bridge_api.preview(Preview::Clear { generation });
                                         let mut current = active.lock().expect("preview lock");
-                                        if *current == Some(generation) { *current = None; }
+                                        if current.get(&root) == Some(&generation) { current.remove(&root); }
                                     }
                                 }
                                 _ => {}
                             }
                         }, move || {
-                            if let Some(generation) = disconnect_active.lock().expect("preview lock").take() {
+                            let roots: Vec<_> = std::mem::take(&mut *disconnect_progress_roots.lock().expect("bridge progress lock")).into_iter().collect();
+                            disconnect_api.clear_bridged_progress(&roots);
+                            for (_, generation) in std::mem::take(&mut *disconnect_active.lock().expect("preview lock")) {
                                 disconnect_api.preview(zdirstat::daemon::Preview::Clear { generation });
                             }
                         }) => {}
                     }
+                    direct.abort();
+                    let _ = direct.await;
                 });
             });
             (stop, thread)
@@ -277,41 +356,41 @@ pub(super) fn server(
         let commit_api = api.clone();
         let progress_api = api.clone();
         let preview_api = api.clone();
+        let (classification_stop, stopped) = tokio::sync::watch::channel(false);
+        let mut classifications = Vec::new();
         let worker = if let Some(refresh) = refresh {
             let settings = WatchSettings {
                 roots,
-                ntfs_mft: matches
-                    .get_one::<String>("scan-method")
-                    .is_some_and(|v| v == "mft"),
+                // Direct MFT is classified separately; the durable writer is
+                // always the native walk fallback.
+                ntfs_mft: false,
+                resumable_initial_walk: true,
                 state_directory: Some(dunce::canonicalize(&data_dir)?),
                 index_file: Some(database.clone()),
+                observations_per_second: observation_rate.unwrap_or(WatchSettings::default().observations_per_second),
                 ..WatchSettings::default()
             };
-            Some(WatchRuntime::start_revisions_with_preview(
+            let rate = settings.observations_per_second.get() as usize;
+            let reconcile_interval = settings.reconcile_interval;
+            let worker = WatchRuntime::start_revisions_with_preview(
                 index.clone(),
                 settings,
-                refresh,
+                refresh.clone(),
                 move |revisions| Ok(commit_api.publish_revisions(revisions)?),
                 move |progress| {
-                    let phase = if progress.committing {
-                        RefreshPhase::Committing
-                    } else if progress.active {
-                        RefreshPhase::Scanning
-                    } else if progress.error.is_some() {
-                        RefreshPhase::Failed
-                    } else {
-                        RefreshPhase::Complete
-                    };
-                    progress_api.progress(api::Progress {
-                        root: progress.root,
-                        phase,
-                        observed: progress.observed,
-                        issues: progress.issues,
-                        message: progress.error,
-                    });
+                    progress_api.progress(progress.into());
                 },
                 move |preview| preview_api.preview(preview),
-            )?)
+            )?;
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+            if classify {
+                for (root, legacy) in candidates {
+                    classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
+                        root, legacy, api.clone(), refresh.clone(), rate, true, false, true, reconcile_interval, stopped.clone(),
+                    )));
+                }
+            }
+            Some(worker)
         } else {
             None
         };
@@ -326,7 +405,7 @@ pub(super) fn server(
                     let watermark = match index.read() {
                         Ok(read) => read.watermark(),
                         Err(error) => {
-                            eprintln!("zdirstat index follow: {error}");
+                            crate::process_log::diagnostic(format_args!("zdirstat index follow: {error}"));
                             continue;
                         }
                     };
@@ -334,7 +413,7 @@ pub(super) fn server(
                     if end > cursor.0 {
                         let revisions: Vec<_> = ((cursor.0 + 1)..=end).map(Revision).collect();
                         if let Err(error) = api.publish_revisions(&revisions) {
-                            eprintln!("zdirstat index follow: {error}");
+                            crate::process_log::diagnostic(format_args!("zdirstat index follow: {error}"));
                             break;
                         }
                         cursor = Revision(end);
@@ -346,6 +425,10 @@ pub(super) fn server(
             println!("zdirstat API listening at {}://{address}", bound.scheme());
         }
         let result = bound.serve(async move { interrupt.wait().await }).await;
+        classification_stop.send_replace(true);
+        for mut task in classifications {
+            if tokio::time::timeout(Duration::from_secs(5), &mut task).await.is_err() { task.abort(); }
+        }
         if let Some(publisher) = publisher {
             publisher.abort();
         }
@@ -354,6 +437,7 @@ pub(super) fn server(
             let _ = thread.join();
         }
         drop(worker);
+        drop(internal_paths);
         drop(lease);
         Ok(result?)
     })
@@ -412,15 +496,46 @@ pub(super) fn service_is_live(config: &Config, args: &ArgMatches, requested: &Pa
         return false;
     };
     runtime.block_on(async {
-        match tokio::time::timeout(Duration::from_millis(750), client.status()).await {
+        let (status, direct) = tokio::join!(
+            tokio::time::timeout(Duration::from_millis(750), client.status()),
+            tokio::time::timeout(
+                Duration::from_millis(750),
+                client.has_direct_mft_scope(&root)
+            ),
+        );
+        let indexed = match status {
             Ok(Ok(status)) => status.roots.iter().any(|entry| {
                 entry.configured != Some(false)
                     && (dunce::simplified(&entry.root) == dunce::simplified(&root)
                         || dunce::simplified(&entry.root) == dunce::simplified(&canonical))
             }),
             _ => false,
-        }
+        };
+        indexed || matches!(direct, Ok(Ok(true)))
     })
+}
+
+/// Discovery is bounded and read-only. Older servers without the direct API
+/// continue through the regular indexed path.
+pub(super) fn direct_service_supports(client: &Client, root: &Path) -> bool {
+    runtime().is_ok_and(|runtime| {
+        runtime.block_on(async {
+            matches!(
+                tokio::time::timeout(
+                    Duration::from_millis(750),
+                    client.has_direct_mft_scope(root)
+                )
+                .await,
+                Ok(Ok(true))
+            )
+        })
+    })
+}
+
+pub(super) fn configured_walk_supports(client: &Client, root: &Path) -> Result<bool, FrameError> {
+    Ok(runtime()?
+        .block_on(client.configured_refresh_scope(root))?
+        .is_some())
 }
 
 #[cfg(test)]
@@ -447,14 +562,33 @@ pub(super) fn open(
     let mut root = std::path::absolute(&path)?;
     let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
     let runtime = runtime()?;
+    let download = |completed, total| {
+        tracker.update(
+            zdirstat::loading::LoadingKind::RemoteIndexBytes,
+            completed,
+            total,
+        );
+    };
+    if direct_service_supports(&client, &root)
+        || (canonical != root && direct_service_supports(&client, &canonical) && {
+            root = canonical.clone();
+            true
+        })
+    {
+        tracker.update(zdirstat::loading::LoadingKind::RemoteMftDirectory, 0, None);
+        return runtime
+            .block_on(api::direct_snapshot::load(&client, &root, tracker.as_ref()))
+            .map(|snapshot| (snapshot, None))
+            .map_err(|error| connect_error(&client, error).into());
+    }
     let cached = runtime
         .block_on(async {
-            match client.snapshot(&root).await {
+            match client.snapshot_with_progress(&root, &download).await {
                 Err(api::Error::Response { status, code, .. })
                     if canonical != root && (status == 404 || code == "invalid_request") =>
                 {
                     root = canonical;
-                    client.snapshot(&root).await
+                    client.snapshot_with_progress(&root, &download).await
                 }
                 result => result,
             }
@@ -465,12 +599,16 @@ pub(super) fn open(
         let catch_up = match CatchUp::start(client, root) {
             Ok(worker) => Some(worker),
             Err(error) => {
-                eprintln!("zdirstat cannot start indexed catch-up: {error}");
+                crate::process_log::diagnostic(format_args!(
+                    "zdirstat cannot start indexed catch-up: {error}"
+                ));
                 None
             }
         };
         return Ok((snapshot, catch_up));
     }
+
+    tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
 
     let snapshot = runtime.block_on(async {
         match client
@@ -485,7 +623,7 @@ pub(super) fn open(
             }
             RefreshReply::Fresh => {
                 let current = client
-                    .snapshot(&root)
+                    .snapshot_with_progress(&root, &download)
                     .await
                     .map_err(|error| connect_error(&client, error))?;
                 if let Some(snapshot) = current.snapshot {
@@ -534,11 +672,15 @@ impl CatchUp {
     pub(super) fn finish(self) {
         let Self { worker, root } = self;
         match worker.join() {
-            Ok(Ok(RefreshReply::Busy)) => {
-                eprintln!("zdirstat indexed refresh is busy for {root:?}")
-            }
-            Ok(Err(error)) => eprintln!("zdirstat indexed refresh for {root:?}: {error}"),
-            Err(_) => eprintln!("zdirstat indexed refresh worker failed for {root:?}"),
+            Ok(Ok(RefreshReply::Busy)) => crate::process_log::diagnostic(format_args!(
+                "zdirstat indexed refresh is busy for {root:?}"
+            )),
+            Ok(Err(error)) => crate::process_log::diagnostic(format_args!(
+                "zdirstat indexed refresh for {root:?}: {error}"
+            )),
+            Err(_) => crate::process_log::diagnostic(format_args!(
+                "zdirstat indexed refresh worker failed for {root:?}"
+            )),
             _ => {}
         }
     }
@@ -588,20 +730,280 @@ pub(super) fn open_existing(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
+    mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Snapshot, FrameError> {
-    use zdirstat::loading::SnapshotSource;
-    let (tracker, _animation) = loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
+    let (tracker, _animation) =
+        loading_with_cancellation(args, zdirstat::loading::LoadingKind::RemoteIndex, cancelled);
     let client = client(config, args)?;
     let path = crate::local_input::expand_home(requested)?;
     let root = std::path::absolute(path)?;
-    let canonical = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    let direct_root = if direct_service_supports(&client, &root) {
+        Some(root.clone())
+    } else if canonical != root && direct_service_supports(&client, &canonical) {
+        Some(canonical.clone())
+    } else {
+        None
+    };
+    if let Some(direct_root) = direct_root {
+        tracker.update(zdirstat::loading::LoadingKind::RemoteMftDirectory, 0, None);
+        if let Some(publish) = preview.as_deref_mut() {
+            return runtime()?
+                .block_on(api::source::cancel_remote(
+                    tracker.as_ref(),
+                    api::direct_snapshot::load_existing_with_preview(
+                        &client,
+                        &direct_root,
+                        tracker.as_ref(),
+                        publish,
+                    ),
+                ))?
+                .map_err(|error| existing_direct_error(&client, error));
+        }
+        return runtime()?
+            .block_on(api::source::cancel_remote(
+                tracker.as_ref(),
+                api::direct_snapshot::load_existing(&client, &direct_root, tracker.as_ref()),
+            ))?
+            .map_err(|error| existing_direct_error(&client, error));
+    }
+    if let Some(preview) = preview.as_deref_mut() {
+        use zdirstat::loading::SnapshotSource;
+        let mut source = api::source::RemoteIndexSource {
+            client: client.clone(),
+            requested: root.clone(),
+            canonical: canonical.clone(),
+        };
+        let mut published = false;
+        let result = source.load(tracker.as_ref(), &mut |snapshot| {
+            published = true;
+            preview(Some(snapshot))
+        });
+        match result {
+            Ok(snapshot) => return Ok(snapshot),
+            // A server may not support the paged protocol. Before displaying
+            // any preview, retain the existing snapshot compatibility path.
+            Err(error)
+                if !published
+                    && !error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let runtime = runtime()?;
+    let download = |completed, total| {
+        tracker.update(
+            zdirstat::loading::LoadingKind::RemoteIndexBytes,
+            completed,
+            total,
+        );
+    };
+    // An exact indexed root can be read directly, including from older
+    // servers that do not expose a status or directory-discovery endpoint.
+    // Subdirectories and oversized roots continue through scoped lookup.
+    match runtime.block_on(api::source::cancel_remote(
+        tracker.as_ref(),
+        client.snapshot_with_progress(&root, &download),
+    ))? {
+        Ok(response) if response.snapshot.is_some() => {
+            let snapshot = response.snapshot.unwrap().into_snapshot()?;
+            if dunce::simplified(&snapshot.root().path) != dunce::simplified(&root)
+                && dunce::simplified(&snapshot.root().path) != dunce::simplified(&canonical)
+            {
+                return Err("indexed API returned a different root".into());
+            }
+            tracker.update(
+                zdirstat::loading::LoadingKind::RemoteIndex,
+                0,
+                Some(snapshot.root().descendants.files),
+            );
+            for entry in snapshot.entries() {
+                if entry.kind == zdirstat::snapshot::EntryKind::File {
+                    tracker.advance(1);
+                }
+            }
+            tracker.finish();
+            return Ok(snapshot);
+        }
+        Ok(_)
+        | Err(api::Error::Response {
+            status: 400 | 404 | 422,
+            ..
+        }) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let resolve = || {
+        runtime.block_on(api::source::cancel_remote(
+            tracker.as_ref(),
+            client.existing_index_directory(&root, &canonical, true, true),
+        ))
+    };
+    let mut initial = match resolve()? {
+        Ok(initial) => initial,
+        // Legacy servers without directory paging can still serve a root snapshot.
+        Err(api::Error::Response { status: 404, .. }) => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(preview) = preview {
+        for attempt in 0..3 {
+            let Some(selected) = &initial else { break };
+            let mut source = api::source::RemoteIndexSource {
+                client: client.clone(),
+                requested: root.clone(),
+                canonical: canonical.clone(),
+            };
+            let mut published = false;
+            let result = source.load_scoped(selected, tracker.as_ref(), &mut |snapshot| {
+                published = true;
+                preview(Some(snapshot))
+            });
+            match result {
+                Ok(snapshot) => return Ok(snapshot),
+                Err(error)
+                    if !published
+                        && !error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) =>
+                {
+                    break;
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<api::Error>()
+                        .is_some_and(api::Error::watermark_changed) =>
+                {
+                    tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
+                    if preview(None).is_break() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "remote index loading cancelled",
+                        )
+                        .into());
+                    }
+                    initial = resolve()??;
+                    if attempt == 2 {
+                        // Keep the existing bounded snapshot fallback for a
+                        // busy service after discarding every stale preview.
+                        break;
+                    }
+                }
+                Err(error)
+                    if matches!(
+                        error.downcast_ref::<api::Error>(),
+                        Some(api::Error::Response { status: 404, .. })
+                    ) =>
+                {
+                    tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
+                    if preview(None).is_break() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "remote index loading cancelled",
+                        )
+                        .into());
+                    }
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    for attempt in 0..3 {
+        let Some(selected) = &initial else { break };
+        tracker.update(
+            zdirstat::loading::LoadingKind::RemoteIndex,
+            0,
+            Some(selected.directory.descendants.files),
+        );
+        let response = runtime.block_on(api::source::cancel_remote(
+            tracker.as_ref(),
+            client.scoped_snapshot_at_with_progress(
+                &selected.source.path,
+                &selected.directory.path,
+                Some(selected.revision),
+                &download,
+            ),
+        ))?;
+        match response {
+            Ok(response) if response.watermark != selected.revision => {}
+            Ok(response) => return finish_scoped_snapshot(response, selected, &tracker),
+            Err(error) if error.watermark_changed() => {}
+            Err(api::Error::Response { status: 404, .. }) => break, // Older servers lack scoped snapshots.
+            Err(error) => return Err(format!("indexed API {}: {error}", client.endpoint()).into()),
+        }
+        if attempt == 2 {
+            // Keep existing reads available on a busy service. The count
+            // from the older revision is no longer reliable.
+            tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
+            match runtime.block_on(api::source::cancel_remote(
+                tracker.as_ref(),
+                client.scoped_snapshot_at_with_progress(
+                    &selected.source.path,
+                    &selected.directory.path,
+                    None,
+                    &download,
+                ),
+            ))? {
+                Ok(response) => return finish_scoped_snapshot(response, selected, &tracker),
+                Err(api::Error::Response { status: 404, .. }) => break,
+                Err(error) => {
+                    return Err(format!("indexed API {}: {error}", client.endpoint()).into());
+                }
+            }
+        }
+        initial = resolve()??;
+    }
+    tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
+    let (source_root, source_canonical) = initial.as_ref().map_or_else(
+        || (root.clone(), canonical.clone()),
+        |initial| (initial.source.path.clone(), initial.source.path.clone()),
+    );
     let mut source = api::source::RemoteIndexSource {
         client: client.clone(),
-        requested: root,
-        canonical,
+        requested: source_root,
+        canonical: source_canonical,
     };
-    source.load(tracker.as_ref(), &mut |_| std::ops::ControlFlow::Continue(()))
-        .map_err(|error| format!("indexed API {}: {error}. Start the service or foreground server and check the endpoint and TLS settings", client.endpoint()).into())
+    let snapshot = source
+        .load_without_preview(tracker.as_ref())
+        .map_err(|error| format!("indexed API {}: {error}. Start the service or foreground server and check the endpoint and TLS settings", client.endpoint()))?;
+    if let Some(initial) = initial {
+        let entry = snapshot
+            .entries()
+            .find(|entry| entry.id == initial.directory.id && entry.path == initial.directory.path)
+            .ok_or("requested indexed directory changed while loading; retry")?;
+        snapshot
+            .subtree(entry.id)
+            .ok_or_else(|| "requested indexed directory is unavailable".into())
+    } else {
+        Ok(snapshot)
+    }
+}
+
+fn finish_scoped_snapshot(
+    response: api::SnapshotResponse,
+    selected: &api::LocalDirectory,
+    tracker: &zdirstat::loading::LoadingTracker,
+) -> Result<Snapshot, FrameError> {
+    let snapshot = response
+        .snapshot
+        .ok_or("requested indexed directory is unavailable")?
+        .into_snapshot()?;
+    if snapshot.root().id != selected.directory.id
+        || snapshot.root().path != selected.directory.path
+    {
+        return Err("requested indexed directory changed while loading; retry".into());
+    }
+    tracker.update(
+        zdirstat::loading::LoadingKind::RemoteIndex,
+        snapshot
+            .entries()
+            .filter(|entry| entry.kind == zdirstat::snapshot::EntryKind::File)
+            .count() as u64,
+        None,
+    );
+    tracker.finish();
+    Ok(snapshot)
 }
 
 pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
@@ -609,6 +1011,41 @@ pub(super) fn local_database(args: &ArgMatches) -> Result<PathBuf, FrameError> {
         return Ok(crate::local_input::expand_home(path)?);
     }
     Ok(crate::index_cli::default_data_dir()?.join("index.sqlite3"))
+}
+
+/// A named index is authoritative. Otherwise prefer an existing indexed
+/// scope, and use a local MFT reader only when MFT mode was selected and the
+/// default database has no matching scope. Database errors remain errors.
+pub(super) fn use_local_mft(args: &ArgMatches, requested: &Path) -> Result<bool, FrameError> {
+    if args.get_one::<PathBuf>("index-file").is_some()
+        || !args
+            .get_one::<String>("scan-method")
+            .is_some_and(|method| method == "mft")
+    {
+        return Ok(false);
+    }
+    let database = local_database(args)?;
+    match fs::symlink_metadata(&database) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => {
+            return Err(format!("cannot inspect local index {database:?}: {error}").into());
+        }
+        Ok(_) => {}
+    }
+    let read = Index::read_existing(&database)
+        .map_err(|error| format!("cannot read local index {database:?}: {error}"))?;
+    let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
+    let canonical = dunce::canonicalize(&root).unwrap_or_else(|_| root.clone());
+    for source in read.roots()? {
+        for candidate in [&root, &canonical] {
+            if let Some(mapped) = zdirstat::query::scope_in_root(candidate, &source)
+                && read.by_path(&source, &mapped)?.is_some()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn require_refreshed_entries(snapshot: Snapshot) -> Result<Snapshot, FrameError> {
@@ -654,23 +1091,81 @@ pub(super) fn open_server_refreshed(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
+    mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
+    skip_direct: bool,
 ) -> Result<Snapshot, FrameError> {
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = fs::canonicalize(&root).unwrap_or(root);
     let client = client(config, args)?;
-    let tracker = Arc::new(zdirstat::loading::LoadingTracker::new(
+    let (tracker, _animation) = loading_with_cancellation(
+        args,
         zdirstat::loading::LoadingKind::RemoteIndex,
-    ));
-    let unicode = args
-        .get_one::<String>("glyphs")
-        .is_none_or(|glyphs| glyphs != "ascii");
-    let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
+        cancellation,
+    );
+    if !skip_direct && direct_service_supports(&client, &canonical) {
+        let direct = if let Some(publish) = preview.as_deref_mut() {
+            runtime()?.block_on(api::source::cancel_remote(
+                tracker.as_ref(),
+                api::load_fresh_direct_with_preview(&client, &canonical, tracker.as_ref(), publish),
+            ))?
+        } else {
+            runtime()?.block_on(api::source::cancel_remote(
+                tracker.as_ref(),
+                api::load_fresh_direct(&client, &canonical, tracker.as_ref()),
+            ))?
+        };
+        match direct {
+            Ok(snapshot) => return require_refreshed_entries(snapshot),
+            Err(api::Error::DirectSnapshotLimit) => {
+                return Err(Box::new(api::Error::DirectSnapshotLimit));
+            }
+            Err(
+                error @ (api::Error::DirectUnavailable
+                | api::Error::DirectRestartFailed(_)
+                | api::Error::DirectResnapshot),
+            ) => {
+                // A failed direct candidate may have been replaced by a walk
+                // worker. Only a configured walk root authorizes a retry.
+                if runtime()?
+                    .block_on(api::source::cancel_remote(
+                        tracker.as_ref(),
+                        client.configured_refresh_scope(&canonical),
+                    ))??
+                    .is_none()
+                {
+                    return Err(format!("direct MFT refresh {}: {error}", client.endpoint()).into());
+                }
+                tracker.reset();
+            }
+            Err(error) => {
+                return Err(format!("direct MFT refresh {}: {error}", client.endpoint()).into());
+            }
+        }
+    }
+    let (refresh_root, scope) = runtime()?
+        .block_on(api::source::cancel_remote(
+            tracker.as_ref(),
+            client.configured_refresh_scope(&canonical),
+        ))??
+        .ok_or("requested directory is outside the service's configured refresh roots")?;
+    let cancelled = tokio::sync::Notify::new();
+    let directory = Arc::new(std::sync::Mutex::new(api::PreviewBrowse::default()));
+    let mut preview_epoch = None;
     let snapshot = runtime()?
-        .block_on(api::stream_forced_refresh(
+        .block_on(api::source::cancel_remote(tracker.as_ref(), async { tokio::select! {
+        result = api::stream_forced_refresh_browsing(
             &client,
-            &canonical,
+            &refresh_root,
+            directory,
+            &scope,
             |update| match update {
+                api::ForcedRefreshUpdate::Committed { .. } => {}
+                api::ForcedRefreshUpdate::Progress(progress) => {
+                    tracker.update(progress.kind, progress.completed, progress.total)
+                }
                 api::ForcedRefreshUpdate::Preview(snapshot) => {
+                    preview_epoch = None;
                     let files = snapshot
                         .entries()
                         .filter(|entry| entry.kind == zdirstat::snapshot::EntryKind::File)
@@ -680,45 +1175,143 @@ pub(super) fn open_server_refreshed(
                         files as u64,
                         None,
                     );
+                    if let Some(publish) = preview.as_deref_mut() {
+                        let scoped = snapshot.entries().find(|entry| entry.path == scope)
+                            .and_then(|entry| snapshot.subtree(entry.id));
+                        if publish(scoped).is_break() { cancelled.notify_one(); }
+                    }
                 }
-                api::ForcedRefreshUpdate::Clear => tracker.reset(),
+                api::ForcedRefreshUpdate::Clear => {
+                    preview_epoch = None;
+                    tracker.reset();
+                    if let Some(publish) = preview.as_deref_mut() && publish(None).is_break() { cancelled.notify_one(); }
+                }
+                api::ForcedRefreshUpdate::Paged {
+                    descriptor: paged, page, ..
+                } => {
+                    tracker.update(zdirstat::loading::LoadingKind::Files, paged.files_sized,
+                        Some(paged.files_found.max(paged.files_sized)));
+                    if let Some(publish) = preview.as_deref_mut() {
+                        if preview_epoch != Some(paged.epoch) {
+                            preview_epoch = Some(paged.epoch);
+                            if publish(None).is_break() { cancelled.notify_one(); }
+                        }
+                        if let Some(page) = page {
+                            match zdirstat::tui::provisional_page_snapshot(page) {
+                                Ok(snapshot) => {
+                                    let scoped = snapshot.entries().find(|entry| entry.path == scope)
+                                        .and_then(|entry| snapshot.subtree(entry.id));
+                                    if publish(scoped).is_break() { cancelled.notify_one(); }
+                                }
+                                Err(_) => { let _ = publish(None); cancelled.notify_one(); }
+                            }
+                        }
+                    }
+                },
+                api::ForcedRefreshUpdate::Verifying { checked } => {
+                    tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, checked, None)
+                }
                 api::ForcedRefreshUpdate::Problem(_) => {}
             },
-        ))
+        ) => result,
+        _ = cancelled.notified() => Err("refresh preview cancelled".into()),
+        }}))?
         .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;
+    let snapshot = match snapshot {
+        api::ForcedRefreshResult::Snapshot { snapshot, .. } => snapshot,
+        api::ForcedRefreshResult::Paged { .. } => {
+            return Err("refreshed index requires a paged view".into());
+        }
+    };
+    let snapshot = if scope == refresh_root {
+        snapshot
+    } else {
+        let entry = snapshot
+            .entries()
+            .find(|entry| entry.path == scope)
+            .ok_or("requested directory was not observed during the refresh")?;
+        snapshot
+            .subtree(entry.id)
+            .ok_or("requested directory is not a refreshable subtree")?
+    };
     require_refreshed_entries(snapshot)
 }
 
-pub(super) fn open_local_existing(
+#[cfg(test)]
+fn open_local_existing(args: &ArgMatches, requested: &Path) -> Result<Snapshot, FrameError> {
+    open_local_existing_with_preview(args, requested, None, None)
+}
+
+pub(super) fn open_local_existing_with_preview(
     args: &ArgMatches,
     requested: &Path,
+    preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Snapshot, FrameError> {
     use zdirstat::loading::{LoadingKind, SnapshotSource};
     let database = local_database(args)?;
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
-    let (tracker, _animation) = loading(args, LoadingKind::LocalIndex);
-    let mut source = zdirstat::index::source::LocalIndexSource {
-        database,
-        requested: root,
+    let use_mft = use_local_mft(args, &root)?;
+    let (tracker, _animation) = loading_with_cancellation(
+        args,
+        if use_mft {
+            LoadingKind::LocalMftRoot
+        } else {
+            LoadingKind::LocalIndex
+        },
+        cancelled,
+    );
+    let mut source: Box<dyn SnapshotSource> = if use_mft {
+        Box::new(api::LocalDirectMftSource { root })
+    } else {
+        Box::new(zdirstat::index::source::LocalIndexSource {
+            database,
+            requested: root,
+        })
     };
-    source.load(tracker.as_ref(), &mut |_| {
-        std::ops::ControlFlow::Continue(())
-    })
+    match preview {
+        Some(publish) => source.load_with_invalidation(tracker.as_ref(), publish),
+        None => source.load(tracker.as_ref(), &mut |_| {
+            std::ops::ControlFlow::Continue(())
+        }),
+    }
 }
 
-fn loading(
+pub(super) fn loading(
     args: &ArgMatches,
     kind: zdirstat::loading::LoadingKind,
 ) -> (
     Arc<zdirstat::loading::LoadingTracker>,
     zdirstat::loading::TerminalLoading,
 ) {
-    let tracker = Arc::new(zdirstat::loading::LoadingTracker::new(kind));
+    loading_with_cancellation(args, kind, None)
+}
+
+pub(super) fn loading_with_cancellation(
+    args: &ArgMatches,
+    kind: zdirstat::loading::LoadingKind,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> (
+    Arc<zdirstat::loading::LoadingTracker>,
+    zdirstat::loading::TerminalLoading,
+) {
+    let tracker = Arc::new(match cancelled {
+        Some(cancelled) => zdirstat::loading::LoadingTracker::with_cancellation(kind, cancelled),
+        None => zdirstat::loading::LoadingTracker::new(kind),
+    });
     let unicode = args
         .get_one::<String>("glyphs")
         .is_none_or(|glyphs| glyphs != "ascii");
     let animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
     (tracker, animation)
+}
+
+fn existing_direct_error(client: &Client, error: api::Error) -> FrameError {
+    if matches!(error, api::Error::DirectSnapshotLimit) {
+        Box::new(error)
+    } else {
+        connect_error(client, error).into()
+    }
 }
 
 fn connect_error(client: &Client, error: api::Error) -> String {
@@ -733,6 +1326,23 @@ fn connect_error(client: &Client, error: api::Error) -> String {
             )
         }
         _ => format!("indexed API {}: {error}", client.endpoint()),
+    }
+}
+
+fn first_scan_loading(progress: &api::Progress) -> zdirstat::loading::LoadingProgress {
+    use zdirstat::loading::{LoadingKind, LoadingProgress};
+    if progress.phase == RefreshPhase::Committing {
+        LoadingProgress {
+            kind: LoadingKind::SavingIndex,
+            completed: progress.observed,
+            total: None,
+        }
+    } else {
+        progress.display_loading().unwrap_or(LoadingProgress {
+            kind: LoadingKind::RemoteIndex,
+            completed: progress.observed,
+            total: None,
+        })
     }
 }
 
@@ -759,9 +1369,9 @@ async fn first_snapshot(
                     .map_err(|_| expired())?
                 {
                     Ok(StreamEvent::Progress { roots }) => {
-                        if let Some(progress) =
-                            roots.into_iter().find(|progress| progress.root == root)
-                        {
+                        if let Some(progress) = roots.into_iter().find(|progress| {
+                            dunce::simplified(&progress.root) == dunce::simplified(root)
+                        }) {
                             if progress.phase == RefreshPhase::Failed {
                                 return Err(format!(
                                     "indexed refresh failed for {root:?}: {}",
@@ -775,11 +1385,8 @@ async fn first_snapshot(
                             {
                                 deadline = Instant::now() + idle_timeout;
                                 if let Some(tracker) = tracker {
-                                    tracker.update(
-                                        zdirstat::loading::LoadingKind::RemoteIndex,
-                                        progress.observed,
-                                        None,
-                                    );
+                                    let loading = first_scan_loading(&progress);
+                                    tracker.update(loading.kind, loading.completed, loading.total);
                                 }
                                 last_progress = Some(progress);
                             }
@@ -799,7 +1406,31 @@ async fn first_snapshot(
             Err(error) if retryable(&error) => {}
             Err(error) => return Err(connect_error(client, error)),
         }
-        match timeout_at(deadline, client.snapshot(root))
+        let (activity, activity_rx) = tokio::sync::watch::channel(0_u64);
+        // A probe can take longer than the original deadline while bytes keep
+        // arriving. Preserve that activity when returning to the stream loop;
+        // otherwise a successful, still-empty probe immediately times out.
+        let active_past_deadline = std::sync::atomic::AtomicBool::new(false);
+        let fetch = async {
+            if let Some(tracker) = tracker {
+                let report = |completed, total| {
+                    activity.send_replace(completed);
+                    if completed > 0 && Instant::now() >= deadline {
+                        active_past_deadline.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    tracker.update(
+                        zdirstat::loading::LoadingKind::RemoteIndexBytes,
+                        completed,
+                        total,
+                    );
+                };
+                client.snapshot_with_progress(root, &report).await
+            } else {
+                client.snapshot(root).await
+            }
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match zdirstat::loading::timeout_on_inactivity(remaining, idle_timeout, activity_rx, fetch)
             .await
             .map_err(|_| expired())?
         {
@@ -807,7 +1438,20 @@ async fn first_snapshot(
                 if let Some(snapshot) = latest.snapshot {
                     return snapshot.into_snapshot().map_err(|error| error.to_string());
                 }
+                if active_past_deadline.load(std::sync::atomic::Ordering::Relaxed) {
+                    deadline = Instant::now() + idle_timeout;
+                }
                 after = latest.watermark;
+                if let Some(tracker) = tracker {
+                    let loading = last_progress.as_ref().map(first_scan_loading).unwrap_or(
+                        zdirstat::loading::LoadingProgress {
+                            kind: zdirstat::loading::LoadingKind::RemoteIndex,
+                            completed: 0,
+                            total: None,
+                        },
+                    );
+                    tracker.update(loading.kind, loading.completed, loading.total);
+                }
             }
             Err(error) if retryable(&error) => {}
             Err(error) => return Err(connect_error(client, error)),
@@ -851,6 +1495,163 @@ mod tests {
     };
     use zdirstat::api::{Progress, SnapshotResponse};
 
+    #[test]
+    fn direct_preview_limit_keeps_its_type_for_handoff() {
+        let client = Client::new("http://127.0.0.1:8118", None, None).unwrap();
+        let limit = existing_direct_error(&client, api::Error::DirectSnapshotLimit);
+        assert!(matches!(
+            limit.downcast_ref::<api::Error>(),
+            Some(api::Error::DirectSnapshotLimit)
+        ));
+        let other = existing_direct_error(&client, api::Error::DirectUnavailable);
+        assert!(other.downcast_ref::<api::Error>().is_none());
+    }
+
+    #[tokio::test]
+    async fn commit_work_extends_deadline_only_when_it_advances() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let event_root = root.clone();
+        let routes = Router::new()
+            .route(
+                "/v1/snapshot",
+                post(|| async {
+                    Json(SnapshotResponse {
+                        watermark: Revision(0),
+                        snapshot: None,
+                    })
+                }),
+            )
+            .route(
+                "/v1/stream",
+                get(move |ws: WebSocketUpgrade| {
+                    let root = event_root.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            for n in 1..=4 {
+                                let event = StreamEvent::Progress {
+                                    roots: vec![Progress {
+                                        root: root.clone(),
+                                        phase: RefreshPhase::Committing,
+                                        observed: 42,
+                                        issues: 0,
+                                        message: Some(format!("Database work: {n}")),
+                                        loading: None,
+                                    }],
+                                };
+                                if socket
+                                    .send(Message::Text(
+                                        serde_json::to_string(&event).unwrap().into(),
+                                    ))
+                                    .await
+                                    .is_err()
+                                {
+                                    return;
+                                }
+                                tokio::time::sleep(Duration::from_millis(120)).await;
+                            }
+                            // Keep the connection open with no further work: it must eventually time out.
+                            tokio::time::sleep(Duration::from_secs(1)).await;
+                        })
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let started = tokio::time::Instant::now();
+        let result = first_snapshot(
+            &client,
+            &root,
+            Revision(0),
+            Duration::from_millis(300),
+            None,
+        )
+        .await;
+        assert!(result.unwrap_err().contains("timed out waiting"));
+        assert!(started.elapsed() >= Duration::from_millis(600));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn reconnect_restores_commit_loading_after_snapshot_probe() {
+        use zdirstat::loading::{LoadingKind, LoadingProgress, LoadingSource, LoadingTracker};
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let progress = serde_json::to_string(&StreamEvent::Progress {
+            roots: vec![Progress {
+                root: root.clone(),
+                phase: RefreshPhase::Committing,
+                observed: 42,
+                issues: 0,
+                message: None,
+                loading: Some(LoadingProgress {
+                    kind: LoadingKind::Files,
+                    completed: 10,
+                    total: Some(42),
+                }),
+            }],
+        })
+        .unwrap();
+        let routes = Router::new()
+            .route(
+                "/v1/snapshot",
+                post(|| async {
+                    Json(SnapshotResponse {
+                        watermark: Revision(0),
+                        snapshot: None,
+                    })
+                }),
+            )
+            .route(
+                "/v1/stream",
+                get(move |ws: WebSocketUpgrade| {
+                    let progress = progress.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let _ = socket.send(Message::Text(progress.into())).await;
+                        })
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let tracker = LoadingTracker::new(LoadingKind::RemoteIndex);
+        let result = first_snapshot(
+            &client,
+            &root,
+            Revision(0),
+            Duration::from_millis(500),
+            Some(&tracker),
+        )
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            tracker.progress(),
+            LoadingProgress {
+                kind: LoadingKind::SavingIndex,
+                completed: 42,
+                total: None
+            }
+        );
+        server.abort();
+    }
+
     #[tokio::test]
     async fn repeated_disconnects_and_repeated_progress_do_not_extend_first_scan_deadline() {
         let temp = tempfile::tempdir().unwrap();
@@ -863,6 +1664,7 @@ mod tests {
                 observed: 3,
                 issues: 0,
                 message: None,
+                loading: None,
             }],
         })
         .unwrap();
@@ -913,6 +1715,94 @@ mod tests {
         assert!(connections.load(Ordering::Relaxed) > 1);
         server.abort();
     }
+
+    #[tokio::test]
+    async fn active_empty_snapshot_download_preserves_time_for_next_stream() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let event_root = root.clone();
+        let routes = Router::new()
+            .route(
+                "/v1/snapshot",
+                post(|| async {
+                    let body = serde_json::to_vec(&SnapshotResponse {
+                        watermark: Revision(0),
+                        snapshot: None,
+                    })
+                    .unwrap();
+                    let stream =
+                        futures_util::stream::unfold((body, 0), |(body, part)| async move {
+                            if part == 6 {
+                                return None;
+                            }
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            let start = body.len() * part / 6;
+                            let end = body.len() * (part + 1) / 6;
+                            Some((
+                                Ok::<_, std::io::Error>(body[start..end].to_vec()),
+                                (body, part + 1),
+                            ))
+                        });
+                    axum::body::Body::from_stream(stream)
+                }),
+            )
+            .route(
+                "/v1/stream",
+                get(move |ws: WebSocketUpgrade| {
+                    let connections = connections.clone();
+                    let root = event_root.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            if connections.fetch_add(1, Ordering::Relaxed) > 0 {
+                                let event = StreamEvent::Progress {
+                                    roots: vec![Progress {
+                                        root,
+                                        phase: RefreshPhase::Failed,
+                                        observed: 0,
+                                        issues: 1,
+                                        message: Some("deliberate failure".into()),
+                                        loading: None,
+                                    }],
+                                };
+                                let _ = socket
+                                    .send(Message::Text(
+                                        serde_json::to_string(&event).unwrap().into(),
+                                    ))
+                                    .await;
+                            }
+                        })
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let tracker =
+            zdirstat::loading::LoadingTracker::new(zdirstat::loading::LoadingKind::RemoteIndex);
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            first_snapshot(
+                &client,
+                &root,
+                Revision(0),
+                Duration::from_millis(900),
+                Some(&tracker),
+            ),
+        )
+        .await
+        .expect("the retry completes")
+        .unwrap_err();
+        assert!(error.contains("deliberate failure"), "{error}");
+        server.abort();
+    }
 }
 
 #[cfg(test)]
@@ -946,6 +1836,36 @@ mod automatic_service_tests {
             ])
             .unwrap();
         let existing = open_local_existing(&args, &root).unwrap();
+        let mut frames = 0;
+        let previewed = open_local_existing_with_preview(
+            &args,
+            &root,
+            Some(&mut |snapshot| {
+                if let Some(snapshot) = snapshot {
+                    assert_eq!(snapshot.root().path, root);
+                    frames += 1;
+                }
+                std::ops::ControlFlow::Continue(())
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(frames > 0);
+        assert_eq!(previewed.entries().count(), existing.entries().count());
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut cleared = false;
+        let error = open_local_existing_with_preview(
+            &args,
+            &root,
+            Some(&mut |snapshot| {
+                cleared |= snapshot.is_none();
+                std::ops::ControlFlow::Continue(())
+            }),
+            Some(cancelled),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("cancelled"));
+        assert!(cleared);
         let original = existing
             .entries()
             .find(|entry| entry.path == root.join("file"))

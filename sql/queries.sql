@@ -23,8 +23,10 @@ JOIN commit_affected child ON child.root = e.root AND child.parent = e.id
 WHERE e.root = :root;
 
 -- name: PageCommitAffectedLeaves :many
-SELECT a.entry FROM commit_affected a
-WHERE a.root = :root AND NOT EXISTS (
+SELECT a.entry, e.path, e.parent, e.data, e.object, o.owner FROM commit_affected a
+LEFT JOIN entries e ON e.root = a.root AND e.id = a.entry
+LEFT JOIN commit_object o ON o.root = e.root AND o.object_key = e.object
+WHERE a.root = :root AND a.entry > :after AND NOT EXISTS (
   SELECT 1 FROM commit_affected child
   WHERE child.root = a.root AND child.parent = a.entry
 )
@@ -51,11 +53,8 @@ ORDER BY object_key LIMIT :limit;
 -- name: SetCommitObjectOwner :exec
 UPDATE commit_object SET owner = :owner WHERE root = :root AND object_key = :object_key;
 
--- name: ReadCommitObjectOwner :one
-SELECT owner FROM commit_object WHERE root = :root AND object_key = :object_key;
-
 -- name: PageCommitObjectAliases :many
-SELECT id FROM entries
+SELECT id, path, parent, data FROM entries
 WHERE root = :root AND object = :object_key AND id > :after
 ORDER BY id LIMIT :limit;
 

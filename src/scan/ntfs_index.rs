@@ -12,6 +12,10 @@ use std::{
 
 use fast_ntfs::{Ntfs, NtfsAttributeType, NtfsFileFlags, structured_values::NtfsFileNamespace};
 
+fn is_root_self_link(parent: u64, child: u64, directory: bool, name: &[u16]) -> bool {
+    parent & 0x0000_ffff_ffff_ffff == 5 && child == parent && directory && name == [b'.' as u16]
+}
+
 /// The name namespace is preserved so callers can distinguish DOS aliases.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Namespace {
@@ -170,7 +174,51 @@ impl<R: Read + Seek> DirectoryIndex<R> {
         &mut self,
         parent: u64,
         verify_target: bool,
+        cancelled: impl FnMut() -> bool,
+        visit: impl FnMut(Child) -> ControlFlow<()>,
+    ) -> io::Result<Visit> {
+        self.visit_children_hooked(
+            parent,
+            verify_target,
+            cancelled,
+            || Ok(()),
+            || Ok(()),
+            || Ok(()),
+            visit,
+        )
+    }
+
+    /// The credit callback runs before every raw index read, including reads
+    /// that yield no key or the end marker. `skipped` and `finished` consume
+    /// those credits; a child callback consumes the credit for a keyed entry.
+    #[allow(
+        dead_code,
+        reason = "used by the continuity-backed native stream factory"
+    )]
+    pub(crate) fn visit_children_with_credits(
+        &mut self,
+        parent: u64,
+        cancelled: impl FnMut() -> bool,
+        credit: impl FnMut() -> io::Result<()>,
+        skipped: impl FnMut() -> io::Result<()>,
+        finished: impl FnMut() -> io::Result<()>,
+        visit: impl FnMut(Child) -> ControlFlow<()>,
+    ) -> io::Result<Visit> {
+        self.visit_children_hooked(parent, true, cancelled, credit, skipped, finished, visit)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "reader policy and callbacks are independent"
+    )]
+    fn visit_children_hooked(
+        &mut self,
+        parent: u64,
+        verify_target: bool,
         mut cancelled: impl FnMut() -> bool,
+        mut credit: impl FnMut() -> io::Result<()>,
+        mut skipped: impl FnMut() -> io::Result<()>,
+        mut finished: impl FnMut() -> io::Result<()>,
         mut visit: impl FnMut(Child) -> ControlFlow<()>,
     ) -> io::Result<Visit> {
         let number = parent & 0x0000_ffff_ffff_ffff;
@@ -208,11 +256,22 @@ impl<R: Read + Seek> DirectoryIndex<R> {
                     "NTFS directory visit cancelled",
                 ));
             }
+            credit()?;
+            if cancelled() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS directory visit cancelled",
+                ));
+            }
             let Some(entry) = entries.next(&mut self.reader) else {
+                finished()?;
                 return Ok(Visit::Complete);
             };
             let entry = entry.map_err(io::Error::other)?;
-            let Some(key) = entry.key() else { continue };
+            let Some(key) = entry.key() else {
+                skipped()?;
+                continue;
+            };
             let key = key.map_err(io::Error::other)?;
             let indexed_parent = key.parent_directory_reference();
             if packed(
@@ -234,7 +293,14 @@ impl<R: Read + Seek> DirectoryIndex<R> {
                 NtfsFileNamespace::Dos => Namespace::Dos,
                 NtfsFileNamespace::Win32AndDos => Namespace::Win32AndDos,
             };
-            let name = key.name().u16_iter().collect();
+            let name: Vec<u16> = key.name().u16_iter().collect();
+            // The volume root's index includes its self-parented `.` record.
+            // It is not a child; still return the credit consumed by the
+            // index entry so bounded stream consumers can make progress.
+            if is_root_self_link(parent, packed(number, sequence), indexed_directory, &name) {
+                skipped()?;
+                continue;
+            }
             if let Some(resolver) = &mut resolver {
                 let valid = resolver
                     .with_file(&mut self.reader, number, |file, _| {
@@ -352,6 +418,17 @@ impl<R: Read + Seek> DirectoryIndex<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skips_only_the_sequence_matched_volume_root_self_link() {
+        let root = (3_u64 << 48) | 5;
+        assert!(is_root_self_link(root, root, true, &[46]));
+        assert!(!is_root_self_link(root, root + (1 << 48), true, &[46]));
+        assert!(!is_root_self_link(root, root, false, &[46]));
+        assert!(!is_root_self_link(root, root, true, &[46, 46]));
+        let other = (3_u64 << 48) | 6;
+        assert!(!is_root_self_link(other, other, true, &[46]));
+    }
 
     #[test]
     fn rejects_an_invalid_volume() {

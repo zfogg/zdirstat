@@ -759,7 +759,9 @@ pub(crate) fn hidden(path: &Path, root: &Path) -> bool {
 
 /// Keep the spelling stored by the index when a conventional Windows path
 /// resolves to the same spelling as a verbatim path.
-pub(crate) fn scope_in_root(scope: &Path, root: &Path) -> Option<PathBuf> {
+/// Lexically map an equivalent scope spelling into an indexed root's spelling.
+/// Callers must validate parent components and resolve symlinks as needed.
+pub fn scope_in_root(scope: &Path, root: &Path) -> Option<PathBuf> {
     let relative = scope
         .strip_prefix(root)
         .or_else(|_| dunce::simplified(scope).strip_prefix(dunce::simplified(root)))

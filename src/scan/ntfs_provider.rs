@@ -154,6 +154,30 @@ fn volume_for(root: &Path) -> Result<Volume, MftError> {
     Volume::from_mount_point(mount)
 }
 
+/// Cheap capacity estimate for a drive-root walk. MFT slots include unused and
+/// extension records, so this is a pacing heuristic, not a file count.
+#[cfg(windows)]
+pub(crate) fn full_volume_record_capacity(root: &Path) -> io::Result<u64> {
+    if root.parent().is_some() {
+        return Err(io::Error::other("root is not a drive root"));
+    }
+    let (observation, issues) = native::observe(root)?;
+    let object = observation
+        .object
+        .filter(|_| issues.is_empty())
+        .ok_or_else(|| io::Error::other("root identity is unavailable"))?;
+    let volume = volume_for(root).map_err(io::Error::other)?;
+    let raw = volume.raw_mft().map_err(io::Error::other)?;
+    if raw.volume_serial() != object.volume || native::observe(root)?.0.object != Some(object) {
+        return Err(io::Error::other("root volume changed while estimating"));
+    }
+    let slots = raw.record_count();
+    if slots == 0 {
+        return Err(io::Error::other("MFT record capacity is unavailable"));
+    }
+    Ok(slots)
+}
+
 #[cfg(not(windows))]
 fn volume_for(root: &Path) -> Result<Volume, MftError> {
     use std::os::unix::fs::MetadataExt;
@@ -175,6 +199,26 @@ fn volume_for(root: &Path) -> Result<Volume, MftError> {
     ))
 }
 
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) trait RootVerificationFlow {
+    fn cancelled(&self) -> bool;
+    fn credit(&self) -> io::Result<()>;
+    fn inspected(&self, child: bool) -> io::Result<()>;
+}
+
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+impl RootVerificationFlow for () {
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn credit(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn inspected(&self, _child: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn verify_scoped_root<R: io::Read + io::Seek>(
     index: &mut super::ntfs_index::DirectoryIndex<R>,
@@ -182,10 +226,51 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
     mount: &Path,
     expected: u64,
     root_object: ObjectId,
-    mut progress: impl FnMut() -> ControlFlow<()>,
+    progress: impl FnMut() -> ControlFlow<()>,
+) -> io::Result<()> {
+    struct ScanFlow<F>(std::cell::RefCell<F>);
+    impl<F: FnMut() -> ControlFlow<()>> RootVerificationFlow for ScanFlow<F> {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn credit(&self) -> io::Result<()> {
+            Ok(())
+        }
+        fn inspected(&self, child: bool) -> io::Result<()> {
+            if child && (self.0.borrow_mut())().is_break() {
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "NTFS root verification cancelled",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+    verify_scoped_root_with_flow(
+        index,
+        root,
+        mount,
+        expected,
+        root_object,
+        &ScanFlow(std::cell::RefCell::new(progress)),
+    )
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn verify_scoped_root_with_flow<R: io::Read + io::Seek>(
+    index: &mut super::ntfs_index::DirectoryIndex<R>,
+    root: &Path,
+    mount: &Path,
+    expected: u64,
+    root_object: ObjectId,
+    flow: &impl RootVerificationFlow,
 ) -> io::Result<()> {
     use super::ntfs_index::{Namespace, Visit};
     use std::{os::unix::fs::MetadataExt, path::Component};
+    if flow.cancelled() {
+        return Err(io::Error::from(io::ErrorKind::Interrupted));
+    }
     let canonical_root = std::fs::canonicalize(root)?;
     let mount = std::fs::canonicalize(mount)?;
     let metadata = std::fs::metadata(&mount)?;
@@ -214,13 +299,16 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
             .collect();
         let mut matched = None;
         let mut ambiguous = false;
-        let mut cancelled = false;
-        let status = index.visit_children(
+        let mut report_error = None;
+        let status = index.visit_children_with_credits(
             reference,
-            || false,
+            || flow.cancelled(),
+            || flow.credit(),
+            || flow.inspected(false),
+            || flow.inspected(false),
             |child| {
-                if progress().is_break() {
-                    cancelled = true;
+                if let Err(error) = flow.inspected(true) {
+                    report_error = Some(error);
                     return ControlFlow::Break(());
                 }
                 if child.namespace != Namespace::Dos && child.directory && child.name == name {
@@ -232,11 +320,8 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
                 ControlFlow::Continue(())
             },
         )?;
-        if cancelled {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "NTFS root verification cancelled",
-            ));
+        if let Some(error) = report_error {
+            return Err(error);
         }
         if status != Visit::Complete || ambiguous {
             return Err(io::Error::other("ambiguous NTFS scoped root"));
@@ -250,6 +335,304 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
         ));
     }
     Ok(())
+}
+
+/// Pinned directory-index source for the direct service. The caller still
+/// needs a continuity fence before describing its results as a live snapshot.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) struct PinnedScopedIndex {
+    root: PathBuf,
+    mount: PathBuf,
+    object: ObjectId,
+    reference: u64,
+    reader: super::ntfs_volume::AlignedReader<std::fs::File>,
+    pinned: ntfs_mft::volume::PinnedVolumeSource,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
+impl PinnedScopedIndex {
+    #[cfg(test)]
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_flow(root, &())
+    }
+
+    /// Open and verify a scoped source under the caller's startup work flow.
+    pub(crate) fn open_with_flow(
+        root: &Path,
+        flow: &impl RootVerificationFlow,
+    ) -> io::Result<Self> {
+        use std::os::fd::AsRawFd;
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let root = std::fs::canonicalize(root)?;
+        let (observation, _) = native::observe(&root)?;
+        if observation.kind != EntryKind::Directory {
+            return Err(io::Error::other("NTFS scan root is not a directory"));
+        }
+        let object = observation
+            .object
+            .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+        let volume = volume_for(&root).map_err(io::Error::other)?;
+        let mount = volume
+            .mount_point()
+            .ok_or_else(|| io::Error::other("missing NTFS mount root"))?
+            .to_owned();
+        let reader = super::ntfs_volume::open(&volume)?;
+        let anchor = reader.pin_device()?;
+        let prefix = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        let pinned = Volume::from_device_path(format!("{prefix}/{}", anchor.as_raw_fd()))
+            .map_err(io::Error::other)?;
+        let pinned_source = pinned.pinned_source().map_err(io::Error::other)?;
+        let raw = pinned.raw_mft().map_err(io::Error::other)?;
+        let record = (object.file as u64) & 0x0000_ffff_ffff_ffff;
+        let reference = raw
+            .read_record(record)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS root is unavailable"))?
+            .file_reference
+            .get();
+        let source = Self {
+            root,
+            mount,
+            object,
+            reference,
+            reader,
+            pinned: pinned_source,
+        };
+        source.open_index_with_flow(flow)?;
+        Ok(source)
+    }
+
+    pub(crate) fn root_reference(&self) -> u64 {
+        self.reference
+    }
+
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn native_volume(&self) -> u64 {
+        self.object.volume
+    }
+
+    /// Duplicate the retained device and check the full
+    /// root reference against the native root before returning the MFT source.
+    /// This does not establish a consistent point-in-time view of a live MFT.
+    pub(crate) fn open_verified_volume(&self) -> io::Result<Volume> {
+        let volume = self.pinned.open().map_err(io::Error::other)?;
+        let raw = volume.raw_mft().map_err(io::Error::other)?;
+        self.verify_pinned_root(&raw)?;
+        drop(raw);
+        Ok(volume)
+    }
+
+    /// `raw` must come from this source's `open_verified_volume`; it remains
+    /// tied to that retained descriptor for its entire lifetime.
+    pub(crate) fn verify_pinned_root(&self, raw: &ntfs_mft::RawMft<'_>) -> io::Result<()> {
+        let entry = raw
+            .read_record((self.object.file as u64) & 0x0000_ffff_ffff_ffff)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS worker root is unavailable"))?;
+        if entry.file_reference.get() != self.reference
+            || native::observe(&self.root)?.0.object != Some(self.object)
+        {
+            return Err(io::Error::other("NTFS worker root changed"));
+        }
+        Ok(())
+    }
+
+    /// Open an index without a work budget for fixture tests.
+    #[cfg(test)]
+    pub(crate) fn open_index(
+        &self,
+    ) -> io::Result<
+        super::ntfs_index::DirectoryIndex<
+            super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
+        >,
+    > {
+        self.open_index_with_flow(&())
+    }
+
+    /// Revalidate the root for this worker, charging every ancestor-index
+    /// entry and end marker to the caller's cancellable work flow.
+    pub(crate) fn open_index_with_flow(
+        &self,
+        flow: &impl RootVerificationFlow,
+    ) -> io::Result<
+        super::ntfs_index::DirectoryIndex<
+            super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
+        >,
+    > {
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        self.open_verified_volume()?;
+        let mut index = super::ntfs_index::DirectoryIndex::new(self.reader.pinned_reader()?)?;
+        verify_scoped_root_with_flow(
+            &mut index,
+            &self.root,
+            &self.mount,
+            self.reference,
+            self.object,
+            flow,
+        )?;
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if native::observe(&self.root)?.0.object != Some(self.object) {
+            return Err(io::Error::other(
+                "NTFS worker root changed during verification",
+            ));
+        }
+        Ok(index)
+    }
+}
+
+/// Windows readers are created on their owning thread from duplicates of the
+/// same open volume handle. Live NTFS continuity is a separate requirement.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub(crate) struct PinnedScopedIndex {
+    root: PathBuf,
+    object: ObjectId,
+    reference: u64,
+    record_capacity: u64,
+    pinned: ntfs_mft::volume::PinnedVolumeSource,
+}
+
+#[cfg(windows)]
+fn verify_windows_root_identity(
+    expected: ObjectId,
+    expected_reference: u64,
+    observed_reference: u64,
+    volume_serial: u64,
+    native_object: Option<ObjectId>,
+) -> io::Result<()> {
+    if volume_serial != expected.volume
+        || u128::from(observed_reference) != expected.file
+        || observed_reference != expected_reference
+        || native_object != Some(expected)
+    {
+        return Err(io::Error::other("NTFS worker root or volume changed"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+impl PinnedScopedIndex {
+    #[cfg(test)]
+    pub(crate) fn open(root: &Path) -> io::Result<Self> {
+        Self::open_with_flow(root, &())
+    }
+
+    pub(crate) fn open_with_flow(
+        root: &Path,
+        flow: &impl RootVerificationFlow,
+    ) -> io::Result<Self> {
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let root = dunce::canonicalize(root)?;
+        let (observation, _) = native::observe(&root)?;
+        if observation.kind != EntryKind::Directory {
+            return Err(io::Error::other("NTFS scan root is not a directory"));
+        }
+        let object = observation
+            .object
+            .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+        let volume = volume_for(&root).map_err(io::Error::other)?;
+        let pinned = volume.pinned_source().map_err(io::Error::other)?;
+        let raw = volume.raw_mft().map_err(io::Error::other)?;
+        let record = (object.file as u64) & 0x0000_ffff_ffff_ffff;
+        let reference = raw
+            .read_record(record)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS root is unavailable"))?
+            .file_reference
+            .get();
+        let source = Self {
+            root,
+            object,
+            reference,
+            record_capacity: raw.record_count(),
+            pinned,
+        };
+        source.verify_pinned_root(&raw)?;
+        source.open_index_with_flow(flow)?;
+        Ok(source)
+    }
+
+    pub(crate) fn root_reference(&self) -> u64 {
+        self.reference
+    }
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
+    }
+    pub(crate) fn record_capacity(&self) -> u64 {
+        self.record_capacity
+    }
+    pub(crate) fn native_volume(&self) -> u64 {
+        self.object.volume
+    }
+
+    pub(crate) fn open_verified_volume(&self) -> io::Result<Volume> {
+        let volume = self.pinned.open().map_err(io::Error::other)?;
+        let raw = volume.raw_mft().map_err(io::Error::other)?;
+        self.verify_pinned_root(&raw)?;
+        drop(raw);
+        Ok(volume)
+    }
+
+    /// `raw` must be created from this source's pinned volume.
+    pub(crate) fn verify_pinned_root(&self, raw: &ntfs_mft::RawMft<'_>) -> io::Result<()> {
+        let record = (self.object.file as u64) & 0x0000_ffff_ffff_ffff;
+        let entry = raw
+            .read_record(record)
+            .map_err(io::Error::other)?
+            .ok_or_else(|| io::Error::other("NTFS worker root is unavailable"))?;
+        verify_windows_root_identity(
+            self.object,
+            self.reference,
+            entry.file_reference.get(),
+            raw.volume_serial(),
+            native::observe(&self.root)?.0.object,
+        )
+    }
+
+    pub(crate) fn open_index_with_flow(
+        &self,
+        flow: &impl RootVerificationFlow,
+    ) -> io::Result<super::ntfs_index::DirectoryIndex<ntfs_mft::raw_mft::VolumeByteReader>> {
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        // Windows proves the scoped root by its full native file reference;
+        // charge that fixed verification as one unit of startup work.
+        flow.credit()?;
+        let volume = self.open_verified_volume()?;
+        let raw = volume.raw_mft().map_err(io::Error::other)?;
+        let reader = raw
+            .volume_byte_reader(NonZeroUsize::new(64 * 1024).unwrap())
+            .map_err(io::Error::other)?;
+        let index = super::ntfs_index::DirectoryIndex::new(reader)?;
+        if index.volume_serial() != self.object.volume {
+            return Err(io::Error::other("NTFS directory reader volume changed"));
+        }
+        self.verify_pinned_root(&raw)?;
+        flow.inspected(false)?;
+        if flow.cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        Ok(index)
+    }
 }
 
 fn present_complete(state: MftFieldState) -> bool {
@@ -1278,6 +1661,57 @@ mod tests {
     }
 
     #[test]
+    fn windows_root_identity_requires_volume_reference_and_native_match() {
+        let expected = ObjectId {
+            volume: 42,
+            file: u128::from((7_u64 << 48) | 33),
+        };
+        let reference = expected.file as u64;
+        assert!(
+            verify_windows_root_identity(expected, reference, reference, 42, Some(expected))
+                .is_ok()
+        );
+        assert!(
+            verify_windows_root_identity(expected, reference, reference, 43, Some(expected))
+                .is_err()
+        );
+        assert!(
+            verify_windows_root_identity(
+                expected,
+                reference,
+                reference ^ (1 << 48),
+                42,
+                Some(expected)
+            )
+            .is_err()
+        );
+        assert!(verify_windows_root_identity(expected, reference, reference, 42, None).is_err());
+        let mut replacement = expected;
+        replacement.file ^= 1;
+        assert!(
+            verify_windows_root_identity(expected, reference, reference, 42, Some(replacement))
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and elevated raw-volume access"]
+    fn pinned_windows_workers_reject_root_and_volume_mismatches() {
+        let root = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
+        let mut source = PinnedScopedIndex::open(&root).unwrap();
+        let expected = source.reference;
+        let first = source.open_index_with_flow(&()).unwrap();
+        let second = source.open_index_with_flow(&()).unwrap();
+        assert_eq!(first.volume_serial(), source.object.volume);
+        assert_eq!(second.volume_serial(), source.object.volume);
+        source.reference ^= 1 << 48;
+        assert!(source.open_index_with_flow(&()).is_err());
+        source.reference = expected;
+        source.object.volume = source.object.volume.wrapping_add(1);
+        assert!(source.open_index_with_flow(&()).is_err());
+    }
+
+    #[test]
     fn resident_lower_bound_agrees_with_windows_allocation_units() {
         let fixture = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(fixture.path(), [0u8; 9]).unwrap();
@@ -1292,6 +1726,89 @@ mod tests {
 mod scoped_identity_tests {
     use super::*;
     use std::{io::BufReader, os::unix::fs::MetadataExt};
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn pinned_scoped_workers_verify_the_full_root_reference() {
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let mut source = PinnedScopedIndex::open(&mount.join("sample")).unwrap();
+        let expected = source.root_reference();
+        let mut first = source.open_index().unwrap();
+        let mut second = source.open_index().unwrap();
+        assert_eq!(
+            first.root_reference().unwrap(),
+            second.root_reference().unwrap()
+        );
+        assert_ne!(expected, 0);
+        source.reference ^= 1 << 48;
+        assert!(source.open_index().is_err());
+        source.reference = expected;
+        source.object.volume = source.object.volume.wrapping_add(1);
+        assert!(source.open_index().is_err());
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
+    fn scoped_worker_charges_ancestor_entries_and_honors_cancellation() {
+        use std::cell::Cell;
+        struct Budget {
+            credits: Cell<usize>,
+            inspected: Cell<usize>,
+            limit: usize,
+        }
+        impl RootVerificationFlow for Budget {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn credit(&self) -> io::Result<()> {
+                let count = self.credits.get();
+                if count == self.limit {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                self.credits.set(count + 1);
+                Ok(())
+            }
+            fn inspected(&self, _child: bool) -> io::Result<()> {
+                self.inspected.set(self.inspected.get() + 1);
+                Ok(())
+            }
+        }
+        let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
+        let initial = Budget {
+            credits: Cell::new(0),
+            inspected: Cell::new(0),
+            limit: 1,
+        };
+        assert_eq!(
+            PinnedScopedIndex::open_with_flow(&mount.join("sample"), &initial)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(initial.credits.get(), 1);
+        assert_eq!(initial.inspected.get(), 1);
+        let source = PinnedScopedIndex::open(&mount.join("sample")).unwrap();
+        let limited = Budget {
+            credits: Cell::new(0),
+            inspected: Cell::new(0),
+            limit: 1,
+        };
+        assert_eq!(
+            source.open_index_with_flow(&limited).err().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        assert_eq!(limited.credits.get(), 1);
+        assert_eq!(limited.inspected.get(), 1);
+        let complete = Budget {
+            credits: Cell::new(0),
+            inspected: Cell::new(0),
+            limit: 10_000,
+        };
+        source.open_index_with_flow(&complete).unwrap();
+        assert!(complete.inspected.get() > 1);
+        assert_eq!(complete.credits.get(), complete.inspected.get());
+    }
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
