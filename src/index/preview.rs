@@ -1398,6 +1398,11 @@ mod tests {
                 .unwrap();
         #[cfg(windows)]
         let root = dunce::canonicalize(private_parent.path()).unwrap();
+        #[cfg(windows)]
+        drop(
+            private_windows::PrivateDirectory::create(&root)
+                .expect("preferred protected staging parent"),
+        );
         #[cfg(not(windows))]
         let fixture = tempfile::tempdir().unwrap();
         #[cfg(not(windows))]

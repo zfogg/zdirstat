@@ -41,9 +41,21 @@ impl PrivateDirectory {
     }
 
     pub(super) fn create(parent: &Path) -> io::Result<Self> {
-        let parent = dunce::canonicalize(parent)?;
-        ensure_persistent_acls(&parent)?;
-        let ancestors = parent::pin(&parent)?;
+        let parent = dunce::canonicalize(parent).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("canonicalize preview parent: {error}"),
+            )
+        })?;
+        ensure_persistent_acls(&parent).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("verify preview filesystem ACLs: {error}"),
+            )
+        })?;
+        let ancestors = parent::pin(&parent).map_err(|error| {
+            io::Error::new(error.kind(), format!("pin preview parent: {error}"))
+        })?;
         // An elevated user's ordinary SID is also present in its unelevated
         // token. Use the Administrators owner and suppress implicit owner ACL
         // changes on descendants, while allowing System and Administrators.
@@ -102,7 +114,10 @@ impl PrivateDirectory {
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::AlreadyExists {
-                return Err(error);
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("create private preview directory: {error}"),
+                ));
             }
         }
         Err(io::Error::new(
