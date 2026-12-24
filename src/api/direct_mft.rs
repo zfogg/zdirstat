@@ -7879,6 +7879,61 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn stale_live_metadata_rejects_file_batch_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        for name in ["file-1", "file-2"] {
+            std::fs::write(root.join(name), b"actual content").unwrap();
+        }
+        let stale = std::rc::Rc::new(Cell::new(false));
+        let stale_read = stale.clone();
+        let source = WithMetadata::new(
+            source(),
+            move |parent: &Path, link: &LinkIdentity| {
+                let (mut observation, issues) =
+                    crate::scan::observe_file(&parent.join(&link.name))?;
+                assert!(issues.is_empty());
+                if stale_read.get() {
+                    observation.bytes.apparent = crate::snapshot::Bytes::Known(0);
+                }
+                Ok(observation)
+            },
+            |_, _: &Path| Ok(()),
+        )
+        .with_native_follow_verification();
+        let mut session = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        while session
+            .scan_next(3, 1, || ControlFlow::Continue(()))
+            .unwrap()
+            .is_some()
+        {}
+        stale.set(true);
+        let hints = super::super::direct_changes::ChangeHints {
+            directories: HashSet::new(),
+            paths: [root.join("file-1")].into_iter().collect(),
+            file_updates_only: true,
+        };
+        let error = session
+            .begin_fenced_file_batch(&root, &hints, Box::new(|| Ok(())))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("full traversal"));
+        assert!(session.file_batch.is_none());
+        assert!(session.ready_file_updates.is_empty());
+    }
+
     #[test]
     fn cancellation_before_empty_settlement_completion_invalidates_session() {
         let source = WithMetadata::new(
