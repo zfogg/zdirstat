@@ -1061,3 +1061,41 @@ fn refresh_search_requires_explicit_indexed_mode() {
     assert!(!output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("--indexed"));
 }
+
+#[test]
+fn refreshed_search_uses_the_refreshed_root_when_indexes_overlap() {
+    let fixture = Fixture::new();
+    let nested = fixture.first.join("logs");
+    fs::remove_file(nested.join("other.log")).unwrap();
+    fs::write(nested.join("fresh.log"), b"fresh").unwrap();
+    let output = fixture
+        .cli()
+        .args([
+            "--indexed",
+            "--refresh-index",
+            "--scan-method",
+            "walk",
+            "--view",
+            "list",
+            "--results",
+            "json",
+        ])
+        .arg(&nested)
+        .output()
+        .unwrap();
+    let page = json(output);
+    let paths: Vec<_> = page["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|hit| hit["path"]["text"].as_str())
+        .collect();
+    assert!(
+        paths.iter().any(|path| path.ends_with("fresh.log")),
+        "{paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|path| path.ends_with("other.log")),
+        "{paths:?}"
+    );
+}

@@ -1140,6 +1140,7 @@ pub(super) fn open_server_refreshed(
         skip_direct,
         false,
     )?
+    .0
     .ok_or_else(|| "refreshed index requires a paged view".into())
 }
 
@@ -1148,8 +1149,8 @@ pub(super) fn refresh_server_search(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
-) -> Result<(), FrameError> {
-    refresh_server_index(config, args, requested, None, None, true, true).map(|_| ())
+) -> Result<PathBuf, FrameError> {
+    refresh_server_index(config, args, requested, None, None, true, true).map(|(_, root)| root)
 }
 
 #[expect(
@@ -1164,7 +1165,7 @@ fn refresh_server_index(
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
     skip_direct: bool,
     allow_paged: bool,
-) -> Result<Option<Snapshot>, FrameError> {
+) -> Result<(Option<Snapshot>, PathBuf), FrameError> {
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = fs::canonicalize(&root).unwrap_or(root);
     let client = client(config, args)?;
@@ -1186,7 +1187,10 @@ fn refresh_server_index(
             ))?
         };
         match direct {
-            Ok(snapshot) => return require_refreshed_entries(snapshot).map(Some),
+            Ok(snapshot) => {
+                return require_refreshed_entries(snapshot)
+                    .map(|snapshot| (Some(snapshot), canonical));
+            }
             Err(api::Error::DirectSnapshotLimit) => {
                 return Err(Box::new(api::Error::DirectSnapshotLimit));
             }
@@ -1289,7 +1293,7 @@ fn refresh_server_index(
         .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;
     let snapshot = match snapshot {
         api::ForcedRefreshResult::Snapshot { snapshot, .. } => snapshot,
-        api::ForcedRefreshResult::Paged { .. } if allow_paged => return Ok(None),
+        api::ForcedRefreshResult::Paged { root, .. } if allow_paged => return Ok((None, root)),
         api::ForcedRefreshResult::Paged { .. } => {
             return Err("refreshed index requires a paged view".into());
         }
@@ -1305,7 +1309,7 @@ fn refresh_server_index(
             .subtree(entry.id)
             .ok_or("requested directory is not a refreshable subtree")?
     };
-    require_refreshed_entries(snapshot).map(Some)
+    require_refreshed_entries(snapshot).map(|snapshot| (Some(snapshot), refresh_root))
 }
 
 #[cfg(test)]

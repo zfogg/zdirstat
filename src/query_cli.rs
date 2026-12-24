@@ -20,6 +20,48 @@ use zdirstat::{
 
 use crate::config_cli;
 
+/// Do not expose entries from an overlapping root that was not refreshed.
+struct RefreshedRootBackend {
+    inner: Box<dyn Backend>,
+    root: PathBuf,
+}
+
+impl Backend for RefreshedRootBackend {
+    fn page(
+        &self,
+        query: &Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Page, query::Error> {
+        let page = self.inner.page(query, limit, cursor, cancel)?;
+        if page
+            .hits
+            .iter()
+            .any(|hit| dunce::simplified(&hit.root) != dunce::simplified(&self.root))
+        {
+            return Err(query::Error::Source(
+                "search selected an overlapping index root that was not refreshed".into(),
+            ));
+        }
+        Ok(page)
+    }
+
+    fn jump(
+        &self,
+        hit: &Hit,
+        revision: zdirstat::index::Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<zdirstat::snapshot::Snapshot, query::Error> {
+        if dunce::simplified(&hit.root) != dunce::simplified(&self.root) {
+            return Err(query::Error::Source(
+                "search selected an overlapping index root that was not refreshed".into(),
+            ));
+        }
+        self.inner.jump(hit, revision, cancel)
+    }
+}
+
 pub fn args() -> [Arg; 7] {
     [
         Arg::new("view")
@@ -137,7 +179,7 @@ pub fn run(
         .is_none()
         .then(|| crate::api_cli::client(config.as_ref().expect("managed configuration"), args))
         .transpose()?;
-    if args.get_flag("refresh-index") {
+    let refreshed_root = if args.get_flag("refresh-index") {
         let requested = match &query.scope {
             Some(scope) => scope.clone(),
             None => std::env::current_dir()?,
@@ -155,15 +197,18 @@ pub fn run(
             {
                 return Err("refreshing a direct-MFT search is not yet supported; use a walk-indexed scope for search".into());
             }
-            crate::api_cli::refresh_server_search(
+            Some(crate::api_cli::refresh_server_search(
                 config.as_ref().expect("managed configuration"),
                 args,
                 &requested,
-            )?;
+            )?)
         } else {
             crate::api_cli::refresh_local_search(args, &requested)?;
+            Some(crate::local_input::resolve_directory(&requested)?)
         }
-    }
+    } else {
+        None
+    };
     let backend: Box<dyn Backend> = if let Some(database) = database {
         Box::new(query::Local(database.clone()))
     } else if interactive && explicit == Some(true) {
@@ -178,6 +223,13 @@ pub fn run(
         Box::new(query::Managed::new(
             client.clone().expect("managed client"),
         )?)
+    };
+    let backend: Box<dyn Backend> = match refreshed_root {
+        Some(root) => Box::new(RefreshedRootBackend {
+            inner: backend,
+            root,
+        }),
+        None => backend,
     };
     if interactive {
         let vim = config
