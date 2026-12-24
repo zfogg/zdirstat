@@ -1545,9 +1545,9 @@ mod tests {
                 .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
         );
 
-        // Change the shared sparse object after its initial MFT read. The
-        // common evidence helper must reject the stale record shared by both
-        // hard-link paths; collectors propagate this error as scan failure.
+        // Change the shared sparse object after its initial MFT read. Raw
+        // reads may both lag the filesystem, so the selected-record guard
+        // must reject stale metadata even when raw verification agrees.
         let sparse_path = accounting.join("sparse.bin");
         let sparse_alias = accounting.join("sparse-alias.bin");
         let sparse_object = native::observe(&sparse_path).unwrap().0.object.unwrap();
@@ -1587,10 +1587,81 @@ mod tests {
         );
         assert!(verify_windows_file_freshness(&first_pinned, &old_observation).is_err());
         let mut inspector = None;
-        let error =
+        if let Err(error) =
             super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector)
-                .unwrap_err();
-        assert!(error.to_string().contains("changed during verification"));
+        {
+            assert!(error.to_string().contains("changed during verification"));
+        }
+
+        let expected_size = Bytes::Known(4 * 1024 * 1024 + 1);
+        for selected_root in [volume_root, accounting.as_path()] {
+            let mut published_stale_file = false;
+            let result = scan_verified(selected_root, None, 1, |event| {
+                if let ScanEvent::Observed(observation) = event
+                    && (observation.path == sparse_path || observation.path == sparse_alias)
+                    && observation.bytes.apparent != expected_size
+                {
+                    published_stale_file = true;
+                }
+                ControlFlow::Continue(())
+            });
+            assert!(!published_stale_file);
+            match result {
+                Ok(tree) => {
+                    for path in [&sparse_path, &sparse_alias] {
+                        assert_eq!(
+                            tree.snapshot
+                                .entries()
+                                .find(|entry| &entry.path == path)
+                                .unwrap()
+                                .observed_bytes
+                                .apparent,
+                            expected_size
+                        );
+                    }
+                }
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("changed during verification")
+                            || error.to_string().contains("differs from the raw record"),
+                        "unexpected scan error: {error}"
+                    );
+                }
+            }
+        }
+        let stage_directory = tempfile::tempdir().unwrap();
+        let mut published_stale_file = false;
+        let staged = scan_staged_verified(&accounting, 1, stage_directory.path(), |event| {
+            if let ScanEvent::Observed(observation) = event
+                && (observation.path == sparse_path || observation.path == sparse_alias)
+                && observation.bytes.apparent != expected_size
+            {
+                published_stale_file = true;
+            }
+            ControlFlow::Continue(())
+        });
+        assert!(!published_stale_file);
+        match staged {
+            Ok(scan) => {
+                let mut actual = Vec::new();
+                scan.stage
+                    .visit_nodes(|node| {
+                        if node.entry.path == sparse_path || node.entry.path == sparse_alias {
+                            actual.push(node.entry.observed_bytes.apparent);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(actual, [expected_size, expected_size]);
+            }
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("changed during verification")
+                        || error.to_string().contains("differs from the raw record"),
+                    "unexpected staged scan error: {error}"
+                );
+            }
+        }
 
         let first_device = device_for_immediate_child(&first_root).unwrap();
         let second_device = device_for_immediate_child(&second_root).unwrap();
