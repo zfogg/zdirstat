@@ -1,7 +1,7 @@
 # Managed indexing
 
 The managed service watches configured directories and keeps a last-known map in
-SQLite. Normal scans and `--indexed` use a live configured service when it covers the requested path. Normal scans otherwise run in process; `--indexed` falls back to an existing local index. Use `--server HOST` to select a service explicitly and `--index-file` to select a local index. During the first scan there may
+SQLite. Normal scans use a live configured service when it covers the requested path and otherwise run in process. `--indexed` reads an existing local index without probing a service or requesting a refresh; `--server HOST --indexed` reads the selected service index without requesting a refresh. Use `--server HOST` to select a service explicitly and `--index-file` to select a local index. During the first scan there may
 be no committed snapshot yet. Status reports progress and the last committed
 revision while a scan runs. Initial and reconciliation scan status includes the issue count and
 up to three affected paths and error kinds as they are encountered; if the scan

@@ -1146,13 +1146,8 @@ fn select_scan_mode(
         (Some(false), true, _) => Err("--indexed=false conflicts with --server"),
         (Some(false), false, true) => Ok(ScanMode::LocalRefresh),
         (Some(false), false, false) => Ok(ScanMode::LocalScan),
-        (Some(true), true, _) => Ok(ScanMode::ServerLive),
-        (Some(true), false, true) => Ok(ScanMode::LocalExisting),
-        (Some(true), false, false) => Ok(if probe() {
-            ScanMode::ServerLive
-        } else {
-            ScanMode::LocalExisting
-        }),
+        (Some(true), true, _) => Ok(ScanMode::ServerExisting),
+        (Some(true), false, _) => Ok(ScanMode::LocalExisting),
         (None, false, true) => Ok(ScanMode::LocalRefresh),
         (None, true, _) => Ok(ScanMode::ServerLive),
         (None, false, false) => Ok(if probe() {
@@ -1533,7 +1528,10 @@ fn dispatch(
     } else {
         None
     };
-    let config = if matches!(mode, ScanMode::ServerLive | ScanMode::ServerRefresh) {
+    let config = if matches!(
+        mode,
+        ScanMode::ServerLive | ScanMode::ServerExisting | ScanMode::ServerRefresh
+    ) {
         match config_cli::startup(options) {
             Ok(config) => Some(config),
             Err(error) => return finish(Err(error), appearance),
@@ -2052,7 +2050,7 @@ mod automatic_index_tests {
         let probes = Cell::new(0);
         for (flag, server, expected) in [
             (Some(false), false, ScanMode::LocalScan),
-            (Some(true), true, ScanMode::ServerLive),
+            (Some(true), true, ScanMode::ServerExisting),
             (None, true, ScanMode::ServerLive),
         ] {
             assert_eq!(
@@ -2066,8 +2064,11 @@ mod automatic_index_tests {
         }
         assert_eq!(probes.get(), 0);
         assert_eq!(
-            select_scan_mode(Some(true), false, false, false, || true).unwrap(),
-            ScanMode::ServerLive
+            select_scan_mode(Some(true), false, false, false, || panic!(
+                "explicit indexed must not probe"
+            ))
+            .unwrap(),
+            ScanMode::LocalExisting
         );
         assert_eq!(
             select_scan_mode(Some(true), false, false, false, || false).unwrap(),

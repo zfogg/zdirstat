@@ -4523,7 +4523,7 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
 }
 
 #[tokio::test]
-async fn explicit_server_indexed_reads_snapshot_and_requests_catch_up() {
+async fn explicit_server_indexed_reads_snapshot_without_catch_up() {
     use axum::{
         Json, Router,
         routing::{get, post},
@@ -4596,7 +4596,7 @@ async fn explicit_server_indexed_reads_snapshot_and_requests_catch_up() {
     .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 7 B"));
-    assert_eq!(unexpected.load(Ordering::SeqCst), 1);
+    assert_eq!(unexpected.load(Ordering::SeqCst), 0);
     server.abort();
 }
 
@@ -4636,8 +4636,7 @@ async fn indexed_client_prioritizes_a_directory_during_the_first_root_scan() {
     let cwd = fixture.path().to_owned();
     let output = tokio::task::spawn_blocking(move || {
         binary(&cwd)
-            .env("ZDIRSTAT_ENDPOINT", endpoint)
-            .args(["--indexed", "--metric", "apparent"])
+            .args(["--server", &endpoint, "--metric", "apparent"])
             .arg(cli_root)
             .output()
             .unwrap()
@@ -4726,7 +4725,7 @@ async fn separate_indexer_bridge_prioritizes_a_directory_before_the_first_commit
     let cli_root = requested.clone();
     let output = tokio::task::spawn_blocking(move || {
         binary(&cwd)
-            .args(["--server", &endpoint, "--indexed", "--metric", "apparent"])
+            .args(["--server", &endpoint, "--metric", "apparent"])
             .arg(cli_root)
             .output()
             .unwrap()
@@ -4791,7 +4790,7 @@ async fn indexed_scoped_search_waits_for_its_demand_scan() {
     let cwd = fixture.path().to_owned();
     let output = tokio::task::spawn_blocking(move || {
         binary(&cwd)
-            .args(["--server", &endpoint, "--indexed", "--view", "list"])
+            .args(["--server", &endpoint, "--view", "list"])
             .arg(requested)
             .output()
             .unwrap()
@@ -5139,7 +5138,7 @@ async fn explicit_server_refresh_waits_for_new_committed_data() {
 }
 
 #[tokio::test]
-async fn explicit_server_indexed_search_requests_catch_up() {
+async fn explicit_server_indexed_search_does_not_request_catch_up() {
     use axum::{Json, Router, routing::post};
     use std::sync::atomic::{AtomicBool, Ordering};
     let catch_up = Arc::new(AtomicBool::new(false));
@@ -5177,6 +5176,6 @@ async fn explicit_server_indexed_search_requests_catch_up() {
     .await
     .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(catch_up.load(Ordering::SeqCst));
+    assert!(!catch_up.load(Ordering::SeqCst));
     server.abort();
 }

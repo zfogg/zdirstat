@@ -98,7 +98,7 @@ pub(super) fn indexed_args() -> [Arg; 6] {
             .require_equals(true)
             .default_missing_value("true")
             .conflicts_with("volumes")
-            .help("Use the service index and request catch-up; false forces an in-process scan"),
+            .help("Read an existing local index, or a service index with --server; false forces an in-process scan"),
         Arg::new("server")
             .long("server")
             .value_name("HOST_OR_URL")

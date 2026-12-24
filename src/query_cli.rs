@@ -118,15 +118,7 @@ pub fn run(
     }
     let local_existing = explicit == Some(true)
         && args.get_one::<String>("server").is_none()
-        && args.get_one::<String>("endpoint").is_none()
-        && (args.get_one::<PathBuf>("index-file").is_some()
-            || !config_cli::startup(args).is_ok_and(|config| {
-                let scope = query
-                    .scope
-                    .clone()
-                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                crate::api_cli::service_is_live(&config, args, &scope)
-            }));
+        && args.get_one::<String>("endpoint").is_none();
     let default_database = if local_existing && args.get_one::<PathBuf>("index-file").is_none() {
         Some(crate::api_cli::local_database(args)?)
     } else {
@@ -144,8 +136,14 @@ pub fn run(
         .transpose()?;
     let backend: Box<dyn Backend> = if let Some(database) = database {
         Box::new(query::Local(database.clone()))
+    } else if interactive && explicit == Some(true) {
+        tui::managed_existing_paged_search(client.clone().expect("managed client"))?
     } else if interactive {
         tui::managed_paged_search(client.clone().expect("managed client"))?
+    } else if explicit == Some(true) {
+        Box::new(query::Managed::existing(
+            client.clone().expect("managed client"),
+        )?)
     } else {
         Box::new(query::Managed::new(
             client.clone().expect("managed client"),
