@@ -1026,6 +1026,10 @@ mod tests {
         file.set_len(4 * 1024 * 1024 + 1).unwrap();
         file.sync_all().unwrap();
         drop(file);
+        assert_eq!(
+            native::observe(&sparse_path).unwrap().0.bytes.apparent,
+            Bytes::Known(4 * 1024 * 1024 + 1)
+        );
         let mut inspector = None;
         let pinned_result =
             super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector);
@@ -1037,8 +1041,10 @@ mod tests {
         let reopened_mft = reopened.raw_mft().unwrap();
         let reopened_result =
             super::ntfs::batched_evidence(&reopened_mft, &old.entry, old.metadata, &mut None);
+        let retained_after_reopen =
+            super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut None);
         eprintln!(
-            "retained MFT result: {pinned_result:?}; reopened MFT result: {reopened_result:?}"
+            "retained MFT result: {pinned_result:?}; reopened MFT result: {reopened_result:?}; retained after reopen: {retained_after_reopen:?}"
         );
         let error = pinned_result.expect_err("raw MFT did not expose the flushed file change");
         assert!(error.to_string().contains("changed during verification"));
