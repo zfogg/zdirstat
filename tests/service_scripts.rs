@@ -1003,6 +1003,8 @@ mod extensive {
             #[cfg(target_os = "linux")]
             let diagnostics = if !output.status.success() {
                 let unit = format!("{}.service", self.name);
+                let data = format!("/var/lib/zdirstat/{}", self.name);
+                let config = format!("/etc/zdirstat/{}/config.toml", self.name);
                 let collect = |program: &str, args: &[&str]| {
                     Command::new("sudo")
                         .arg("-n")
@@ -1019,9 +1021,11 @@ mod extensive {
                         .unwrap_or_else(|error| error.to_string())
                 };
                 format!(
-                    "\nSystemd status:\n{}\nRecent journal:\n{}",
+                    "\nSystemd status:\n{}\nRecent journal:\n{}\nData path permissions:\n{}\nConfig path permissions:\n{}",
                     collect("systemctl", &["--no-pager", "--full", "status", &unit]),
                     collect("journalctl", &["--no-pager", "-n", "80", "-u", &unit]),
+                    collect("namei", &["-l", &data]),
+                    collect("namei", &["-l", &config]),
                 )
             } else {
                 String::new()

@@ -1368,7 +1368,12 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
             == Some(clap_builder::parser::ValueSource::CommandLine);
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
-        fs::create_dir_all(&data)?;
+        fs::create_dir_all(&data).map_err(|error| {
+            format!(
+                "could not open service data directory {}: {error}",
+                data.display()
+            )
+        })?;
         #[cfg(windows)]
         let privileged_log = shutdown.is_windows_managed(false);
         #[cfg(not(windows))]
