@@ -11295,6 +11295,11 @@ mod tests {
         let root = temporary.path().to_path_buf();
         #[cfg(windows)]
         std::fs::write(root.join("file-1"), b"before").unwrap();
+        #[cfg(windows)]
+        let watch = std::sync::Arc::new(
+            super::super::direct_changes::ContinuousHints::open_notification_test(&root).unwrap(),
+        );
+        #[cfg(not(windows))]
         let watch = std::sync::Arc::new(
             super::super::direct_changes::ContinuousHints::open(&root).unwrap(),
         );
@@ -11491,9 +11496,11 @@ mod tests {
         let worker_changed = changed.clone();
         let worker_root = root.clone();
         let (sender, worker) = spawn_direct_worker(4, move |requests| {
-            let watch = std::sync::Arc::new(super::super::direct_changes::ContinuousHints::open(
-                &worker_root,
-            )?);
+            let watch = std::sync::Arc::new(
+                super::super::direct_changes::ContinuousHints::open_notification_test(
+                    &worker_root,
+                )?,
+            );
             let (signal, initial, _) = watch.begin_batch()?;
             let baseline = std::rc::Rc::new(Cell::new(initial));
             let source_signal = signal.clone();
