@@ -310,12 +310,37 @@ select_control() {
     fi
 }
 
+prepare_lease_control() {
+    lease_user=
+    if [ "$scope" = system ]; then
+        if [ "$backend" = systemd ]; then
+            state_owner=$(stat -c '%u' -- "$data") || die "Cannot determine the owner of service state directory $data."
+        else
+            state_owner=$(stat -f '%u' "$data") || die "Cannot determine the owner of service state directory $data."
+        fi
+        case "$state_owner" in ''|*[!0-9]*) die "Invalid owner for service state directory $data." ;; esac
+        if [ "$state_owner" != 0 ]; then
+            command -v sudo >/dev/null 2>&1 || die 'sudo is required to check the writer lease as the service state owner.'
+            lease_user=#$state_owner
+        fi
+    fi
+}
+
+lease_stopped() {
+    if [ -n "$lease_user" ]; then
+        sudo -n -u "$lease_user" -- "$control" daemon stopped --data-dir "$data"
+    else
+        "$control" daemon stopped --data-dir "$data"
+    fi
+}
+
 wait_stopped() {
+    prepare_lease_control
     attempt=0
     # launchd can still list the old job while bootout is finishing. Wait for
     # the job to disappear as well as for the daemon to release its index.
     while { [ "$backend" = launchctl ] && launchctl print "$domain/$label" >/dev/null 2>&1; } ||
-        ! "$control" daemon stopped --data-dir "$data" 2>/dev/null; do
+        ! lease_stopped 2>/dev/null; do
         attempt=$((attempt + 1))
         [ "$attempt" -lt 45 ] || die "Timed out waiting for $scope instance $name to stop and release its index. See $logs."
         sleep 1

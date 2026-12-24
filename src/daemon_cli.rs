@@ -1368,7 +1368,12 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
             == Some(clap_builder::parser::ValueSource::CommandLine);
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
-        fs::create_dir_all(&data)?;
+        fs::create_dir_all(&data).map_err(|error| {
+            format!(
+                "could not create service state directory {}: {error}",
+                data.display()
+            )
+        })?;
         #[cfg(windows)]
         let privileged_log = shutdown.is_windows_managed(false);
         #[cfg(not(windows))]
@@ -1389,7 +1394,12 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
         } else {
             None
         };
-        env::set_current_dir(&data)?;
+        env::set_current_dir(&data).map_err(|error| {
+            format!(
+                "could not enter service state directory {}: {error}",
+                data.display()
+            )
+        })?;
         let result = asynchronous()?.block_on(serve(
             shutdown,
             &config,

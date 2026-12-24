@@ -1,5 +1,40 @@
 use std::{fs, process::Command};
 
+#[cfg(unix)]
+#[test]
+fn system_lease_check_runs_as_the_state_owner() {
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("prepare_lease_control() {").unwrap();
+    let end = script[start..].find("wait_stopped() {").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+die() {{ echo "$*" >&2; exit 1; }}
+stat() {{ printf '%s\n' "$fake_owner"; }}
+sudo() {{ printf '%s\n' "$*"; }}
+control_fixture() {{ printf 'direct %s\n' "$*"; }}
+{}
+control=control_fixture; data='/test/state with spaces'; backend=systemd
+scope=system; fake_owner=12345
+prepare_lease_control
+[ "$(lease_stopped)" = '-n -u #12345 -- control_fixture daemon stopped --data-dir /test/state with spaces' ]
+scope=system; fake_owner=0
+prepare_lease_control
+[ "$(lease_stopped)" = 'direct daemon stopped --data-dir /test/state with spaces' ]
+scope=user
+prepare_lease_control
+[ "$(lease_stopped)" = 'direct daemon stopped --data-dir /test/state with spaces' ]
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh").args(["-c", &check]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn script() -> Command {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     if cfg!(windows) {
@@ -1321,12 +1356,23 @@ mod extensive {
             let output = self.invoke(verb);
             let stdout = String::from_utf8_lossy(&output.stdout);
             let diagnostics = if !output.status.success() && cfg!(target_os = "linux") {
-                Command::new("sudo")
+                let journal = Command::new("sudo")
                     .args(["-n", "journalctl", "--no-pager", "-n", "80", "-u"])
                     .arg(format!("{}.service", self.name))
                     .output()
                     .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-                    .unwrap_or_else(|error| format!("Could not read service journal: {error}"))
+                    .unwrap_or_else(|error| format!("Could not read service journal: {error}"));
+                let logs = Command::new("sudo")
+                    .args([
+                        "-n", "sh", "-c",
+                        "for f in \"$1\"/service.*.log; do [ -f \"$f\" ] && tail -n 80 -- \"$f\"; done",
+                        "sh",
+                    ])
+                    .arg(format!("/var/lib/zdirstat/{}/logs", self.name))
+                    .output()
+                    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                    .unwrap_or_else(|error| format!("Could not read service logs: {error}"));
+                format!("{journal}\n{logs}")
             } else {
                 String::new()
             };
