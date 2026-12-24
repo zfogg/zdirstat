@@ -370,6 +370,141 @@ mod tests {
     use super::*;
 
     #[test]
+    fn restricted_owner_cannot_access_inherited_private_acl() {
+        use windows_sys::Win32::Security::{
+            AccessCheck,
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                SDDL_REVISION_1,
+            },
+            CreateRestrictedToken, DISABLE_MAX_PRIVILEGE, DuplicateTokenEx, GENERIC_MAPPING,
+            LUA_TOKEN, PRIVILEGE_SET, SecurityImpersonation, TOKEN_DUPLICATE, TokenImpersonation,
+        };
+
+        if !crate::util::elevation::is_elevated().unwrap() {
+            return;
+        }
+        let identity = Identity::current().unwrap();
+        // SAFETY: identity owns a live TokenUser response.
+        let user = unsafe { (*(identity.user.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+        if unsafe { IsWellKnownSid(user, WinLocalSystemSid) } != 0 {
+            return;
+        }
+        let mut text = ptr::null_mut();
+        assert_ne!(unsafe { ConvertSidToStringSidW(user, &mut text) }, 0);
+        let length = (0..256)
+            .find(|offset| unsafe { *text.add(*offset) } == 0)
+            .expect("bounded SID string");
+        let user = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+        unsafe { LocalFree(text.cast()) };
+
+        let mut primary = ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                OpenProcessToken(
+                    GetCurrentProcess(),
+                    TOKEN_DUPLICATE | TOKEN_QUERY,
+                    &mut primary,
+                )
+            },
+            0
+        );
+        let primary = Handle(primary);
+        let mut restricted = ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                CreateRestrictedToken(
+                    primary.0,
+                    LUA_TOKEN | DISABLE_MAX_PRIVILEGE,
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    &mut restricted,
+                )
+            },
+            0
+        );
+        let restricted = Handle(restricted);
+        let mut token = ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                DuplicateTokenEx(
+                    restricted.0,
+                    TOKEN_QUERY,
+                    ptr::null(),
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &mut token,
+                )
+            },
+            0
+        );
+        let token = Handle(token);
+        let mapping = GENERIC_MAPPING {
+            GenericRead: 0,
+            GenericWrite: 0,
+            GenericExecute: 0,
+            GenericAll: 0,
+        };
+        let can_access = |dacl: &str, desired: u32| {
+            let sddl: Vec<u16> = format!("O:{user}G:SY{dacl}\0").encode_utf16().collect();
+            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            assert_ne!(
+                unsafe {
+                    ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                        sddl.as_ptr(),
+                        SDDL_REVISION_1,
+                        &mut descriptor,
+                        ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            let descriptor = Descriptor(descriptor);
+            let mut privileges = [0usize; 128];
+            let mut size = (privileges.len() * mem::size_of::<usize>()) as u32;
+            let mut granted = 0;
+            let mut allowed = 0;
+            assert_ne!(
+                unsafe {
+                    AccessCheck(
+                        descriptor.0,
+                        token.0,
+                        desired,
+                        &mapping,
+                        privileges.as_mut_ptr().cast::<PRIVILEGE_SET>(),
+                        &mut size,
+                        &mut granted,
+                        &mut allowed,
+                    )
+                },
+                0
+            );
+            allowed != 0
+        };
+        // Prove this token is the owner, but does not retain administrator grants.
+        assert!(can_access("D:P(A;;FA;;;BA)", 0x0004_0000));
+        assert!(!can_access("D:P(A;;FA;;;BA)", 0x0000_0001));
+        let private = "D:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+        for desired in [
+            0x0000_0001,
+            0x0000_0002,
+            0x0001_0000,
+            0x0002_0000,
+            0x0004_0000,
+            0x0008_0000,
+        ] {
+            assert!(
+                !can_access(private, desired),
+                "restricted owner has {desired:#x}"
+            );
+        }
+    }
+
+    #[test]
     fn inherited_private_acl_rejects_untrusted_access_and_weak_owner_denial() {
         use windows_sys::Win32::Security::{
             Authorization::{
