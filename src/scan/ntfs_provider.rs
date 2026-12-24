@@ -1947,6 +1947,22 @@ mod tests {
             || ControlFlow::Continue(()),
         )
         .unwrap();
+        let incomplete = super::ntfs::MftEvidence {
+            metadata: current_evidence.metadata,
+            changed_or_unreadable: true,
+            physical_allocation: None,
+        };
+        assert!(
+            super::ntfs::verify_fresh_bulk_records(
+                &fresh,
+                std::slice::from_ref(&current),
+                std::slice::from_ref(&incomplete),
+                || ControlFlow::Continue(()),
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("already incomplete")
+        );
         assert_eq!(
             super::ntfs::verify_fresh_bulk_records(&fresh, &[], &[], || ControlFlow::Break(()))
                 .unwrap_err()

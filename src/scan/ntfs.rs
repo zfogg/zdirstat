@@ -457,6 +457,11 @@ pub(super) fn verify_fresh_bulk_records(
                 "NTFS record allocation changed during verification",
             ));
         }
+        if original.changed_or_unreadable {
+            return Err(io::Error::other(
+                "NTFS record was already incomplete before verification",
+            ));
+        }
         let current = stream
             .read_record(entry.record_number)
             .map_err(io::Error::other)?;
