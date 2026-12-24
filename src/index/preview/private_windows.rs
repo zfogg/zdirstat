@@ -15,6 +15,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::{CreateDirectoryW, GetVolumeInformationW, GetVolumePathNameW},
 };
 
+#[cfg(test)]
+mod atomic_create;
 mod parent;
 
 pub(super) fn default_parent() -> io::Result<PathBuf> {
