@@ -74,7 +74,12 @@ impl Events {
     /// A single unresolvable path loses scope and rename evidence, but the
     /// journal itself remains usable. Invalidate the whole root before
     /// processing subsequent records and discard any unmatched rename halves.
-    fn recover_unresolved(&mut self, root: &Path, error: io::Error) -> io::Result<Option<Event>> {
+    fn recover_unresolved(
+        &mut self,
+        root: &Path,
+        error: io::Error,
+        page_invalidated: &mut bool,
+    ) -> io::Result<Option<Event>> {
         if !error
             .get_ref()
             .is_some_and(|source| source.is::<UnresolvedJournalEntry>())
@@ -82,6 +87,11 @@ impl Events {
             return Err(error);
         }
         self.old_names.clear();
+        // All records in a page precede this signal. The next page may
+        // include later changes, so it gets its own root invalidation.
+        if std::mem::replace(page_invalidated, true) {
+            return Ok(None);
+        }
         Ok(Some(
             Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
                 .add_path(root.to_owned()),
@@ -412,6 +422,7 @@ impl JournalWatch {
                 .journal
                 .read_sized(64 * 1024)
                 .map_err(io::Error::other)?;
+            let mut page_invalidated = false;
             for record in &page.records {
                 let reason = record.reason;
                 if !Events::relevant(reason) {
@@ -443,7 +454,7 @@ impl JournalWatch {
                 );
                 let event = match translated {
                     Ok(event) => event,
-                    Err(error) => self.events.recover_unresolved(&self.root, error).inspect_err(|_| {
+                    Err(error) => self.events.recover_unresolved(&self.root, error, &mut page_invalidated).inspect_err(|_| {
                         // Do not log filenames or identifiers. The reason and
                         // attributes distinguish unresolvable deletion, rename,
                         // and metadata records without weakening invalidation.
@@ -784,17 +795,48 @@ mod tests {
                 &|_, _| None,
             )
             .unwrap_err();
-        let event = events.recover_unresolved(root, error).unwrap().unwrap();
+        let mut page_invalidated = false;
+        let event = events
+            .recover_unresolved(root, error, &mut page_invalidated)
+            .unwrap()
+            .unwrap();
         assert_eq!(event.paths, [root.to_owned()]);
         assert_eq!(
             event.kind,
             EventKind::Modify(ModifyKind::Name(RenameMode::Any))
         );
         assert!(events.old_names.is_empty());
+        events.old_names.insert(43, root.join("other-old"));
         assert!(
             events
-                .recover_unresolved(root, io::Error::other("journal failure"))
+                .recover_unresolved(
+                    root,
+                    io::Error::other(UnresolvedJournalEntry),
+                    &mut page_invalidated
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(events.old_names.is_empty());
+        assert!(
+            events
+                .recover_unresolved(
+                    root,
+                    io::Error::other("journal failure"),
+                    &mut page_invalidated
+                )
                 .is_err()
+        );
+        page_invalidated = false;
+        assert!(
+            events
+                .recover_unresolved(
+                    root,
+                    io::Error::other(UnresolvedJournalEntry),
+                    &mut page_invalidated
+                )
+                .unwrap()
+                .is_some()
         );
         let next = events
             .translate_scoped(
