@@ -52,7 +52,7 @@ impl MapView for super::PagedTreeLayout {
         None
     }
     fn unknown_count(&self, _layout: &Layout) -> Option<usize> {
-        Some(self.unknown_count)
+        self.unknown_count
     }
 }
 

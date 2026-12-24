@@ -332,6 +332,21 @@ mod tests {
             .unwrap();
         assert!(!layout.layout.tiles.is_empty());
         assert_eq!(source.replay.calls.get(), 2);
+        let tree = Treemap::with_minimum_footprint(1, 1)
+            .layout_source_tree(
+                SourceDirectory {
+                    directory: root.clone(),
+                    reference_at: SystemTime::now(),
+                    source: &source,
+                    max_children: 10,
+                },
+                request,
+                10,
+                &|| false,
+            )
+            .unwrap();
+        assert!(tree.entries.contains_key(&EntryId(2)));
+        assert_eq!(tree.unknown_count, None);
         let changed = DirectMapSource {
             totals: &totals,
             handle,
