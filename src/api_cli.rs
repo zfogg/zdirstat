@@ -1545,7 +1545,9 @@ async fn first_snapshot(
                         }
                     }
                     Ok(StreamEvent::Commit { commit })
-                        if commit.roots.iter().any(|delta| delta.root == root) =>
+                        if commit.roots.iter().any(|delta| {
+                            dunce::simplified(&delta.root) == dunce::simplified(root)
+                        }) =>
                     {
                         break;
                     }
@@ -1644,6 +1646,85 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use zdirstat::api::{Progress, SnapshotResponse};
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn first_snapshot_recognizes_commit_with_equivalent_windows_root_spelling() {
+        use zdirstat::index::{Commit, RootDelta};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let event_root = dunce::simplified(&root).to_owned();
+        assert_ne!(root, event_root);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let routes = Router::new()
+            .route(
+                "/v1/snapshot",
+                post(|| async {
+                    Json(SnapshotResponse {
+                        watermark: Revision(1),
+                        snapshot: None,
+                    })
+                }),
+            )
+            .route(
+                "/v1/stream",
+                get(move |ws: WebSocketUpgrade| {
+                    let root = event_root.clone();
+                    let connections = connections.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let event = if connections.fetch_add(1, Ordering::Relaxed) == 0 {
+                                StreamEvent::Commit {
+                                    commit: Commit {
+                                        revision: Revision(1),
+                                        roots: vec![RootDelta {
+                                            root,
+                                            entries: Vec::new(),
+                                            reference_at: std::time::SystemTime::UNIX_EPOCH,
+                                            completed_scan: None,
+                                            subtree_scans: Vec::new(),
+                                        }],
+                                    },
+                                }
+                            } else {
+                                StreamEvent::Progress {
+                                    roots: vec![Progress {
+                                        root,
+                                        phase: RefreshPhase::Failed,
+                                        observed: 0,
+                                        issues: 1,
+                                        message: Some("deliberate failure".into()),
+                                        loading: None,
+                                    }],
+                                }
+                            };
+                            let _ = socket
+                                .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
+                                .await;
+                            // The client must act on the commit without waiting for
+                            // this connection to close.
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        })
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let error = first_snapshot(&client, &root, Revision(0), Duration::from_secs(1), None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("deliberate failure"), "{error}");
+        server.abort();
+    }
 
     #[test]
     fn direct_preview_limit_keeps_its_type_for_handoff() {
