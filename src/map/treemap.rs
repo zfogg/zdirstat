@@ -688,6 +688,7 @@ pub struct PagedTreeLayout {
     pub layout: Layout,
     pub entries: HashMap<EntryId, crate::index::IndexedEntry>,
     pub reference_at: std::time::SystemTime,
+    pub unknown_count: usize,
 }
 
 /// Limits for temporary ordering and the retained map projection.
@@ -725,6 +726,9 @@ impl Treemap {
             .entry(&root, request.root)?
             .ok_or(Error::Invalid("treemap root missing"))?;
         let metric = effective_metric(&root_entry.entry, request.metric);
+        let unknown_count = read
+            .count_unknown_in_scope(&root, &root_entry.entry.path, metric, cancel)?
+            .ok_or(Error::Invalid("treemap scope missing"))?;
         let mut stage = TreemapStage::new(
             temp_dir,
             read,
@@ -853,6 +857,7 @@ impl Treemap {
             layout,
             entries,
             reference_at,
+            unknown_count,
         })
     }
 
@@ -1308,7 +1313,7 @@ mod lazy_age_tests {
 
     #[test]
     fn staged_tree_matches_nested_geometry_and_enforces_limits() {
-        use crate::index::Index;
+        use crate::index::{Change, Index, Update};
         use std::{fs, ops::ControlFlow};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -1384,8 +1389,84 @@ mod lazy_age_tests {
             glyphs: super::super::Glyphs::Ascii,
         }
         .render(&actual, &actual.layout, &frame, clip, ByteMetric::Apparent);
-        assert!(output.contains("Unknown apparent bytes: count unavailable"));
+        assert!(!output.contains("Unknown apparent bytes:"));
         assert!(output.contains("file-"));
+        let pinned = index.read().unwrap();
+        let revision = pinned.watermark();
+        let path = root.join("a/file-0");
+        let (mut observation, _) = crate::scan::observe_file(&path).unwrap();
+        observation.bytes.apparent = Bytes::Unknown;
+        observation.observed_at = std::time::SystemTime::now() + std::time::Duration::from_secs(1);
+        index
+            .commit(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation,
+                    coverage: Coverage::Complete,
+                }],
+            )])
+            .unwrap();
+        assert_eq!(
+            pinned
+                .count_unknown_in_scope(&root, &root, ByteMetric::Apparent, &|| false)
+                .unwrap(),
+            Some(0)
+        );
+        let fresh = index.read().unwrap();
+        assert_eq!(
+            fresh
+                .count_unknown_in_scope(&root, &root.join("a"), ByteMetric::Apparent, &|| false)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            fresh
+                .count_unknown_in_scope(&root, &root.join("b"), ByteMetric::Apparent, &|| false)
+                .unwrap(),
+            Some(0)
+        );
+        assert!(
+            matches!(fresh.count_unknown_in_scope(&root, &root, ByteMetric::Apparent, &|| true), Err(crate::index::Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+        let checks = std::cell::Cell::new(0);
+        let cancel_during_count = || {
+            checks.set(checks.get() + 1);
+            checks.get() == 4
+        };
+        assert!(
+            matches!(fresh.count_unknown_in_scope(&root, &root, ByteMetric::Apparent, &cancel_during_count), Err(crate::index::Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+        let refreshed = treemap
+            .layout_staged_tree(
+                temp.path(),
+                fresh,
+                root.clone(),
+                request,
+                StagedTreeLimits {
+                    max_children: 100,
+                    max_retained: 100,
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert_eq!(refreshed.unknown_count, 1);
+        let frame = super::super::TerminalFrame::quantize(
+            &refreshed.layout,
+            metrics,
+            super::super::TerminalViewport::new(clip),
+        );
+        let output = super::super::TerminalText {
+            glyphs: super::super::Glyphs::Ascii,
+        }
+        .render(
+            &refreshed,
+            &refreshed.layout,
+            &frame,
+            clip,
+            ByteMetric::Apparent,
+        );
+        assert!(output.contains("Unknown apparent bytes: 1 entry"));
         assert!(
             treemap
                 .layout_staged_tree(

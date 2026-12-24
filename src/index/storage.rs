@@ -927,6 +927,47 @@ impl Read {
         Ok(true)
     }
 
+    /// Count entries whose subtree measurement is unknown in a pinned scope.
+    /// The scan uses bounded memory and can be interrupted between records.
+    pub fn count_unknown_in_scope(
+        &self,
+        root: &Path,
+        scope: &Path,
+        metric: crate::snapshot::ByteMetric,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<usize>, Error> {
+        let root = normalized(root)?;
+        let scope = normalized(scope)?;
+        if !scope.starts_with(&root) {
+            return Err(Error::Invalid("map scope is outside its indexed root"));
+        }
+        let check = || -> Result<(), Error> {
+            if cancelled() {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "map size count cancelled",
+                )
+                .into())
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        let mut count = 0_usize;
+        let found =
+            self.visit_query_entries::<Error>(&root, Some(&scope), None, &mut |indexed| {
+                check()?;
+                if indexed.entry.subtree_bytes.get(metric) == crate::snapshot::Bytes::Unknown {
+                    count = count
+                        .checked_add(1)
+                        .ok_or(Error::Invalid("map unknown count overflow"))?;
+                }
+                Ok(ControlFlow::Continue(()))
+            })?;
+        check()?;
+        Ok(found.then_some(count))
+    }
+
     /// Page regular files by their classified suffix, without the leading dot.
     /// Pass None for the No extension group. Continue with the last entry ID on
     /// the same pinned read to keep pagination consistent.

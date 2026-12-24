@@ -52,7 +52,7 @@ impl TerminalMapView for super::PagedTreeLayout {
         None
     }
     fn unknown_count(&self, _layout: &Layout) -> Option<usize> {
-        None
+        Some(self.unknown_count)
     }
 }
 
