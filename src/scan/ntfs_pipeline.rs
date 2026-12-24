@@ -283,7 +283,18 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     // the caller retains prior entries under partial coverage.
     suppress_changed_subtrees(&jobs, &mut observations)?;
     #[cfg(windows)]
-    verify_scoped_observations(&observations, &needs_native, &mut verify_native)?;
+    verify_scoped_observations(
+        &observations,
+        &needs_native,
+        &mut verify_native,
+        &mut || {
+            if publish(Event::Processed(ScanOutput::Progress)).is_break() {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"))
+            } else {
+                Ok(())
+            }
+        },
+    )?;
     for observation in &observations {
         let Some(observation) = observation.as_ref() else {
             continue;
@@ -311,13 +322,17 @@ fn verify_scoped_observations(
     observations: &[Option<ScanOutput>],
     needs_native: &[bool],
     verify: &mut impl FnMut(&Observation) -> io::Result<()>,
+    progress: &mut impl FnMut() -> io::Result<()>,
 ) -> io::Result<()> {
     if observations.len() != needs_native.len() {
         return Err(io::Error::other(
             "NTFS observation verification plan changed",
         ));
     }
-    for (observation, needed) in observations.iter().zip(needs_native) {
+    for (position, (observation, needed)) in observations.iter().zip(needs_native).enumerate() {
+        if position % 256 == 0 {
+            progress()?;
+        }
         if *needed && let Some(ScanOutput::Observation(observation)) = observation {
             verify(observation)?;
         }
@@ -721,19 +736,69 @@ mod suppression_tests {
             Some(ScanOutput::Observation(_))
         ));
         let mut verified = Vec::new();
-        verify_scoped_observations(&output, &[true, true, true, true], &mut |entry| {
-            verified.push(entry.path.clone());
-            Ok(())
-        })
+        verify_scoped_observations(
+            &output,
+            &[true, true, true, true],
+            &mut |entry| {
+                verified.push(entry.path.clone());
+                Ok(())
+            },
+            &mut || Ok(()),
+        )
         .unwrap();
         assert_eq!(verified, [PathBuf::from("root/keep")]);
-        assert!(verify_scoped_observations(&output, &[true], &mut |_| Ok(())).is_err());
         assert!(
-            verify_scoped_observations(&output, &[true, true, true, true], &mut |_| {
-                Err(io::Error::other("live metadata changed"))
-            })
+            verify_scoped_observations(&output, &[true], &mut |_| Ok(()), &mut || Ok(())).is_err()
+        );
+        assert!(
+            verify_scoped_observations(
+                &output,
+                &[true, true, true, true],
+                &mut |_| { Err(io::Error::other("live metadata changed")) },
+                &mut || Ok(())
+            )
             .is_err()
         );
+        let mut checked = false;
+        let error = verify_scoped_observations(
+            &output,
+            &[true, true, true, true],
+            &mut |_| {
+                checked = true;
+                Ok(())
+            },
+            &mut || Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled")),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!checked);
+    }
+
+    #[test]
+    fn scoped_native_verification_checks_cancellation_between_batches() {
+        let output: Vec<_> = (0..300).map(|_| observed("root/file")).collect();
+        let needed = vec![true; output.len()];
+        let mut checked = 0;
+        let mut pulses = 0;
+        let error = verify_scoped_observations(
+            &output,
+            &needed,
+            &mut |_| {
+                checked += 1;
+                Ok(())
+            },
+            &mut || {
+                pulses += 1;
+                if pulses == 2 {
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(checked, 256);
     }
 }
 
