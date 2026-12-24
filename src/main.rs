@@ -17,8 +17,8 @@ use clap_builder::{
 use zdirstat::{
     appearance::Appearance,
     map::{
-        AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, StyleRole, TerminalFrame,
-        TerminalMetrics, TerminalText, TerminalViewport, Treemap,
+        AgeSource, CellRect, Glyphs, LayoutRequest, MapLayout, StagedTreeLimits, StyleRole,
+        TerminalFrame, TerminalMetrics, TerminalText, TerminalViewport, Treemap,
     },
     palette::{ColorChoice, PngStyle, Theme},
     png_export::{PngOptions, write_png_file},
@@ -480,6 +480,128 @@ fn render_inner(
             Err(error) => Err(format!("write stdout: {error}").into()),
         }
     }
+}
+
+/// Render an existing local index without materializing its full snapshot.
+fn render_local_index_streamed(
+    options: &ArgMatches,
+    requested: &Path,
+    output: Output<'_>,
+    metric: ByteMetric,
+    age_source: AgeSource,
+    glyphs: Glyphs,
+    appearance: Appearance,
+) -> Result<(), FrameError> {
+    use zdirstat::{
+        index::source::LocalIndexSource,
+        loading::{LoadingKind, LoadingSource},
+    };
+    let (progress, animation) = api_cli::loading(options, LoadingKind::LocalIndex);
+    let source = LocalIndexSource {
+        database: api_cli::local_database(options)?,
+        requested: local_input::expand_home(requested)?,
+    };
+    if let Output::Text(path) = &output
+        && std::fs::canonicalize(path)
+            .ok()
+            .zip(std::fs::canonicalize(&source.database).ok())
+            .is_some_and(|(destination, database)| destination == database)
+    {
+        return Err("output path refers to the index database".into());
+    }
+    let cancelled = || LoadingSource::is_cancelled(progress.as_ref());
+    let (read, root, entry) = source.open_pinned(&cancelled)?;
+    let issues = read.scoped_scan_issues(&root, &entry.entry.path, &cancelled)?;
+    let (size, pixels) = if matches!(output, Output::Stdout) && io::stdout().is_terminal() {
+        terminal_viewport()
+    } else {
+        ((80, 24), None)
+    };
+    let metrics = TerminalMetrics::from_viewport(size.0, size.1, pixels);
+    let clip = CellRect {
+        left: 0,
+        top: 0,
+        right: size.0,
+        bottom: size.1,
+    };
+    let request = LayoutRequest {
+        root: entry.entry.id,
+        metric,
+        bounds: metrics.bounds(size.0, size.1),
+    };
+    let projection = metrics
+        .treemap()
+        .with_age_source(age_source)
+        .layout_streamed_tree_reporting(
+            read,
+            root,
+            request,
+            StagedTreeLimits {
+                max_children: u32::MAX,
+                max_retained: 100_000,
+            },
+            &cancelled,
+            progress.as_ref(),
+        )?;
+    progress.finish();
+    drop(animation);
+    if entry.entry.coverage != Coverage::Complete {
+        diagnostic(
+            appearance,
+            StyleRole::Warning,
+            &format!(
+                "scan of {:?} has {} coverage",
+                entry.entry.path,
+                entry.entry.coverage.as_str()
+            ),
+        );
+    }
+    for issue in issues {
+        diagnostic(
+            appearance,
+            StyleRole::Warning,
+            &format!("{:?}: {}", issue.path, issue.message),
+        );
+    }
+    let frame = TerminalFrame::quantize(&projection.layout, metrics, TerminalViewport::new(clip));
+    let text = TerminalText { glyphs };
+    match output {
+        Output::Text(path) => {
+            let content = text.render(&projection, &projection.layout, &frame, clip, metric);
+            write_text_file(path, &content)
+                .map_err(|error| format!("write text {path:?}: {error}"))?;
+        }
+        Output::Stdout => {
+            let stdout = io::stdout();
+            let appearance = Appearance {
+                theme: Some(appearance.resolve_cli()),
+                ..appearance
+            };
+            let palette = appearance.palette(&stdout);
+            let content = text.render_styled(
+                &projection,
+                &projection.layout,
+                &frame,
+                clip,
+                metric,
+                (
+                    |role| palette.anstyle(role),
+                    |color| palette.size_anstyle(color),
+                ),
+            );
+            let mut stream = palette.stream(stdout.lock(), appearance.color);
+            match stream
+                .write_all(content.as_bytes())
+                .and_then(|()| stream.flush())
+            {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+                Err(error) => return Err(format!("write stdout: {error}").into()),
+            }
+        }
+        Output::Png(..) => return Err("streamed indexed PNG output is unavailable".into()),
+    }
+    Ok(())
 }
 
 type Dimensions = (u16, u16);
@@ -1065,7 +1187,7 @@ fn dispatch(
         })();
         return finish(result, appearance);
     }
-    let output = if !options.get_flag("tui") {
+    let mut output = if !options.get_flag("tui") {
         match Output::resolve(options, metric) {
             Ok(output) => Some(output),
             Err(error) => {
@@ -1109,6 +1231,29 @@ fn dispatch(
     } else {
         appearance
     };
+    if mode == ScanMode::LocalExisting
+        && !show_cli_preview
+        && matches!(output, Some(Output::Stdout | Output::Text(_)))
+    {
+        match api_cli::use_local_mft(options, root) {
+            Ok(false) => {
+                return finish(
+                    render_local_index_streamed(
+                        options,
+                        root,
+                        output.take().expect("text output selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    ),
+                    appearance,
+                );
+            }
+            Ok(true) => {}
+            Err(error) => return finish(Err(error), appearance),
+        }
+    }
     let snapshot = match mode {
         ScanMode::ServerLive => {
             api_cli::open(config.as_ref().expect("indexed config"), options, root)

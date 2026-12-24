@@ -1104,7 +1104,7 @@ fn explicit_local_index_uses_existing_data_until_refresh_is_requested() {
     fs::create_dir(&root).unwrap();
     fs::write(root.join("file"), b"old").unwrap();
     let root = fs::canonicalize(root).unwrap();
-    let db = temp.path().join("selected.sqlite3");
+    let db = temp.path().join("selected.txt");
     let index = Index::open(&db).unwrap();
     let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
     index.commit(&[update]).unwrap();
@@ -1125,6 +1125,20 @@ fn explicit_local_index_uses_existing_data_until_refresh_is_requested() {
     let old = run(false);
     assert_success(&old);
     assert!(String::from_utf8_lossy(&old.stdout).contains("Apparent: 3 B"));
+    let overwrite = zdirstat()
+        .args(["--indexed", "--index-file"])
+        .arg(&db)
+        .arg("--output-file")
+        .arg(&db)
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!overwrite.status.success());
+    assert!(
+        String::from_utf8_lossy(&overwrite.stderr)
+            .contains("output path refers to the index database")
+    );
+    assert_success(&run(false));
     let refreshed = run(true);
     assert!(refreshed.status.success(), "{refreshed:?}");
     assert!(String::from_utf8_lossy(&refreshed.stdout).contains("Apparent: 11 B"));

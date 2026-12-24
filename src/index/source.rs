@@ -85,6 +85,23 @@ impl SnapshotSource for LocalIndexSource {
 }
 
 impl LocalIndexSource {
+    /// Open and resolve an indexed directory on a single pinned read.
+    pub fn open_pinned(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(super::Read, PathBuf, super::IndexedEntry), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let requested = std::path::absolute(&self.requested)?;
+        let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+        let read = super::Index::read_existing(&self.database).map_err(|error| format!("cannot read local index {:?}: {error}. Start the indexer or use --server HOST --indexed to connect to the service.", self.database))?;
+        let (root, entry) = resolve_local_scope(&read, &requested, &canonical, cancelled)?
+            .ok_or_else(|| format!("path {requested:?} is not in local index {:?}, or its first scan is still pending", self.database))?;
+        if entry.entry.kind != EntryKind::Directory {
+            return Err(format!("indexed path {:?} is not a directory", entry.entry.path).into());
+        }
+        Ok((read, root, entry))
+    }
+
     /// Publish bounded provisional views from the same pinned read as the final snapshot.
     pub(crate) fn load_cancellable_with_preview(
         &mut self,
@@ -161,38 +178,23 @@ impl LocalIndexSource {
             }
         }
         check_cancelled(cancelled)?;
-        let requested = std::path::absolute(&self.requested)?;
-        let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
-        let read = super::Index::read_existing(&self.database).map_err(|error| format!("cannot read local index {:?}: {error}. Start the indexer or use --server HOST --indexed to connect to the service.", self.database))?;
-        if let Some((root, entry)) = resolve_local_scope(&read, &requested, &canonical, cancelled)?
-        {
-            if entry.entry.kind != EntryKind::Directory {
-                return Err(
-                    format!("indexed path {:?} is not a directory", entry.entry.path).into(),
-                );
-            }
-            // This count and the following snapshot come from the same
-            // pinned read. It counts indexed paths, including hard links.
-            progress.set_total(entry.entry.descendants.files);
-            let snapshot = read
-                .snapshot_scope_with(&root, &entry.entry.path, |entry| {
-                    check_cancelled(cancelled)?;
-                    inspect(entry);
-                    if entry.entry.kind == EntryKind::File {
-                        progress.advance(1);
-                    }
-                    Ok(())
-                })?
-                .ok_or("the index has no committed snapshot yet")?;
-            check_cancelled(cancelled)?;
-            progress.finish();
-            return Ok(snapshot);
-        }
-        Err(format!(
-            "path {requested:?} is not in local index {:?}, or its first scan is still pending",
-            self.database
-        )
-        .into())
+        let (read, root, entry) = self.open_pinned(cancelled)?;
+        // This count and the following snapshot come from the same
+        // pinned read. It counts indexed paths, including hard links.
+        progress.set_total(entry.entry.descendants.files);
+        let snapshot = read
+            .snapshot_scope_with(&root, &entry.entry.path, |entry| {
+                check_cancelled(cancelled)?;
+                inspect(entry);
+                if entry.entry.kind == EntryKind::File {
+                    progress.advance(1);
+                }
+                Ok(())
+            })?
+            .ok_or("the index has no committed snapshot yet")?;
+        check_cancelled(cancelled)?;
+        progress.finish();
+        Ok(snapshot)
     }
 }
 

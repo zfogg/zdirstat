@@ -789,6 +789,12 @@ pub struct StagedTreeLimits {
     pub max_retained: usize,
 }
 
+struct TreeWalk<'a> {
+    limits: StagedTreeLimits,
+    cancel: &'a dyn Fn() -> bool,
+    progress: Option<&'a dyn crate::loading::LoadingReporter>,
+}
+
 enum DirectorySource<'a> {
     Staged(&'a crate::index::treemap_stage::TreemapStage),
     Pinned {
@@ -937,7 +943,17 @@ impl Treemap {
         limits: StagedTreeLimits,
         cancel: &dyn Fn() -> bool,
     ) -> Result<PagedTreeLayout, crate::index::Error> {
-        self.layout_tree_inner(Some(temp_dir), read, root, request, limits, cancel)
+        self.layout_tree_inner(
+            Some(temp_dir),
+            read,
+            root,
+            request,
+            TreeWalk {
+                limits,
+                cancel,
+                progress: None,
+            },
+        )
     }
 
     /// Lay out a pinned index using bounded in-memory sibling selection.
@@ -950,7 +966,40 @@ impl Treemap {
         limits: StagedTreeLimits,
         cancel: &dyn Fn() -> bool,
     ) -> Result<PagedTreeLayout, crate::index::Error> {
-        self.layout_tree_inner(None, read, root, request, limits, cancel)
+        self.layout_tree_inner(
+            None,
+            read,
+            root,
+            request,
+            TreeWalk {
+                limits,
+                cancel,
+                progress: None,
+            },
+        )
+    }
+
+    /// Stream a map and report the number of indexed files examined.
+    pub fn layout_streamed_tree_reporting(
+        &self,
+        read: crate::index::Read,
+        root: std::path::PathBuf,
+        request: LayoutRequest,
+        limits: StagedTreeLimits,
+        cancel: &dyn Fn() -> bool,
+        progress: &dyn crate::loading::LoadingReporter,
+    ) -> Result<PagedTreeLayout, crate::index::Error> {
+        self.layout_tree_inner(
+            None,
+            read,
+            root,
+            request,
+            TreeWalk {
+                limits,
+                cancel,
+                progress: Some(progress),
+            },
+        )
     }
 
     fn layout_tree_inner(
@@ -959,10 +1008,14 @@ impl Treemap {
         mut read: crate::index::Read,
         root: std::path::PathBuf,
         request: LayoutRequest,
-        limits: StagedTreeLimits,
-        cancel: &dyn Fn() -> bool,
+        walk: TreeWalk<'_>,
     ) -> Result<PagedTreeLayout, crate::index::Error> {
         use crate::index::{Error, treemap_stage::TreemapStage};
+        let TreeWalk {
+            limits,
+            cancel,
+            progress,
+        } = walk;
         let StagedTreeLimits {
             max_children,
             max_retained,
@@ -976,8 +1029,23 @@ impl Treemap {
             .entry(&root, request.root)?
             .ok_or(Error::Invalid("treemap root missing"))?;
         let metric = effective_metric(&root_entry.entry, request.metric);
+        if let Some(progress) = progress {
+            progress.set_total(root_entry.entry.descendants.files);
+        }
         let unknown_count = read
-            .count_unknown_in_scope(&root, &root_entry.entry.path, metric, cancel)?
+            .count_unknown_in_scope_with(
+                &root,
+                &root_entry.entry.path,
+                metric,
+                cancel,
+                &mut |entry| {
+                    if entry.entry.kind == EntryKind::File
+                        && let Some(progress) = progress
+                    {
+                        progress.advance(1);
+                    }
+                },
+            )?
             .ok_or(Error::Invalid("treemap scope missing"))?;
         let reference_at = read
             .root_reference(&root)?
@@ -1255,7 +1323,13 @@ impl Treemap {
             total,
             canvas_area,
             min_area,
-            capacity: self.limit.min(max_retained),
+            // At most canvas_area/min_area siblings can each claim the minimum
+            // area. Keep one spare for floating-point boundaries and the
+            // mandatory dominant entry when none reaches the threshold.
+            capacity: self
+                .limit
+                .min(max_retained)
+                .min(((canvas_area / min_area) as usize).saturating_add(1).max(1)),
             layout_limit: self.limit,
         };
         input.visit(cancel, &mut |entry| {
@@ -1719,6 +1793,23 @@ mod lazy_age_tests {
             .unwrap();
         assert_eq!(geometry(&streamed.layout), geometry(&actual.layout));
         assert_eq!(streamed.unknown_count, actual.unknown_count);
+        let progress = crate::loading::LoadingTracker::new(crate::loading::LoadingKind::LocalIndex);
+        treemap
+            .layout_streamed_tree_reporting(
+                index.read().unwrap(),
+                root.clone(),
+                request,
+                StagedTreeLimits {
+                    max_children: 100,
+                    max_retained: 100,
+                },
+                &|| false,
+                &progress,
+            )
+            .unwrap();
+        let reported = crate::loading::LoadingSource::progress(&progress);
+        assert_eq!(reported.completed, snapshot.root().descendants.files);
+        assert_eq!(reported.total, Some(snapshot.root().descendants.files));
         assert!(
             treemap
                 .layout_streamed_tree(

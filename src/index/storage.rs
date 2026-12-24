@@ -936,6 +936,17 @@ impl Read {
         metric: crate::snapshot::ByteMetric,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<usize>, Error> {
+        self.count_unknown_in_scope_with(root, scope, metric, cancelled, &mut |_| {})
+    }
+
+    pub(crate) fn count_unknown_in_scope_with(
+        &self,
+        root: &Path,
+        scope: &Path,
+        metric: crate::snapshot::ByteMetric,
+        cancelled: &dyn Fn() -> bool,
+        inspect: &mut dyn FnMut(&IndexedEntry),
+    ) -> Result<Option<usize>, Error> {
         let root = normalized(root)?;
         let scope = normalized(scope)?;
         if !scope.starts_with(&root) {
@@ -957,6 +968,7 @@ impl Read {
         let found =
             self.visit_query_entries::<Error>(&root, Some(&scope), None, &mut |indexed| {
                 check()?;
+                inspect(&indexed);
                 if indexed.entry.subtree_bytes.get(metric) == crate::snapshot::Bytes::Unknown {
                     count = count
                         .checked_add(1)
@@ -1113,6 +1125,42 @@ impl Read {
                 bincode::deserialize::<Scan>(&row.scan)?.decode()
             })
             .transpose()
+    }
+
+    /// Return the latest recorded scan issues affecting an indexed scope.
+    pub fn scoped_scan_issues(
+        &self,
+        root: &Path,
+        scope: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<ScanIssue>, Error> {
+        let root = normalized(root)?;
+        let scope = normalized(scope)?;
+        if !scope.starts_with(&root) {
+            return Err(Error::Invalid("snapshot scope is outside its indexed root"));
+        }
+        let scan = self.completed_scan(&root)?;
+        let missing_report = scan.is_none();
+        let mut issues = scan.map_or_else(Vec::new, |scan| scan.issues);
+        for scan in self.completed_subtree_scans_with(&root, cancelled)? {
+            issues.retain(|issue| !issue.path.starts_with(&scan.path));
+            issues.extend(scan.scan.issues);
+        }
+        issues.retain(|issue| issue.path.starts_with(&scope));
+        if missing_report {
+            self.visit_query_entries::<Error>(&root, Some(&scope), None, &mut |indexed| {
+                if cancelled() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::Interrupted,
+                        "map issue loading cancelled",
+                    )
+                    .into());
+                }
+                describe_unreported_gaps(std::iter::once(&indexed.entry), &mut issues);
+                Ok(ControlFlow::Continue(()))
+            })?;
+        }
+        Ok(issues)
     }
 
     /// Last committed scan of this directory while it occupied its indexed path.
