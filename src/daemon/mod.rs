@@ -353,14 +353,14 @@ impl RefreshHandle {
     /// Queue a reconciliation that starts after this request, including if an
     /// earlier scan is still traversing or committing this root.
     pub fn reconcile_after_mutation(&self, root: &Path, completion: ReconcileCompletion) -> bool {
-        self.enqueue_mutation(root, root, completion, None)
+        self.enqueue_mutation(root, root, completion, false).is_ok()
     }
 
     /// Queue a fresh full-root scan and reserve the generation used by its preview.
     pub fn force_refresh(&self, root: &Path, completion: ReconcileCompletion) -> Option<u64> {
-        let generation = PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed);
-        self.enqueue_mutation(root, root, completion, Some(generation))
-            .then_some(generation)
+        self.enqueue_mutation(root, root, completion, true)
+            .ok()
+            .flatten()
     }
 
     pub fn reconcile_path_after_mutation(
@@ -370,7 +370,7 @@ impl RefreshHandle {
         completion: ReconcileCompletion,
     ) -> bool {
         crate::api::mutation_path_in_scope(root, path)
-            && self.enqueue_mutation(root, path, completion, None)
+            && self.enqueue_mutation(root, path, completion, false).is_ok()
     }
 
     fn enqueue_mutation(
@@ -378,18 +378,22 @@ impl RefreshHandle {
         root: &Path,
         path: &Path,
         completion: ReconcileCompletion,
-        generation: Option<u64>,
-    ) -> bool {
+        reserve_generation: bool,
+    ) -> Result<Option<u64>, ()> {
         if self.0.stopping() {
-            return false;
+            return Err(());
         }
         let mut states = self.0.roots.lock().unwrap();
         let Some(state) = states.get_mut(root) else {
-            return false;
+            return Err(());
         };
         if state.queued_reconcile.is_some() {
-            return false;
+            return Err(());
         }
+        // Reserve under the same lock used to mark a scan active. This keeps
+        // generation order aligned with scan ownership for each root.
+        let generation =
+            reserve_generation.then(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
         state.queued_reconcile = Some(ReconcileRequest {
             path: path.into(),
             completion,
@@ -399,7 +403,7 @@ impl RefreshHandle {
         });
         drop(states);
         self.0.wake();
-        true
+        Ok(generation)
     }
 }
 
@@ -1234,6 +1238,8 @@ fn take_job(
             .map(|(path, ready_at)| (path.clone(), *ready_at, "retry"))?,
     };
     state.retries.retain(|branch, _| !branch.starts_with(&path));
+    let generation =
+        Some(generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed)));
     state.active = true;
     let labels = [
         KeyValue::new("refresh.runtime", "daemon"),
@@ -2014,6 +2020,30 @@ mod tests {
             take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile).unwrap();
         assert_eq!(job.path, root);
         assert_eq!(generation, Some(second_generation));
+    }
+
+    #[test]
+    fn automatic_job_reserves_generation_before_queued_forced_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
+        let root = handle.roots().remove(0);
+        let (_, _, automatic) =
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile).unwrap();
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        let forced = handle.force_refresh(&root, completion).unwrap();
+        assert!(automatic.unwrap() < forced);
+        assert!(take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile).is_none());
+        handle
+            .0
+            .roots
+            .lock()
+            .unwrap()
+            .get_mut(&root)
+            .unwrap()
+            .active = false;
+        let (_, _, selected) =
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile).unwrap();
+        assert_eq!(selected, Some(forced));
     }
 
     #[test]
