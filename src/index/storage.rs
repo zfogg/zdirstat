@@ -1366,6 +1366,25 @@ impl Read {
         )
     }
 
+    /// Stop materializing a snapshot when its foreground request is cancelled.
+    #[doc(hidden)]
+    pub fn snapshot_cancellable(
+        &self,
+        root: &Path,
+        cancelled: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<Snapshot>, Error> {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(Error::Scan(io::Error::from(io::ErrorKind::Interrupted)));
+        }
+        self.snapshot_with(root, |_| {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                Err(Error::Scan(io::Error::from(io::ErrorKind::Interrupted)))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     fn snapshot_impl(
         &self,
         root: &Path,

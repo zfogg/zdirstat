@@ -665,7 +665,8 @@ impl Index {
     }
 
     /// Like `scan_with_method`, but also stop while reconciling staged data.
-    pub(crate) fn scan_with_method_cancellable(
+    #[doc(hidden)]
+    pub fn scan_with_method_cancellable(
         &self,
         root: &Path,
         ntfs_mft: bool,
@@ -907,7 +908,9 @@ impl Index {
         Ok(revision)
     }
 
-    pub(crate) fn commit_revision_cancellable(
+    /// Commit a revision, rolling back if cancellation is observed in the transaction.
+    #[doc(hidden)]
+    pub fn commit_revision_cancellable(
         &self,
         updates: &[Update],
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -1654,6 +1657,10 @@ mod staged_scan_tests {
             let read = index.read().unwrap();
             assert_eq!(read.watermark(), Revision(0));
             assert!(read.snapshot(&root).unwrap().is_none());
+            let stopped = AtomicBool::new(true);
+            assert!(
+                matches!(read.snapshot_cancellable(&root, &stopped), Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
+            );
         }
     }
 

@@ -1108,6 +1108,8 @@ fn refresh_local_index(
     let ntfs_mft = args
         .get_one::<String>("scan-method")
         .is_some_and(|value| value == "mft");
+    let cancellation =
+        cancellation.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let mut preview_index = if preview.is_some() {
         Some(zdirstat::index::preview::ScanPreview::new(root.clone())?)
     } else {
@@ -1115,8 +1117,8 @@ fn refresh_local_index(
     };
     let mut preview_error = None;
     let mut next_preview = std::time::Instant::now();
-    let update = index.scan_with_method(&root, ntfs_mft, |event| {
-        if cancellation.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+    let update = index.scan_with_method_cancellable(&root, ntfs_mft, || cancellation.load(std::sync::atomic::Ordering::Acquire), |event| {
+        if cancellation.load(std::sync::atomic::Ordering::Acquire) {
             return std::ops::ControlFlow::Break(());
         }
         progress.observe(&event);
@@ -1152,18 +1154,18 @@ fn refresh_local_index(
     if let Some(error) = preview_error {
         return Err(error.into());
     }
-    if cancellation
-        .as_ref()
-        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
-    {
+    if cancellation.load(std::sync::atomic::Ordering::Acquire) {
         return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
     }
     let update = update?;
-    index.commit_revision(&[update])?;
+    index.commit_revision_cancellable(&[update], Arc::clone(&cancellation))?;
     let read = index.read()?;
     let mut after = None;
     let mut found = false;
     loop {
+        if cancellation.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
         let page = read.entries_after(&root, after, 512)?;
         if page.is_empty() {
             break;
@@ -1181,7 +1183,7 @@ fn refresh_local_index(
     }
     if snapshot {
         let snapshot = read
-            .snapshot(&root)?
+            .snapshot_cancellable(&root, &cancellation)?
             .ok_or("refresh produced no committed snapshot")?;
         return require_refreshed_entries(snapshot).map(Some);
     }
