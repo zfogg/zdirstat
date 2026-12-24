@@ -202,6 +202,19 @@ impl Update {
         }
     }
 
+    /// Record a fully verified initial walk without rebuilding its entries.
+    pub(crate) fn completed_initial_walk(
+        root: PathBuf,
+        expected: Revision,
+        times: crate::snapshot::SnapshotTimes,
+    ) -> Self {
+        Self {
+            root,
+            expected,
+            changes: writer::Changes::CompletedScan(storage::Scan::new(times, &[])),
+        }
+    }
+
     pub(crate) fn expected_revision(&self) -> Revision {
         self.expected
     }
@@ -964,6 +977,85 @@ impl Read {
 
 #[cfg(test)]
 mod staged_scan_tests {
+    #[test]
+    fn completed_initial_walk_publishes_only_complete_root_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = super::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let (observation, issues) = crate::scan::observe_file(&root).unwrap();
+        assert!(issues.is_empty());
+        let first = super::Update::changes(
+            root.clone(),
+            super::Revision(0),
+            vec![super::Change::Put {
+                observation: observation.clone(),
+                coverage: crate::snapshot::Coverage::Unobserved,
+            }],
+        );
+        index.commit_revision(&[first]).unwrap();
+        let now = std::time::SystemTime::now();
+        let times = crate::snapshot::SnapshotTimes {
+            started_at: now,
+            finished_at: now,
+            reference_at: now,
+        };
+        let incomplete_revision = index.read().unwrap().root_revision(&root).unwrap();
+        assert!(
+            index
+                .commit(&[super::Update::completed_initial_walk(
+                    root.clone(),
+                    incomplete_revision,
+                    times
+                )])
+                .is_err()
+        );
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_none()
+        );
+        index
+            .commit_revision(&[super::Update::changes(
+                root.clone(),
+                incomplete_revision,
+                vec![super::Change::Put {
+                    observation,
+                    coverage: crate::snapshot::Coverage::Complete,
+                }],
+            )])
+            .unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        assert!(
+            index
+                .commit(&[super::Update::completed_initial_walk(
+                    root.clone(),
+                    incomplete_revision,
+                    times
+                )])
+                .is_err()
+        );
+        let commit = index
+            .commit(&[super::Update::completed_initial_walk(
+                root.clone(),
+                revision,
+                times,
+            )])
+            .unwrap()
+            .unwrap();
+        assert!(commit.revision > revision);
+        assert_eq!(
+            commit.roots[0].completed_scan.as_ref().unwrap().times,
+            times
+        );
+        let read = index.read().unwrap();
+        assert_eq!(read.completed_scan(&root).unwrap().unwrap().times, times);
+    }
+
     #[test]
     fn pinned_existing_index_rejects_replacement() {
         let temp = tempfile::tempdir().unwrap();

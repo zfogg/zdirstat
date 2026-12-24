@@ -34,6 +34,7 @@ pub(super) enum Changes {
     Incremental(Vec<Change>),
     Seed(Box<Seed>),
     Refresh(Box<Refresh>),
+    CompletedScan(Scan),
 }
 
 /// A bounded-memory, parent-first copy of a committed requested subtree.
@@ -832,6 +833,32 @@ fn prepare_update<'a>(
             }
             writer.incremental = !changes.is_empty();
         }
+        Changes::CompletedScan(scan) => {
+            if writers.get(&writer.root).is_some_and(|prior| {
+                prior.incremental || !prior.refresh_paths.is_empty() || prior.scan.is_some()
+            }) {
+                return Err(Error::Invalid(
+                    "a completed scan report requires its own root revision",
+                ));
+            }
+            let complete = by_path(tx, &writer.root, &writer.root)?.is_some_and(|entry| {
+                entry.parent.is_none()
+                    && entry.data.metadata.kind == EntryKind::Directory
+                    && !entry.data.metadata.stale
+                    && entry.data.rollup.coverage == Coverage::Complete
+            });
+            if !complete {
+                return Err(Error::Invalid(
+                    "cannot publish complete scan evidence for an incomplete root",
+                ));
+            }
+            UpdateRootScan::builder()
+                .path(&writer.root.0)
+                .scan(Some(&encode_payload("scan report", scan)?))
+                .build()
+                .execute(tx)?;
+            writer.scan = Some(scan.clone());
+        }
         Changes::Seed(seed) => {
             let mut input = BufReader::new(seed.entries.reopen()?);
             for _ in 0..seed.count {
@@ -901,6 +928,9 @@ impl<'a> Writer<'a> {
     }
 
     fn absorb(&mut self, next: Self) {
+        if next.scan.is_some() {
+            self.scan = next.scan;
+        }
         self.subtree_scans.extend(next.subtree_scans);
         self.refresh_paths.extend(next.refresh_paths);
         self.incremental |= next.incremental;

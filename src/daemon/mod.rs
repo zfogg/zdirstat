@@ -1849,7 +1849,7 @@ fn work(
                 let result = index
                     .read()
                     .and_then(|read| read.root_revision(&request.root))
-                    .map(|revision| Update::changes(request.root, revision, request.changes))
+                    .map(|revision| request.update.into_update(request.root, revision))
                     .map_err(|error| error.to_string())
                     .and_then(|update| {
                         if let Some(mut status) = status {

@@ -285,8 +285,28 @@ impl<F: Fn(Preview)> Drop for InitialPreview<'_, F> {
 
 pub(super) struct CommitRequest {
     pub root: PathBuf,
-    pub changes: Vec<Change>,
+    pub update: CommitUpdate,
     pub reply: SyncSender<Result<(), String>>,
+}
+
+pub(super) enum CommitUpdate {
+    Changes(Vec<Change>),
+    Completed(crate::snapshot::SnapshotTimes),
+}
+
+impl CommitUpdate {
+    pub(super) fn into_update(
+        self,
+        root: PathBuf,
+        revision: crate::index::Revision,
+    ) -> crate::index::Update {
+        match self {
+            Self::Changes(changes) => crate::index::Update::changes(root, revision, changes),
+            Self::Completed(times) => {
+                crate::index::Update::completed_initial_walk(root, revision, times)
+            }
+        }
+    }
 }
 
 fn commit(
@@ -298,10 +318,24 @@ fn commit(
     if changes.is_empty() {
         return Ok(());
     }
+    commit_update(
+        sender,
+        root,
+        CommitUpdate::Changes(std::mem::take(changes)),
+        shared,
+    )
+}
+
+fn commit_update(
+    sender: &SyncSender<CommitRequest>,
+    root: &Path,
+    update: CommitUpdate,
+    shared: &Shared,
+) -> Result<(), Error> {
     let (reply, receiver) = mpsc::sync_channel(1);
     let mut request = CommitRequest {
         root: root.to_owned(),
-        changes: std::mem::take(changes),
+        update,
         reply,
     };
     loop {
@@ -645,6 +679,9 @@ fn run_with_observer(
     if completed {
         return Ok(false);
     }
+    // A resumed traversal performs a full catch-up pass before completion;
+    // its start supersedes earlier, potentially stale partial work.
+    let mut scan_started_at = SystemTime::now();
     let (publish_preview, preview_enabled) = preview;
     let generation = super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let fresh = index.read()?.by_path(root, root)?.is_none();
@@ -757,6 +794,10 @@ fn run_with_observer(
                 return Err(examples.failure().into());
             }
             if checkpoint.begin_catch_up()? {
+                scan_started_at = SystemTime::now();
+                status.issues = 0;
+                examples = IssueExamples::default();
+                status.issue_examples = None;
                 // Catch-up revisits the same files. Report this pass on its
                 // own rather than counting those files twice as new finds.
                 live.begin_recheck();
@@ -1148,6 +1189,25 @@ fn run_with_observer(
         mark_stale(index, sender, root, root, shared)?;
         return Err(io::Error::other("initial scan root changed before completion").into());
     }
+    if status.issues != 0 {
+        return Err(examples.failure().into());
+    }
+    let finished_at = SystemTime::now();
+    if finished_at < scan_started_at {
+        return Err(io::Error::other("system clock moved backwards during initial scan").into());
+    }
+    commit_update(
+        sender,
+        root,
+        CommitUpdate::Completed(crate::snapshot::SnapshotTimes {
+            started_at: scan_started_at,
+            finished_at,
+            reference_at: finished_at,
+        }),
+        shared,
+    )?;
+    // Publish the durable report before completing the checkpoint. A crash
+    // between them causes a safe catch-up pass instead of losing evidence.
     checkpoint.finish_root()?;
     Ok(true)
 }
@@ -1258,6 +1318,12 @@ mod tests {
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         index.commit_revision(&[scan]).unwrap();
+        let prior_scan = index
+            .read()
+            .unwrap()
+            .completed_scan(&root)
+            .unwrap()
+            .unwrap();
         std::fs::remove_file(&file).unwrap();
         let root_object = observe_file(&root).unwrap().0.object;
         let root_reads = std::cell::Cell::new(0);
@@ -1288,11 +1354,9 @@ mod tests {
                         .read()
                         .and_then(|read| read.root_revision(&request.root))
                         .and_then(|revision| {
-                            writer_index.commit_revision(&[Update::changes(
-                                request.root,
-                                revision,
-                                request.changes,
-                            )])
+                            writer_index.commit_revision(&[request
+                                .update
+                                .into_update(request.root, revision)])
                         })
                         .map(|_| ())
                         .map_err(|error| error.to_string());
@@ -1353,6 +1417,14 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let completed = index
+            .read()
+            .unwrap()
+            .completed_scan(&root)
+            .unwrap()
+            .unwrap();
+        assert!(completed.times.started_at > prior_scan.times.finished_at);
+        assert!(completed.issues.is_empty());
     }
 
     #[test]
@@ -1499,11 +1571,8 @@ mod tests {
             scope.spawn(move || {
                 let request = receiver.recv().unwrap();
                 let revision = index.read().unwrap().root_revision(&request.root).unwrap();
-                let result = index.commit_revision(&[Update::changes(
-                    request.root,
-                    revision,
-                    request.changes,
-                )]);
+                let result =
+                    index.commit_revision(&[request.update.into_update(request.root, revision)]);
                 request
                     .reply
                     .send(result.map(|_| ()).map_err(|error| error.to_string()))
@@ -1582,11 +1651,9 @@ mod tests {
                         .read()
                         .and_then(|read| read.root_revision(&request.root))
                         .and_then(|revision| {
-                            writer_index.commit_revision(&[Update::changes(
-                                request.root,
-                                revision,
-                                request.changes,
-                            )])
+                            writer_index.commit_revision(&[request
+                                .update
+                                .into_update(request.root, revision)])
                         })
                         .map(|_| ())
                         .map_err(|error| error.to_string());
