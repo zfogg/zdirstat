@@ -412,8 +412,9 @@ pub(super) fn server(
                 for candidate in candidates {
                     #[cfg(windows)] let (root, legacy, selected) = candidate;
                     #[cfg(not(windows))] let (root, legacy, ()) = candidate;
+                    let token = api.begin_managed_classification(&root)?;
                     classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
-                        root, #[cfg(windows)] selected, legacy, api.clone(), refresh.clone(), rate, true, false, true, reconcile_interval, stopped.clone(),
+                        root, token, #[cfg(windows)] selected, legacy, api.clone(), refresh.clone(), rate, true, false, true, reconcile_interval, stopped.clone(),
                     )));
                 }
             }

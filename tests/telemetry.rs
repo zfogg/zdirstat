@@ -425,7 +425,7 @@ fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
                     assert!(matches!(
                         attribute(&point.attributes, "scan.fallback_reason"),
                         Some(
-                            "root-to-volume identity is unverified"
+                            "Windows MFT scan consistency is unverified"
                                 | "raw volume access was denied"
                                 | "volume or capability is unsupported"
                                 | "MFT access or validation failed"
@@ -479,6 +479,7 @@ async fn daemon_mft_fallback_reports_provider_reason_and_metrics() {
     )
     .unwrap();
     let collector = Collector::start();
+    let diagnostics = fixture.path().join("daemon-stderr.log");
     let mut child = ChildGuard(
         zdirstat()
             .args([
@@ -496,26 +497,30 @@ async fn daemon_mft_fallback_reports_provider_reason_and_metrics() {
             .env("PROGRAMDATA", fixture.path().join("programdata"))
             .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(&diagnostics).unwrap()))
             .spawn()
             .unwrap(),
     );
     let client = Client::new(&format!("http://127.0.0.1:{port}"), None, None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        if let Ok(status) = client.status().await
-            && status.progress.iter().any(|progress| {
-                progress.message.as_deref().is_some_and(|message| {
-                    message.contains("Scanner: walk")
-                        && message.contains("root-to-volume identity is unverified")
-                })
-            })
-        {
-            break;
-        }
+        let last_status = match client.status().await {
+            Ok(status) => {
+                if status.progress.iter().any(|progress| {
+                    progress.message.as_deref().is_some_and(|message| {
+                        message.contains("Backend: walk; direct MFT unavailable")
+                    })
+                }) {
+                    break;
+                }
+                format!("{status:?}")
+            }
+            Err(error) => format!("status request failed: {error}"),
+        };
         assert!(
             Instant::now() < deadline,
-            "daemon did not report fallback and provider"
+            "daemon did not report fallback and provider; last status: {last_status}; stderr: {}",
+            std::fs::read_to_string(&diagnostics).unwrap_or_default()
         );
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -544,13 +549,13 @@ async fn daemon_mft_fallback_reports_provider_reason_and_metrics() {
             .flat_map(|batch| batch.scope_metrics)
             .flat_map(|scope| scope.metrics)
         {
-            if metric.name == "zdirstat.scan.ntfs.fallbacks"
+            if metric.name == "zdirstat.daemon.ntfs.fallbacks"
                 && let Some(metric::Data::Sum(sum)) = metric.data
             {
                 found |= sum.data_points.iter().any(|point| {
-                    attribute(&point.attributes, "scan.provider") == Some("walk")
-                        && attribute(&point.attributes, "scan.fallback_reason")
-                            == Some("root-to-volume identity is unverified")
+                    attribute(&point.attributes, "backend.selected") == Some("walk")
+                        && attribute(&point.attributes, "fallback.reason")
+                            == Some("direct MFT unavailable")
                 });
             }
         }

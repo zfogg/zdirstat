@@ -5,14 +5,17 @@ use ntfs_mft::{MftError, MftFieldState, RawMftEntry, Volume};
 
 use super::{ntfs, *};
 
+pub(super) const WINDOWS_MFT_CONSISTENCY_ERROR: &str =
+    "Windows MFT scan consistency cannot be verified";
+
 #[cfg(windows)]
-fn require_windows_root_volume_binding() -> io::Result<()> {
-    // The handle-based proof below has not yet been validated against a raw
-    // volume and cloned/remapped devices. Serial and record IDs alone cannot
-    // distinguish cloned volumes, so do not enable the provider yet.
+fn require_windows_mft_consistency() -> io::Result<()> {
+    // Clone and remap fixtures exercise root-to-volume identity, but live
+    // metadata continuity and staged publication are not yet fenced. Keep
+    // the Windows raw-MFT provider disabled until those guarantees hold.
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "NTFS root-to-volume identity cannot be verified",
+        WINDOWS_MFT_CONSISTENCY_ERROR,
     ))
 }
 
@@ -2336,9 +2339,9 @@ mod tests {
     }
 
     #[test]
-    fn unproven_windows_root_volume_binding_fails_closed() {
+    fn unproven_windows_mft_consistency_fails_closed() {
         assert_eq!(
-            require_windows_root_volume_binding().unwrap_err().kind(),
+            require_windows_mft_consistency().unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
     }
@@ -2784,7 +2787,7 @@ pub(super) fn scan(
     on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<ScanTree> {
     #[cfg(windows)]
-    require_windows_root_volume_binding()?;
+    require_windows_mft_consistency()?;
     scan_with_selection(root, previous, worker_limit, on_event)
 }
 
@@ -3534,7 +3537,7 @@ pub(super) fn scan_staged(
     on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<StagedScan> {
     #[cfg(windows)]
-    require_windows_root_volume_binding()?;
+    require_windows_mft_consistency()?;
     scan_staged_verified(root, worker_limit, staging_directory, on_event)
 }
 

@@ -3464,7 +3464,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             status.fallback_reason,
-            Some("root-to-volume identity is unverified")
+            Some("Windows MFT scan consistency is unverified")
         );
         assert_eq!(status.provider, Some("walk"));
         assert!(

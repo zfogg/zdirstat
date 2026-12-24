@@ -61,7 +61,9 @@ pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
 pub use local_direct::{LocalDirectMft, LocalDirectMftSource};
 pub use local_index::{LocalDirectory, LocalIndex};
-pub use server::{Api, BridgeDirectReservation, PublishError};
+pub use server::{
+    Api, BridgeDirectReservation, ManagedBackendToken, PublishError, StaleManagedBackend,
+};
 
 use std::{
     path::{Path, PathBuf},

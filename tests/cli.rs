@@ -250,7 +250,7 @@ fn scan_method_accepts_walk_and_mft() {
         if flag == "--scan-method=mft" {
             assert!(
                 String::from_utf8_lossy(&result.stderr)
-                    .contains("NTFS MFT fallback: root-to-volume identity is unverified"),
+                    .contains("NTFS MFT fallback: Windows MFT scan consistency is unverified"),
                 "{result:?}"
             );
         }

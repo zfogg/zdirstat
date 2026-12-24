@@ -10060,7 +10060,7 @@ fn local_preview_renders_before_actions_are_enabled() {
 fn fallback_status_survives_handoff_without_hiding_action_messages() {
     use ratatui::widgets::Paragraph;
     let mut terminal = Terminal::new(TestBackend::new(100, 2)).unwrap();
-    let reason = "root-to-volume identity is unverified";
+    let reason = "Windows MFT scan consistency is unverified";
     let render = |terminal: &mut Terminal<TestBackend>, message: Option<&str>| {
         let text = local_status_line(
             None,
@@ -10083,7 +10083,9 @@ fn fallback_status_survives_handoff_without_hiding_action_messages() {
             .collect::<String>()
     };
     let status = render(&mut terminal, None);
-    assert!(status.contains("Scanner: walk; MFT fallback: root-to-volume identity is unverified"));
+    assert!(
+        status.contains("Scanner: walk; MFT fallback: Windows MFT scan consistency is unverified")
+    );
     let message = render(&mut terminal, Some("Action completed"));
     assert!(message.contains("Action completed"));
     assert!(!message.contains("MFT fallback"));

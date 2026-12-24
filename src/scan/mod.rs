@@ -90,6 +90,24 @@ static NTFS_FALLBACKS: Count = Count::new("zdirstat.scan.ntfs.fallbacks", "{scan
 static NTFS_DURATION: Distribution = Distribution::seconds("zdirstat.scan.ntfs.duration");
 static NTFS_ENTRIES: Count = Count::new("zdirstat.scan.ntfs.entries", "{entry}");
 static NTFS_ISSUES: Count = Count::new("zdirstat.scan.ntfs.issues", "{issue}");
+static MANAGED_NTFS_FALLBACKS: Count = Count::new("zdirstat.daemon.ntfs.fallbacks", "{selection}");
+
+#[doc(hidden)]
+pub const MANAGED_MFT_FALLBACK_REASON: &str = "direct MFT unavailable";
+
+/// Record a managed direct-MFT selection that chose the walk backend,
+/// including when that backend was already active.
+/// Attribute values are fixed and never contain a path or an OS error string.
+#[doc(hidden)]
+pub fn record_managed_mft_fallback() {
+    MANAGED_NTFS_FALLBACKS.add(
+        1,
+        &[
+            KeyValue::new("backend.selected", "walk"),
+            KeyValue::new("fallback.reason", MANAGED_MFT_FALLBACK_REASON),
+        ],
+    );
+}
 
 fn record_scan_metrics(
     operation: &telemetry::Operation,
@@ -248,9 +266,9 @@ fn report_mft_fallback(
     on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<()> {
     let reason = if error.kind() == io::ErrorKind::Unsupported
-        && error.to_string() == "NTFS root-to-volume identity cannot be verified"
+        && error.to_string() == ntfs_provider::WINDOWS_MFT_CONSISTENCY_ERROR
     {
-        "root-to-volume identity is unverified"
+        "Windows MFT scan consistency is unverified"
     } else {
         match error.kind() {
             io::ErrorKind::PermissionDenied => "raw volume access was denied",
@@ -1704,6 +1722,18 @@ mod tests {
         })
         .unwrap();
         assert_eq!(reason, Some("raw volume access was denied"));
+        let error = io::Error::new(
+            io::ErrorKind::Unsupported,
+            ntfs_provider::WINDOWS_MFT_CONSISTENCY_ERROR,
+        );
+        report_mft_fallback(&error, &mut |event| {
+            if let ScanEvent::FallbackReason(value) = event {
+                reason = Some(value);
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(reason, Some("Windows MFT scan consistency is unverified"));
         let stopped = report_mft_fallback(&error, &mut |event| {
             if matches!(event, ScanEvent::FallbackReason(_)) {
                 ControlFlow::Break(())

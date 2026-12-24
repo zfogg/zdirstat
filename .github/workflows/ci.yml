@@ -39,6 +39,15 @@ jobs:
         if: ${{ runner.os == 'Windows' && !cancelled() && steps.lint.outcome == 'success' }}
         shell: pwsh
         run: ./scripts/ci-ntfs-clone.ps1
+      - name: Check managed MFT fallback ownership
+        if: ${{ runner.os == 'Windows' && !cancelled() && steps.lint.outcome == 'success' }}
+        run: |
+          cargo test --locked --lib stale_managed_selection_cannot_publish_attach_or_admit_walk
+          cargo test --locked --lib walk_completion_cannot_be_overwritten_by_admission_status
+          cargo test --locked --lib existing_walk_keeps_its_progress_when_selected_as_fallback
+          cargo test --locked --lib busy_walk_admission_is_distinct_from_obsolete_selection
+          cargo test --locked --lib direct_attachment_rejects_a_verbatim_alias_of_an_existing_root
+          cargo test --locked --test telemetry daemon_mft_fallback_reports_provider_reason_and_metrics
       # Several integration tests each start their own services and workers.
       # Bound concurrent tests so hosted runners do not oversubscribe and time out.
       - if: ${{ !cancelled() && steps.lint.outcome == 'success' }}

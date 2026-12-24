@@ -403,8 +403,10 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
             let (root, legacy, selected) = candidate;
             #[cfg(not(windows))]
             let (root, legacy, ()) = candidate;
+            let token = direct_api.begin_managed_classification(&root)?;
             classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
                 root,
+                token,
                 #[cfg(windows)]
                 selected,
                 legacy,

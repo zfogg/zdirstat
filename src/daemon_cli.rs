@@ -517,8 +517,16 @@ async fn monitor_managed_direct(
     limit: Duration,
     background: bool,
     reconcile_interval: Duration,
+    token: Option<&api::ManagedBackendToken>,
 ) -> Option<String> {
     use api::direct_supervisor::DirectSupervisorStatus;
+    let report = |progress| {
+        if let Some(token) = token {
+            api.managed_progress(token, progress);
+        } else {
+            api.progress(progress);
+        }
+    };
     let mut status = supervisor.subscribe();
     let mut recovery = DirectRecovery::default();
     let mut deferred_background = None;
@@ -593,7 +601,7 @@ async fn monitor_managed_direct(
                     supervisor.shutdown().await;
                     return Some(format!("direct MFT recovery did not succeed: {message}"));
                 }
-                api.progress(api::Progress {
+                report(api::Progress {
                     root: root.to_owned(),
                     phase: RefreshPhase::Scanning,
                     observed: 0,
@@ -606,7 +614,7 @@ async fn monitor_managed_direct(
                 deferred_background = None;
                 periodic = None;
                 recovery.ready();
-                api.progress(api::Progress {
+                report(api::Progress {
                     root: root.to_owned(),
                     phase: RefreshPhase::Queued,
                     observed: 0,
@@ -619,7 +627,7 @@ async fn monitor_managed_direct(
                 deferred_background = None;
                 periodic = None;
                 recovery.ready();
-                api.progress(api::Progress {
+                report(api::Progress {
                     root: root.to_owned(),
                     phase: RefreshPhase::Queued,
                     observed: 0,
@@ -858,6 +866,7 @@ async fn retire_after_direct_traversal(
 fn fallback_to_walk(
     root: &Path,
     api: &Api,
+    token: &api::ManagedBackendToken,
     walk: &RefreshHandle,
     on_demand: bool,
     stop: &tokio::sync::watch::Receiver<bool>,
@@ -866,30 +875,44 @@ fn fallback_to_walk(
     if *stop.borrow() {
         return;
     }
-    eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
-    api.progress(api::Progress {
-        root: root.to_owned(),
-        phase: RefreshPhase::Queued,
-        observed: 0,
-        issues: 0,
-        message: Some("Using filesystem walk".into()),
-        loading: None,
+    let admitted = api.admit_managed_walk(token, root, || {
+        if *stop.borrow() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "service stopped",
+            ));
+        }
+        if on_demand {
+            walk.add_root_on_demand(root.to_owned())
+        } else {
+            walk.add_root(root.to_owned())
+        }
     });
-    let admitted = if on_demand {
-        walk.add_root_on_demand(root.to_owned())
-    } else {
-        walk.add_root(root.to_owned())
-    };
     match admitted {
-        Ok(_) => {}
-        Err(error) => api.progress(api::Progress {
-            root: root.to_owned(),
-            phase: RefreshPhase::Failed,
-            observed: 0,
-            issues: 1,
-            message: Some(error.to_string()),
-            loading: None,
-        }),
+        Ok(_) => {
+            eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
+            zdirstat::scan::record_managed_mft_fallback();
+        }
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|source| source.is::<api::StaleManagedBackend>()) =>
+        {
+            eprintln!("discarding obsolete direct MFT fallback: {error}");
+        }
+        Err(error) => {
+            api.managed_progress(
+                token,
+                api::Progress {
+                    root: root.to_owned(),
+                    phase: RefreshPhase::Failed,
+                    observed: 0,
+                    issues: 1,
+                    message: Some(error.to_string()),
+                    loading: None,
+                },
+            );
+        }
     }
 }
 
@@ -914,6 +937,7 @@ async fn stop_direct_candidate(
 )]
 pub(super) async fn classify_managed_root(
     root: PathBuf,
+    token: api::ManagedBackendToken,
     #[cfg(windows)] selected: Option<api::direct_supervisor::SelectedDirectRoot>,
     legacy: Option<(PathBuf, zdirstat::index::Revision)>,
     api: Api,
@@ -927,8 +951,17 @@ pub(super) async fn classify_managed_root(
 ) {
     use api::direct_supervisor::{DirectCandidate, DirectCandidateState};
     let fallback_stop = stop.clone();
-    let fallback =
-        |message: String| fallback_to_walk(&root, &api, &walk, on_demand, &fallback_stop, &message);
+    let fallback = |message: String| {
+        fallback_to_walk(
+            &root,
+            &api,
+            &token,
+            &walk,
+            on_demand,
+            &fallback_stop,
+            &message,
+        )
+    };
     #[cfg(windows)]
     let candidate = selected
         .ok_or_else(|| std::io::Error::other("configured root identity could not be pinned"))
@@ -974,7 +1007,7 @@ pub(super) async fn classify_managed_root(
     // A legacy root remains available through its committed index until the
     // retirement transaction and reset watermark have both completed.
     let mut registration = if legacy.is_none() {
-        match api.attach_direct(candidate_root.clone(), sender.clone()) {
+        match api.attach_managed_direct(candidate_root.clone(), sender.clone(), &token) {
             Ok(instance) => Some(DirectStartupRegistration {
                 api: api.clone(),
                 root: candidate_root.clone(),
@@ -982,15 +1015,10 @@ pub(super) async fn classify_managed_root(
                 armed: true,
             }),
             Err(error) => {
-                api.progress(api::Progress {
-                    root: root.clone(),
-                    phase: RefreshPhase::Failed,
-                    observed: 0,
-                    issues: 1,
-                    message: Some(error.to_string()),
-                    loading: None,
-                });
-                let _ = stop_direct_candidate(&mut candidate, &mut stop).await;
+                if !stop_direct_candidate(&mut candidate, &mut stop).await {
+                    return;
+                }
+                fallback(error.to_string());
                 return;
             }
         }
@@ -1007,18 +1035,21 @@ pub(super) async fn classify_managed_root(
                 let observed = candidate
                     .startup_status()
                     .map_or(0, |status| status.entries_inspected);
-                api.progress(api::Progress {
-                    root: root.clone(),
-                    phase: RefreshPhase::Scanning,
-                    observed,
-                    issues: 0,
-                    message: Some("Checking direct MFT root".into()),
-                    loading: Some(zdirstat::loading::LoadingProgress {
-                        kind: zdirstat::loading::LoadingKind::RemoteMftRoot,
-                        completed: observed,
-                        total: None,
-                    }),
-                });
+                api.managed_progress(
+                    &token,
+                    api::Progress {
+                        root: root.clone(),
+                        phase: RefreshPhase::Scanning,
+                        observed,
+                        issues: 0,
+                        message: Some("Checking direct MFT root".into()),
+                        loading: Some(zdirstat::loading::LoadingProgress {
+                            kind: zdirstat::loading::LoadingKind::RemoteMftRoot,
+                            completed: observed,
+                            total: None,
+                        }),
+                    },
+                );
             }
             DirectCandidateState::Failed { message } => {
                 drop(registration.take());
@@ -1053,16 +1084,17 @@ pub(super) async fn classify_managed_root(
             fallback("direct MFT candidate could not be verified for migration".into());
             return;
         }
-        let instance = match api.attach_direct(candidate_root.clone(), sender.clone()) {
-            Ok(instance) => instance,
-            Err(error) => {
-                if !stop_direct_candidate(&mut candidate, &mut stop).await {
+        let instance =
+            match api.attach_managed_direct(candidate_root.clone(), sender.clone(), &token) {
+                Ok(instance) => instance,
+                Err(error) => {
+                    if !stop_direct_candidate(&mut candidate, &mut stop).await {
+                        return;
+                    }
+                    fallback(error.to_string());
                     return;
                 }
-                fallback(error.to_string());
-                return;
-            }
-        };
+            };
         registration = Some(DirectStartupRegistration {
             api: api.clone(),
             root: candidate_root.clone(),
@@ -1072,7 +1104,7 @@ pub(super) async fn classify_managed_root(
     }
     let mut registration = match registration {
         Some(registration) => registration,
-        None => match api.attach_direct(candidate_root.clone(), sender) {
+        None => match api.attach_managed_direct(candidate_root.clone(), sender, &token) {
             Ok(instance) => DirectStartupRegistration {
                 api: api.clone(),
                 root: candidate_root,
@@ -1128,6 +1160,7 @@ pub(super) async fn classify_managed_root(
         Duration::from_secs(15),
         background,
         reconcile_interval,
+        Some(&token),
     )
     .await;
     migration_stop.send_replace(true);
@@ -1323,8 +1356,10 @@ async fn serve(
             let (root, legacy, selected) = candidate;
             #[cfg(not(windows))]
             let (root, legacy, ()) = candidate;
+            let token = api.begin_managed_classification(&root)?;
             classifications.push(tokio::spawn(classify_managed_root(
                 root,
+                token,
                 #[cfg(windows)]
                 selected,
                 legacy,
@@ -1725,6 +1760,7 @@ mod tests {
                 Duration::from_millis(30),
                 false,
                 Duration::from_secs(900),
+                None,
             ),
         )
         .await
@@ -1782,6 +1818,7 @@ mod tests {
                 Duration::from_millis(30),
                 false,
                 Duration::from_secs(900),
+                None,
             )
             .await
         });
@@ -1909,6 +1946,7 @@ mod tests {
                     Duration::from_millis(10),
                     false,
                     Duration::from_secs(900),
+                    None,
                 )
                 .await
             });
@@ -1956,7 +1994,8 @@ mod tests {
                     .is_empty()
             );
             let (_stop, stopped) = tokio::sync::watch::channel(false);
-            super::fallback_to_walk(&root, &api, &walk, false, &stopped, &message);
+            let token = api.begin_managed_classification(&root).unwrap();
+            super::fallback_to_walk(&root, &api, &token, &walk, false, &stopped, &message);
             assert_eq!(walk.roots(), vec![root]);
         }
     }
@@ -2069,6 +2108,7 @@ mod tests {
                     Duration::from_secs(15),
                     true,
                     Duration::from_secs(1),
+                    None,
                 )
                 .await
             }
@@ -2271,6 +2311,7 @@ mod tests {
                 Duration::from_secs(15),
                 true,
                 Duration::from_secs(900),
+                None,
             )
             .await
         });
@@ -2359,8 +2400,10 @@ mod tests {
         let api =
             zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let token = api.begin_managed_classification(&root).unwrap();
         super::classify_managed_root(
             root.clone(),
+            token,
             #[cfg(windows)]
             None,
             None,
@@ -2403,13 +2446,16 @@ mod tests {
                 std::time::Duration::ZERO,
                 false,
                 std::time::Duration::from_secs(900),
+                None,
             ),
         )
         .await
         .unwrap();
         assert!(result.is_none());
+        let token = api.begin_managed_classification(&root).unwrap();
         super::classify_managed_root(
             root,
+            token,
             #[cfg(windows)]
             None,
             None,
@@ -2448,8 +2494,10 @@ mod tests {
             zdirstat::api::Api::new(index.clone(), Arc::new(super::ManagedRefresh(walk.clone())))
                 .unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let token = api.begin_managed_classification(&root).unwrap();
         super::classify_managed_root(
             root.clone(),
+            token,
             #[cfg(windows)]
             selected,
             Some((root.clone(), expected)),
@@ -2620,6 +2668,7 @@ mod tests {
                     Duration::from_secs(15),
                     true,
                     Duration::from_secs(900),
+                    None,
                 )
                 .await
             }
