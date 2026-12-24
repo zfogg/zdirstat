@@ -1877,6 +1877,49 @@ mod tests {
                 .to_string()
                 .contains("changed during verification")
         );
+
+        // Ordinary records do not currently receive this verification in the
+        // batched collectors. Probe whether one newly opened volume object can
+        // observe a flushed ordinary-file change before designing a bounded
+        // second pass; this does not establish live snapshot continuity.
+        let ordinary = first_path.join("file.txt");
+        let ordinary_object = native::observe(&ordinary).unwrap().0.object.unwrap();
+        let ordinary_reference = u64::try_from(ordinary_object.file).unwrap();
+        let before = stream
+            .read_record(ordinary_reference & 0x0000_ffff_ffff_ffff)
+            .unwrap();
+        assert_eq!(before.entry.file_reference.get(), ordinary_reference);
+        assert!(!before.entry.is_sparse && !before.entry.is_compressed);
+        assert_eq!(
+            native::observe(&ordinary).unwrap().0.bytes.apparent,
+            Bytes::Known(before.entry.real_size)
+        );
+        let new_length = before.entry.real_size.checked_add(37).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ordinary)
+            .unwrap();
+        file.set_len(new_length).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(
+            native::observe(&ordinary).unwrap().0.bytes.apparent,
+            Bytes::Known(new_length)
+        );
+        let reopened = first_volume.reopen_object().unwrap();
+        verify_windows_root_volume(&reopened, &first_root, first_object).unwrap();
+        let fresh = reopened.raw_mft().unwrap();
+        let mut inspector = super::ntfs::MftInspector::new(&fresh).unwrap();
+        let current = inspector
+            .read_reference(&fresh, ordinary_reference)
+            .unwrap();
+        assert_eq!(current.file_reference.get(), ordinary_reference);
+        assert_eq!(current.real_size, new_length);
+        let evidence = inspector.inspect(&before.entry);
+        assert!(
+            evidence.changed_or_unreadable,
+            "reopened volume did not detect the ordinary-file change"
+        );
     }
 
     #[test]
