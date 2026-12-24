@@ -232,7 +232,7 @@ function Get-BinaryHash([string] $Path) {
 }
 
 function Copy-VerifiedConfig([string] $Source, [string] $Directory, [string] $ExpectedDigest) {
-    if ($ExpectedDigest -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid generated configuration digest.' }
+    if ($ExpectedDigest -and $ExpectedDigest -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid generated configuration digest.' }
     $destination = Join-Path $Directory ([IO.Path]::GetRandomFileName())
     $created = $false
     try {
@@ -252,11 +252,17 @@ function Copy-VerifiedConfig([string] $Source, [string] $Directory, [string] $Ex
             } finally { $inputFile.Dispose() }
         } finally { $output.Dispose() }
         $actual = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $destination))).Replace('-', '')
-        if ($actual -ine $ExpectedDigest) { throw 'Generated service configuration changed before installation.' }
+        if ($ExpectedDigest -and $actual -ine $ExpectedDigest) { throw 'Generated service configuration changed before installation.' }
         return $destination
     } catch {
         if ($created) { Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue }
         throw
+    }
+}
+
+function Assert-ConfigMatchesSnapshot([string] $Config, [string] $Snapshot) {
+    if ((Get-BinaryHash $Config) -cne (Get-BinaryHash $Snapshot)) {
+        throw "Service configuration at '$Config' changed during installation; retry."
     }
 }
 
@@ -423,6 +429,7 @@ function Stop-Instance {
 
 $restoreServiceOnError = $false
 $verifiedConfig = $null
+$existingConfigSnapshot = $null
 try {
     $options = @{}
     for ($index = 0; $index -lt $args.Count; $index++) {
@@ -620,35 +627,65 @@ try {
                 Ensure-Directory $logDirectory
                 Assert-AdminOnlyInstallPath $logDirectory
             }
+            $seedConfigHash = $null
             if (!$stage -and !(Test-Path -LiteralPath $config)) {
                 if ($scope -eq 'system' -and (Test-Path -LiteralPath $programDataConfig -PathType Leaf)) {
                     Assert-RegularFile $programDataConfig
                     Assert-AdminOnlyInstallPath $programDataConfig $true
+                    $seedConfigHash = Get-BinaryHash $programDataConfig
                     [IO.File]::Copy($programDataConfig, $config)
                 } elseif (Test-Path -LiteralPath (Join-Path $legacyConfigDirectory 'config.toml') -PathType Leaf) {
-                    [IO.File]::Copy((Join-Path $legacyConfigDirectory 'config.toml'), $config)
+                    $legacyConfig = Join-Path $legacyConfigDirectory 'config.toml'
+                    $seedConfigHash = Get-BinaryHash $legacyConfig
+                    [IO.File]::Copy($legacyConfig, $config)
                 }
             }
             Assert-RegularFile $config
             Assert-RegularFile $executable
+            $configForValidation = $config
+            if ($scope -eq 'system' -and (Test-Path -LiteralPath $config -PathType Leaf)) {
+                $existingConfigSnapshot = Copy-VerifiedConfig $config $program ''
+                if (!$stage) { Assert-AdminOnlyInstallPath $existingConfigSnapshot $true }
+                if ($seedConfigHash -and (Get-BinaryHash $existingConfigSnapshot) -cne $seedConfigHash) {
+                    throw "Service configuration at '$config' changed during installation; retry."
+                }
+                $configForValidation = $existingConfigSnapshot
+            }
             if ((Test-Path -LiteralPath $config) -and $options.ContainsKey('Config')) {
                 if ($options.ContainsKey('ValidateConfig')) {
-                    $validationArgs = @('service', '__validate-install-config', '--existing', $config, '--candidate', (Absolute-Path $options['Config']), '--scope', $scope)
+                    $validationArgs = @('service', '__validate-install-config', '--existing', $configForValidation, '--candidate', (Absolute-Path $options['Config']), '--scope', $scope)
                     if ($options.ContainsKey('CheckRoot')) { $validationArgs += '--check-root' }
                     if ($options.ContainsKey('CheckMethod')) { $validationArgs += '--check-method' }
                     if ($options.ContainsKey('CheckPort')) { $validationArgs += '--check-port' }
                     & $source @validationArgs
                     if ($LASTEXITCODE -ne 0) { throw "Existing configuration at '$config' cannot be used for this install." }
-                } elseif ((Get-BinaryHash (Absolute-Path $options['Config'])) -cne (Get-BinaryHash $config)) {
+                } elseif ((Get-BinaryHash (Absolute-Path $options['Config'])) -cne (Get-BinaryHash $configForValidation)) {
                     throw "Existing configuration at '$config' differs from the requested root. Preserve it and update it explicitly before reinstalling."
                 }
             }
             if (!(Test-Path -LiteralPath $config)) {
                 if ($options.ContainsKey('Config')) {
+                    $seedConfigHash = Get-BinaryHash (Absolute-Path $options['Config'])
                     [IO.File]::Copy((Absolute-Path $options['Config']), $config)
                 } else {
-                    [IO.File]::WriteAllText($config, "[daemon]`nroots = []`n`n[api]`nport = 8118`n")
+                    $defaultConfig = "[daemon]`nroots = []`n`n[api]`nport = 8118`n"
+                    $algorithm = [Security.Cryptography.SHA256]::Create()
+                    try { $seedConfigHash = [Convert]::ToBase64String($algorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes($defaultConfig))) }
+                    finally { $algorithm.Dispose() }
+                    [IO.File]::WriteAllText($config, $defaultConfig)
                 }
+            }
+            if ($scope -eq 'system') {
+                if (!$existingConfigSnapshot) {
+                    Assert-RegularFile $config
+                    $existingConfigSnapshot = Copy-VerifiedConfig $config $program ''
+                    if (!$stage) { Assert-AdminOnlyInstallPath $existingConfigSnapshot $true }
+                    if ($seedConfigHash -and (Get-BinaryHash $existingConfigSnapshot) -cne $seedConfigHash) {
+                        throw "Service configuration at '$config' changed during installation; retry."
+                    }
+                }
+                Assert-ConfigMatchesSnapshot $config $existingConfigSnapshot
+                $approvedHash = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $existingConfigSnapshot))).Replace('-', '')
             }
             if ($relocateProgram -and $registration) {
                 $previousState = (Get-Service -Name $backendName).Status
@@ -662,8 +699,6 @@ try {
                 $executable = Join-Path $program 'zdirstat.exe'
             }
             if ($scope -eq 'system') {
-                $hash = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $config))).Replace('-', '')
-                $approvedHash = $hash
                 Set-CommandLine
             }
             $sourceHash = Get-BinaryHash $source
@@ -758,6 +793,9 @@ try {
     [Console]::Error.WriteLine($failure)
     exit 1
 } finally {
+    if ($existingConfigSnapshot) {
+        Remove-Item -LiteralPath $existingConfigSnapshot -Force -ErrorAction SilentlyContinue
+    }
     if ($verifiedConfig) {
         Remove-Item -LiteralPath $verifiedConfig -Force -ErrorAction SilentlyContinue
     }

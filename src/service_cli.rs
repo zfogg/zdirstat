@@ -777,6 +777,44 @@ mod scope_tests {
         );
         assert_eq!(std::fs::read_dir(stage.join("bin")).unwrap().count(), 1);
 
+        let system_stage = fixture.join("system-stage");
+        let system_arguments = vec![
+            "-Install".into(),
+            "system".into(),
+            "-Name".into(),
+            "probe".into(),
+            "-Binary".into(),
+            binary.as_os_str().to_owned(),
+            "-Config".into(),
+            candidate.as_os_str().to_owned(),
+            "-ConfigDigest".into(),
+            digest.clone().into(),
+            "-Stage".into(),
+            system_stage.as_os_str().to_owned(),
+        ];
+        assert!(
+            super::run_powershell(source, &system_arguments)
+                .unwrap()
+                .success()
+        );
+        let system_json = std::fs::read(system_stage.join("service.json")).unwrap();
+        let system_definition: serde_json::Value = serde_json::from_slice(
+            system_json
+                .strip_prefix(&[0xef, 0xbb, 0xbf])
+                .unwrap_or(&system_json),
+        )
+        .unwrap();
+        assert!(
+            system_definition["Arguments"]
+                .as_str()
+                .unwrap()
+                .contains(&digest.to_uppercase())
+        );
+        assert_eq!(
+            std::fs::read_dir(system_stage.join("bin")).unwrap().count(),
+            1
+        );
+
         std::fs::write(&candidate, b"[daemon]\nroots = ['/changed']\n").unwrap();
         let bad_stage = fixture.join("bad-stage");
         let bad_arguments = vec![

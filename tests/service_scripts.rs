@@ -571,6 +571,44 @@ fn system_service_rejects_user_writable_executable_directory() {
 
 #[cfg(windows)]
 #[test]
+fn windows_config_snapshot_detects_changes_after_validation() {
+    let temporary = tempfile::tempdir().unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+foreach ($name in @('Get-BinaryHash', 'Copy-VerifiedConfig', 'Assert-ConfigMatchesSnapshot')) {
+    $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    if (!$function) { throw "Missing function: $name" }
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$config = Join-Path $env:ZDIRSTAT_TEST_ROOT 'config.toml'
+[IO.File]::WriteAllText($config, 'validated')
+$snapshot = Copy-VerifiedConfig $config $env:ZDIRSTAT_TEST_ROOT ''
+Assert-ConfigMatchesSnapshot $config $snapshot
+[IO.File]::WriteAllText($config, 'changed')
+$failed = $false
+try { Assert-ConfigMatchesSnapshot $config $snapshot } catch { $failed = $true }
+if (!$failed -or [IO.File]::ReadAllText($snapshot) -ne 'validated') { throw 'Changed config was not rejected or snapshot changed' }
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", check])
+        .env("ZDIRSTAT_SERVICE_SCRIPT", script)
+        .env("ZDIRSTAT_TEST_ROOT", temporary.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_executable_install_preserves_colliding_files() {
     let temporary = tempfile::tempdir().unwrap();
     let script =
