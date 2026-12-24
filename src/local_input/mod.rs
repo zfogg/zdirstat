@@ -59,7 +59,9 @@ pub(super) fn open_observed(
         },
         observe,
         true,
-        cfg!(windows),
+        // Candidate grouping and reclaim estimates need complete observations
+        // when they are available; the Windows fast fallback is provisional.
+        false,
         true,
         false,
     )
