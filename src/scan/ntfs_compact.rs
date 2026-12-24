@@ -26,6 +26,7 @@ const DIRECTORY: u16 = 1 << 7;
 const REPARSE: u16 = 1 << 8;
 const HAS_DATA: u16 = 1 << 9;
 const NAMES_COMPLETE: u16 = 1 << 10;
+const NEEDS_NATIVE_CHECK: u16 = 1 << 11;
 
 fn reserve_growth<T>(items: &mut Vec<T>, additional: usize) -> io::Result<()> {
     let needed = items
@@ -98,6 +99,9 @@ impl Base {
         if entry.has_unnamed_data {
             flags |= HAS_DATA;
         }
+        if kind == EntryKind::File && (entry.is_sparse || entry.is_compressed) {
+            flags |= NEEDS_NATIVE_CHECK;
+        }
         if evidence.metadata.is_some_and(|metadata| {
             matches!(
                 metadata.file_names,
@@ -138,6 +142,11 @@ impl Base {
             KIND_SYMLINK => EntryKind::Symlink,
             _ => EntryKind::File,
         }
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn needs_native_check(self) -> bool {
+        self.flags & NEEDS_NATIVE_CHECK != 0
     }
 
     #[cfg(test)]
@@ -667,6 +676,16 @@ mod tests {
             links: 2,
             flags,
         }
+    }
+
+    #[test]
+    fn compact_records_retain_native_check_requirement_for_selected_paths() {
+        let normal = base(25, APPARENT_KNOWN);
+        let mut special = base(26, APPARENT_KNOWN | NEEDS_NATIVE_CHECK);
+        assert!(!normal.needs_native_check());
+        assert!(special.needs_native_check());
+        special.extension_seen();
+        assert!(special.needs_native_check());
     }
 
     #[test]

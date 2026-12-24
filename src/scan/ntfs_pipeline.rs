@@ -260,9 +260,8 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                 }
                 #[cfg(windows)]
                 {
-                    needs_native[position] = !entry.is_directory
-                        && !entry.is_reparse_point
-                        && (entry.is_sparse || entry.is_compressed);
+                    needs_native[position] =
+                        !entry.is_directory && (entry.is_sparse || entry.is_compressed);
                 }
                 observations[position] =
                     Some(ScanOutput::Observation(ntfs_provider::observation_owned(

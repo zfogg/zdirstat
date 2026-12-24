@@ -1960,6 +1960,19 @@ fn scan_bulk_compact(
     if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root changed during the scan"));
     }
+    // Full-volume collection sees records outside a selected subtree. Only
+    // query live metadata after paths_under has selected the requested root.
+    // Do this before publishing observations so a mismatch can fall back.
+    for (position, path) in paths.iter().enumerate().skip(1) {
+        if position % 256 == 0 && on_event(ScanEvent::Discovering).is_break() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+        let base = bases[path.record_index];
+        if base.needs_native_check() {
+            let observation = base.observation_owned(path.path.clone(), root_object.volume);
+            verify_windows_file_freshness(volume, &observation)?;
+        }
+    }
     let incomplete_evidence = unaccounted != 0
         || unknown_bitmap != 0
         || bases
