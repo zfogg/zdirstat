@@ -1428,15 +1428,46 @@ mod tests {
         )
         .unwrap();
         let linked_reference = u64::try_from(linked[0].object.unwrap().file).unwrap();
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = hits.clone();
+        let staged_with_enriched_data =
+            super::ntfs::with_test_fresh_enrichment(
+                move |entry, _| {
+                    if entry.file_reference.get() == linked_reference {
+                        observed.set(observed.get() + 1);
+                        // Enrichment can supply data stored outside the base. The
+                        // verifier must use only its names, not replace the scan's data.
+                        entry.real_size ^= 1;
+                    }
+                },
+                || {
+                    scan_staged_verified(volume_root, 2, staging.path(), |_| {
+                        ControlFlow::Continue(())
+                    })
+                },
+            )
+            .unwrap();
+        assert!(hits.get() > 0, "staged enrichment hook was not reached");
+        let mut staged_bytes = None;
+        staged_with_enriched_data
+            .stage
+            .visit_nodes(|node| {
+                if node.entry.path == many_links.join("original.txt") {
+                    staged_bytes = Some(node.entry.observed_bytes);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(staged_bytes, Some(linked[0].observed_bytes));
         for change_metadata in [false, true] {
             let hits = std::rc::Rc::new(std::cell::Cell::new(0));
             let observed = hits.clone();
             let result = super::ntfs::with_test_fresh_enrichment(
-                move |entry| {
+                move |entry, base| {
                     if entry.file_reference.get() == linked_reference {
                         observed.set(observed.get() + 1);
                         if change_metadata {
-                            entry.real_size ^= 1;
+                            base[0] ^= 1;
                         } else {
                             entry.links = Box::default();
                             entry.file_name = ntfs_mft::NtfsName::from("");
@@ -1471,15 +1502,39 @@ mod tests {
         parallel
             .verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Continue(()))
             .unwrap();
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = hits.clone();
+        super::ntfs::with_test_fresh_enrichment(
+            move |entry, _| {
+                if entry.file_reference.get() == linked_reference {
+                    observed.set(observed.get() + 1);
+                    entry.real_size ^= 1;
+                }
+            },
+            || parallel.verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Continue(())),
+        )
+        .unwrap();
+        assert!(hits.get() > 0, "compact enrichment hook was not reached");
+        let retained = parallel
+            .bases
+            .iter()
+            .find(|base| base.reference == linked_reference)
+            .unwrap();
+        assert_eq!(
+            retained
+                .observation(&many_links.join("original.txt"), raw.volume_serial())
+                .bytes,
+            linked[0].observed_bytes
+        );
         for change_metadata in [false, true] {
             let hits = std::rc::Rc::new(std::cell::Cell::new(0));
             let observed = hits.clone();
             let result = super::ntfs::with_test_fresh_enrichment(
-                move |entry| {
+                move |entry, base| {
                     if entry.file_reference.get() == linked_reference {
                         observed.set(observed.get() + 1);
                         if change_metadata {
-                            entry.real_size ^= 1;
+                            base[0] ^= 1;
                         } else {
                             entry.links = Box::default();
                             entry.file_name = ntfs_mft::NtfsName::from("");
@@ -1499,16 +1554,6 @@ mod tests {
                 "unexpected compact verification error: {error}"
             );
         }
-        let old_link = many_links.join("link-00.txt");
-        let renamed_link = many_links.join("renamed-link.txt");
-        std::fs::rename(&old_link, &renamed_link).unwrap();
-        let renamed =
-            parallel.verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Continue(()));
-        std::fs::rename(&renamed_link, &old_link).unwrap();
-        assert!(
-            renamed.is_err(),
-            "compact verification accepted a renamed link"
-        );
         assert_eq!(
             parallel
                 .verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Break(()))
@@ -1528,6 +1573,16 @@ mod tests {
         });
         assert!(verification_advanced);
         assert_eq!(stopped.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        let old_link = many_links.join("link-00.txt");
+        let renamed_link = many_links.join("renamed-link.txt");
+        std::fs::rename(&old_link, &renamed_link).unwrap();
+        let renamed =
+            parallel.verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Continue(()));
+        std::fs::rename(&renamed_link, &old_link).unwrap();
+        assert!(
+            renamed.is_err(),
+            "compact verification accepted a renamed link"
+        );
 
         // The compact generation must not publish observations when a fresh
         // verification is cancelled or detects changed file metadata.
