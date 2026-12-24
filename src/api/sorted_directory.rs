@@ -14,6 +14,8 @@ use std::{
 pub enum DirectorySort {
     Name,
     Size,
+    /// Treemap order: descending measured weight, then stable entry ID.
+    TreemapWeight,
     SizeAscending,
     Modified,
     ModifiedAscending,
@@ -47,7 +49,7 @@ pub struct SortedDirectoryPage {
     pub previous: Option<EntryId>,
 }
 
-type SortKey = (bool, i128, PathBuf, EntryId);
+type SortKey = (bool, i128, EntryId, PathBuf, EntryId);
 
 fn timestamp(value: SystemTime) -> i128 {
     match value.duration_since(UNIX_EPOCH) {
@@ -65,6 +67,10 @@ fn sort_key(row: &IndexedEntry, sort: DirectorySort, metric: ByteMetric) -> Sort
                 Bytes::Unknown => None,
             }
         }
+        DirectorySort::TreemapWeight => Some(match row.entry.subtree_bytes.get(metric) {
+            Bytes::Known(bytes) | Bytes::Partial(bytes) => i128::from(bytes),
+            Bytes::Unknown => 0,
+        }),
         DirectorySort::Modified | DirectorySort::ModifiedAscending => {
             row.entry.modified_at.map(timestamp)
         }
@@ -74,7 +80,10 @@ fn sort_key(row: &IndexedEntry, sort: DirectorySort, metric: ByteMetric) -> Sort
     };
     let descending = matches!(
         sort,
-        DirectorySort::Size | DirectorySort::Modified | DirectorySort::Created
+        DirectorySort::Size
+            | DirectorySort::TreemapWeight
+            | DirectorySort::Modified
+            | DirectorySort::Created
     );
     (
         value.is_none(),
@@ -82,6 +91,11 @@ fn sort_key(row: &IndexedEntry, sort: DirectorySort, metric: ByteMetric) -> Sort
             -value.unwrap_or_default()
         } else {
             value.unwrap_or_default()
+        },
+        if sort == DirectorySort::TreemapWeight {
+            row.entry.id
+        } else {
+            EntryId(0)
         },
         row.entry.path.clone(),
         row.entry.id,
@@ -167,4 +181,50 @@ pub(crate) fn sorted_directory(
         next,
         previous,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{ByteSizes, Counts, Coverage, Entry};
+
+    fn row(id: u64, path: &str, value: Bytes) -> IndexedEntry {
+        let bytes = ByteSizes {
+            apparent: value,
+            allocated: value,
+        };
+        IndexedEntry {
+            entry: Entry {
+                id: EntryId(id),
+                parent: None,
+                path: PathBuf::from(path),
+                kind: EntryKind::File,
+                object: None,
+                observed_bytes: bytes,
+                subtree_bytes: bytes,
+                descendants: Counts::default(),
+                observed_at: None,
+                modified_at: None,
+                created_at: None,
+                coverage: Coverage::Complete,
+                stale: false,
+            },
+            links: None,
+            direct_coverage: Coverage::Complete,
+            newest_file_mtime: None,
+            earliest_file_birth: None,
+        }
+    }
+
+    #[test]
+    fn treemap_order_uses_zero_for_unknown_and_id_for_weight_ties() {
+        let key = |entry: &IndexedEntry| {
+            sort_key(entry, DirectorySort::TreemapWeight, ByteMetric::Apparent)
+        };
+        let positive = row(9, "z", Bytes::Partial(1));
+        let unknown = row(1, "z", Bytes::Unknown);
+        let zero = row(2, "a", Bytes::Known(0));
+        assert!(key(&positive) < key(&unknown));
+        assert!(key(&unknown) < key(&zero));
+    }
 }

@@ -2731,6 +2731,7 @@ async fn sorted_directory_pages_pin_revision_and_cover_large_directories() {
     for sort in [
         DirectorySort::Name,
         DirectorySort::Size,
+        DirectorySort::TreemapWeight,
         DirectorySort::SizeAscending,
         DirectorySort::Modified,
         DirectorySort::ModifiedAscending,
@@ -2750,6 +2751,7 @@ async fn sorted_directory_pages_pin_revision_and_cover_large_directories() {
                     use zdirstat::util::sort::{SortOrder, compare};
                     let order = match sort {
                         DirectorySort::Name => None,
+                        DirectorySort::TreemapWeight => None,
                         DirectorySort::Size => Some(SortOrder::SizeLargest),
                         DirectorySort::SizeAscending => Some(SortOrder::SizeSmallest),
                         DirectorySort::Modified => Some(SortOrder::ModifiedNewest),
@@ -2761,6 +2763,19 @@ async fn sorted_directory_pages_pin_revision_and_cover_large_directories() {
                         assert_ne!(
                             compare(previous, &child.entry, order, request.metric),
                             std::cmp::Ordering::Greater
+                        );
+                    } else if sort == DirectorySort::TreemapWeight {
+                        let weight = |entry: &zdirstat::snapshot::Entry| match entry
+                            .subtree_bytes
+                            .get(request.metric)
+                        {
+                            zdirstat::snapshot::Bytes::Known(value)
+                            | zdirstat::snapshot::Bytes::Partial(value) => value,
+                            zdirstat::snapshot::Bytes::Unknown => 0,
+                        };
+                        assert!(
+                            (std::cmp::Reverse(weight(previous)), previous.id)
+                                <= (std::cmp::Reverse(weight(&child.entry)), child.entry.id)
                         );
                     } else {
                         assert!(previous.path <= child.entry.path);
