@@ -57,6 +57,17 @@ public static class ZdirstatTokenInfo {
         } finally { Marshal.FreeHGlobal(first); }
     }
 
+    private static string TokenShape(IntPtr token) {
+        uint type, returned;
+        if (!GetTokenInformation(token, 8, out type, sizeof(uint), out returned))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (type != 2) return "token type " + type;
+        uint level;
+        if (!GetTokenInformation(token, 9, out level, sizeof(uint), out returned))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return "token type " + type + ", impersonation level " + level;
+    }
+
     private static string DescribeToken(IntPtr token) {
             uint type, returned;
             if (!GetTokenInformation(token, 18, out type, sizeof(uint), out returned))
@@ -70,7 +81,7 @@ public static class ZdirstatTokenInfo {
                 uint linkedType;
                 if (!GetTokenInformation(linked, 18, out linkedType, sizeof(uint), out returned))
                     return "elevation type " + type + "; linked-token type query failed: " + Marshal.GetLastWin32Error();
-                return "elevation type " + type + "; linked elevation type " + linkedType + "; same user " + SameUser(token, linked);
+                return "elevation type " + type + " (" + TokenShape(token) + "); linked elevation type " + linkedType + " (" + TokenShape(linked) + "); same user " + SameUser(token, linked);
             } finally { CloseHandle(linked); }
     }
 
