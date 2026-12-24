@@ -171,6 +171,13 @@ try {
         throw 'Cloned fixture directories are unavailable.'
     }
     $env:CARGO_TERM_COLOR = 'never'
+    $proofOutput = & cargo test --locked --features ntfs-root-proof-tests --test ntfs_root_volume_binding cloned_ntfs_root_binding_rejects_cross_volume -- --exact --ignored --nocapture 2>&1
+    $proofExit = $LASTEXITCODE
+    $proofOutput | ForEach-Object { Write-Host "$_" }
+    $proofPassed = @($proofOutput | Where-Object {
+        "$_" -like '*test cloned_ntfs_root_binding_rejects_cross_volume ... ok*'
+    }).Count -eq 1
+    if ($proofExit -ne 0 -or !$proofPassed) { throw 'Focused cloned-volume proof did not pass exactly once.' }
     $testOutput = & cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_rejects_cloned_volume -- --exact --ignored --nocapture 2>&1
     $testExit = $LASTEXITCODE
     $testOutput | ForEach-Object { Write-Host "$_" }
