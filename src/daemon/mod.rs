@@ -387,6 +387,8 @@ struct Shared {
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<Thread>>,
     managed_walk: AtomicBool,
+    #[cfg(test)]
+    test_forced_scan_locks: std::sync::atomic::AtomicUsize,
 }
 
 struct Retirement {
@@ -521,6 +523,8 @@ impl RefreshHandle {
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
             managed_walk: AtomicBool::new(false),
+            #[cfg(test)]
+            test_forced_scan_locks: std::sync::atomic::AtomicUsize::new(0),
         })))
     }
 
@@ -2030,23 +2034,59 @@ fn work(
                             .map(|revision| {
                                 Update::changes(status.root.clone(), revision, Vec::new())
                             }),
-                        Ok(false) => refresh(
-                            index,
-                            pacer,
-                            shared,
-                            &mut status,
-                            &mut retries,
-                            progress,
-                            preview,
-                            defer_unindexed_branch,
-                            (
-                                inspect_root,
-                                settings.ntfs_mft,
-                                preview_enabled,
-                                generation,
-                                PREVIEW_ENTRY_LIMIT,
-                            ),
-                        ),
+                        Ok(false) => {
+                            let initial_status = status.clone();
+                            let preview_touched = std::cell::Cell::new(false);
+                            let guarded_preview = |event| {
+                                preview_touched.set(true);
+                                preview(event);
+                            };
+                            retry_transient_scan(shared, |retry| {
+                                if retry {
+                                    // A published attempt clears or fails its
+                                    // provisional generation. Keep the last
+                                    // committed view rather than republish it.
+                                    status = initial_status.clone();
+                                    retries.clear();
+                                    progress(status.clone());
+                                }
+                                let result = refresh(
+                                    index,
+                                    pacer,
+                                    shared,
+                                    &mut status,
+                                    &mut retries,
+                                    progress,
+                                    &guarded_preview,
+                                    defer_unindexed_branch,
+                                    (
+                                        inspect_root,
+                                        settings.ntfs_mft,
+                                        preview_enabled && !preview_touched.get(),
+                                        generation,
+                                        PREVIEW_ENTRY_LIMIT,
+                                    ),
+                                );
+                                #[cfg(test)]
+                                if result.is_ok()
+                                    && generation.is_some()
+                                    && shared
+                                        .test_forced_scan_locks
+                                        .try_update(
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                            |remaining| remaining.checked_sub(1),
+                                        )
+                                        .is_ok()
+                                {
+                                    return Err(Error::Database(rusqlite::Error::SqliteFailure(
+                                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                                        None,
+                                    )));
+                                }
+                                result
+                            })
+                        }
                         Err(error) => Err(error),
                     };
                     shared.wake();
@@ -2183,6 +2223,35 @@ fn transient_index_lock(error: &Error) -> bool {
         Error::Database(rusqlite::Error::SqliteFailure(code, _))
             if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
     )
+}
+
+/// Retry a transient SQLite lock before resolving a waiting refresh request.
+/// Each attempt owns and discards its own staged scan; the caller is told when
+/// a prior preview generation must no longer be published.
+fn retry_transient_scan<T>(
+    shared: &Shared,
+    mut attempt: impl FnMut(bool) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut deadline = None;
+    let mut retry = false;
+    loop {
+        if shared.stopping() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "refresh cancelled").into());
+        }
+        match attempt(retry) {
+            Err(error) if transient_index_lock(&error) => {
+                let until =
+                    *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+                if Instant::now() >= until {
+                    return Err(error);
+                }
+                retry = true;
+                let remaining = until.saturating_duration_since(Instant::now());
+                thread::park_timeout(remaining.min(Duration::from_millis(50)));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn finish_scan(
@@ -3217,6 +3286,45 @@ fn submit_reporting(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transient_scan_lock_retries_with_a_terminal_preview_and_stops_on_shutdown() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
+        let busy = || {
+            Error::Database(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+        };
+        let mut attempts = Vec::new();
+        let result = retry_transient_scan(&handle.0, |retry| {
+            attempts.push(retry);
+            if retry { Ok(7) } else { Err(busy()) }
+        })
+        .unwrap();
+        assert_eq!(result, 7);
+        assert_eq!(attempts, [false, true]);
+
+        let mut attempts = 0;
+        assert!(
+            retry_transient_scan::<()>(&handle.0, |_| {
+                attempts += 1;
+                Err(Error::Invalid("nontransient fixture"))
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
+
+        let result = retry_transient_scan::<()>(&handle.0, |_| {
+            handle.0.stop.store(true, Ordering::Release);
+            Err(busy())
+        });
+        assert!(
+            matches!(result, Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+    }
+
     #[test]
     fn transient_sqlite_lock_retries_promptly_without_accelerating_other_failures() {
         use super::*;
@@ -4574,6 +4682,107 @@ mod tests {
                 );
             }
         }
+        drop(runtime);
+    }
+
+    #[test]
+    fn forced_refresh_retries_a_lock_after_preview_without_committing_failed_attempt() {
+        use super::*;
+        use std::ops::ControlFlow;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old.txt"), b"old").unwrap();
+        let handle = RefreshHandle::new_on_demand(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let baseline = index.read().unwrap().watermark();
+        std::fs::write(root.join("new.txt"), b"new").unwrap();
+        let (preview_tx, preview_rx) = mpsc::channel();
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                ntfs_mft: false,
+                resumable_initial_walk: false,
+                index_file: Some(database),
+                reconcile_interval: Duration::from_secs(3600),
+                observations_per_second: NonZeroU32::new(100_000).unwrap(),
+                ..Settings::default()
+            },
+            handle.clone(),
+            |_| Ok(()),
+            |_| {},
+            move |event| {
+                let _ = preview_tx.send(event);
+            },
+        )
+        .unwrap();
+        handle.0.test_forced_scan_locks.store(1, Ordering::Release);
+        let (completion, mut result) = tokio::sync::oneshot::channel();
+        let generation = handle.force_refresh(&root, completion).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match result.try_recv() {
+                Ok(result) => {
+                    assert!(result.is_ok(), "{result:?}");
+                    break;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("forced refresh did not finish: {error}"),
+            }
+        }
+        assert_eq!(handle.0.test_forced_scan_locks.load(Ordering::Acquire), 0);
+        let read = index.read().unwrap();
+        assert_eq!(
+            read.watermark().0,
+            baseline.0 + 1,
+            "failed attempt was committed"
+        );
+        assert!(
+            read.by_path(&root, &root.join("new.txt"))
+                .unwrap()
+                .is_some()
+        );
+        drop(read);
+        let mut published = false;
+        let mut terminal = false;
+        for event in preview_rx.try_iter() {
+            match event {
+                Preview::Paged(page) if page.generation == generation => {
+                    assert!(!terminal, "terminal generation was republished");
+                    published = true;
+                }
+                Preview::Snapshot {
+                    generation: current,
+                    ..
+                } if current == generation => {
+                    assert!(!terminal, "terminal generation was republished");
+                    published = true;
+                }
+                Preview::Clear {
+                    generation: current,
+                }
+                | Preview::Failed {
+                    generation: current,
+                    ..
+                } if current == generation => {
+                    terminal = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            published && terminal,
+            "first generation was not published and cleared"
+        );
         drop(runtime);
     }
 
