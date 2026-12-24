@@ -1292,6 +1292,15 @@ pub trait MetadataSource: FencedMft {
         parent_path: &Path,
         link: &LinkIdentity,
     ) -> io::Result<crate::scan::Observation>;
+
+    /// Validate a changed file before publishing a live fast-path update.
+    /// Sources without an independent live view retain provisional semantics.
+    fn validate_follow_observation(
+        &self,
+        _observation: &crate::scan::Observation,
+    ) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Add verified per-link metadata reads to an existing fenced directory source.
@@ -1299,6 +1308,8 @@ pub struct WithMetadata<S, M, A> {
     source: S,
     read: M,
     authorize_path: A,
+    #[cfg(windows)]
+    native_follow_verification: bool,
 }
 
 impl<S, M, A> WithMetadata<S, M, A> {
@@ -1307,7 +1318,15 @@ impl<S, M, A> WithMetadata<S, M, A> {
             source,
             read,
             authorize_path,
+            #[cfg(windows)]
+            native_follow_verification: false,
         }
+    }
+
+    #[cfg(windows)]
+    fn with_native_follow_verification(mut self) -> Self {
+        self.native_follow_verification = true;
+        self
     }
 }
 
@@ -1357,6 +1376,45 @@ where
     ) -> io::Result<crate::scan::Observation> {
         (self.read)(parent_path, link)
     }
+
+    fn validate_follow_observation(
+        &self,
+        observation: &crate::scan::Observation,
+    ) -> io::Result<()> {
+        #[cfg(windows)]
+        if self.native_follow_verification {
+            return verify_native_follow_observation(observation);
+        }
+        let _ = observation;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn verify_native_follow_observation(raw: &crate::scan::Observation) -> io::Result<()> {
+    use crate::snapshot::{Bytes, EntryKind};
+    let (native, issues) = crate::scan::observe_file(&raw.path)?;
+    let matching_size = matches!(
+        (raw.bytes.apparent, native.bytes.apparent),
+        (Bytes::Known(a), Bytes::Known(b)) if a == b
+    );
+    if !issues.is_empty()
+        || raw.kind != EntryKind::File
+        || native.kind != EntryKind::File
+        || raw.object.is_none()
+        || raw.object != native.object
+        || raw.links != Some(1)
+        || native.links != Some(1)
+        || raw.modified_at.is_none()
+        || raw.modified_at != native.modified_at
+        || !matching_size
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MFT live metadata does not match the filesystem; a full traversal is required",
+        ));
+    }
+    Ok(())
 }
 
 /// Obtain one link's metadata without using a persistent per-file index.
@@ -3438,6 +3496,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                     "MFT update needs a full traversal",
                 ));
             }
+            source.validate_follow_observation(&item)?;
             updates.push(ObservedLink {
                 id,
                 parent_id: parent.id,
@@ -5935,6 +5994,8 @@ where
         |parent: &Path, link: &LinkIdentity| metadata.read(parent, link),
         |reference, path: &Path| scope.authorize(reference, path),
     );
+    #[cfg(windows)]
+    let source = source.with_native_follow_verification();
     let retired = requests
         .startup
         .retired_directories
@@ -6225,6 +6286,24 @@ mod tests {
     use super::*;
     use crate::scan::direct_mft::{Link, Record, Slot};
     use std::cell::Cell;
+
+    #[cfg(windows)]
+    #[test]
+    fn live_follow_rejects_metadata_that_disagrees_with_filesystem() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        std::fs::write(&path, b"fresh contents").unwrap();
+        let (mut observation, issues) = crate::scan::observe_file(&path).unwrap();
+        assert!(issues.is_empty());
+        verify_native_follow_observation(&observation).unwrap();
+        observation.bytes.apparent = crate::snapshot::Bytes::Known(0);
+        assert_eq!(
+            verify_native_follow_observation(&observation)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn retirement_guard_detects_observed_changes_and_shutdown() {
