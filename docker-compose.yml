@@ -2,6 +2,8 @@ name: zdirstat-telemetry
 
 services:
   spaniel:
+    labels:
+      wud.trigger.docker.local.enabled: "true"
     image: ${ZDIRSTAT_SPANIEL_IMAGE:-ghcr.io/zfogg/spaniel:latest}
     command:
       - --db-path
