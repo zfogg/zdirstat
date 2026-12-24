@@ -1397,9 +1397,10 @@ mod tests {
             private_windows::PrivateDirectory::create(&private_windows::default_parent().unwrap())
                 .unwrap();
         #[cfg(windows)]
-        let fixture = tempfile::tempdir_in(private_parent.path()).unwrap();
+        let root = dunce::canonicalize(private_parent.path()).unwrap();
         #[cfg(not(windows))]
         let fixture = tempfile::tempdir().unwrap();
+        #[cfg(not(windows))]
         let root = dunce::canonicalize(fixture.path()).unwrap();
         let preview = PreviewIndex::new_in(root.clone(), &root).unwrap();
         let database = preview.database();
