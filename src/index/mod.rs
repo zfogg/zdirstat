@@ -218,6 +218,10 @@ impl Update {
     pub(crate) fn expected_revision(&self) -> Revision {
         self.expected
     }
+
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -347,17 +351,29 @@ impl IndexWriter {
         cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> WriterResult<PublishError> {
+        self.drive_with_guard(clock, publish, cancelled, activity, None)
+    }
+
+    pub(crate) fn drive_with_guard<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Commit]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        guard: Option<&dyn Fn() -> io::Result<()>>,
+    ) -> WriterResult<PublishError> {
         let mut rejected = Vec::new();
         let stages = self.pipeline.drive(
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit_with_activity(
+                match writer::commit_with_guard(
                     &self.index.database,
                     updates,
                     true,
                     cancelled,
                     activity,
+                    guard,
                 ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
@@ -454,17 +470,29 @@ impl RevisionIndexWriter {
         cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> WriterResult<PublishError> {
+        self.drive_with_guard(clock, publish, cancelled, activity, None)
+    }
+
+    pub(crate) fn drive_with_guard<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        guard: Option<&dyn Fn() -> io::Result<()>>,
+    ) -> WriterResult<PublishError> {
         let mut rejected = Vec::new();
         let stages = self.pipeline.drive(
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit_revision_with_activity(
+                match writer::commit_revision_with_guard(
                     &self.index.database,
                     updates,
                     true,
                     cancelled,
                     activity,
+                    guard,
                 ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
@@ -1662,6 +1690,49 @@ mod staged_scan_tests {
                 matches!(read.snapshot_cancellable(&root, &stopped), Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
             );
         }
+    }
+
+    #[test]
+    fn failed_precommit_guard_rolls_back_full_and_revision_transactions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let guard = || {
+            calls.set(calls.get() + 1);
+            Err(io::Error::other("root identity changed"))
+        };
+        for mode in 0..2 {
+            let result = if mode == 0 {
+                writer::commit_with_guard(&database, [(0, &update)], true, None, None, Some(&guard))
+                    .map(|_| ())
+            } else {
+                writer::commit_revision_with_guard(
+                    &database,
+                    [(0, &update)],
+                    true,
+                    None,
+                    None,
+                    Some(&guard),
+                )
+                .map(|_| ())
+            };
+            assert!(
+                matches!(result, Err(Error::Scan(error)) if error.to_string().contains("root identity changed"))
+            );
+            let read = index.read().unwrap();
+            assert_eq!(read.watermark(), Revision(0));
+            assert!(read.snapshot(&root).unwrap().is_none());
+        }
+        assert_eq!(calls.get(), 2);
+        assert!(index.commit_revision(&[update]).unwrap().is_some());
     }
 
     #[test]

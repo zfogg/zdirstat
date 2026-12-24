@@ -518,6 +518,24 @@ pub(super) fn commit_with_activity<'a>(
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<AtomicU64>>,
 ) -> CommitResult {
+    commit_with_guard(
+        database,
+        updates,
+        isolate_rejections,
+        cancelled,
+        activity,
+        None,
+    )
+}
+
+pub(super) fn commit_with_guard<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+    cancelled: Option<Arc<AtomicBool>>,
+    activity: Option<Arc<AtomicU64>>,
+    guard: Option<&dyn Fn() -> std::io::Result<()>>,
+) -> CommitResult {
     let result = commit_inner(
         database,
         updates,
@@ -525,6 +543,7 @@ pub(super) fn commit_with_activity<'a>(
         true,
         cancelled.clone(),
         activity,
+        guard,
     );
     if result.is_err() {
         check_cancelled(cancelled.as_deref())?;
@@ -564,6 +583,24 @@ pub(super) fn commit_revision_with_activity<'a>(
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<AtomicU64>>,
 ) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
+    commit_revision_with_guard(
+        database,
+        updates,
+        isolate_rejections,
+        cancelled,
+        activity,
+        None,
+    )
+}
+
+pub(super) fn commit_revision_with_guard<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+    cancelled: Option<Arc<AtomicBool>>,
+    activity: Option<Arc<AtomicU64>>,
+    guard: Option<&dyn Fn() -> std::io::Result<()>>,
+) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
     let result = commit_inner(
         database,
         updates,
@@ -571,6 +608,7 @@ pub(super) fn commit_revision_with_activity<'a>(
         false,
         cancelled.clone(),
         activity,
+        guard,
     );
     if result.is_err() {
         check_cancelled(cancelled.as_deref())?;
@@ -591,6 +629,7 @@ pub(super) fn commit_revision_cancellable<'a>(
         false,
         Some(Arc::clone(&cancelled)),
         None,
+        None,
     );
     if result.is_err() && cancelled.load(Ordering::Acquire) {
         check_cancelled(Some(&cancelled))?;
@@ -605,6 +644,7 @@ fn commit_inner<'a>(
     materialize: bool,
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<AtomicU64>>,
+    guard: Option<&dyn Fn() -> std::io::Result<()>>,
 ) -> InternalCommitResult {
     measured("sqlite.commit", || {
         check_cancelled(cancelled.as_deref())?;
@@ -653,6 +693,7 @@ fn commit_inner<'a>(
                 isolate_rejections,
                 materialize,
                 cancelled.as_deref(),
+                guard,
             );
         }
         let mut count = 0;
@@ -662,6 +703,7 @@ fn commit_inner<'a>(
             isolate_rejections,
             materialize,
             cancelled.as_deref(),
+            guard,
         );
         BATCH_SIZE.record(count, &[]);
         match &result {
@@ -706,6 +748,7 @@ fn commit_transaction<'a>(
     isolate_rejections: bool,
     materialize: bool,
     cancelled: Option<&AtomicBool>,
+    guard: Option<&dyn Fn() -> std::io::Result<()>>,
 ) -> InternalCommitResult {
     check_cancelled(cancelled)?;
     queries::batch(
@@ -772,6 +815,9 @@ fn commit_transaction<'a>(
     }
     if journal.is_empty() {
         check_cancelled(cancelled)?;
+        if let Some(guard) = guard {
+            guard()?;
+        }
         tx.commit()?;
         return Ok((None, rejected));
     }
@@ -804,6 +850,9 @@ fn commit_transaction<'a>(
         None
     };
     check_cancelled(cancelled)?;
+    if let Some(guard) = guard {
+        guard()?;
+    }
     tx.commit()?;
     Ok((Some(Committed { revision, full }), rejected))
 }

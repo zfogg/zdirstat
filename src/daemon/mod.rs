@@ -259,6 +259,21 @@ impl<F: Fn() -> io::Result<()> + Send + Sync> ScanRootGuard for F {
     }
 }
 
+#[derive(Debug)]
+struct RootGuardFailure(io::Error);
+
+impl std::fmt::Display for RootGuardFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "scan root identity check failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for RootGuardFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 struct RootState {
     configured: bool,
     guard: Option<Arc<dyn ScanRootGuard>>,
@@ -1843,13 +1858,14 @@ impl RuntimeWriter {
         publication: &Publication,
         cancelled: Option<Arc<AtomicBool>>,
         activity: Option<Arc<std::sync::atomic::AtomicU64>>,
+        guard: Option<&dyn Fn() -> io::Result<()>>,
     ) -> crate::index::WriterResult<service::RunError> {
         match (self, publication) {
             (Self::Full(writer), Publication::Full(publish)) => {
-                writer.drive_with_activity(Instant::now, publish, cancelled, activity)
+                writer.drive_with_guard(Instant::now, publish, cancelled, activity, guard)
             }
             (Self::Revisions(writer), Publication::Revisions(publish)) => {
-                writer.drive_with_activity(Instant::now, publish, cancelled, activity)
+                writer.drive_with_guard(Instant::now, publish, cancelled, activity, guard)
             }
             _ => unreachable!("writer and publication modes match"),
         }
@@ -2252,7 +2268,7 @@ fn process_retirement(
 fn drain_writer(writer: &mut RuntimeWriter, publish: &Publication) -> RunResult {
     writer.close();
     while !writer.is_finished() {
-        drive(writer, publish, None, None)?;
+        drive(writer, publish, None, None, None)?;
     }
     Ok(())
 }
@@ -3243,11 +3259,12 @@ fn drive(
     publish: &Publication,
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<std::sync::atomic::AtomicU64>>,
+    guard: Option<&dyn Fn() -> io::Result<()>>,
 ) -> RunResult {
     if let Some(deadline) = writer.next_deadline() {
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
-    let result = writer.drive(publish, cancelled, activity);
+    let result = writer.drive(publish, cancelled, activity, guard);
     if let Some(result) = result.stages.commit {
         result?;
     }
@@ -3268,6 +3285,13 @@ fn submit(
     activity: Option<Arc<std::sync::atomic::AtomicU64>>,
     retry: Option<&dyn Fn(&service::RunError)>,
 ) -> RunResult {
+    let root = update.root_path().to_owned();
+    let guard = || {
+        shared
+            .verify_root(&root)
+            .map_err(|error| io::Error::new(error.kind(), RootGuardFailure(error)))
+    };
+    guard()?;
     if writer
         .try_push(Submission { ticket: 0, update }, Instant::now())
         .is_err()
@@ -3283,8 +3307,14 @@ fn submit(
             publish,
             Some(Arc::clone(&shared.stop)),
             activity.clone(),
+            Some(&guard),
         ) {
             Ok(()) => {}
+            Err(error) if matches!(error.downcast_ref::<Error>(), Some(Error::Scan(cause)) if cause.get_ref().is_some_and(|source| source.is::<RootGuardFailure>())) =>
+            {
+                writer.discard_uncommitted();
+                return Err(error);
+            }
             Err(error) if writer.next_deadline().is_some() && !shared.stopping() => {
                 eprintln!("index commit failed, retrying: {error}");
                 if let Some(retry) = retry {
@@ -3301,9 +3331,7 @@ fn submit(
                 delay = (delay * 2).min(Duration::from_secs(5));
             }
             Err(error) => {
-                if shared.stopping()
-                    && matches!(error.downcast_ref::<crate::index::Error>(), Some(crate::index::Error::Scan(cause)) if cause.kind() == io::ErrorKind::Interrupted)
-                {
+                if shared.stopping() {
                     writer.discard_uncommitted();
                 }
                 return Err(error);
@@ -3556,6 +3584,47 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("selected root changed"))
         }));
+    }
+
+    #[test]
+    fn changed_guard_inside_transaction_rolls_back_and_releases_writer() {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let allow = Arc::new(AtomicBool::new(false));
+        let guard: Arc<dyn ScanRootGuard> = {
+            let calls = calls.clone();
+            let allow = allow.clone();
+            Arc::new(move || {
+                let call = calls.fetch_add(1, Ordering::AcqRel);
+                if call < 2 || allow.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("selected root changed"))
+                }
+            })
+        };
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        handle.add_guarded_root(root, false, guard).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let publication = Publication::Revisions(Box::new(|_| Ok(())));
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
+        let error = submit(&mut writer, update, &handle.0, &publication, None, None).unwrap_err();
+        assert!(error.to_string().contains("selected root changed"));
+        assert_eq!(index.read().unwrap().watermark(), Revision(0));
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
+
+        allow.store(true, Ordering::Release);
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        submit(&mut writer, update, &handle.0, &publication, None, None).unwrap();
+        assert_eq!(index.read().unwrap().watermark(), Revision(1));
     }
 
     #[test]
