@@ -369,7 +369,7 @@ fn resident_allocation(size: u64) -> Bytes {
     clippy::too_many_arguments,
     reason = "scan context, provider and callback are independent"
 )]
-fn scan_scoped<R, F, P>(
+fn scan_scoped<R, F, V, P>(
     index: super::ntfs_index::DirectoryIndex<R>,
     root: &Path,
     root_reference: u64,
@@ -380,11 +380,13 @@ fn scan_scoped<R, F, P>(
     started: SystemTime,
     workers: usize,
     open_verified: F,
+    validate_root: V,
     on_event: &mut P,
 ) -> io::Result<ScanTree>
 where
     R: ScopedReader,
     F: Fn() -> io::Result<Volume> + Sync,
+    V: FnOnce() -> io::Result<()>,
     P: FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 {
     use super::bounded_pipeline::Event;
@@ -482,6 +484,7 @@ where
         root,
         &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
     );
+    validate_root()?;
     scan.emit(ScanEvent::TraversalFinished);
     if scan.cancelled {
         return Err(io::Error::new(
@@ -1283,6 +1286,7 @@ mod scoped_identity_tests {
             SystemTime::now(),
             2,
             || Volume::from_mount_point(&mount).map_err(io::Error::other),
+            || Ok(()),
             &mut |_| ControlFlow::Continue(()),
         )
         .unwrap();
@@ -1302,6 +1306,36 @@ mod scoped_identity_tests {
             find(&root.join("sub/hardlink.txt")).parent,
             Some(directory.id)
         );
+
+        let (observation, issues) = native::observe(&root).unwrap();
+        let reader = super::super::ntfs_volume::open(&volume).unwrap();
+        let index = super::super::ntfs_index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
+        let mut observations = 0;
+        let mut finished = false;
+        let result = scan_scoped(
+            index,
+            &root,
+            reference,
+            object,
+            observation,
+            issues,
+            None,
+            SystemTime::now(),
+            2,
+            || Volume::from_mount_point(&mount).map_err(io::Error::other),
+            || Err(io::Error::other("injected final root validation failure")),
+            &mut |event| {
+                match event {
+                    ScanEvent::Observed(_) => observations += 1,
+                    ScanEvent::TraversalFinished => finished = true,
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            },
+        );
+        assert!(result.is_err());
+        assert!(observations > 0);
+        assert!(!finished);
     }
 
     #[test]
@@ -1361,6 +1395,7 @@ mod scoped_identity_tests {
 )]
 fn scan_bulk_compact(
     root: &Path,
+    retained_root: &std::fs::File,
     root_object: ObjectId,
     root_observation: Observation,
     root_issues: Vec<io::Error>,
@@ -1442,6 +1477,7 @@ fn scan_bulk_compact(
         root,
         &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
     );
+    verify_windows_root_path(retained_root, root, root_object)?;
     scan.emit(ScanEvent::TraversalFinished);
     if scan.cancelled {
         return Err(io::Error::new(
@@ -1576,6 +1612,7 @@ fn scan_verified(
         #[cfg(windows)]
         let tree = scan_bulk_compact(
             &root,
+            &retained_root,
             root_object,
             root_observation,
             root_issues,
@@ -1692,6 +1729,11 @@ fn scan_verified(
             started,
             workers.get(),
             open_verified,
+            || {
+                #[cfg(windows)]
+                verify_windows_root_path(&retained_root, &root, root_object)?;
+                Ok(())
+            },
             &mut on_event,
         )?;
         #[cfg(windows)]
@@ -1794,6 +1836,8 @@ fn scan_verified(
         &root,
         &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
     );
+    #[cfg(windows)]
+    verify_windows_root_path(&retained_root, &root, root_object)?;
     scan.emit(ScanEvent::TraversalFinished);
     if scan.cancelled {
         return Err(io::Error::new(
@@ -2574,6 +2618,8 @@ fn scan_staged_verified(
         &root,
         &io::Error::new(io::ErrorKind::Unsupported, UNFENCED_NTFS_ISSUE),
     );
+    #[cfg(windows)]
+    verify_windows_root_path(&retained_root, &root, root_object)?;
     scan.emit(ScanEvent::TraversalFinished);
     if scan.cancelled {
         return Err(io::Error::new(
