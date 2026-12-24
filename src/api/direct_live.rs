@@ -299,7 +299,10 @@ async fn run(
                     if !entries.is_empty() || !directories.is_empty() =>
                 {
                     tokio::time::sleep_until(next_publication).await;
-                    if request_when_ready(|| source.verify()).await.is_err() {
+                    if let Err(error) = request_when_ready(|| source.verify()).await {
+                        eprintln!(
+                            "direct MFT live verification failed; invalidating provisional results: {error}"
+                        );
                         break;
                     }
                     let Some(next) = sequence.checked_add(1) else {
@@ -321,7 +324,16 @@ async fn run(
                 }
                 Ok(Ok(None)) => delay = Duration::from_millis(10),
                 Ok(Ok(Some(_))) => delay = INTERVAL,
-                _ => break,
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "direct MFT live follow failed; invalidating provisional results: {error}"
+                    );
+                    break;
+                }
+                Err(_) => {
+                    eprintln!("direct MFT live follow timed out; invalidating provisional results");
+                    break;
+                }
             }
         }
     }
