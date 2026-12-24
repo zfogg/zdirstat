@@ -2885,6 +2885,8 @@ mod tests {
         .unwrap();
         let mut widget = match next(&worker).await {
             MixedWorkerReply::Ready(widget) => widget,
+            MixedWorkerReply::Failed { error, .. } => panic!("expected review: {error}"),
+            MixedWorkerReply::Closed { error } => panic!("review closed before ready: {error:?}"),
             _ => panic!("expected review"),
         };
         worker.submit(widget.initial_request()).unwrap();
