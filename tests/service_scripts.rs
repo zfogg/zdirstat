@@ -1426,23 +1426,38 @@ mod extensive {
     struct Instance {
         name: String,
         config: PathBuf,
+        root: PathBuf,
+        port: u16,
         cleanup: bool,
     }
 
     impl Instance {
         fn invoke(&self, verb: &str) -> Output {
-            let mut command = system_script();
             let binary = env!("CARGO_BIN_EXE_zdirstat");
             if cfg!(windows) {
+                if verb == "status" {
+                    return system_script()
+                        .args(["-Status", "-Scope", "system", "-Name", &self.name])
+                        .output()
+                        .unwrap();
+                }
+                let mut command = Command::new(binary);
+                command.args([
+                    "service",
+                    if verb == "remove" { "uninstall" } else { verb },
+                    "--system",
+                    "--name",
+                    &self.name,
+                ]);
                 if verb == "install" {
                     command
-                        .args(["-Install=system", "-Binary", binary, "-Config"])
-                        .arg(&self.config);
-                } else {
-                    command.args([format!("-{verb}"), "-Scope".into(), "system".into()]);
+                        .args(["--start=false", "--root"])
+                        .arg(&self.root)
+                        .args(["--port", &self.port.to_string(), "--scan-method", "walk"]);
                 }
-                command.args(["-Name", &self.name]);
+                command.output().unwrap()
             } else {
+                let mut command = system_script();
                 if verb == "install" {
                     command
                         .args(["--install=system", &format!("--binary={binary}")])
@@ -1451,8 +1466,8 @@ mod extensive {
                     command.args([format!("--{verb}"), "--scope=system".into()]);
                 }
                 command.arg(format!("--name={}", self.name));
+                command.output().unwrap()
             }
-            command.output().unwrap()
         }
 
         fn run(&self, verb: &str) -> String {
@@ -1576,6 +1591,8 @@ mod extensive {
         let mut service = Instance {
             name: format!("zdirstat-test-{when}-{}", std::process::id()),
             config,
+            root: root.clone(),
+            port,
             cleanup: true,
         };
         assert!(service.run("install").contains("State installed"));
