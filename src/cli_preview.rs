@@ -154,22 +154,22 @@ impl CliPreview {
         )?;
         let frame = TerminalFrame::quantize(&layout, metrics, TerminalViewport::new(clip));
         let palette = self.appearance.palette(&stdout);
-        let content = TerminalText {
+        let rows = TerminalText {
             glyphs: self.glyphs,
         }
-        .render_styled(
+        .render_map_rows_styled(
             snapshot,
             &layout,
             &frame,
             clip,
-            self.metric,
             (
                 |role| palette.anstyle(role),
                 |color| palette.size_anstyle(color),
             ),
         );
         execute!(out, MoveTo(0, 0), Clear(ClearType::All))?;
-        {
+        for (row, content) in rows.iter().enumerate() {
+            execute!(out, MoveTo(0, row as u16))?;
             let mut stream = palette.stream(&mut out, self.appearance.color);
             stream.write_all(content.as_bytes())?;
             stream.flush()?;
@@ -245,22 +245,22 @@ impl CliPreview {
         let frame =
             TerminalFrame::quantize(&projection.layout, metrics, TerminalViewport::new(clip));
         let palette = self.appearance.palette(&stdout);
-        let content = TerminalText {
+        let rows = TerminalText {
             glyphs: self.glyphs,
         }
-        .render_styled(
+        .render_map_rows_styled(
             projection,
             &projection.layout,
             &frame,
             clip,
-            self.metric,
             (
                 |role| palette.anstyle(role),
                 |color| palette.size_anstyle(color),
             ),
         );
         execute!(out, MoveTo(0, 0), Clear(ClearType::All))?;
-        {
+        for (row, content) in rows.iter().enumerate() {
+            execute!(out, MoveTo(0, row as u16))?;
             let mut stream = palette.stream(&mut out, self.appearance.color);
             stream.write_all(content.as_bytes())?;
             stream.flush()?;

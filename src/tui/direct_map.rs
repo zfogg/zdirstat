@@ -73,6 +73,21 @@ async fn cancellable<T>(
     }
 }
 
+async fn event_or_preview_deadline<T>(
+    event: impl Future<Output = Result<T, api::Error>>,
+    delay: Option<Duration>,
+) -> Result<Option<T>, api::Error> {
+    if let Some(delay) = delay {
+        tokio::select! {
+            biased;
+            event = event => event.map(Some),
+            _ = tokio::time::sleep(delay) => Ok(None),
+        }
+    } else {
+        event.await.map(Some)
+    }
+}
+
 impl DirectoryReplay for ClientReplay<'_> {
     fn visit(
         &self,
@@ -700,8 +715,13 @@ fn layout_direct_fresh_inner(
     );
     let mut paged_preview = false;
     loop {
-        match runtime.block_on(cancellable(&user_cancelled, stream.recv()))? {
-            DirectLiveEvent::Batch { entries, .. } => {
+        let delay = preview_gate.delay(std::time::Instant::now());
+        let event = runtime.block_on(cancellable(
+            &user_cancelled,
+            event_or_preview_deadline(stream.recv(), delay),
+        ))?;
+        match event {
+            Some(DirectLiveEvent::Batch { entries, .. }) => {
                 let (files, scoped) = selection.ingest(entries, &user_cancelled)?;
                 let mut started_preview = false;
                 if preview_enabled
@@ -722,64 +742,6 @@ fn layout_direct_fresh_inner(
                     if started_preview || !scoped.is_empty() {
                         preview_gate.changed();
                     }
-                    if preview_gate.take_ready(std::time::Instant::now()) {
-                        let snapshot = if paged_preview {
-                            None
-                        } else {
-                            Some(current.snapshot_bounded(
-                                preview_bounds.entries,
-                                preview_bounds.path_bytes,
-                            ))
-                        };
-                        match snapshot {
-                            None => {}
-                            Some(Ok(snapshot)) => {
-                                runtime.block_on(cancellable(
-                                    &user_cancelled,
-                                    client.verify_direct_mft_root(&root, stream.instance()),
-                                ))?;
-                                if publish.as_mut().is_some_and(|callback| {
-                                    callback(Some(FreshPreviewFrame::Snapshot(snapshot))).is_break()
-                                }) {
-                                    return Err(Box::new(api::Error::Cancelled));
-                                }
-                            }
-                            Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
-                            Some(Err(error)) => match api::direct_preview::preview_error(error) {
-                                api::Error::DirectSnapshotLimit => {
-                                    paged_preview = true;
-                                }
-                                error => return Err(Box::new(error)),
-                            },
-                        }
-                        if paged_preview && current.publish()? {
-                            let source = index::source::LocalIndexSource {
-                                database: current.database(),
-                                requested: current.scope().to_owned(),
-                            };
-                            let (read, root_path, entry) = source.open_pinned(&user_cancelled)?;
-                            let projection = treemap.layout_streamed_tree(
-                                read,
-                                root_path,
-                                LayoutRequest {
-                                    root: entry.entry.id,
-                                    metric: options.metric,
-                                    bounds: preview_bounds.layout.unwrap_or(options.bounds),
-                                },
-                                options.limits,
-                                &user_cancelled,
-                            )?;
-                            runtime.block_on(cancellable(
-                                &user_cancelled,
-                                client.verify_direct_mft_root(&root, stream.instance()),
-                            ))?;
-                            if publish.as_mut().is_some_and(|callback| {
-                                callback(Some(FreshPreviewFrame::Paged(projection))).is_break()
-                            }) {
-                                return Err(Box::new(api::Error::Cancelled));
-                            }
-                        }
-                    }
                 }
                 progress.report(LoadingProgress {
                     kind: LoadingKind::Files,
@@ -787,9 +749,67 @@ fn layout_direct_fresh_inner(
                     total: None,
                 });
             }
-            DirectLiveEvent::Finished { .. } => break,
-            DirectLiveEvent::Invalidated { .. } => {
+            Some(DirectLiveEvent::Finished { .. }) => break,
+            Some(DirectLiveEvent::Invalidated { .. }) => {
                 return Err(Box::new(api::Error::DirectResnapshot));
+            }
+            None => {}
+        }
+        if let Some(current) = preview.as_mut()
+            && preview_gate.take_ready(std::time::Instant::now())
+        {
+            let snapshot = if paged_preview {
+                None
+            } else {
+                Some(current.snapshot_bounded(preview_bounds.entries, preview_bounds.path_bytes))
+            };
+            match snapshot {
+                None => {}
+                Some(Ok(snapshot)) => {
+                    runtime.block_on(cancellable(
+                        &user_cancelled,
+                        client.verify_direct_mft_root(&root, stream.instance()),
+                    ))?;
+                    if publish.as_mut().is_some_and(|callback| {
+                        callback(Some(FreshPreviewFrame::Snapshot(snapshot))).is_break()
+                    }) {
+                        return Err(Box::new(api::Error::Cancelled));
+                    }
+                }
+                Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
+                Some(Err(error)) => match api::direct_preview::preview_error(error) {
+                    api::Error::DirectSnapshotLimit => {
+                        paged_preview = true;
+                    }
+                    error => return Err(Box::new(error)),
+                },
+            }
+            if paged_preview && current.publish()? {
+                let source = index::source::LocalIndexSource {
+                    database: current.database(),
+                    requested: current.scope().to_owned(),
+                };
+                let (read, root_path, entry) = source.open_pinned(&user_cancelled)?;
+                let projection = treemap.layout_streamed_tree(
+                    read,
+                    root_path,
+                    LayoutRequest {
+                        root: entry.entry.id,
+                        metric: options.metric,
+                        bounds: preview_bounds.layout.unwrap_or(options.bounds),
+                    },
+                    options.limits,
+                    &user_cancelled,
+                )?;
+                runtime.block_on(cancellable(
+                    &user_cancelled,
+                    client.verify_direct_mft_root(&root, stream.instance()),
+                ))?;
+                if publish.as_mut().is_some_and(|callback| {
+                    callback(Some(FreshPreviewFrame::Paged(projection))).is_break()
+                }) {
+                    return Err(Box::new(api::Error::Cancelled));
+                }
             }
         }
     }
@@ -911,6 +931,28 @@ mod tests {
         sync::{Arc, Mutex},
         time::SystemTime,
     };
+
+    #[tokio::test]
+    async fn preview_deadline_fires_when_the_stream_is_idle_and_prioritizes_ready_events() {
+        let idle = std::future::pending::<Result<u8, api::Error>>();
+        assert_eq!(
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                event_or_preview_deadline(idle, Some(Duration::from_millis(5)))
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+            None
+        );
+        let ready = std::future::ready(Ok::<_, api::Error>(7));
+        assert_eq!(
+            event_or_preview_deadline(ready, Some(Duration::ZERO))
+                .await
+                .unwrap(),
+            Some(7)
+        );
+    }
 
     struct FakeReplay {
         items: Vec<IndexedEntry>,
@@ -1111,6 +1153,54 @@ mod tests {
                 .all(|entry| entry.path.starts_with(&scope))
         );
         assert_eq!(provisional.root().subtree_bytes.apparent, Bytes::Partial(7));
+        use crate::map::MapLayout;
+        let metrics = crate::map::TerminalMetrics::default();
+        let clip = crate::map::CellRect {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 34,
+        };
+        let layout = metrics
+            .treemap()
+            .layout(
+                &provisional,
+                LayoutRequest {
+                    root: provisional.root().id,
+                    metric: ByteMetric::Apparent,
+                    bounds: metrics.bounds(100, 34),
+                },
+            )
+            .unwrap();
+        let terminal = crate::map::TerminalFrame::quantize(
+            &layout,
+            metrics,
+            crate::map::TerminalViewport::new(clip),
+        );
+        let text = crate::map::TerminalText {
+            glyphs: crate::map::Glyphs::Ascii,
+        }
+        .render(&provisional, &layout, &terminal, clip, ByteMetric::Apparent);
+        assert!(
+            text.contains("inside"),
+            "snapshot preview should render its file: {text}"
+        );
+        let rows = crate::map::TerminalText {
+            glyphs: crate::map::Glyphs::Ascii,
+        }
+        .render_map_rows_styled(
+            &provisional,
+            &layout,
+            &terminal,
+            clip,
+            (|_| anstyle::Style::new(), |_| anstyle::Style::new()),
+        );
+        assert_eq!(rows.len(), 34);
+        assert!(rows.iter().any(|row| row.contains("inside")));
+        assert!(
+            rows.iter()
+                .all(|row| !row.contains("Root:") && !row.contains("Area:"))
+        );
         assert!(fresh.totals.finish_batch(256).unwrap());
         let generation = fresh.totals.settled_generation().unwrap();
         let root = fresh
@@ -1150,6 +1240,7 @@ mod tests {
             generation: usize,
             sent: bool,
             stale_page: Arc<AtomicBool>,
+            hold_scan: Arc<AtomicBool>,
         }
         impl Query {
             fn item(&self, name: &str) -> IndexedEntry {
@@ -1212,6 +1303,9 @@ mod tests {
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<IndexedEntry>>> {
                 if self.sent {
+                    if self.hold_scan.load(Ordering::Acquire) {
+                        return Ok(Some(Vec::new()));
+                    }
                     return Ok(None);
                 }
                 self.sent = true;
@@ -1240,14 +1334,17 @@ mod tests {
         let api = api::Api::new(index.clone(), Arc::new(NoRefresh)).unwrap();
         let generation = Arc::new(AtomicUsize::new(0));
         let stale_page = Arc::new(AtomicBool::new(false));
+        let hold_scan = Arc::new(AtomicBool::new(false));
         let supervisor = DirectSupervisor::start(api.clone(), root.clone(), {
             let root = root.clone();
             let generation = generation.clone();
             let stale_page = stale_page.clone();
+            let hold_scan = hold_scan.clone();
             move || {
                 let generation = generation.fetch_add(1, Ordering::AcqRel);
                 let root = root.clone();
                 let stale_page = stale_page.clone();
+                let hold_scan = hold_scan.clone();
                 let (sender, worker) = api::direct_mft::spawn_direct_worker(4, move |requests| {
                     api::direct_mft::serve_direct_requests(
                         &mut Query {
@@ -1255,6 +1352,7 @@ mod tests {
                             generation,
                             sent: false,
                             stale_page,
+                            hold_scan,
                         },
                         requests,
                     );
@@ -1388,6 +1486,210 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+        hold_scan.store(true, Ordering::Release);
+        let saw_live_file = Arc::new(AtomicBool::new(false));
+        let observed = saw_live_file.clone();
+        let live_api = api.clone();
+        let live_root = root.clone();
+        let worker = std::thread::spawn(move || {
+            let tracker = crate::loading::LoadingTracker::new(LoadingKind::RemoteMftRoot);
+            let mut publish = |frame: Option<FreshPreviewFrame>| {
+                if let Some(FreshPreviewFrame::Snapshot(snapshot)) = frame
+                    && snapshot
+                        .entries()
+                        .any(|entry| entry.path.ends_with("fresh"))
+                {
+                    use crate::map::MapLayout;
+                    let metrics = crate::map::TerminalMetrics::default();
+                    let clip = crate::map::CellRect {
+                        left: 0,
+                        top: 0,
+                        right: 100,
+                        bottom: 34,
+                    };
+                    let layout = metrics
+                        .treemap()
+                        .layout(
+                            &snapshot,
+                            LayoutRequest {
+                                root: snapshot.root().id,
+                                metric: ByteMetric::Apparent,
+                                bounds: metrics.bounds(100, 34),
+                            },
+                        )
+                        .unwrap();
+                    let terminal = crate::map::TerminalFrame::quantize(
+                        &layout,
+                        metrics,
+                        crate::map::TerminalViewport::new(clip),
+                    );
+                    let text = crate::map::TerminalText {
+                        glyphs: crate::map::Glyphs::Ascii,
+                    }
+                    .render(
+                        &snapshot,
+                        &layout,
+                        &terminal,
+                        clip,
+                        ByteMetric::Apparent,
+                    );
+                    assert!(
+                        text.contains("fresh"),
+                        "fresh snapshot did not render the file: {text}"
+                    );
+                    observed.store(true, Ordering::Release);
+                }
+                ControlFlow::Continue(())
+            };
+            layout_direct_fresh_with_preview(
+                &api::Client::in_process(live_api),
+                &live_root,
+                &Treemap::with_minimum_footprint(1, 1),
+                DirectMapOptions {
+                    metric: ByteMetric::Apparent,
+                    bounds: LayoutRect {
+                        left: 0.0,
+                        top: 0.0,
+                        right: 40.0,
+                        bottom: 20.0,
+                    },
+                    limits: StagedTreeLimits {
+                        max_children: 10,
+                        max_retained: 10,
+                    },
+                },
+                &tracker,
+                LayoutRect {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 40.0,
+                    bottom: 19.0,
+                },
+                &mut publish,
+            )
+            .map_err(|error| error.to_string())
+        });
+        let live_result = tokio::time::timeout(Duration::from_secs(8), async {
+            while !saw_live_file.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        hold_scan.store(false, Ordering::Release);
+        let completed = tokio::task::spawn_blocking(move || worker.join().unwrap())
+            .await
+            .unwrap();
+        assert!(
+            live_result.is_ok(),
+            "fresh file did not appear before scan completion"
+        );
+        completed.unwrap();
+        // Opt in after building the exact CLI under test. The default unit
+        // test does not assume a binary exists or reuse a potentially stale one.
+        if let Some(binary) = std::env::var_os("ZDIRSTAT_TEST_CLI_BIN") {
+            let listener = api::ListenerConfig {
+                port: 0,
+                ..Default::default()
+            }
+            .bind(api.clone())
+            .await
+            .unwrap();
+            let address = *listener
+                .addresses()
+                .iter()
+                .find(|address| address.is_ipv4())
+                .unwrap();
+            let (stop, shutdown) = tokio::sync::oneshot::channel();
+            let server = tokio::spawn(listener.serve(async {
+                let _ = shutdown.await;
+            }));
+            let previous = generation.load(Ordering::Acquire);
+            let requested = root.clone();
+            let output = tokio::time::timeout(
+                Duration::from_secs(20),
+                tokio::task::spawn_blocking(move || {
+                    std::process::Command::new(binary)
+                        .args([
+                            "--server",
+                            &format!("http://{address}"),
+                            "--indexed",
+                            "--refresh-index",
+                            "--metric",
+                            "apparent",
+                            "--glyphs",
+                            "ascii",
+                        ])
+                        .arg(requested)
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .unwrap()
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "CLI failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                text.contains("fresh"),
+                "CLI did not render fresh data: {text}"
+            );
+            assert!(
+                !text.contains("old"),
+                "CLI rendered old committed data: {text}"
+            );
+            assert_eq!(generation.load(Ordering::Acquire), previous + 1);
+            if let Some(image) = std::env::var_os("ZDIRSTAT_TEST_CLI_SCREENSHOT") {
+                hold_scan.store(true, Ordering::Release);
+                let requested = root.clone();
+                let screenshot_binary = std::env::var_os("ZDIRSTAT_TEST_CLI_BIN").unwrap();
+                let screenshot = tokio::task::spawn_blocking(move || {
+                    std::process::Command::new("uv")
+                        .env("TERM", "xterm")
+                        .args([
+                            "run",
+                            "scripts/conpty-screenshot.py",
+                            "--settle",
+                            "0.01",
+                            "--timeout",
+                            "15",
+                            "--wait-for",
+                            "fresh",
+                            "--output",
+                        ])
+                        .arg(image)
+                        .arg("--")
+                        .arg(screenshot_binary)
+                        .args([
+                            "--server",
+                            &format!("http://{address}"),
+                            "--indexed",
+                            "--refresh-index",
+                            "--metric",
+                            "apparent",
+                            "--glyphs",
+                            "ascii",
+                        ])
+                        .arg(requested)
+                        .output()
+                })
+                .await
+                .unwrap();
+                hold_scan.store(false, Ordering::Release);
+                let screenshot = screenshot.unwrap();
+                assert!(
+                    screenshot.status.success(),
+                    "ConPTY screenshot failed: {}",
+                    String::from_utf8_lossy(&screenshot.stderr)
+                );
+            }
+            let _ = stop.send(());
+            server.await.unwrap().unwrap();
+        }
         stale_page.store(true, Ordering::Release);
         let stale = tokio::time::timeout(Duration::from_secs(10), run(api.clone(), root.clone()))
             .await
