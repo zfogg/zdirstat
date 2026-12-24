@@ -867,6 +867,13 @@ async fn retire_after_direct_traversal(
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[cfg_attr(
+    windows,
+    expect(
+        clippy::too_many_arguments,
+        reason = "root guard and service policy are independent"
+    )
+)]
 fn fallback_to_walk(
     root: &Path,
     api: &Api,
@@ -875,6 +882,7 @@ fn fallback_to_walk(
     on_demand: bool,
     stop: &tokio::sync::watch::Receiver<bool>,
     message: &str,
+    #[cfg(windows)] selection: Option<&api::direct_supervisor::SelectedDirectRoot>,
 ) {
     if *stop.borrow() {
         return;
@@ -885,6 +893,15 @@ fn fallback_to_walk(
                 std::io::ErrorKind::Interrupted,
                 "service stopped",
             ));
+        }
+        #[cfg(windows)]
+        if let Some(selection) = selection {
+            selection.verify_current().map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!("Selected root changed before walk fallback: {error}"),
+                )
+            })?;
         }
         if on_demand {
             walk.add_root_on_demand(root.to_owned())
@@ -958,25 +975,6 @@ pub(super) async fn classify_managed_root(
     #[cfg(windows)]
     let fallback_selection = selected.clone();
     let fallback = |message: String| {
-        #[cfg(windows)]
-        if let Some(selected) = &fallback_selection
-            && let Err(error) = selected.verify_current()
-        {
-            api.managed_progress(
-                &token,
-                api::Progress {
-                    root: root.clone(),
-                    phase: RefreshPhase::Failed,
-                    observed: 0,
-                    issues: 1,
-                    message: Some(format!(
-                        "Selected root changed before walk fallback: {error}"
-                    )),
-                    loading: None,
-                },
-            );
-            return;
-        }
         fallback_to_walk(
             &root,
             &api,
@@ -985,6 +983,8 @@ pub(super) async fn classify_managed_root(
             on_demand,
             &fallback_stop,
             &message,
+            #[cfg(windows)]
+            fallback_selection.as_ref(),
         )
     };
     #[cfg(windows)]
@@ -2026,7 +2026,17 @@ mod tests {
             );
             let (_stop, stopped) = tokio::sync::watch::channel(false);
             let token = api.begin_managed_classification(&root).unwrap();
-            super::fallback_to_walk(&root, &api, &token, &walk, false, &stopped, &message);
+            super::fallback_to_walk(
+                &root,
+                &api,
+                &token,
+                &walk,
+                false,
+                &stopped,
+                &message,
+                #[cfg(windows)]
+                None,
+            );
             assert_eq!(walk.roots(), vec![root]);
         }
     }
