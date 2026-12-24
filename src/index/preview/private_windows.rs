@@ -104,6 +104,44 @@ impl PrivateDirectory {
                 });
             }
             let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && crate::util::elevation::is_elevated()?
+                && ancestors
+                    .last()
+                    .is_some_and(|parent| parent::private_inheritance(parent).unwrap_or(false))
+            {
+                // The pinned parent has only System/Administrators grants and
+                // an inheritable Owner Rights denial. Create an empty child
+                // with that ACL, then verify it before storing any data.
+                match std::fs::create_dir(&path) {
+                    Ok(()) => {
+                        let verified = parent::pin(&path).and_then(|handles| {
+                            if handles.last().is_some_and(|child| {
+                                parent::private_inheritance(child).unwrap_or(false)
+                            }) {
+                                Ok(())
+                            } else {
+                                Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "inherited preview ACL is not private",
+                                ))
+                            }
+                        });
+                        if let Err(error) = verified {
+                            let _ = std::fs::remove_dir(&path);
+                            return Err(stage_error("validate inherited private directory", error));
+                        }
+                        return Ok(Self {
+                            path,
+                            _ancestors: ancestors,
+                        });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(stage_error("create inherited private directory", error));
+                    }
+                }
+            }
             if error.kind() != io::ErrorKind::AlreadyExists {
                 return Err(stage_error("create private directory", error));
             }
@@ -173,9 +211,8 @@ mod tests {
             ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
             SE_FILE_OBJECT, SetSecurityInfo,
         },
-        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, IsWellKnownSid,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
-        WinBuiltinAdministratorsSid,
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSID,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, WRITE_DAC,
@@ -190,109 +227,9 @@ mod tests {
         PrivateDirectory::create(&base).unwrap()
     }
 
-    fn probe_descriptor(parent: &Path, name: &str, sddl: &str) -> io::Result<()> {
-        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
-        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-        // SAFETY: sddl is terminated and descriptor is writable.
-        if unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                SDDL_REVISION_1,
-                &mut descriptor,
-                ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor,
-            bInheritHandle: 0,
-        };
-        let path = parent.join(name);
-        let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // SAFETY: name and attributes are live for the call.
-        let created = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) };
-        let error = (created == 0).then(io::Error::last_os_error);
-        // SAFETY: the descriptor was allocated by Windows.
-        unsafe {
-            LocalFree(descriptor.cast());
-        }
-        if let Some(error) = error {
-            return Err(error);
-        }
-        std::fs::remove_dir(path)
-    }
-
     #[test]
     fn preview_directory_has_private_inheritable_acl_and_is_removed() {
         let parent = fixture();
-        let probe = parent.path().join("inherited-acl-probe");
-        let inherited = std::fs::create_dir(&probe);
-        eprintln!("nested preview inherited-ACL creation: {inherited:?}");
-        if inherited.is_ok() {
-            let validation = parent::pin(&probe);
-            eprintln!(
-                "nested preview inherited-ACL validation: {:?}",
-                validation.as_ref().map(|_| ())
-            );
-            drop(validation);
-            let name: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
-            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
-            // SAFETY: name is terminated and descriptor is a writable out pointer.
-            let status = unsafe {
-                GetNamedSecurityInfoW(
-                    name.as_ptr(),
-                    SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut descriptor,
-                )
-            };
-            assert_eq!(status, 0);
-            let mut text = ptr::null_mut();
-            let mut length = 0u32;
-            // SAFETY: descriptor is live and the output pointers are writable.
-            let converted = unsafe {
-                ConvertSecurityDescriptorToStringSecurityDescriptorW(
-                    descriptor,
-                    SDDL_REVISION_1,
-                    DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
-                    &mut text,
-                    &mut length,
-                )
-            };
-            assert_ne!(converted, 0);
-            // SAFETY: Windows returned a string containing length UTF-16 units.
-            let inherited_sddl = String::from_utf16_lossy(unsafe {
-                std::slice::from_raw_parts(text, length as usize)
-            });
-            eprintln!("nested preview inherited security: {inherited_sddl}");
-            // SAFETY: both allocations were returned by Windows security APIs.
-            unsafe {
-                LocalFree(text.cast());
-                LocalFree(descriptor.cast());
-            }
-            std::fs::remove_dir(&probe).unwrap();
-        }
-        if crate::util::elevation::is_elevated().unwrap() {
-            for (name, descriptor) in [
-                ("probe-owner", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
-                (
-                    "probe-deny",
-                    "D:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
-                ),
-            ] {
-                eprintln!(
-                    "nested preview {name}: {:?}",
-                    probe_descriptor(parent.path(), name, descriptor)
-                );
-            }
-        }
         let private = PrivateDirectory::create(parent.path()).unwrap();
         let path = private.path().to_owned();
         let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -312,12 +249,7 @@ mod tests {
             )
         };
         assert_eq!(status, 0);
-        if crate::util::elevation::is_elevated().unwrap() {
-            assert_ne!(
-                unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) },
-                0
-            );
-        }
+        assert!(!owner.is_null());
         let mut text = ptr::null_mut();
         let mut length = 0u32;
         // SAFETY: descriptor is returned by Windows and the output pointers are writable.
@@ -339,9 +271,13 @@ mod tests {
             LocalFree(text.cast());
             LocalFree(descriptor.cast());
         }
-        assert!(sddl.starts_with("D:P"), "{sddl}");
         if crate::util::elevation::is_elevated().unwrap() {
-            assert!(sddl.contains("(D;OICI;"), "{sddl}");
+            let handles = parent::pin(&path).unwrap();
+            assert!(parent::private_inheritance(handles.last().unwrap()).unwrap());
+            drop(handles);
+            assert!(sddl.contains("(D;OICI"), "{sddl}");
+        } else {
+            assert!(sddl.starts_with("D:P"), "{sddl}");
         }
         assert_eq!(sddl.matches("OICI").count(), 3, "{sddl}");
         for sid in ["OW", "SY", "BA"] {
@@ -404,6 +340,7 @@ mod tests {
             LocalFree(descriptor.cast());
         }
         assert_eq!(status, 0);
+        assert!(!parent::private_inheritance(&file).unwrap());
         drop(file);
         assert_eq!(
             parent::pin(fixture.path()).unwrap_err().kind(),
