@@ -2014,6 +2014,75 @@ fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
     assert!(crate::tui::paged_live::validate_paged_commit(Revision(0), &root, &commit).is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn equivalent_windows_roots_apply_live_changes_and_reject_ambiguous_deltas() {
+    let (_temp, root, index, snapshot) = indexed_tree();
+    let alias = dunce::simplified(&root).to_owned();
+    assert_ne!(root, alias);
+    let read = index.read().unwrap();
+    let directory = read.by_path(&root, &root).unwrap().unwrap();
+    let branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
+    let file = read
+        .by_path(&root, &root.join("branch/file"))
+        .unwrap()
+        .unwrap();
+
+    let mut replica = Replica::default();
+    replica.reset(&alias, response(&snapshot, 1)).unwrap();
+    replica
+        .apply(
+            &alias,
+            commit(&root, 2, vec![EntryDelta::Remove(file.entry.id)]),
+        )
+        .unwrap();
+    assert!(!replica.entries.contains_key(&file.entry.id));
+
+    let mut duplicate = commit(&root, 3, Vec::new());
+    let mut second = duplicate.roots[0].clone();
+    second.root = alias.clone();
+    duplicate.roots.push(second);
+    assert!(replica.apply(&alias, duplicate.clone()).is_err());
+    assert!(
+        crate::tui::paged_live::validate_paged_commit(Revision(2), &alias, &duplicate).is_err()
+    );
+
+    let mut projection = crate::tui::paged_projection::PagedProjection::new(
+        root.clone(),
+        Revision(1),
+        branch.entry.id,
+        vec![file.clone()],
+        vec![directory, branch],
+    )
+    .unwrap();
+    let mut transaction = projection.begin(Revision(2)).unwrap();
+    transaction.begin_root(&alias).unwrap();
+    let mut alias_file = file.clone();
+    alias_file.entry.path = alias.join("branch/file");
+    transaction
+        .push(&EntryDelta::Upsert(Box::new(alias_file)))
+        .unwrap();
+    transaction.end_root().unwrap();
+    transaction.finish().unwrap();
+    assert!(projection.identity_changes().is_empty());
+
+    let mut transaction = projection.begin(Revision(3)).unwrap();
+    transaction.begin_root(&alias).unwrap();
+    transaction
+        .push(&EntryDelta::Remove(file.entry.id))
+        .unwrap();
+    transaction.end_root().unwrap();
+    transaction.finish().unwrap();
+    assert!(projection.entry(file.entry.id).is_none());
+    assert!(projection.page_dirty());
+
+    let mut transaction = projection.begin(Revision(4)).unwrap();
+    transaction.begin_root(&root).unwrap();
+    transaction.end_root().unwrap();
+    assert!(transaction.begin_root(&alias).is_err());
+    assert!(transaction.finish().is_err());
+}
+
 fn indexed_tree() -> (tempfile::TempDir, PathBuf, Index, Snapshot) {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("root/branch")).unwrap();

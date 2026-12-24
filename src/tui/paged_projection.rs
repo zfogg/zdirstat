@@ -393,7 +393,7 @@ impl ProjectionTransaction<'_> {
         {
             return Err(invalid("invalid root boundary"));
         }
-        let key = crate::index::native_path_key(root);
+        let key = crate::index::native_path_key(dunce::simplified(root));
         let bytes = self
             .root_key_bytes
             .checked_add(key.len())
@@ -408,7 +408,7 @@ impl ProjectionTransaction<'_> {
             return Err(invalid("duplicate revision root"));
         }
         self.root_key_bytes = bytes;
-        if root == self.owner.root {
+        if dunce::simplified(root) == dunce::simplified(&self.owner.root) {
             self.metadata_dirty = true;
             self.dirty = true;
         }
@@ -442,7 +442,7 @@ impl ProjectionTransaction<'_> {
             return Err(invalid("duplicate revision entry"));
         }
         if let EntryDelta::Upsert(entry) = delta
-            && (!entry.entry.path.starts_with(root)
+            && (!dunce::simplified(&entry.entry.path).starts_with(dunce::simplified(root))
                 || entry
                     .entry
                     .path
@@ -451,7 +451,7 @@ impl ProjectionTransaction<'_> {
         {
             return Err(invalid("delta is outside root"));
         }
-        if root != &self.owner.root {
+        if dunce::simplified(root) != dunce::simplified(&self.owner.root) {
             return Ok(());
         }
         let Some(tracked) = self.tracked.get_mut(&id) else {
@@ -468,7 +468,8 @@ impl ProjectionTransaction<'_> {
             EntryDelta::Upsert(entry) => {
                 if !same_object(&tracked.identity, &entry.entry) {
                     tracked.replaced = true;
-                } else if tracked.identity.path != entry.entry.path
+                } else if dunce::simplified(&tracked.identity.path)
+                    != dunce::simplified(&entry.entry.path)
                     || tracked.identity.parent != entry.entry.parent
                 {
                     tracked.moved = true;

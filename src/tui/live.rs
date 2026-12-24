@@ -581,7 +581,9 @@ async fn follow(
                         let entries = commit
                             .roots
                             .iter()
-                            .find(|delta| delta.root == root)
+                            .find(|delta| {
+                                dunce::simplified(&delta.root) == dunce::simplified(&root)
+                            })
                             .map(|delta| delta.entries.len());
                         (time::Instant::now(), entries)
                     });
@@ -1002,7 +1004,9 @@ impl Replica {
                 .map(|scan| (scan.entry, scan))
                 .collect();
             let snapshot = data.into_snapshot()?;
-            if snapshot.root().path != root || snapshot.root().kind != EntryKind::Directory {
+            if dunce::simplified(&snapshot.root().path) != dunce::simplified(root)
+                || snapshot.root().kind != EntryKind::Directory
+            {
                 return Err("Snapshot does not match the requested index root".into());
             }
             initialized.root = Some(snapshot.root().id);
@@ -1020,7 +1024,10 @@ impl Replica {
         if self.revision.0.checked_add(1) != Some(commit.revision.0) {
             return Err("Nonconsecutive index revision".into());
         }
-        let mut deltas = commit.roots.into_iter().filter(|delta| delta.root == root);
+        let mut deltas = commit
+            .roots
+            .into_iter()
+            .filter(|delta| dunce::simplified(&delta.root) == dunce::simplified(root));
         if let Some(delta) = deltas.next() {
             if deltas.next().is_some() {
                 return Err("Duplicate root delta in index revision".into());
