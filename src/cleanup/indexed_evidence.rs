@@ -1664,6 +1664,17 @@ impl IndexedEvidence {
     /// review forward: callers must also prove uninterrupted identity history
     /// and fence the new session through every mutation.
     pub fn has_matching_frozen_inventory(&self, candidate: &Self) -> io::Result<bool> {
+        self.has_matching_frozen_inventory_cancellable(candidate, &|| false)
+    }
+
+    /// Compare frozen inventories while allowing the owning worker to stop.
+    /// A match remains insufficient to authorize execution by itself.
+    pub fn has_matching_frozen_inventory_cancellable(
+        &self,
+        candidate: &Self,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<bool> {
+        check_cancelled(cancelled)?;
         if !self.complete() || !candidate.complete() {
             return Err(error("review evidence is incomplete"));
         }
@@ -1684,6 +1695,7 @@ impl IndexedEvidence {
 
         let mut offset = 0u64;
         loop {
+            check_cancelled(cancelled)?;
             let original = self.marks_page(offset, PAGE_LIMIT as u32)?;
             let refreshed = candidate.marks_page(offset, PAGE_LIMIT as u32)?;
             if original.len() != refreshed.len() {
@@ -1696,6 +1708,7 @@ impl IndexedEvidence {
                 break;
             }
             for (a, b) in original.iter().zip(&refreshed) {
+                check_cancelled(cancelled)?;
                 if a.mark.path != b.mark.path
                     || a.mark.object != b.mark.object
                     || a.mark.kind != b.mark.kind
@@ -1706,12 +1719,16 @@ impl IndexedEvidence {
                         .zip(b.indexed.as_ref())
                         .is_some_and(|(a, b)| same_frozen_member(a, b))
                     || a.ancestry.len() != b.ancestry.len()
-                    || !a.ancestry.iter().zip(&b.ancestry).all(|(a, b)| {
-                        a.direct_coverage == b.direct_coverage
-                            && same_frozen_ancestor(&a.entry, &b.entry)
-                    })
                 {
                     return Ok(false);
+                }
+                for (a, b) in a.ancestry.iter().zip(&b.ancestry) {
+                    check_cancelled(cancelled)?;
+                    if a.direct_coverage != b.direct_coverage
+                        || !same_frozen_ancestor(&a.entry, &b.entry)
+                    {
+                        return Ok(false);
+                    }
                 }
             }
             offset = offset
@@ -1721,20 +1738,21 @@ impl IndexedEvidence {
 
         let mut after = None;
         loop {
+            check_cancelled(cancelled)?;
             let original = self.inventory_page(after, PAGE_LIMIT as u32)?;
             let refreshed = candidate.inventory_page(after, PAGE_LIMIT as u32)?;
             if original.len() != refreshed.len() {
                 return Ok(false);
             }
             if original.is_empty() {
+                check_cancelled(cancelled)?;
                 return Ok(true);
             }
-            if original
-                .iter()
-                .zip(&refreshed)
-                .any(|(a, b)| a.owner != b.owner || !same_frozen_member(&a.indexed, &b.indexed))
-            {
-                return Ok(false);
+            for (a, b) in original.iter().zip(&refreshed) {
+                check_cancelled(cancelled)?;
+                if a.owner != b.owner || !same_frozen_member(&a.indexed, &b.indexed) {
+                    return Ok(false);
+                }
             }
             after = original.last().map(|entry| entry.indexed.entry.id);
         }

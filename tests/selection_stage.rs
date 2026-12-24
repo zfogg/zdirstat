@@ -88,6 +88,16 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
     let unrelated = capture(&index, temp.path(), &root, &marks, None);
     assert!(original.has_matching_frozen_inventory(&unrelated).unwrap());
     assert!(!unrelated.has_matching_frozen_inventory(&original).unwrap());
+    let polls = std::cell::Cell::new(0);
+    let interrupted = original
+        .has_matching_frozen_inventory_cancellable(&unrelated, &|| {
+            let next = polls.get() + 1;
+            polls.set(next);
+            next == 30
+        })
+        .unwrap_err();
+    assert_eq!(interrupted.kind(), std::io::ErrorKind::Interrupted);
+    assert_eq!(polls.get(), 30);
     let different_identity = capture(
         &index,
         temp.path(),
