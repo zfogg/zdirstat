@@ -7,13 +7,112 @@ use super::{ntfs, *};
 
 #[cfg(windows)]
 fn require_windows_root_volume_binding() -> io::Result<()> {
-    // The native root and raw volume currently open independently. Serial and
-    // record IDs can be identical on cloned volumes, so they cannot prove
-    // that a drive remap did not substitute a different source.
+    // The handle-based proof below has not yet been validated against a raw
+    // volume and cloned/remapped devices. Serial and record IDs alone cannot
+    // distinguish cloned volumes, so do not enable the provider yet.
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "NTFS root-to-volume identity cannot be verified",
     ))
+}
+
+#[cfg(windows)]
+fn windows_device_path(file: &std::fs::File) -> io::Result<Vec<u16>> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_NT,
+    };
+    let mut path = vec![0u16; 512];
+    loop {
+        // SAFETY: file owns a live handle and path is writable for its length.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle(),
+                path.as_mut_ptr(),
+                path.len() as u32,
+                FILE_NAME_NORMALIZED | VOLUME_NAME_NT,
+            )
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < path.len() {
+            path.truncate(length);
+            if !path.starts_with(&"\\Device\\".encode_utf16().collect::<Vec<_>>()) {
+                return Err(io::Error::other("NTFS root device path is ambiguous"));
+            }
+            return Ok(path);
+        }
+        if length > 32768 {
+            return Err(io::Error::other("NTFS root device path is too long"));
+        }
+        path.resize(length + 1, 0);
+    }
+}
+
+#[cfg(windows)]
+fn verify_windows_root_volume(
+    volume: &impl std::os::windows::io::AsHandle,
+    root: &std::fs::File,
+    expected: ObjectId,
+) -> io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_DESCRIPTOR,
+            FILE_ID_DESCRIPTOR_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdType,
+            OpenFileById,
+        },
+    };
+    let id = u64::try_from(expected.file).map_err(io::Error::other)?;
+    let descriptor = FILE_ID_DESCRIPTOR {
+        dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
+        Type: FileIdType,
+        Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: id as i64 },
+    };
+    let hint = volume.as_handle();
+    // SAFETY: hint and descriptor remain live for the call; a successful
+    // handle is transferred exactly once into File below.
+    let raw = unsafe {
+        OpenFileById(
+            hint.as_raw_handle(),
+            &descriptor,
+            0x80,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: OpenFileById returned a uniquely owned, valid handle.
+    let opened = unsafe { std::fs::File::from_raw_handle(raw) };
+    if native::file_identity(root)? != Some(expected)
+        || native::file_identity(&opened)? != Some(expected)
+        || !opened.metadata()?.is_dir()
+        || windows_device_path(root)? != windows_device_path(&opened)?
+    {
+        return Err(io::Error::other("NTFS root and volume identities disagree"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn verify_windows_root_path(
+    root: &std::fs::File,
+    path: &Path,
+    expected: ObjectId,
+) -> io::Result<()> {
+    let current = native::open_mft_root(path)?;
+    let (observation, _) = native::observe_mft_root(path, &current)?;
+    if observation.object != Some(expected)
+        || windows_device_path(root)? != windows_device_path(&current)?
+    {
+        return Err(io::Error::other("NTFS scan root changed"));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -407,6 +506,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn root_device_proof_rejects_a_different_file_reference() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = native::open_mft_root(temp.path()).unwrap();
+        let (observed, issues) = native::observe_mft_root(temp.path(), &root).unwrap();
+        assert!(issues.is_empty());
+        let object = observed.object.unwrap();
+        verify_windows_root_volume(&root, &root, object).unwrap();
+        let other = ObjectId {
+            file: object.file ^ 1,
+            ..object
+        };
+        assert!(verify_windows_root_volume(&root, &root, other).is_err());
+    }
+
+    #[test]
+    fn root_device_proof_rejects_renamed_or_replaced_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("root");
+        std::fs::create_dir(&path).unwrap();
+        let root = native::open_mft_root(&path).unwrap();
+        let expected = native::observe_mft_root(&path, &root)
+            .unwrap()
+            .0
+            .object
+            .unwrap();
+        verify_windows_root_path(&root, &path, expected).unwrap();
+        std::fs::rename(&path, temp.path().join("moved")).unwrap();
+        assert!(verify_windows_root_path(&root, &path, expected).is_err());
+        std::fs::create_dir(&path).unwrap();
+        assert!(verify_windows_root_path(&root, &path, expected).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_ROOT and raw NTFS volume access"]
+    fn live_root_device_proof_matches_pinned_volume() {
+        let root_path = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_ROOT").unwrap());
+        let root = native::open_mft_root(&root_path).unwrap();
+        let (observation, _) = native::observe_mft_root(&root_path, &root).unwrap();
+        let volume = volume_for(&root_path).unwrap();
+        let pinned = volume.pinned_source().unwrap().open().unwrap();
+        verify_windows_root_volume(&pinned, &root, observation.object.unwrap()).unwrap();
+    }
+
+    #[test]
     fn unproven_windows_root_volume_binding_fails_closed() {
         assert_eq!(
             require_windows_root_volume_binding().unwrap_err().kind(),
@@ -671,6 +814,11 @@ pub(super) fn scan(
             "previous snapshot is for a different scan root",
         ));
     }
+    #[cfg(windows)]
+    let retained_root = native::open_mft_root(&root)?;
+    #[cfg(windows)]
+    let (root_observation, root_issues) = native::observe_mft_root(&root, &retained_root)?;
+    #[cfg(not(windows))]
     let (root_observation, root_issues) = native::observe(&root)?;
     if root_observation.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root is not a directory"));
@@ -680,6 +828,8 @@ pub(super) fn scan(
         .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
     let root_record = (root_object.file as u64) & 0x0000_ffff_ffff_ffff;
     let volume = volume_for(&root).map_err(io::Error::other)?;
+    #[cfg(windows)]
+    verify_windows_root_volume(&volume, &retained_root, root_object)?;
     let scoped = root_record != 5;
     #[cfg(not(windows))]
     let mut scoped_reader = if scoped {
@@ -756,7 +906,7 @@ pub(super) fn scan(
             }
         }
         #[cfg(windows)]
-        return scan_bulk_compact(
+        let tree = scan_bulk_compact(
             &root,
             root_object,
             root_observation,
@@ -767,7 +917,12 @@ pub(super) fn scan(
             previous,
             started,
             &mut on_event,
-        );
+        )?;
+        #[cfg(windows)]
+        {
+            verify_windows_root_path(&retained_root, &root, root_object)?;
+            return Ok(tree);
+        }
         #[cfg(not(windows))]
         unreachable!("bulk MFT scanning is only selected on Windows");
     } else if scoped {
@@ -858,7 +1013,7 @@ pub(super) fn scan(
             }
             Ok(candidate)
         };
-        return scan_scoped(
+        let tree = scan_scoped(
             index,
             &root,
             expected_reference,
@@ -870,7 +1025,10 @@ pub(super) fn scan(
             workers.get(),
             open_verified,
             &mut on_event,
-        );
+        )?;
+        #[cfg(windows)]
+        verify_windows_root_path(&retained_root, &root, root_object)?;
+        return Ok(tree);
     } else {
         let records = ntfs::read_records_cancellable(&mft, workers, |processed, total| {
             on_event(ScanEvent::MftProgress {
@@ -1358,6 +1516,11 @@ pub(super) fn scan_staged(
 
     let started_at = SystemTime::now();
     let root = absolute_root(root)?;
+    #[cfg(windows)]
+    let retained_root = native::open_mft_root(&root)?;
+    #[cfg(windows)]
+    let (root_observation, root_issues) = native::observe_mft_root(&root, &retained_root)?;
+    #[cfg(not(windows))]
     let (root_observation, root_issues) = native::observe(&root)?;
     if root_observation.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root is not a directory"));
@@ -1367,6 +1530,8 @@ pub(super) fn scan_staged(
         .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
     let root_number = (root_object.file as u64) & 0x0000_ffff_ffff_ffff;
     let volume = volume_for(&root).map_err(io::Error::other)?;
+    #[cfg(windows)]
+    verify_windows_root_volume(&volume, &retained_root, root_object)?;
     let mut staged = MftStage::new(staging_directory)?;
     let mut incomplete = false;
     let mut scoped_problem = None;
@@ -1740,6 +1905,8 @@ pub(super) fn scan_staged(
         ));
     }
     let finished_at = SystemTime::now();
+    #[cfg(windows)]
+    verify_windows_root_path(&retained_root, &root, root_object)?;
     Ok(StagedScan {
         stage: scan.stage.take().expect("MFT disk stage"),
         issues: scan.issues,
