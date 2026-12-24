@@ -106,8 +106,8 @@ deletion. Use a disposable indexed root containing `sample.txt`; the test create
 and removes `managed-live-update.bin` and `managed-live-renamed.bin` and refuses
 to overwrite an existing file.
 Add `--cleanup` to create a unique disposable selection under that root, mark a
-directory and two file-type cohorts, and exercise a frozen Trash review against
-a later indexed file. The selected test files are moved to the OS Trash/Recycle
+directory, a separate file and three file-type cohorts (including an overlap),
+and exercise a frozen Trash review against a later indexed file. The selected test files are moved to the OS Trash/Recycle
 Bin. For an isolated foreground-service fixture, run
 `uv run tests/managed_cleanup_local_smoke.py BINARY`. The requested frozen-review
 behavior currently fails when the late file advances the indexed revision; add

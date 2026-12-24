@@ -142,18 +142,26 @@ def cleanup_review(binary, endpoint, root):
     extensions ensure no unrelated files in the service root join a cohort.
     """
     token = uuid.uuid4().hex[:6]
-    ext_a, ext_b = "za" + token, "zb" + token
+    ext_a, ext_b, ext_c = (prefix + token for prefix in ("za", "zb", "zc"))
     with tempfile.TemporaryDirectory(prefix="zdirstat-review-", dir=root) as temp:
         fixture = pathlib.Path(temp)
         folder = fixture / ("review-" + token)
         folder.mkdir()
-        (folder / "nested.bin").write_bytes(b"folder" * 128)
+        nested = folder / ("nested." + ext_a)
+        nested.write_bytes(b"folder" * 128)
+        left, right = fixture / "left", fixture / "right"
+        left.mkdir()
+        right.mkdir()
         first = fixture / ("first." + ext_a)
-        second = fixture / ("second." + ext_b)
+        second = left / ("second." + ext_b)
+        third = right / ("third." + ext_c)
+        solo = fixture / ("solo-" + token + ".single")
         late = fixture / ("late." + ext_a)
         control = fixture / "control.keep"
         first.write_bytes(b"a" * 512)
         second.write_bytes(b"b" * 256)
+        third.write_bytes(b"c" * 128)
+        solo.write_bytes(b"solo")
         control.write_bytes(b"control")
 
         def decode_path(value):
@@ -232,7 +240,9 @@ def cleanup_review(binary, endpoint, root):
         )
         with urllib.request.urlopen(refresh, timeout=5) as response:
             response.read()
-        wait_indexed((folder, first, second, control), "review fixtures")
+        wait_indexed(
+            (folder, nested, first, second, third, solo, control), "review fixtures"
+        )
         terminal = spawn_terminal(
             [
                 str(binary),
@@ -304,10 +314,26 @@ def cleanup_review(binary, endpoint, root):
                     for line in text.splitlines()
                 ),
             )
+            send("c/" + solo.name + "\r")
+            wait_for(
+                "separate file selected in Tree",
+                lambda text: any(
+                    line.lstrip().startswith(">") and solo.name in line
+                    for line in text.splitlines()
+                ),
+            )
+            send(" ")
+            wait_for(
+                "separate file marked in Tree",
+                lambda text: any(
+                    line.lstrip().startswith(">*") and solo.name in line
+                    for line in text.splitlines()
+                ),
+            )
             send("\x1bOQ")  # Hide Tree so the Types labels have room.
             send("\x1bOR")  # F3: Types
             wait_for("Types panel", lambda text: "File types" in text)
-            for extension in (ext_a, ext_b):
+            for extension in (ext_a, ext_b, ext_c):
                 send("/" + extension + "\r")
                 wait_for(
                     "type selected " + extension,
@@ -316,20 +342,33 @@ def cleanup_review(binary, endpoint, root):
                         for line in text.splitlines()
                     ),
                 )
-                send(" ")
-                wait_for(
-                    "type marked " + extension,
-                    lambda text: any(
-                        line.lstrip().startswith(">*") and extension in line
-                        for line in text.splitlines()
-                    ),
-                )
-                send("c")  # clear the type search and wait for both rows
+                for attempt in range(3):
+                    send(" ")
+                    try:
+                        wait_for(
+                            "type marked " + extension,
+                            lambda text: any(
+                                line.lstrip().startswith(">*") and extension in line
+                                for line in text.splitlines()
+                            ),
+                            timeout=3,
+                        )
+                        break
+                    except TimeoutError:
+                        visible = "\n".join(screen.display)
+                        if attempt == 2 or not any(
+                            line.lstrip().startswith("> ") and extension in line
+                            for line in visible.splitlines()
+                        ):
+                            raise
+                send("c")  # clear the type search and wait for all rows
                 wait_for(
                     "unfiltered Types rows",
-                    lambda text: ext_a in text and ext_b in text,
+                    lambda text: all(
+                        extension in text for extension in (ext_a, ext_b, ext_c)
+                    ),
                 )
-            wait_for("both type marks", lambda text: "2 marked" in text)
+            wait_for("all type marks", lambda text: "3 marked" in text)
             send("\x1b[3~")  # Delete: Trash review
             review = wait_for(
                 "Trash review",
@@ -343,11 +382,11 @@ def cleanup_review(binary, endpoint, root):
                 raise AssertionError(
                     "the reviewed selection is not executable:\n" + review
                 )
-            if "3 targets" not in review:
+            if "5 targets" not in review:
                 raise AssertionError(
-                    "expected exactly three reviewed targets:\n" + review
+                    "expected exactly five reviewed targets:\n" + review
                 )
-            for expected in (folder.name, "first.", "second."):
+            for expected in (folder.name, "first.", "second.", "third.", solo.name):
                 if expected not in review:
                     raise AssertionError(
                         f"missing reviewed target {expected}:\n{review}"
@@ -368,9 +407,11 @@ def cleanup_review(binary, endpoint, root):
                 if "--expect-frozen-block" in sys.argv[4:]:
                     if (
                         not folder.is_dir()
-                        or (folder / "nested.bin").read_bytes() != b"folder" * 128
+                        or nested.read_bytes() != b"folder" * 128
                         or first.read_bytes() != b"a" * 512
                         or second.read_bytes() != b"b" * 256
+                        or third.read_bytes() != b"c" * 128
+                        or solo.read_bytes() != b"solo"
                         or late.read_bytes() != b"late file created after review"
                         or control.read_bytes() != b"control"
                     ):
@@ -393,7 +434,11 @@ def cleanup_review(binary, endpoint, root):
             results = wait_for(
                 "cleanup results", lambda text: "Trashed" in text, timeout=45
             )
-            remaining = [str(path) for path in (folder, first, second) if path.exists()]
+            remaining = [
+                str(path)
+                for path in (folder, first, second, third, solo)
+                if path.exists()
+            ]
             if remaining:
                 raise AssertionError(
                     f"reviewed targets remained: {remaining}\n{results}"
@@ -401,7 +446,9 @@ def cleanup_review(binary, endpoint, root):
             if not late.is_file() or not control.is_file():
                 raise AssertionError("an unreviewed file was removed")
             wait_indexed(
-                (late, control), "cleanup refresh", absent=(folder, first, second)
+                (late, control),
+                "cleanup refresh",
+                absent=(folder, first, second, third, solo),
             )
             send("\x1b")
             wait_for("review closed", lambda text: "File types" in text)
