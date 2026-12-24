@@ -941,6 +941,40 @@ mod tests {
                 .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
         );
 
+        // Change the shared sparse object after its initial MFT read. The
+        // common evidence helper must reject the stale record shared by both
+        // hard-link paths; collectors propagate this error as scan failure.
+        let sparse_path = accounting.join("sparse.bin");
+        let sparse_alias = accounting.join("sparse-alias.bin");
+        let sparse_object = native::observe(&sparse_path).unwrap().0.object.unwrap();
+        assert_eq!(
+            native::observe(&sparse_alias).unwrap().0.object,
+            Some(sparse_object)
+        );
+        let raw_mft = first_volume.raw_mft().unwrap();
+        let options = ntfs_mft::MftStreamOptions::new(raw_mft.file_record_size())
+            .unwrap()
+            .resolve_extensions(true);
+        let mut stream =
+            ntfs_mft::MftStream::from_reader(raw_mft.byte_reader().unwrap(), options).unwrap();
+        let reference = u64::try_from(sparse_object.file).unwrap();
+        let old = stream
+            .read_record(reference & 0x0000_ffff_ffff_ffff)
+            .unwrap();
+        assert_eq!(old.entry.file_reference.get(), reference);
+        assert!(old.entry.is_sparse);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sparse_alias)
+            .unwrap();
+        file.set_len(4 * 1024 * 1024 + 1).unwrap();
+        file.sync_all().unwrap();
+        let mut inspector = None;
+        let error =
+            super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector)
+                .unwrap_err();
+        assert!(error.to_string().contains("changed during verification"));
+
         let first_device = device_for_immediate_child(&first_root).unwrap();
         let second_device = device_for_immediate_child(&second_root).unwrap();
         assert_ne!(first_device, second_device);

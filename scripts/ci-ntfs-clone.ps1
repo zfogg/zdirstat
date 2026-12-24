@@ -91,6 +91,7 @@ try {
         $null = $sparseStream.Seek(2MB, [IO.SeekOrigin]::Begin)
         $sparseStream.WriteByte(42)
     } finally { $sparseStream.Dispose() }
+    $null = New-Item -ItemType HardLink -Path (Join-Path $accounting 'sparse-alias.bin') -Target $sparse -ErrorAction Stop
     $compressed = Join-Path $accounting 'compressed.bin'
     [IO.File]::WriteAllBytes($compressed, [byte[]]::new(128KB))
     & compact.exe /c /i $compressed
