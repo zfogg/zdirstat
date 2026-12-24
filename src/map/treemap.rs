@@ -327,22 +327,65 @@ pub(super) fn amount(bytes: Bytes) -> u64 {
     }
 }
 
-fn sum_bytes(values: impl Iterator<Item = Bytes>) -> Bytes {
-    let mut sum = 0u64;
-    let mut complete = true;
-    let mut measured = false;
-    for value in values {
-        let (total, overflow) = sum.overflowing_add(amount(value));
-        sum = if overflow { u64::MAX } else { total };
-        complete &= !overflow && matches!(value, Bytes::Known(_));
-        measured |= value != Bytes::Unknown;
+struct ByteSum {
+    sum: u64,
+    complete: bool,
+    measured: bool,
+}
+
+impl Default for ByteSum {
+    fn default() -> Self {
+        Self {
+            sum: 0,
+            complete: true,
+            measured: false,
+        }
     }
-    if complete {
-        Bytes::Known(sum)
-    } else if measured {
-        Bytes::Partial(sum)
-    } else {
-        Bytes::Unknown
+}
+
+impl ByteSum {
+    fn push(&mut self, value: Bytes) {
+        let (total, overflow) = self.sum.overflowing_add(amount(value));
+        self.sum = if overflow { u64::MAX } else { total };
+        self.complete &= !overflow && matches!(value, Bytes::Known(_));
+        self.measured |= value != Bytes::Unknown;
+    }
+
+    fn finish(&self) -> Bytes {
+        if self.complete {
+            Bytes::Known(self.sum)
+        } else if self.measured {
+            Bytes::Partial(self.sum)
+        } else {
+            Bytes::Unknown
+        }
+    }
+}
+
+fn sum_bytes(values: impl Iterator<Item = Bytes>) -> Bytes {
+    let mut sum = ByteSum::default();
+    for value in values {
+        sum.push(value);
+    }
+    sum.finish()
+}
+
+/// Aggregates already ordered group members without retaining their IDs.
+/// The first member is the same stable anchor used by the interactive map.
+#[derive(Default)]
+struct GroupSummary {
+    anchor: Option<EntryId>,
+    count: usize,
+    area_weight: u128,
+    weight: ByteSum,
+}
+
+impl GroupSummary {
+    fn push(&mut self, id: EntryId, weight: Bytes) {
+        self.anchor.get_or_insert(id);
+        self.count += 1;
+        self.area_weight += u128::from(amount(weight));
+        self.weight.push(weight);
     }
 }
 
@@ -353,6 +396,7 @@ struct Part {
     weight: Bytes,
     area_weight: u128,
     members: Vec<EntryId>,
+    member_count: usize,
 }
 
 fn pack(mut parts: &[Part], mut rect: LayoutRect, mut total: u128) -> Vec<LayoutRect> {
@@ -450,30 +494,29 @@ impl Siblings<'_> {
                     weight,
                     area_weight: u128::from(amount(weight)),
                     members: Vec::new(),
+                    member_count: 0,
                 }
             })
             .collect();
         let rest = &self.entries[standalone..];
-        let area_weight = rest
-            .iter()
-            .map(|entry| u128::from(amount(entry.subtree_bytes.get(self.metric))))
-            .sum();
-        if area_weight > 0 {
+        let mut summary = GroupSummary::default();
+        for entry in rest {
+            summary.push(entry.id, entry.subtree_bytes.get(self.metric));
+        }
+        if summary.area_weight > 0 {
             parts.push(Part {
-                id: Some(if rest.len() == 1 {
-                    TileId::Entry(rest[0].id)
+                id: Some(if summary.count == 1 {
+                    TileId::Entry(summary.anchor.expect("nonempty group"))
                 } else {
                     TileId::Group(GroupId {
                         parent: self.parent,
-                        anchor: rest[0].id,
+                        anchor: summary.anchor.expect("nonempty group"),
                     })
                 }),
-                weight: sum_bytes(
-                    rest.iter()
-                        .map(|entry| entry.subtree_bytes.get(self.metric)),
-                ),
-                area_weight,
-                members: if rest.len() == 1 {
+                weight: summary.weight.finish(),
+                area_weight: summary.area_weight,
+                member_count: if summary.count == 1 { 0 } else { summary.count },
+                members: if summary.count == 1 {
                     Vec::new()
                 } else {
                     rest.iter().map(|entry| entry.id).collect()
@@ -486,6 +529,7 @@ impl Siblings<'_> {
                 weight: Bytes::Known(self.overhead),
                 area_weight: self.overhead.into(),
                 members: Vec::new(),
+                member_count: 0,
             });
         }
         parts
@@ -664,7 +708,7 @@ impl Treemap {
                             weight: part.weight,
                             age: tree.age(age_id, &part.members).age,
                             style: StyleRole::SiblingGroup(sibling_group),
-                            member_count: part.members.len(),
+                            member_count: part.member_count,
                             members: part.members,
                         })
                     }));
@@ -681,6 +725,22 @@ mod lazy_age_tests {
     use super::*;
     use crate::snapshot::{ByteAttribution, IndexedAge, SnapshotTimes};
     use std::time::SystemTime;
+
+    #[test]
+    fn streamed_group_summary_preserves_anchor_and_partial_overflow() {
+        let mut group = GroupSummary::default();
+        group.push(EntryId(7), Bytes::Known(u64::MAX));
+        group.push(EntryId(2), Bytes::Unknown);
+        group.push(EntryId(9), Bytes::Known(3));
+        assert_eq!(group.anchor, Some(EntryId(7)));
+        assert_eq!(group.count, 3);
+        assert_eq!(group.area_weight, u128::from(u64::MAX) + 3);
+        assert_eq!(group.weight.finish(), Bytes::Partial(u64::MAX));
+
+        let mut unknown = GroupSummary::default();
+        unknown.push(EntryId(3), Bytes::Unknown);
+        assert_eq!(unknown.weight.finish(), Bytes::Unknown);
+    }
 
     #[test]
     fn indexed_age_does_not_force_unvisited_descendant_summaries() {
