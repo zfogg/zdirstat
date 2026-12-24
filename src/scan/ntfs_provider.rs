@@ -1362,6 +1362,14 @@ mod tests {
             .unwrap();
         file.set_len(4 * 1024 * 1024 + 1).unwrap();
         file.sync_all().unwrap();
+        // NTFS can defer publishing file metadata while a writer remains
+        // open. Close the writer before comparing a new raw record and prove
+        // that the fixture mutation is visible through the filesystem API.
+        drop(file);
+        assert_eq!(
+            std::fs::metadata(&sparse_path).unwrap().len(),
+            4 * 1024 * 1024 + 1
+        );
         let mut inspector = None;
         let error =
             super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector)
