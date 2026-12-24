@@ -1101,12 +1101,15 @@ mod tests {
         let alias_path = PathBuf::from(format!("{letter}:\\fixture"));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             alias.push(first_device.clone()).unwrap();
-            assert_eq!(query_dos_device(&name).unwrap(), Some(first_device));
+            assert_eq!(query_dos_device(&name).unwrap(), Some(first_device.clone()));
             verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
             alias.remove_last().unwrap();
             assert!(query_dos_device(&name).unwrap().is_none());
             alias.push(second_device.clone()).unwrap();
-            assert_eq!(query_dos_device(&name).unwrap(), Some(second_device));
+            assert_eq!(
+                query_dos_device(&name).unwrap(),
+                Some(second_device.clone())
+            );
             let remapped = native::open_mft_root(&alias_path).unwrap();
             assert_eq!(
                 native::file_identity(&remapped).unwrap(),
