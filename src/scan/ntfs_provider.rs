@@ -1920,6 +1920,60 @@ mod tests {
             evidence.changed_or_unreadable,
             "reopened volume did not detect the ordinary-file change"
         );
+        let old_evidence = super::ntfs::MftEvidence {
+            metadata: Some(before.metadata),
+            changed_or_unreadable: false,
+            physical_allocation: None,
+        };
+        let error = super::ntfs::verify_fresh_bulk_records(
+            &raw_mft,
+            std::slice::from_ref(&before.entry),
+            std::slice::from_ref(&old_evidence),
+            || ControlFlow::Continue(()),
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("changed during fresh verification"),
+            "{error}"
+        );
+        let current_evidence = inspector.inspect(&current);
+        assert!(!current_evidence.changed_or_unreadable);
+        super::ntfs::verify_fresh_bulk_records(
+            &fresh,
+            std::slice::from_ref(&current),
+            std::slice::from_ref(&current_evidence),
+            || ControlFlow::Continue(()),
+        )
+        .unwrap();
+        assert_eq!(
+            super::ntfs::verify_fresh_bulk_records(&fresh, &[], &[], || ControlFlow::Break(()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted,
+        );
+        let many_records = vec![current.clone(); 129];
+        let many_evidence: Vec<_> = (0..many_records.len())
+            .map(|_| super::ntfs::MftEvidence {
+                metadata: current_evidence.metadata,
+                changed_or_unreadable: false,
+                physical_allocation: None,
+            })
+            .collect();
+        let calls = std::cell::Cell::new(0);
+        let cancelled =
+            super::ntfs::verify_fresh_bulk_records(&fresh, &many_records, &many_evidence, || {
+                calls.set(calls.get() + 1);
+                if calls.get() == 3 {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(calls.get(), 3);
     }
 
     #[test]

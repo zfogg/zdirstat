@@ -357,19 +357,7 @@ impl MftInspector {
         match self.stream.read_record(entry.record_number) {
             Ok(inspected) => {
                 let current = &inspected.entry;
-                let changed = entry.file_reference != current.file_reference
-                    || entry.is_used != current.is_used
-                    || entry.is_directory != current.is_directory
-                    || entry.is_reparse_point != current.is_reparse_point
-                    || entry.is_sparse != current.is_sparse
-                    || entry.is_compressed != current.is_compressed
-                    || entry.is_resident != current.is_resident
-                    || entry.real_size != current.real_size
-                    || entry.allocated_size != current.allocated_size
-                    || entry.si_modified != current.si_modified
-                    || entry.si_mft_modified != current.si_mft_modified
-                    || entry.hard_link_count != current.hard_link_count
-                    || !same_names(entry, current);
+                let changed = !same_record(entry, current);
                 let physical_allocation = if !changed
                     && (entry.is_sparse || entry.is_compressed)
                     && matches!(
@@ -402,6 +390,112 @@ impl MftInspector {
     }
 }
 
+fn same_record(entry: &RawMftEntry, current: &RawMftEntry) -> bool {
+    entry.file_reference == current.file_reference
+        && entry.is_used == current.is_used
+        && entry.is_directory == current.is_directory
+        && entry.is_reparse_point == current.is_reparse_point
+        && entry.reparse_tag == current.reparse_tag
+        && entry.is_sparse == current.is_sparse
+        && entry.is_compressed == current.is_compressed
+        && entry.is_resident == current.is_resident
+        && entry.has_unnamed_data == current.has_unnamed_data
+        && entry.real_size == current.real_size
+        && entry.allocated_size == current.allocated_size
+        && entry.si_modified == current.si_modified
+        && entry.si_created == current.si_created
+        && entry.si_mft_modified == current.si_mft_modified
+        && entry.hard_link_count == current.hard_link_count
+        && same_names(entry, current)
+}
+
+/// Recheck an already collected bulk generation through one newly opened
+/// volume object. This detects changes to returned base records; it does not
+/// prove that the allocation bitmap or directory traversal missed no entries.
+#[cfg(windows)]
+pub(super) fn verify_fresh_bulk_records(
+    mft: &RawMft<'_>,
+    entries: &[RawMftEntry],
+    evidence: &[MftEvidence],
+    mut progress: impl FnMut() -> std::ops::ControlFlow<()>,
+) -> io::Result<()> {
+    if entries.len() != evidence.len() {
+        return Err(io::Error::other("NTFS record evidence count changed"));
+    }
+    if progress().is_break() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    let volume = mft.reopen_volume_object().map_err(io::Error::other)?;
+    let fresh = volume.raw_mft().map_err(io::Error::other)?;
+    if fresh.volume_serial() != mft.volume_serial()
+        || fresh.file_record_size() != mft.file_record_size()
+        || fresh.cluster_size() != mft.cluster_size()
+        || fresh.record_count() != mft.record_count()
+    {
+        return Err(io::Error::other("reopened NTFS volume geometry changed"));
+    }
+    let buffer = NonZeroUsize::new(4 * 1024 * 1024).unwrap();
+    let reader = fresh
+        .byte_reader_with_buffer_size(buffer)
+        .map_err(io::Error::other)?;
+    let options = ntfs_mft::MftStreamOptions::new(fresh.file_record_size())
+        .map_err(io::Error::other)?
+        .resolve_extensions(true);
+    let mut stream = ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?;
+    for (index, (entry, original)) in entries.iter().zip(evidence).enumerate() {
+        if index % 128 == 0 && progress().is_break() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "filesystem scan cancelled",
+            ));
+        }
+        if fresh.bitmap_usage(entry.record_number) != Some(true) {
+            return Err(io::Error::other(
+                "NTFS record allocation changed during verification",
+            ));
+        }
+        let current = stream
+            .read_record(entry.record_number)
+            .map_err(io::Error::other)?;
+        let Some(metadata) = original.metadata else {
+            return Err(io::Error::other(
+                "NTFS record metadata unavailable during verification",
+            ));
+        };
+        if !same_record(entry, &current.entry) || !metadata_preserved(metadata, current.metadata) {
+            return Err(io::Error::other(
+                "NTFS record changed during fresh verification",
+            ));
+        }
+    }
+    if progress().is_break() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn metadata_preserved(old: ntfs_mft::MftMetadata, new: ntfs_mft::MftMetadata) -> bool {
+    use ntfs_mft::MftFieldState;
+    fn preserves(old: MftFieldState, new: MftFieldState) -> bool {
+        match old {
+            MftFieldState::Present { complete: true } | MftFieldState::Absent => old == new,
+            _ => true,
+        }
+    }
+    preserves(old.standard_information, new.standard_information)
+        && preserves(old.file_names, new.file_names)
+        && preserves(old.unnamed_data, new.unnamed_data)
+        && preserves(old.alternate_data_streams, new.alternate_data_streams)
+        && preserves(old.reparse_point, new.reparse_point)
+}
+
 fn names(entry: &RawMftEntry) -> HashSet<(u64, &ntfs_mft::NtfsName)> {
     let mut names: HashSet<_> = entry
         .links
@@ -409,7 +503,7 @@ fn names(entry: &RawMftEntry) -> HashSet<(u64, &ntfs_mft::NtfsName)> {
         .filter(|link| link.namespace != ntfs_mft::FileNameNamespace::Dos)
         .map(|link| (link.parent_reference.get(), &link.file_name))
         .collect();
-    if !entry.file_name.is_empty() {
+    if entry.namespace != ntfs_mft::FileNameNamespace::Dos && !entry.file_name.is_empty() {
         names.insert((entry.parent_reference.get(), &entry.file_name));
     }
     names
@@ -420,6 +514,7 @@ fn same_names(first: &RawMftEntry, second: &RawMftEntry) -> bool {
     // set comparison for reordered links and DOS aliases so the result is
     // identical to the existing order-independent comparison.
     (first.parent_reference == second.parent_reference
+        && first.namespace == second.namespace
         && first.file_name == second.file_name
         && first.links == second.links)
         || names(first) == names(second)
@@ -811,6 +906,12 @@ mod scoped_record_tests {
         let mut changed = entry.clone();
         changed.file_name = ntfs_mft::NtfsName::from("changed");
         assert!(!same_names(&entry, &changed));
+        let mut dos_only = entry.clone();
+        dos_only.namespace = ntfs_mft::FileNameNamespace::Dos;
+        for link in dos_only.links.iter_mut() {
+            link.namespace = ntfs_mft::FileNameNamespace::Dos;
+        }
+        assert!(!same_names(&entry, &dos_only));
         assert!(same_names(&entry, &entry));
     }
 
