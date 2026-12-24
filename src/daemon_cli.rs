@@ -955,7 +955,28 @@ pub(super) async fn classify_managed_root(
 ) {
     use api::direct_supervisor::{DirectCandidate, DirectCandidateState};
     let fallback_stop = stop.clone();
+    #[cfg(windows)]
+    let fallback_selection = selected.clone();
     let fallback = |message: String| {
+        #[cfg(windows)]
+        if let Some(selected) = &fallback_selection
+            && let Err(error) = selected.verify_current()
+        {
+            api.managed_progress(
+                &token,
+                api::Progress {
+                    root: root.clone(),
+                    phase: RefreshPhase::Failed,
+                    observed: 0,
+                    issues: 1,
+                    message: Some(format!(
+                        "Selected root changed before walk fallback: {error}"
+                    )),
+                    loading: None,
+                },
+            );
+            return;
+        }
         fallback_to_walk(
             &root,
             &api,
@@ -975,6 +996,7 @@ pub(super) async fn classify_managed_root(
                     "configured root changed during selection",
                 ));
             }
+            selected.verify_current()?;
             DirectCandidate::observed_selected_with_policy(
                 selected,
                 1_000_000,
@@ -2532,6 +2554,50 @@ mod tests {
                 .is_none()
         );
         assert!(super::select_configured_root(&root, &[Some(selected), None]).is_none());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn replaced_selected_root_does_not_start_walk_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let requested = temp.path().join("root");
+        std::fs::create_dir(&requested).unwrap();
+        let selected =
+            zdirstat::api::direct_supervisor::SelectedDirectRoot::capture(&requested).unwrap();
+        let root = selected.root().to_owned();
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let api = zdirstat::api::Api::new(
+            index,
+            std::sync::Arc::new(super::ManagedRefresh(walk.clone())),
+        )
+        .unwrap();
+        let progress = api.subscribe_progress();
+        let token = api.begin_managed_classification(&root).unwrap();
+        std::fs::rename(&requested, temp.path().join("original")).unwrap();
+        std::fs::create_dir(&requested).unwrap();
+        assert!(selected.verify_current().is_err());
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        super::classify_managed_root(
+            root.clone(),
+            token,
+            Some(selected),
+            None,
+            api,
+            walk.clone(),
+            100,
+            false,
+            false,
+            false,
+            std::time::Duration::from_secs(900),
+            stopped,
+        )
+        .await;
+        assert!(walk.roots().is_empty());
+        let states = progress.borrow();
+        let state = states.get(&root).unwrap();
+        assert_eq!(state.phase, zdirstat::api::RefreshPhase::Failed);
+        assert!(state.message.as_deref().unwrap().contains("root changed"));
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

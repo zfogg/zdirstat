@@ -64,6 +64,11 @@ impl SelectedDirectRoot {
     pub fn root(&self) -> &std::path::Path {
         self.0.root()
     }
+
+    /// Check that the requested root still names the selected directory.
+    pub fn verify_current(&self) -> io::Result<()> {
+        self.0.verify_current()
+    }
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

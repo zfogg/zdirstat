@@ -588,9 +588,14 @@ impl DirectRootSelection {
         &self.requested
     }
 
-    pub(crate) fn verify_scope(&self, source: &PinnedScopedIndex) -> io::Result<()> {
+    pub(crate) fn verify_current(&self) -> io::Result<()> {
         let current = dunce::canonicalize(&self.requested)?;
         verify_windows_root_path(&self.retained, &current, self.object)?;
+        verify_windows_root_path(&self.retained, &self.root, self.object)
+    }
+
+    pub(crate) fn verify_scope(&self, source: &PinnedScopedIndex) -> io::Result<()> {
+        self.verify_current()?;
         verify_windows_root_path(&self.retained, &source.root, self.object)?;
         verify_windows_root_path(&source.retained_root, &self.root, self.object)
     }
