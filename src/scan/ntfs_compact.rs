@@ -26,6 +26,12 @@ const DIRECTORY: u16 = 1 << 7;
 const REPARSE: u16 = 1 << 8;
 const HAS_DATA: u16 = 1 << 9;
 const NAMES_COMPLETE: u16 = 1 << 10;
+#[cfg(windows)]
+const HAS_EXTENSION: u16 = 1 << 11;
+#[cfg(windows)]
+const VERIFY_LINK_CHUNK: usize = 16 * 1024;
+#[cfg(windows)]
+const SLOT_MASK: u64 = 0x0000_ffff_ffff_ffff;
 
 fn reserve_growth<T>(items: &mut Vec<T>, additional: usize) -> io::Result<()> {
     let needed = items
@@ -45,7 +51,7 @@ fn reserve_growth<T>(items: &mut Vec<T>, additional: usize) -> io::Result<()> {
 }
 
 /// One base record, indexed independently of its hard-link names.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Base {
     pub reference: u64,
     apparent: u64,
@@ -118,6 +124,10 @@ impl Base {
     }
 
     pub fn extension_seen(&mut self) {
+        #[cfg(windows)]
+        {
+            self.flags |= HAS_EXTENSION;
+        }
         self.flags &= !NAMES_COMPLETE;
         if self.flags & HAS_DATA == 0 {
             self.flags &= !(APPARENT_KNOWN | ALLOCATED_KNOWN | ALLOCATED_PARTIAL);
@@ -193,6 +203,97 @@ struct Link {
     len: usize,
     namespace: ntfs_mft::FileNameNamespace,
     extension: bool,
+}
+
+#[cfg(windows)]
+fn link_sort_key(names: &Names, index: usize) -> (u64, u64, u64, &[u16]) {
+    let link = &names.links[index];
+    (
+        link.target & SLOT_MASK,
+        link.target,
+        link.parent,
+        &names.units[link.offset..link.offset + link.len],
+    )
+}
+
+#[cfg(windows)]
+fn sorted_link_runs(names: &Names, mut cancelled: impl FnMut() -> bool) -> io::Result<Vec<usize>> {
+    let mut order = Vec::new();
+    order
+        .try_reserve_exact(names.links.len())
+        .map_err(io::Error::other)?;
+    for start in (0..names.links.len()).step_by(VERIFY_LINK_CHUNK) {
+        if cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "filesystem scan cancelled",
+            ));
+        }
+        let end = start
+            .saturating_add(VERIFY_LINK_CHUNK)
+            .min(names.links.len());
+        order.extend(start..end);
+        order[start..end]
+            .sort_unstable_by(|&a, &b| link_sort_key(names, a).cmp(&link_sort_key(names, b)));
+    }
+    Ok(order)
+}
+
+#[cfg(windows)]
+type LinkHeap<'a> =
+    std::collections::BinaryHeap<std::cmp::Reverse<(u64, u64, u64, &'a [u16], usize)>>;
+
+#[cfg(windows)]
+struct LinkMerge<'a> {
+    names: &'a Names,
+    order: Vec<usize>,
+    cursors: Vec<usize>,
+    heap: LinkHeap<'a>,
+}
+
+#[cfg(windows)]
+impl<'a> LinkMerge<'a> {
+    fn new(names: &'a Names, order: Vec<usize>) -> io::Result<Self> {
+        let count = order.len().div_ceil(VERIFY_LINK_CHUNK);
+        let mut cursors = Vec::new();
+        cursors.try_reserve_exact(count).map_err(io::Error::other)?;
+        cursors.extend((0..count).map(|run| run * VERIFY_LINK_CHUNK));
+        let mut heap = std::collections::BinaryHeap::new();
+        heap.try_reserve(count).map_err(io::Error::other)?;
+        let mut merge = Self {
+            names,
+            order,
+            cursors,
+            heap,
+        };
+        for run in 0..count {
+            merge.push_next(run);
+        }
+        Ok(merge)
+    }
+
+    fn push_next(&mut self, run: usize) {
+        let cursor = self.cursors[run];
+        let end = (run + 1)
+            .saturating_mul(VERIFY_LINK_CHUNK)
+            .min(self.order.len());
+        if cursor < end {
+            self.cursors[run] += 1;
+            let (slot, target, parent, name) = link_sort_key(self.names, self.order[cursor]);
+            self.heap
+                .push(std::cmp::Reverse((slot, target, parent, name, run)));
+        }
+    }
+
+    fn peek_slot(&self) -> Option<u64> {
+        self.heap.peek().map(|std::cmp::Reverse((slot, ..))| *slot)
+    }
+
+    fn pop(&mut self) -> Option<(u64, u64, u64, &'a [u16])> {
+        let std::cmp::Reverse((slot, target, parent, name, run)) = self.heap.pop()?;
+        self.push_next(run);
+        Some((slot, target, parent, name))
+    }
 }
 
 #[derive(Default)]
@@ -309,6 +410,186 @@ pub(super) struct Records {
 }
 
 impl Records {
+    #[cfg(windows)]
+    pub(super) fn verification_progress_units(&self) -> io::Result<(u64, u64)> {
+        let links = u64::try_from(self.names.links.len()).map_err(io::Error::other)?;
+        let bases = u64::try_from(self.bases.len()).map_err(io::Error::other)?;
+        Ok((
+            links,
+            links
+                .checked_add(bases)
+                .ok_or_else(|| io::Error::other("NTFS progress overflow"))?,
+        ))
+    }
+
+    #[cfg(all(test, windows))]
+    pub(super) fn has_extension_record(&self, reference: u64) -> bool {
+        self.position(reference)
+            .is_some_and(|index| self.bases[index].flags & HAS_EXTENSION != 0)
+    }
+
+    /// Reopen the pinned volume and verify every retained base and non-DOS
+    /// link before the foreground path publishes any observations. This is a
+    /// change detector, not a journal fence or a consistent live snapshot.
+    #[cfg(windows)]
+    pub(super) fn verify_fresh(
+        &self,
+        mft: &ntfs_mft::RawMft<'_>,
+        paths: &[super::ntfs::MftPath],
+        mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+    ) -> io::Result<()> {
+        use std::{num::NonZeroUsize, ops::ControlFlow};
+        let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "filesystem scan cancelled");
+        let maximum = self.bases.len() as u64;
+        if progress(0, maximum).is_break() {
+            return Err(cancelled());
+        }
+        // Only bases that can be published need a second metadata read. In
+        // particular, unrelated system records can change continuously.
+        let mut selected = Vec::new();
+        selected
+            .try_reserve_exact(self.bases.len().div_ceil(64))
+            .map_err(io::Error::other)?;
+        selected.resize(self.bases.len().div_ceil(64), 0u64);
+        let mut total = 0u64;
+        for (position, path) in paths.iter().enumerate() {
+            if position.is_multiple_of(VERIFY_LINK_CHUNK) && progress(0, maximum).is_break() {
+                return Err(cancelled());
+            }
+            if path.record_index >= self.bases.len() {
+                return Err(io::Error::other("NTFS compact path has an invalid record"));
+            }
+            let word = &mut selected[path.record_index / 64];
+            let bit = 1u64 << (path.record_index % 64);
+            if *word & bit == 0 {
+                *word |= bit;
+                total += 1;
+            }
+        }
+        let volume = mft.reopen_volume_object().map_err(io::Error::other)?;
+        let fresh = volume.raw_mft().map_err(io::Error::other)?;
+        if fresh.volume_serial() != mft.volume_serial()
+            || fresh.file_record_size() != mft.file_record_size()
+            || fresh.cluster_size() != mft.cluster_size()
+            || fresh.record_count() != mft.record_count()
+        {
+            return Err(io::Error::other("reopened NTFS volume geometry changed"));
+        }
+        let reader = fresh
+            .byte_reader_with_buffer_size(NonZeroUsize::new(4 * 1024 * 1024).unwrap())
+            .map_err(io::Error::other)?;
+        let options = ntfs_mft::MftStreamOptions::new(fresh.file_record_size())
+            .map_err(io::Error::other)?
+            .resolve_extensions(true);
+        let mut stream =
+            ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?;
+
+        // The traversal index is grouped by parent. This temporary array
+        // groups links by target without copying the filename arena.
+        let order = sorted_link_runs(&self.names, || progress(0, total).is_break())?;
+        // Merge the bounded sorted runs lazily. The heap retains one borrowed
+        // name per run; no second volume-sized array or filename copy is made.
+        let mut links = LinkMerge::new(&self.names, order)?;
+        let mut inspector = None;
+        let mut expensive_checks = 0;
+        let mut position = 0usize;
+        let mut links_inspected = 0usize;
+        for (number, &index) in self.positions.iter().enumerate() {
+            if number.is_multiple_of(VERIFY_LINK_CHUNK)
+                && progress(position as u64, total).is_break()
+            {
+                return Err(cancelled());
+            }
+            if index == usize::MAX {
+                continue;
+            }
+            if index >= self.bases.len() {
+                return Err(io::Error::other("NTFS compact index is invalid"));
+            }
+            if selected[index / 64] & (1u64 << (index % 64)) == 0 {
+                continue;
+            }
+            let old = &self.bases[index];
+            if position % 128 == 0 && progress(position as u64, total).is_break() {
+                return Err(cancelled());
+            }
+            let number = number as u64;
+            if old.reference & SLOT_MASK != number {
+                return Err(io::Error::other("NTFS compact index changed"));
+            }
+            if fresh.bitmap_usage(number) != Some(true) {
+                return Err(io::Error::other(
+                    "NTFS record allocation or evidence changed",
+                ));
+            }
+            let record = stream.read_record(number).map_err(io::Error::other)?;
+            let entry = &record.entry;
+            if !entry.is_used || entry.base_reference().is_some() {
+                return Err(io::Error::other("NTFS base record changed"));
+            }
+            super::ntfs::poll_expensive_verification(
+                &mut expensive_checks,
+                entry.is_sparse || entry.is_compressed,
+                || progress(position as u64, total),
+            )?;
+            let evidence =
+                super::ntfs::batched_evidence(&fresh, entry, record.metadata, &mut inspector)?;
+            let mut current = Base::from_record(entry, &evidence);
+            if old.flags & HAS_EXTENSION != 0 {
+                current.extension_seen();
+            }
+            if evidence.changed_or_unreadable || current != *old {
+                return Err(io::Error::other(format!(
+                    "NTFS record {number} changed during fresh verification"
+                )));
+            }
+            let mut expected = Vec::new();
+            while links.peek_slot().is_some_and(|slot| slot <= number) {
+                let (slot, target, parent, name) = links.pop().expect("peeked link");
+                if slot == number
+                    && target == old.reference
+                    && expected.last() != Some(&(parent, name))
+                {
+                    expected.try_reserve(1).map_err(io::Error::other)?;
+                    expected.push((parent, name));
+                }
+                links_inspected += 1;
+                if links_inspected.is_multiple_of(VERIFY_LINK_CHUNK)
+                    && progress(position as u64, total).is_break()
+                {
+                    return Err(cancelled());
+                }
+            }
+            let mut actual = Vec::new();
+            actual
+                .try_reserve(entry.links.len().saturating_add(1))
+                .map_err(io::Error::other)?;
+            for link in &entry.links {
+                if link.namespace != ntfs_mft::FileNameNamespace::Dos {
+                    actual.push((link.parent_reference.get(), link.file_name.as_utf16()));
+                }
+            }
+            if entry.namespace != ntfs_mft::FileNameNamespace::Dos && !entry.file_name.is_empty() {
+                actual.push((entry.parent_reference.get(), entry.file_name.as_utf16()));
+            }
+            actual.sort_unstable();
+            actual.dedup();
+            if expected != actual {
+                return Err(io::Error::other(
+                    "NTFS link names changed during fresh verification",
+                ));
+            }
+            position += 1;
+        }
+        if position as u64 != total {
+            return Err(io::Error::other("NTFS compact index is incomplete"));
+        }
+        if progress(total, total) == ControlFlow::Break(()) {
+            return Err(cancelled());
+        }
+        Ok(())
+    }
+
     /// Release the volume-wide lookup and filename arena once descendant
     /// paths have been resolved; neither is needed to build the snapshot.
     pub fn into_bases(self) -> (Vec<Base>, u64, u64) {
@@ -323,14 +604,30 @@ impl Records {
 
     /// Resolve only descendants of the verified root, retaining hard-link
     /// paths separately while rejecting stale references and directory cycles.
+    #[cfg(test)]
     pub fn paths_under(
         &self,
         root: u64,
         root_path: &Path,
     ) -> io::Result<Vec<super::ntfs::MftPath>> {
+        self.paths_under_with(root, root_path, |_, _| std::ops::ControlFlow::Continue(()))
+    }
+
+    pub fn paths_under_with(
+        &self,
+        root: u64,
+        root_path: &Path,
+        mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
+    ) -> io::Result<Vec<super::ntfs::MftPath>> {
         use std::collections::{HashSet, VecDeque};
         use std::path::Component;
 
+        let mut inspected = 0u64;
+        let total = self.names.links.len() as u64;
+        let cancelled = || io::Error::new(io::ErrorKind::Interrupted, "filesystem scan cancelled");
+        if progress(inspected, total).is_break() {
+            return Err(cancelled());
+        }
         let root_index = self
             .position(root)
             .filter(|&index| self.bases[index].flags & DIRECTORY != 0)
@@ -355,6 +652,10 @@ impl Records {
                 .links
                 .partition_point(|link| link.parent <= reference);
             for link in &self.names.links[first..last] {
+                if inspected.is_multiple_of(1024) && progress(inspected, total).is_break() {
+                    return Err(cancelled());
+                }
+                inspected += 1;
                 if link.target & 0x0000_ffff_ffff_ffff < 24 || link.target == root {
                     continue;
                 }
@@ -397,6 +698,9 @@ impl Records {
                     pending.push_back(child);
                 }
             }
+        }
+        if progress(inspected, total).is_break() {
+            return Err(cancelled());
         }
         Ok(paths)
     }
@@ -673,6 +977,54 @@ mod tests {
     use super::*;
     use ntfs_mft::FileNameNamespace::Win32;
 
+    #[cfg(windows)]
+    #[test]
+    fn fresh_verification_sorts_bounded_runs_and_cancels_between_them() {
+        let mut names = Names::default();
+        for number in (0..VERIFY_LINK_CHUNK + 3).rev() {
+            names
+                .push(
+                    5,
+                    (2u64 << 48) | number as u64,
+                    &[b'x' as u16],
+                    Win32,
+                    false,
+                )
+                .unwrap();
+        }
+        names
+            .push(5, (1u64 << 48) | 1, &[b'x' as u16], Win32, false)
+            .unwrap();
+        names
+            .push(5, (2u64 << 48) | 1, &[b'x' as u16], Win32, true)
+            .unwrap();
+        let mut polls = 0;
+        let stopped = sorted_link_runs(&names, || {
+            polls += 1;
+            polls == 2
+        });
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(polls, 2);
+        let order = sorted_link_runs(&names, || false).unwrap();
+        assert_eq!(order.len(), names.links.len());
+        for run in order.chunks(VERIFY_LINK_CHUNK) {
+            assert!(
+                run.windows(2)
+                    .all(|pair| link_sort_key(&names, pair[0]) <= link_sort_key(&names, pair[1]))
+            );
+        }
+        let mut expected: Vec<_> = (0..names.links.len())
+            .map(|index| link_sort_key(&names, index))
+            .collect();
+        expected.sort_unstable();
+        let mut merge = LinkMerge::new(&names, order).unwrap();
+        let mut actual = Vec::new();
+        while let Some(link) = merge.pop() {
+            actual.push(link);
+        }
+        assert_eq!(actual, expected);
+    }
+
     fn base(reference: u64, flags: u16) -> Base {
         Base {
             reference,
@@ -739,6 +1091,39 @@ mod tests {
         assert_eq!(observed.bytes.allocated, Bytes::Known(32));
         assert_eq!(observed.links, Some(2));
         assert!(std::mem::size_of::<Base>() <= 48);
+    }
+
+    #[test]
+    fn compact_path_reconstruction_can_be_cancelled_mid_directory() {
+        let root = (3u64 << 48) | 5;
+        let file = (9u64 << 48) | 25;
+        let mut names = Names::default();
+        for number in 0..1100 {
+            let name: Vec<u16> = format!("link-{number}").encode_utf16().collect();
+            names.push(root, file, &name, Win32, false).unwrap();
+        }
+        names.finish();
+        let mut positions = vec![usize::MAX; 26];
+        positions[5] = 0;
+        positions[25] = 1;
+        let records = Records {
+            bases: vec![base(root, DIRECTORY | KIND_DIRECTORY), base(file, 0)],
+            positions,
+            names,
+            unaccounted: 0,
+            unknown_bitmap: 0,
+        };
+        let error = records
+            .paths_under_with(root, Path::new("root"), |inspected, _| {
+                if inspected >= 1024 {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            })
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

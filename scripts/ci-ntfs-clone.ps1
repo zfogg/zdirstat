@@ -92,6 +92,14 @@ try {
         $sparseStream.WriteByte(42)
     } finally { $sparseStream.Dispose() }
     $null = New-Item -ItemType HardLink -Path (Join-Path $accounting 'sparse-alias.bin') -Target $sparse -ErrorAction Stop
+    # Force FILE_NAME attributes into extension records for the compact pass.
+    $manyLinks = Join-Path $accounting 'many-links'
+    $null = New-Item -ItemType Directory -Path $manyLinks -ErrorAction Stop
+    $linkSource = Join-Path $manyLinks 'original.txt'
+    [IO.File]::WriteAllText($linkSource, 'many hard links')
+    for ($i = 0; $i -lt 20; $i++) {
+        $null = New-Item -ItemType HardLink -Path (Join-Path $manyLinks ('link-{0:D2}.txt' -f $i)) -Target $linkSource -ErrorAction Stop
+    }
     # Distinct sparse records exercise cancellation between costly allocation
     # verification reads, rather than only the ordinary record-progress poll.
     for ($i = 0; $i -lt 17; $i++) {

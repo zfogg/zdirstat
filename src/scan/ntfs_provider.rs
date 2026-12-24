@@ -1372,18 +1372,155 @@ mod tests {
         );
 
         let volume_root = first_path.parent().unwrap();
-        let full =
-            scan_with_selection(volume_root, None, 8, |_| ControlFlow::Continue(())).unwrap();
+        let mut verification_progress = Vec::new();
+        let full = scan_with_selection(volume_root, None, 8, |event| {
+            if let ScanEvent::MftProgress {
+                processed,
+                total,
+                verifying: true,
+            } = event
+            {
+                verification_progress.push((processed, total));
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert!(!verification_progress.is_empty());
+        assert!(
+            verification_progress
+                .windows(2)
+                .all(|pair| pair[0].0 <= pair[1].0 && pair[0].1 == pair[1].1)
+        );
+        assert_eq!(
+            verification_progress.last().unwrap().0,
+            verification_progress.last().unwrap().1
+        );
         let full_fields = fields(&full.snapshot);
         for path in [first_path.join("file.txt"), first_path.join("alias.txt")] {
             assert_eq!(full_fields.get(&path), expected.get(&path));
         }
+        let many_links = volume_root.join("accounting/many-links");
+        let linked: Vec<_> = full
+            .snapshot
+            .entries()
+            .filter(|entry| entry.path.parent() == Some(many_links.as_path()))
+            .collect();
+        assert_eq!(
+            linked.len(),
+            21,
+            "extension-record links must all be visible"
+        );
+        assert!(linked.iter().all(|entry| entry.object == linked[0].object));
         assert_eq!(full.snapshot.root().coverage, Coverage::Partial);
         assert!(
             full.snapshot
                 .issues()
                 .iter()
                 .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+        );
+        let raw = first_volume.raw_mft().unwrap();
+        let pinned = first_volume.pinned_source().unwrap();
+        let parallel = super::ntfs_compact::collect_parallel(
+            &raw,
+            raw.volume_serial(),
+            2,
+            &|| pinned.open().map_err(io::Error::other),
+            |_, _| ControlFlow::Continue(()),
+        )
+        .unwrap();
+        let linked_reference = u64::try_from(linked[0].object.unwrap().file).unwrap();
+        assert!(
+            parallel.has_extension_record(linked_reference),
+            "fixture did not create an MFT extension record"
+        );
+        let root_reference = u64::try_from(full.snapshot.root().object.unwrap().file).unwrap();
+        let parallel_paths = parallel.paths_under(root_reference, volume_root).unwrap();
+        parallel
+            .verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Continue(()))
+            .unwrap();
+        assert_eq!(
+            parallel
+                .verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Break(()))
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        let mut verification_advanced = false;
+        let stopped = parallel.verify_fresh(&raw, &parallel_paths, |processed, _| {
+            if processed > 0 {
+                verification_advanced = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(verification_advanced);
+        assert_eq!(stopped.err().unwrap().kind(), io::ErrorKind::Interrupted);
+
+        // The compact generation must not publish observations when a fresh
+        // verification is cancelled or detects changed file metadata.
+        let mut observed = false;
+        let cancelled = scan_with_selection(volume_root, None, 1, |event| match event {
+            ScanEvent::Observed(_) => {
+                observed = true;
+                ControlFlow::Continue(())
+            }
+            ScanEvent::MftProgress {
+                verifying: true, ..
+            } => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        });
+        assert_eq!(cancelled.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert!(!observed);
+        let mut progressed = false;
+        let cancelled_midway = scan_with_selection(volume_root, None, 1, |event| match event {
+            ScanEvent::MftProgress {
+                verifying: true,
+                processed,
+                ..
+            } if processed > 0 => {
+                progressed = true;
+                ControlFlow::Break(())
+            }
+            _ => ControlFlow::Continue(()),
+        });
+        assert!(progressed, "verification did not advance");
+        assert_eq!(
+            cancelled_midway.err().unwrap().kind(),
+            io::ErrorKind::Interrupted
+        );
+        let mut changed = false;
+        let mut observed = false;
+        let changed_scan = scan_with_selection(volume_root, None, 1, |event| {
+            match event {
+                ScanEvent::Observed(_) => observed = true,
+                ScanEvent::MftProgress {
+                    verifying: true, ..
+                } if !changed => {
+                    std::fs::write(first_path.join("file.txt"), b"changed during verification")
+                        .unwrap();
+                    changed = true;
+                }
+                _ => {}
+            }
+            ControlFlow::Continue(())
+        });
+        std::fs::write(first_path.join("file.txt"), b"clone fixture").unwrap();
+        assert!(changed, "compact verification did not start");
+        assert_eq!(
+            changed_scan
+                .err()
+                .expect("changed compact generation was accepted")
+                .to_string(),
+            format!(
+                "NTFS record {} changed during fresh verification",
+                u64::try_from(first_file.1.unwrap().file).unwrap() & 0x0000_ffff_ffff_ffff
+            )
+        );
+        assert!(
+            !observed,
+            "changed compact generation published observations"
         );
 
         // Real NTFS size semantics: compare each native path and apparent
@@ -2343,7 +2480,33 @@ fn scan_bulk_compact(
         super::ntfs_compact::collect(volume, mft, root_object.volume, &mut progress)?
     };
     let reference = u64::try_from(root_object.file).map_err(io::Error::other)?;
-    let paths = records.paths_under(reference, root)?;
+    let (link_units, verification_total) = records.verification_progress_units()?;
+    let paths = records.paths_under_with(reference, root, |processed, _| {
+        on_event(ScanEvent::MftProgress {
+            processed,
+            total: verification_total,
+            verifying: true,
+        })
+    })?;
+    records.verify_fresh(mft, &paths, |processed, _| {
+        on_event(ScanEvent::MftProgress {
+            processed: link_units + processed,
+            total: verification_total,
+            verifying: true,
+        })
+    })?;
+    if on_event(ScanEvent::MftProgress {
+        processed: verification_total,
+        total: verification_total,
+        verifying: true,
+    })
+    .is_break()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
     let (bases, unaccounted, unknown_bitmap) = records.into_bases();
     let current_root = native::observe(root)?.0;
     if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {
