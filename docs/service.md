@@ -267,6 +267,11 @@ traversal runs. The daemon retires that root's duplicate entries and removes its
 records from the replay journal only after a complete direct generation has
 established a continuity fence. The currently available live direct source
 does not establish that fence, so an existing walk index remains in place.
+Retirement also requires complete, verified metadata for the root and its
+entries. The direct traversal does not yet provide that root proof, so even a
+fenced source cannot currently retire an existing walk index. MFT-derived
+directory sizes are unknown unless separately measured natively; reparse and
+other special-file preservation also remains unproven.
 Files with unknown identity, link count, modification time, apparent size, or
 allocated size also prevent retirement until a later complete generation.
 Other
