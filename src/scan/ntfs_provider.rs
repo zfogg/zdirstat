@@ -735,6 +735,94 @@ mod tests {
             );
         }
 
+        // Exercise the real scan body behind the production safety gate on the
+        // disposable volume. The fixture has two hard-linked file paths.
+        let native = NativeSnapshotProvider
+            .scan(&first_path, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let fields = |snapshot: &Snapshot| {
+            snapshot
+                .entries()
+                .map(|entry| {
+                    (
+                        entry.path.clone(),
+                        (entry.kind, entry.object, entry.observed_bytes.apparent),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let expected = fields(&native);
+        assert_eq!(expected.len(), 3, "fixture root and two hard-link paths");
+        let first_file = expected.get(&first_path.join("file.txt")).unwrap();
+        let alias_file = expected.get(&first_path.join("alias.txt")).unwrap();
+        assert_eq!(first_file.1, alias_file.1);
+        assert!(first_file.1.is_some());
+        for worker_limit in [1, 8] {
+            let tree = scan_verified(&first_path, None, worker_limit, |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+            assert_eq!(fields(&tree.snapshot), expected);
+            assert_eq!(tree.snapshot.root().coverage, Coverage::Partial);
+            assert!(
+                tree.snapshot
+                    .issues()
+                    .iter()
+                    .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+            );
+        }
+        let staging = tempfile::tempdir().unwrap();
+        let staged =
+            scan_staged_verified(
+                &first_path,
+                2,
+                staging.path(),
+                |_| ControlFlow::Continue(()),
+            )
+            .unwrap();
+        let mut staged_fields = std::collections::BTreeMap::new();
+        staged
+            .stage
+            .visit_nodes(|node| {
+                if node.entry.kind == EntryKind::File {
+                    assert_eq!(node.links, Some(2));
+                } else if node.entry.kind == EntryKind::Directory {
+                    assert_eq!(node.entry.coverage, Coverage::Partial);
+                    assert!(node.retain_missing);
+                }
+                staged_fields.insert(
+                    node.entry.path,
+                    (
+                        node.entry.kind,
+                        node.entry.object,
+                        node.entry.observed_bytes.apparent,
+                    ),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(staged_fields, expected);
+        assert!(
+            staged
+                .issues
+                .iter()
+                .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+        );
+
+        let volume_root = first_path.parent().unwrap();
+        let full = scan_verified(volume_root, None, 8, |_| ControlFlow::Continue(())).unwrap();
+        let full_fields = fields(&full.snapshot);
+        for path in [first_path.join("file.txt"), first_path.join("alias.txt")] {
+            assert_eq!(full_fields.get(&path), expected.get(&path));
+        }
+        assert_eq!(full.snapshot.root().coverage, Coverage::Partial);
+        assert!(
+            full.snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+        );
+
         let first_device = device_for_immediate_child(&first_root).unwrap();
         let second_device = device_for_immediate_child(&second_root).unwrap();
         assert_ne!(first_device, second_device);
@@ -1024,10 +1112,21 @@ pub(super) fn scan(
     root: &Path,
     previous: Option<&Snapshot>,
     worker_limit: usize,
-    mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<ScanTree> {
     #[cfg(windows)]
     require_windows_root_volume_binding()?;
+    scan_verified(root, previous, worker_limit, on_event)
+}
+
+// The production entry point retains the Windows safety gate. Unit tests on
+// disposable mounted volumes can exercise the identical verified scan body.
+fn scan_verified(
+    root: &Path,
+    previous: Option<&Snapshot>,
+    worker_limit: usize,
+    mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<ScanTree> {
     let started = SystemTime::now();
     let root = absolute_root(root)?;
     if previous.is_some_and(|snapshot| snapshot.root().path != root) {
@@ -1729,10 +1828,19 @@ pub(super) fn scan_staged(
     root: &Path,
     worker_limit: usize,
     staging_directory: &Path,
-    mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<StagedScan> {
     #[cfg(windows)]
     require_windows_root_volume_binding()?;
+    scan_staged_verified(root, worker_limit, staging_directory, on_event)
+}
+
+fn scan_staged_verified(
+    root: &Path,
+    worker_limit: usize,
+    staging_directory: &Path,
+    mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<StagedScan> {
     use crate::index::mft_staging::MftStage;
     use std::cell::Cell;
 

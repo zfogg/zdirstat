@@ -73,6 +73,7 @@ try {
     $root = Get-FixtureRoot $first
     $null = New-Item -ItemType Directory -Path $root -ErrorAction Stop
     [IO.File]::WriteAllText((Join-Path $root 'file.txt'), 'clone fixture')
+    $null = New-Item -ItemType HardLink -Path (Join-Path $root 'alias.txt') -Target (Join-Path $root 'file.txt') -ErrorAction Stop
     Dismount-DiskImage -ImagePath $first | Out-Null
 
     [IO.File]::Copy($first, $second)
