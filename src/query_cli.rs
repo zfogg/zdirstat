@@ -416,3 +416,44 @@ fn write_paths(out: &mut impl Write, page: &Page) -> Result<(), FrameError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ops::ControlFlow;
+
+    #[test]
+    fn refreshed_search_rejects_hits_from_another_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("entry"), b"data").unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = zdirstat::index::Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let query = Query {
+            view: View::List,
+            text: OsString::new(),
+            scope: Some(root.clone()),
+            metric: zdirstat::snapshot::ByteMetric::Apparent,
+            filters: Filters::default(),
+        };
+        let accepted = RefreshedRootBackend {
+            inner: Box::new(query::Local(database.clone())),
+            root: root.clone(),
+        };
+        let page = accepted.page(&query, 50, None, &|| false).unwrap();
+        assert!(!page.hits.is_empty());
+        let rejected = RefreshedRootBackend {
+            inner: Box::new(query::Local(database)),
+            root: root.join("other"),
+        };
+        assert!(rejected.page(&query, 50, None, &|| false).is_err());
+        assert!(
+            rejected
+                .jump(&page.hits[0], page.revision, &|| false)
+                .is_err()
+        );
+    }
+}
