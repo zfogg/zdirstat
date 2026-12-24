@@ -505,6 +505,91 @@ impl<T: io::Read + io::Seek + Send> ScopedReader for T {}
 mod tests {
     use super::*;
 
+    // Query the retained volume object directly. This is a diagnostic only:
+    // comparing two records cannot establish a consistent live snapshot.
+    fn fixture_ntfs_record(
+        volume: &ntfs_mft::Volume,
+        reference: u64,
+        record_size: usize,
+    ) -> io::Result<Vec<u8>> {
+        use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{ERROR_IO_PENDING, GetLastError},
+            System::{
+                IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED},
+                Ioctl::FSCTL_GET_NTFS_FILE_RECORD,
+                Threading::CreateEventW,
+            },
+        };
+
+        let size = record_size
+            .checked_add(12)
+            .filter(|&size| size <= 1024 * 1024)
+            .ok_or_else(|| io::Error::other("invalid NTFS record size"))?;
+        let mut output = vec![0u8; size];
+        let input = reference & 0x0000_ffff_ffff_ffff;
+        // SAFETY: an event is created without a name or security attributes.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: this newly created handle is owned exactly once.
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let mut overlapped = OVERLAPPED {
+            hEvent: event.as_raw_handle(),
+            ..Default::default()
+        };
+        let mut returned = 0u32;
+        let handle = volume.as_handle().as_raw_handle();
+        // SAFETY: the handle is borrowed and all buffers and the event remain
+        // alive until the synchronous completion wait below returns.
+        let success = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_GET_NTFS_FILE_RECORD,
+                (&input as *const u64).cast(),
+                std::mem::size_of::<u64>() as u32,
+                output.as_mut_ptr().cast(),
+                output.len() as u32,
+                &mut returned,
+                &mut overlapped,
+            )
+        };
+        if success == 0 {
+            // SAFETY: GetLastError reads the current thread's last error.
+            if unsafe { GetLastError() } != ERROR_IO_PENDING {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the operation and its buffers are still live; wait for
+            // completion before releasing them.
+            if unsafe { GetOverlappedResult(handle, &overlapped, &mut returned, 1) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let returned = returned as usize;
+        if returned < 12 || returned > output.len() {
+            return Err(io::Error::other("invalid NTFS record response length"));
+        }
+        let actual = u64::from_le_bytes(output[..8].try_into().unwrap());
+        let length = u32::from_le_bytes(output[8..12].try_into().unwrap()) as usize;
+        if actual & 0x0000_ffff_ffff_ffff != input
+            || length != record_size
+            || length < 18
+            || length > returned - 12
+        {
+            return Err(io::Error::other(
+                "NTFS record response does not match request",
+            ));
+        }
+        let sequence = u16::from_le_bytes(output[28..30].try_into().unwrap());
+        if sequence != (reference >> 48) as u16 {
+            return Err(io::Error::other(
+                "NTFS record sequence does not match request",
+            ));
+        }
+        Ok(output[12..12 + length].to_vec())
+    }
+
     fn query_dos_device(name: &[u16]) -> io::Result<Option<Vec<u16>>> {
         use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
         let mut buffer = vec![0u16; 32768];
@@ -1058,6 +1143,24 @@ mod tests {
         eprintln!(
             "retained MFT: {pinned_result:?}; handle reopen: {handle_reopen_result:?}; retained after handle reopen: {retained_after_handle_reopen:?}; path reopen: {reopened_result:?}; retained after path reopen: {retained_after_reopen:?}"
         );
+        // Run this experiment after the raw-reader probes so the control code
+        // cannot alter their setup.
+        let control_before =
+            fixture_ntfs_record(&first_volume, reference, raw_mft.file_record_size());
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&sparse_alias)
+            .unwrap();
+        file.set_len(4 * 1024 * 1024 + 2).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let control_after =
+            fixture_ntfs_record(&first_volume, reference, raw_mft.file_record_size());
+        let control_changed = match (&control_before, &control_after) {
+            (Ok(before), Ok(after)) => Ok(before != after),
+            (Err(error), _) | (_, Err(error)) => Err(error.to_string()),
+        };
+        eprintln!("filesystem control record changed: {control_changed:?}");
         let error = pinned_result.expect_err("raw MFT did not expose the flushed file change");
         assert!(error.to_string().contains("changed during verification"));
         assert!(
