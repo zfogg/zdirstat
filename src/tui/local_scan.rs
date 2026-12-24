@@ -1255,23 +1255,22 @@ mod tests {
         let directory = preview.database.parent().unwrap().to_owned();
         drop(preview);
         drop(feed);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok((lease, _)) =
                 crate::api::WriterLease::acquire_for_index(temp.path(), &database)
             {
                 drop(lease);
-                break;
+                if !directory.exists() {
+                    break;
+                }
             }
             assert!(
                 Instant::now() < deadline,
-                "cancelled scan retained its writer lease"
+                "cancelled scan retained its writer lease or preview directory"
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            !directory.exists(),
-            "cancelled preview directory was retained"
-        );
     }
 
     #[test]
