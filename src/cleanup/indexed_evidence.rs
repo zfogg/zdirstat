@@ -71,7 +71,7 @@ const PAGE_LIMIT: usize = 512;
 const MAX_REASONS_PER_PATH: usize = 32;
 pub(crate) const MAX_REASON_BYTES: usize = 1024;
 
-fn same_frozen_ancestor(a: &Entry, b: &Entry) -> bool {
+pub(super) fn same_frozen_ancestor(a: &Entry, b: &Entry) -> bool {
     a.id == b.id
         && a.parent == b.parent
         && a.path == b.path
@@ -84,7 +84,10 @@ fn same_frozen_ancestor(a: &Entry, b: &Entry) -> bool {
         && !b.stale
 }
 
-fn same_frozen_member(a: &crate::index::IndexedEntry, b: &crate::index::IndexedEntry) -> bool {
+pub(super) fn same_frozen_member(
+    a: &crate::index::IndexedEntry,
+    b: &crate::index::IndexedEntry,
+) -> bool {
     // Observation timestamps may advance during a harmless rescan; compare
     // the identity, contents and coverage instead. Continuity must still be
     // proved separately, including changes that occurred between snapshots.
@@ -1076,19 +1079,19 @@ impl ConfirmedIndexedReview {
     }
 }
 
-fn error(message: &'static str) -> io::Error {
+pub(super) fn error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn database(error: rusqlite::Error) -> io::Error {
+pub(super) fn database(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
 }
-fn encode<T: serde::Serialize>(value: &T) -> io::Result<Vec<u8>> {
+pub(super) fn encode<T: serde::Serialize>(value: &T) -> io::Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(io::Error::other)
 }
-fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> io::Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> io::Result<T> {
     serde_json::from_slice(value).map_err(io::Error::other)
 }
-fn key(id: EntryId) -> [u8; 8] {
+pub(super) fn key(id: EntryId) -> [u8; 8] {
     id.0.to_be_bytes()
 }
 
@@ -1406,6 +1409,14 @@ impl IndexedEvidence {
 
     pub fn watermark(&self) -> Revision {
         self.watermark
+    }
+
+    pub(super) fn frozen_root(&self) -> Option<&Entry> {
+        self.root.as_ref()
+    }
+
+    pub(super) fn frozen_mark_count(&self) -> u64 {
+        self.expected_marks
     }
 
     fn append_source_measurements(

@@ -1,6 +1,7 @@
 //! Shared selection, review and execution for native files and Docker.
 
 mod filesystem;
+mod frozen_replay;
 mod indexed_docker;
 mod indexed_evidence;
 pub(crate) use indexed_evidence::measure_missing_inventory;
@@ -19,6 +20,7 @@ use crate::{
 };
 
 pub use filesystem::FilesystemMark;
+pub use frozen_replay::FrozenRevisionReplay;
 pub use indexed_docker::{
     ConfirmedMixedReview, FrozenDockerMark, IndexedDockerMarks, MixedDockerResult,
     MixedDockerState, MixedIndexedResults, MixedIndexedReview,

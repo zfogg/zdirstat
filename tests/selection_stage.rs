@@ -7,10 +7,103 @@ use zdirstat::{
     snapshot::Bytes,
 };
 
+fn commit_file_observation(
+    index: &Index,
+    root: &std::path::Path,
+    path: &std::path::Path,
+) -> zdirstat::index::Commit {
+    use zdirstat::{
+        scan::{NativeSnapshotProvider, ScanEvent},
+        snapshot::Coverage,
+    };
+    let mut found = None;
+    NativeSnapshotProvider
+        .scan(root, None, |event| {
+            if let ScanEvent::Observed(observation) = event
+                && observation.path == path
+            {
+                found = Some(observation.clone());
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+    let revision = index.read().unwrap().watermark();
+    index
+        .commit(&[Update::changes(
+            root.to_path_buf(),
+            revision,
+            vec![Change::Put {
+                observation: found.expect("fixture file was observed"),
+                coverage: Coverage::Complete,
+            }],
+        )])
+        .unwrap()
+        .unwrap()
+}
+
 #[test]
 fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
     use std::path::Path;
-    use zdirstat::cleanup::IndexedEvidence;
+    use zdirstat::{
+        api::SemanticReplayPage,
+        cleanup::{FrozenRevisionReplay, IndexedEvidence},
+        index::{Commit, EntryDelta, SemanticEvent, SemanticSubtree},
+        snapshot::{EntryId, EntryKind},
+    };
+
+    fn replay_pages(commit: &Commit) -> [SemanticReplayPage; 2] {
+        assert_eq!(commit.roots.len(), 1);
+        let root = &commit.roots[0];
+        let mut events = vec![SemanticEvent::Root {
+            path: root.root.clone(),
+        }];
+        events.extend(root.entries.iter().cloned().map(SemanticEvent::Entry));
+        events.push(SemanticEvent::Reference {
+            time: root.reference_at,
+        });
+        if let Some(scan) = &root.completed_scan {
+            events.push(SemanticEvent::ScanBegin {
+                subtree: None,
+                times: scan.times,
+            });
+            events.extend(scan.issues.iter().cloned().map(SemanticEvent::ScanIssue));
+            events.push(SemanticEvent::ScanEnd);
+        }
+        for scan in &root.subtree_scans {
+            events.push(SemanticEvent::ScanBegin {
+                subtree: Some(SemanticSubtree {
+                    entry: scan.entry,
+                    path: scan.path.clone(),
+                }),
+                times: scan.scan.times,
+            });
+            events.extend(
+                scan.scan
+                    .issues
+                    .iter()
+                    .cloned()
+                    .map(SemanticEvent::ScanIssue),
+            );
+            events.push(SemanticEvent::ScanEnd);
+        }
+        events.push(SemanticEvent::RootEnd);
+        events.push(SemanticEvent::End);
+        let rest = events.split_off(events.len() / 2);
+        [
+            SemanticReplayPage {
+                revision: commit.revision,
+                ordinal: 0,
+                events,
+                next: Some("next-page".into()),
+            },
+            SemanticReplayPage {
+                revision: commit.revision,
+                ordinal: 1,
+                events: rest,
+                next: None,
+            },
+        ]
+    }
 
     fn capture(
         index: &Index,
@@ -64,7 +157,7 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
     let index = Index::open(temp.path().join("frozen-index.sqlite")).unwrap();
     let refresh = || {
         let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
-        index.commit(&[update]).unwrap();
+        index.commit(&[update]).unwrap().unwrap()
     };
     refresh();
     let read = index.read().unwrap();
@@ -82,9 +175,18 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
         .collect();
     drop(read);
     let original = capture(&index, temp.path(), &root, &marks, None);
+    assert_eq!(
+        FrozenRevisionReplay::new(temp.path(), &original, &|| true)
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    let mut replay = FrozenRevisionReplay::new(temp.path(), &original, &|| false).unwrap();
+    let mut gap = FrozenRevisionReplay::new(temp.path(), &original, &|| false).unwrap();
 
     fs::write(other.join("late.aaa"), b"late outside").unwrap();
-    refresh();
+    let unrelated_commit = commit_file_observation(&index, &root, &other.join("late.aaa"));
     let unrelated = capture(&index, temp.path(), &root, &marks, None);
     assert!(original.has_matching_frozen_inventory(&unrelated).unwrap());
     assert!(!unrelated.has_matching_frozen_inventory(&original).unwrap());
@@ -98,6 +200,210 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
         .unwrap_err();
     assert_eq!(interrupted.kind(), std::io::ErrorKind::Interrupted);
     assert_eq!(polls.get(), 30);
+    let [first_page, second_page] = replay_pages(&unrelated_commit);
+    let mut skipped = first_page.clone();
+    skipped.revision = Revision(skipped.revision.0 + 1);
+    assert!(gap.apply_page(None, skipped, &|| false).is_err());
+    assert!(gap.revision().is_none());
+    assert!(gap.apply_page(None, first_page.clone(), &|| false).is_err());
+    let mut disconnected = FrozenRevisionReplay::new(temp.path(), &original, &|| false).unwrap();
+    disconnected.invalidate();
+    assert!(disconnected.revision().is_none());
+    assert!(
+        disconnected
+            .apply_page(None, first_page.clone(), &|| false)
+            .is_err()
+    );
+
+    let mut removal = FrozenRevisionReplay::new(temp.path(), &original, &|| false).unwrap();
+    let removal_page = SemanticReplayPage {
+        revision: unrelated_commit.revision,
+        ordinal: 0,
+        next: None,
+        events: vec![
+            SemanticEvent::Root { path: root.clone() },
+            SemanticEvent::Entry(EntryDelta::Remove(EntryId(u64::MAX))),
+            SemanticEvent::Reference {
+                time: std::time::SystemTime::now(),
+            },
+            SemanticEvent::RootEnd,
+            SemanticEvent::End,
+        ],
+    };
+    assert_eq!(
+        removal
+            .apply_page(None, removal_page, &|| false)
+            .unwrap_err()
+            .to_string(),
+        "frozen replay contains a removal"
+    );
+    assert!(removal.revision().is_none());
+    assert!(!replay.apply_page(None, first_page, &|| false).unwrap());
+    assert!(replay.revision().is_none());
+    assert!(
+        replay
+            .apply_page(Some("next-page"), second_page, &|| false)
+            .unwrap()
+    );
+    assert_eq!(replay.revision(), Some(unrelated_commit.revision));
+
+    let mut wrong_cursor = FrozenRevisionReplay::new(temp.path(), &original, &|| false).unwrap();
+    let [first_page, second_page] = replay_pages(&unrelated_commit);
+    assert!(
+        !wrong_cursor
+            .apply_page(None, first_page, &|| false)
+            .unwrap()
+    );
+    assert!(
+        wrong_cursor
+            .apply_page(None, second_page, &|| false)
+            .is_err()
+    );
+    assert!(wrong_cursor.revision().is_none());
+
+    let mut cancelled = FrozenRevisionReplay::new(temp.path(), &original, &|| false).unwrap();
+    let [first_page, second_page] = replay_pages(&unrelated_commit);
+    assert!(!cancelled.apply_page(None, first_page, &|| false).unwrap());
+    assert_eq!(
+        cancelled
+            .apply_page(Some("next-page"), second_page, &|| true)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    assert!(cancelled.revision().is_none());
+
+    let mut hardlink = FrozenRevisionReplay::new(temp.path(), &original, &|| false).unwrap();
+    let [first_page, second_page] = replay_pages(&unrelated_commit);
+    assert!(!hardlink.apply_page(None, first_page, &|| false).unwrap());
+    assert!(
+        hardlink
+            .apply_page(Some("next-page"), second_page, &|| false)
+            .unwrap()
+    );
+    let mut linked = original
+        .inventory_page(None, 128)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.indexed.entry.kind == EntryKind::File)
+        .unwrap()
+        .indexed;
+    let read = index.read().unwrap();
+    linked.entry.id = EntryId(u64::MAX);
+    linked.entry.parent = Some(read.by_path(&root, &other).unwrap().unwrap().entry.id);
+    linked.entry.path = other.join("additional-hardlink.aaa");
+    drop(read);
+    let hardlink_page = SemanticReplayPage {
+        revision: Revision(unrelated_commit.revision.0 + 1),
+        ordinal: 0,
+        next: None,
+        events: vec![
+            SemanticEvent::Root { path: root.clone() },
+            SemanticEvent::Entry(EntryDelta::Upsert(Box::new(linked))),
+            SemanticEvent::Reference {
+                time: std::time::SystemTime::now(),
+            },
+            SemanticEvent::RootEnd,
+            SemanticEvent::End,
+        ],
+    };
+    assert_eq!(
+        hardlink
+            .apply_page(None, hardlink_page, &|| false)
+            .unwrap_err()
+            .to_string(),
+        "frozen object gained another path"
+    );
+    assert!(hardlink.revision().is_none());
+
+    let mut selected_update = FrozenRevisionReplay::new(temp.path(), &original, &|| false).unwrap();
+    let [first_page, second_page] = replay_pages(&unrelated_commit);
+    assert!(
+        !selected_update
+            .apply_page(None, first_page, &|| false)
+            .unwrap()
+    );
+    assert!(
+        selected_update
+            .apply_page(Some("next-page"), second_page, &|| false)
+            .unwrap()
+    );
+    let unchanged_selected = original
+        .inventory_page(None, 128)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.indexed.entry.kind == EntryKind::File)
+        .unwrap()
+        .indexed;
+    let selected_page = SemanticReplayPage {
+        revision: Revision(unrelated_commit.revision.0 + 1),
+        ordinal: 0,
+        next: None,
+        events: vec![
+            SemanticEvent::Root { path: root.clone() },
+            SemanticEvent::Entry(EntryDelta::Upsert(Box::new(unchanged_selected))),
+            SemanticEvent::Reference {
+                time: std::time::SystemTime::now(),
+            },
+            SemanticEvent::RootEnd,
+            SemanticEvent::End,
+        ],
+    };
+    assert_eq!(
+        selected_update
+            .apply_page(None, selected_page, &|| false)
+            .unwrap_err()
+            .to_string(),
+        "frozen selected member was updated"
+    );
+    assert!(selected_update.revision().is_none());
+
+    let mut wrong_parent = FrozenRevisionReplay::new(temp.path(), &original, &|| false).unwrap();
+    let [first_page, second_page] = replay_pages(&unrelated_commit);
+    assert!(
+        !wrong_parent
+            .apply_page(None, first_page, &|| false)
+            .unwrap()
+    );
+    assert!(
+        wrong_parent
+            .apply_page(Some("next-page"), second_page, &|| false)
+            .unwrap()
+    );
+    let mut forged = original
+        .inventory_page(None, 128)
+        .unwrap()
+        .into_iter()
+        .find(|item| item.indexed.entry.kind == EntryKind::File)
+        .unwrap()
+        .indexed;
+    let read = index.read().unwrap();
+    forged.entry.id = EntryId(u64::MAX - 1);
+    forged.entry.parent = Some(read.by_path(&root, &folder).unwrap().unwrap().entry.id);
+    forged.entry.path = other.join("wrong-parent.aaa");
+    drop(read);
+    let forged_page = SemanticReplayPage {
+        revision: Revision(unrelated_commit.revision.0 + 1),
+        ordinal: 0,
+        next: None,
+        events: vec![
+            SemanticEvent::Root { path: root.clone() },
+            SemanticEvent::Entry(EntryDelta::Upsert(Box::new(forged))),
+            SemanticEvent::Reference {
+                time: std::time::SystemTime::now(),
+            },
+            SemanticEvent::RootEnd,
+            SemanticEvent::End,
+        ],
+    };
+    assert_eq!(
+        wrong_parent
+            .apply_page(None, forged_page, &|| false)
+            .unwrap_err()
+            .to_string(),
+        "frozen parent or selected directory changed"
+    );
+    assert!(wrong_parent.revision().is_none());
     let different_identity = capture(
         &index,
         temp.path(),
@@ -112,7 +418,14 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
     );
 
     fs::write(folder.join("late.aaa"), b"late inside").unwrap();
-    refresh();
+    let inside_commit = commit_file_observation(&index, &root, &folder.join("late.aaa"));
+    let [first_page, second_page] = replay_pages(&inside_commit);
+    let rejected = match replay.apply_page(None, first_page, &|| false) {
+        Ok(false) => replay.apply_page(Some("next-page"), second_page, &|| false),
+        other => other,
+    };
+    assert!(rejected.is_err());
+    assert!(replay.revision().is_none());
     let changed_folder = capture(&index, temp.path(), &root, &marks, None);
     assert!(
         !original
@@ -122,6 +435,20 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
 
     fs::remove_file(folder.join("late.aaa")).unwrap();
     refresh();
+    let before_rescan = capture(&index, temp.path(), &root, &marks, None);
+    let mut full_rescan =
+        FrozenRevisionReplay::new(temp.path(), &before_rescan, &|| false).unwrap();
+    let rescan = refresh();
+    let [first_page, second_page] = replay_pages(&rescan);
+    let rejected = match full_rescan.apply_page(None, first_page, &|| false) {
+        Ok(false) => full_rescan.apply_page(Some("next-page"), second_page, &|| false),
+        other => other,
+    };
+    assert!(
+        rejected.is_err(),
+        "selected-member upserts must not be assumed harmless"
+    );
+    assert!(full_rescan.revision().is_none());
     let before_replacement = capture(&index, temp.path(), &root, &marks, None);
     fs::rename(folder.join("original.aaa"), temp.path().join("saved.aaa")).unwrap();
     fs::write(folder.join("original.aaa"), b"replaced").unwrap();
@@ -132,6 +459,134 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
             .has_matching_frozen_inventory(&replaced)
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+    use zdirstat::{
+        api::{Api, Client, ListenerConfig, Refresh, RefreshReply, SemanticReplayRequest},
+        cleanup::{FrozenRevisionReplay, IndexedEvidence},
+    };
+
+    struct FixtureRefresh(PathBuf);
+    impl Refresh for FixtureRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            vec![self.0.clone()]
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            RefreshReply::Fresh
+        }
+    }
+
+    async fn replay(
+        client: &Client,
+        proof: &mut FrozenRevisionReplay,
+        revision: Revision,
+    ) -> std::io::Result<()> {
+        let mut ordinal = 0;
+        let mut cursor = None;
+        loop {
+            let page = client
+                .semantic_replay_v2(&SemanticReplayRequest {
+                    revision,
+                    ordinal,
+                    cursor: cursor.clone(),
+                })
+                .await
+                .map_err(std::io::Error::other)?;
+            let next = page.next.clone();
+            let complete = proof.apply_page(cursor.as_deref(), page, &|| false)?;
+            match next {
+                Some(next) if !complete => {
+                    cursor = Some(next);
+                    ordinal += 1;
+                }
+                None if complete => return Ok(()),
+                _ => return Err(std::io::Error::other("inconsistent replay completion")),
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path())
+        .unwrap()
+        .join("live-replay-root");
+    let folder = root.join("selected");
+    let other = root.join("other");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(folder.join("original.aaa"), b"original").unwrap();
+    fs::write(other.join("selected.bbb"), b"selected").unwrap();
+    let index = Index::open(temp.path().join("live-replay-index.sqlite")).unwrap();
+    let refresh = || {
+        index
+            .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+            .unwrap()
+            .unwrap()
+    };
+    refresh();
+    let read = index.read().unwrap();
+    let root_identity = read.by_path(&root, &root).unwrap().unwrap().entry.object;
+    let marks: Vec<_> = [folder.clone(), other.join("selected.bbb")]
+        .into_iter()
+        .map(|path| {
+            let entry = read.by_path(&root, &path).unwrap().unwrap().entry;
+            SelectionMark {
+                path,
+                object: entry.object,
+                kind: entry.kind,
+                created: entry.created_at,
+            }
+        })
+        .collect();
+    let mut stage =
+        SelectionStage::new(temp.path(), root.clone(), root_identity, read.watermark()).unwrap();
+    stage.append(0, &marks).unwrap();
+    let summary = stage.resolve(&read).unwrap();
+    let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
+    evidence
+        .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+        .unwrap();
+    let mut cursor = None;
+    loop {
+        let page = stage.inventory(&read, cursor, 2).unwrap();
+        evidence.append_inventory(cursor, &page).unwrap();
+        if page.complete {
+            break;
+        }
+        cursor = page.next;
+    }
+    drop(read);
+    let mut proof = FrozenRevisionReplay::new(temp.path(), &evidence, &|| false).unwrap();
+    let api = Api::new(index.clone(), Arc::new(FixtureRefresh(root.clone()))).unwrap();
+    let bound = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api)
+    .await
+    .unwrap();
+    let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+    let server = tokio::spawn(bound.serve(std::future::pending()));
+
+    fs::write(other.join("late.aaa"), b"late outside").unwrap();
+    let unrelated = commit_file_observation(&index, &root, &other.join("late.aaa"));
+    replay(&client, &mut proof, unrelated.revision)
+        .await
+        .unwrap();
+    assert_eq!(proof.revision(), Some(unrelated.revision));
+
+    fs::write(folder.join("late.aaa"), b"late inside").unwrap();
+    let inside = commit_file_observation(&index, &root, &folder.join("late.aaa"));
+    assert!(replay(&client, &mut proof, inside.revision).await.is_err());
+    assert!(proof.revision().is_none());
+    assert!(folder.join("original.aaa").is_file());
+    assert!(folder.join("late.aaa").is_file());
+    server.abort();
 }
 
 #[test]
