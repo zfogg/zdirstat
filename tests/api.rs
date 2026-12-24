@@ -4945,14 +4945,18 @@ async fn requested_directory_cache_reopens_and_catches_up_after_restart() {
     );
     tokio::time::timeout(WAIT, async {
         loop {
-            let latest = client
-                .snapshot(&requested)
-                .await
-                .unwrap()
-                .snapshot
-                .unwrap()
-                .into_snapshot()
-                .unwrap();
+            let response = client.snapshot(&requested).await.unwrap();
+            if response.snapshot.is_none() {
+                let status = client.status().await.unwrap();
+                let index = Index::read_existing(data.join("index.sqlite3")).unwrap();
+                let read = index.read().unwrap();
+                let roots = read.roots().unwrap();
+                let evidence: Vec<_> = roots.iter().map(|root| {
+                    (root.clone(), read.by_path(root, &requested).unwrap(), read.completed_scan(root).unwrap())
+                }).collect();
+                panic!("cached subtree disappeared during refresh: status={status:?}; evidence={evidence:?}");
+            }
+            let latest = response.snapshot.unwrap().into_snapshot().unwrap();
             if latest.root().subtree_bytes.apparent == zdirstat::snapshot::Bytes::Known(16) {
                 break;
             }
