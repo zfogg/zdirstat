@@ -1403,7 +1403,7 @@ mod tests {
         let root = dunce::canonicalize(fixture.path()).unwrap();
         let preview = PreviewIndex::new_in(root.clone(), &root).unwrap();
         let database = preview.database();
-        assert!(database.starts_with(&root));
+        assert!(dunce::canonicalize(&database).unwrap().starts_with(&root));
         assert!(crate::scan::internal_paths::contains(&database));
         #[cfg(unix)]
         {

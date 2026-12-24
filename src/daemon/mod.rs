@@ -104,21 +104,21 @@ impl ServiceInternalPaths {
         database: &Path,
         roots: &[PathBuf],
     ) -> io::Result<Option<Self>> {
-        let data_dir = dunce::canonicalize(data_dir)?;
-        let log_dir = dunce::canonicalize(log_dir)?;
+        let resolved_data = dunce::canonicalize(data_dir)?;
+        let resolved_logs = dunce::canonicalize(log_dir)?;
         for root in roots {
             // An unresolved alias could point inside an excluded directory.
             // Leave it to the walk backend instead of hiding requested data.
             let Ok(root) = dunce::canonicalize(root) else {
                 return Ok(None);
             };
-            if root.starts_with(&data_dir) || root.starts_with(&log_dir) {
+            if root.starts_with(&resolved_data) || root.starts_with(&resolved_logs) {
                 return Ok(None);
             }
         }
         let mut paths = vec![
-            crate::scan::internal_paths::InternalDirectory::register(&data_dir)?,
-            crate::scan::internal_paths::InternalDirectory::register(&log_dir)?,
+            crate::scan::internal_paths::InternalDirectory::register(data_dir)?,
+            crate::scan::internal_paths::InternalDirectory::register(log_dir)?,
         ];
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let mut path = database.as_os_str().to_owned();
