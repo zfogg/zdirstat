@@ -21,14 +21,14 @@ use std::{
     time::SystemTime,
 };
 
-const MAX_PREVIEW_ENTRIES: usize = 100_000;
-const MAX_PREVIEW_PATH_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PREVIEW_ENTRIES: usize = 100_000;
+pub(crate) const MAX_PREVIEW_PATH_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 #[error("direct MFT preview exceeds its memory limits")]
 struct PreviewSnapshotLimit;
 
-fn preview_error(error: io::Error) -> super::Error {
+pub(crate) fn preview_error(error: io::Error) -> super::Error {
     if error
         .get_ref()
         .is_some_and(|source| source.is::<PreviewSnapshotLimit>())
@@ -590,7 +590,7 @@ impl DirectPreview {
         self.snapshot_bounded(usize::MAX, usize::MAX)
     }
 
-    fn snapshot_bounded(
+    pub(crate) fn snapshot_bounded(
         &mut self,
         max_entries: usize,
         max_path_bytes: usize,

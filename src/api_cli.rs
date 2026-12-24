@@ -1287,7 +1287,7 @@ pub(super) fn loading(
     loading_with_cancellation(args, kind, None)
 }
 
-fn loading_with_cancellation(
+pub(super) fn loading_with_cancellation(
     args: &ArgMatches,
     kind: zdirstat::loading::LoadingKind,
     cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,

@@ -505,7 +505,7 @@ impl FreshSelection {
 
     fn ingest(
         &mut self,
-        entries: &[IndexedEntry],
+        entries: Vec<IndexedEntry>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<u64, api::Error> {
         let mut scoped = Vec::new();
@@ -527,7 +527,7 @@ impl FreshSelection {
                 if self.stream.is_none() {
                     return Err(api::Error::DirectResnapshot);
                 }
-                scoped.push(indexed.clone());
+                scoped.push(indexed);
             }
         }
         if let Some(stream) = &mut self.stream {
@@ -554,6 +554,69 @@ pub fn layout_direct_fresh(
     options: DirectMapOptions,
     progress: &dyn LoadingProgressReporter,
 ) -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
+    layout_direct_fresh_inner(
+        client,
+        requested,
+        treemap,
+        options,
+        progress,
+        None,
+        FreshPreviewBounds::default(),
+    )
+}
+
+#[derive(Clone, Copy)]
+struct FreshPreviewBounds {
+    entries: usize,
+    path_bytes: usize,
+}
+
+impl Default for FreshPreviewBounds {
+    fn default() -> Self {
+        Self {
+            entries: api::direct_preview::MAX_PREVIEW_ENTRIES,
+            path_bytes: api::direct_preview::MAX_PREVIEW_PATH_BYTES,
+        }
+    }
+}
+
+/// Render provisional snapshots while collecting one fresh generation, then
+/// use that same generation for the bounded paged result.
+pub fn layout_direct_fresh_with_preview(
+    client: &api::Client,
+    requested: &Path,
+    treemap: &Treemap,
+    options: DirectMapOptions,
+    progress: &dyn LoadingProgressReporter,
+    publish: &mut dyn FnMut(Option<crate::snapshot::Snapshot>) -> std::ops::ControlFlow<()>,
+) -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
+    let result = layout_direct_fresh_inner(
+        client,
+        requested,
+        treemap,
+        options,
+        progress,
+        Some(&mut *publish),
+        FreshPreviewBounds::default(),
+    );
+    if result.is_err() {
+        let _ = publish(None);
+    }
+    result
+}
+
+fn layout_direct_fresh_inner(
+    client: &api::Client,
+    requested: &Path,
+    treemap: &Treemap,
+    options: DirectMapOptions,
+    progress: &dyn LoadingProgressReporter,
+    mut publish: Option<
+        &mut dyn FnMut(Option<crate::snapshot::Snapshot>) -> std::ops::ControlFlow<()>,
+    >,
+    preview_bounds: FreshPreviewBounds,
+) -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
+    use crate::flow::{InputFlowThrottle, TimedGate};
     use api::{direct_live::DirectLiveEvent, direct_mft::DirectContinuity};
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err("direct map must run outside an async runtime".into());
@@ -578,10 +641,61 @@ pub fn layout_direct_fresh(
         continuity: stream.continuity(),
     };
     let mut selection = FreshSelection::new(service_handle, scope.clone())?;
+    let mut preview = if publish.is_some() {
+        Some(api::direct_preview::DirectPreview::new(
+            root.clone(),
+            scope.clone(),
+        )?)
+    } else {
+        None
+    };
+    let mut preview_gate = TimedGate::new(
+        std::time::Duration::from_millis(500),
+        std::time::Instant::now(),
+    );
     loop {
         match runtime.block_on(cancellable(&user_cancelled, stream.recv()))? {
-            DirectLiveEvent::Batch { entries, .. } => {
-                let files = selection.ingest(&entries, &user_cancelled)?;
+            DirectLiveEvent::Batch {
+                entries,
+                directories,
+                ..
+            } => {
+                if let Some(current) = preview.as_mut() {
+                    current.ingest(&entries, &directories)?;
+                    preview_gate.changed();
+                    if preview_gate.take_ready(std::time::Instant::now()) {
+                        match current
+                            .snapshot_bounded(preview_bounds.entries, preview_bounds.path_bytes)
+                        {
+                            Ok(snapshot) => {
+                                runtime.block_on(cancellable(
+                                    &user_cancelled,
+                                    client.verify_direct_mft_root(&root, stream.instance()),
+                                ))?;
+                                if publish
+                                    .as_mut()
+                                    .is_some_and(|callback| callback(Some(snapshot)).is_break())
+                                {
+                                    return Err(Box::new(api::Error::Cancelled));
+                                }
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                            Err(error) => match api::direct_preview::preview_error(error) {
+                                api::Error::DirectSnapshotLimit => {
+                                    preview = None;
+                                    if publish
+                                        .as_mut()
+                                        .is_some_and(|callback| callback(None).is_break())
+                                    {
+                                        return Err(Box::new(api::Error::Cancelled));
+                                    }
+                                }
+                                error => return Err(Box::new(error)),
+                            },
+                        }
+                    }
+                }
+                let files = selection.ingest(entries, &user_cancelled)?;
                 progress.report(LoadingProgress {
                     kind: LoadingKind::Files,
                     completed: files,
@@ -877,13 +991,13 @@ mod tests {
         let inside = make(4, 2, scope.join("inside"), EntryKind::File, Some(2));
         let mut missing_parent = FreshSelection::new(service.clone(), scope.clone()).unwrap();
         assert!(matches!(
-            missing_parent.ingest(std::slice::from_ref(&inside), &|| false),
+            missing_parent.ingest(vec![inside.clone()], &|| false),
             Err(api::Error::DirectResnapshot)
         ));
         let mut selection = FreshSelection::new(service, scope.clone()).unwrap();
         assert_eq!(
             selection
-                .ingest(&[outside.clone(), directory, inside], &|| false)
+                .ingest(vec![outside.clone(), directory, inside], &|| false)
                 .unwrap(),
             1
         );
@@ -1056,10 +1170,18 @@ mod tests {
         })
         .await
         .unwrap();
+        let clears = Arc::new(AtomicUsize::new(0));
         let run = |api: api::Api, root: PathBuf| {
+            let clears = clears.clone();
             let worker = std::thread::spawn(move || {
                 let tracker = crate::loading::LoadingTracker::new(LoadingKind::RemoteMftRoot);
-                layout_direct_fresh(
+                let mut publish = |snapshot: Option<crate::snapshot::Snapshot>| {
+                    if snapshot.is_none() {
+                        clears.fetch_add(1, Ordering::AcqRel);
+                    }
+                    ControlFlow::Continue(())
+                };
+                layout_direct_fresh_inner(
                     &api::Client::in_process(api),
                     &root,
                     &Treemap::with_minimum_footprint(1, 1),
@@ -1077,6 +1199,11 @@ mod tests {
                         },
                     },
                     &tracker,
+                    Some(&mut publish),
+                    FreshPreviewBounds {
+                        entries: 1,
+                        path_bytes: usize::MAX,
+                    },
                 )
                 .map_err(|error| error.to_string())
             });
@@ -1087,6 +1214,12 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
+        assert_eq!(clears.load(Ordering::Acquire), 1);
+        assert_eq!(
+            generation.load(Ordering::Acquire),
+            2,
+            "the handoff must not restart the scan"
+        );
         assert!(
             fresh
                 .entries

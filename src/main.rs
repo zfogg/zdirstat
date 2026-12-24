@@ -697,6 +697,7 @@ fn render_remote_fresh_mft(
     root: &Path,
     client: &zdirstat::api::Client,
     render: DirectRender<'_>,
+    interactive: bool,
 ) -> Result<(), FrameError> {
     let DirectRender {
         output,
@@ -705,24 +706,63 @@ fn render_remote_fresh_mft(
         glyphs,
         appearance,
     } = render;
-    let (progress, animation) =
-        api_cli::loading(options, zdirstat::loading::LoadingKind::RemoteMftRoot);
+    let mut preview = interactive
+        .then(|| {
+            cli_preview::CliPreview::new(
+                metric,
+                age_source,
+                glyphs,
+                appearance,
+                zdirstat::loading::LoadingKind::Files,
+                true,
+            )
+        })
+        .flatten();
+    let cancellation = preview.as_ref().map(|preview| preview.cancellation_token());
+    let (progress, animation) = api_cli::loading_with_cancellation(
+        options,
+        zdirstat::loading::LoadingKind::RemoteMftRoot,
+        cancellation,
+    );
     let (treemap, bounds, metrics, clip) = direct_geometry(&output);
-    let projection = tui::layout_direct_fresh(
-        client,
-        root,
-        &treemap.with_age_source(age_source),
-        tui::DirectMapOptions {
-            metric,
-            bounds,
-            limits: StagedTreeLimits {
-                max_children: u32::MAX,
-                max_retained: 100_000,
-            },
+    let map_options = tui::DirectMapOptions {
+        metric,
+        bounds,
+        limits: StagedTreeLimits {
+            max_children: u32::MAX,
+            max_retained: 100_000,
         },
-        progress.as_ref(),
-    )?;
+    };
+    let treemap = treemap.with_age_source(age_source);
+    let mut preview_error = None;
+    let projection = if let Some(preview) = preview.as_mut() {
+        let mut publish = |snapshot: Option<Snapshot>| match match snapshot {
+            Some(snapshot) => preview.draw(&snapshot),
+            None => preview.clear(),
+        } {
+            Ok(()) => std::ops::ControlFlow::Continue(()),
+            Err(error) => {
+                preview_error = Some(error);
+                std::ops::ControlFlow::Break(())
+            }
+        };
+        tui::layout_direct_fresh_with_preview(
+            client,
+            root,
+            &treemap,
+            map_options,
+            progress.as_ref(),
+            &mut publish,
+        )
+    } else {
+        tui::layout_direct_fresh(client, root, &treemap, map_options, progress.as_ref())
+    };
+    drop(preview);
     drop(animation);
+    if let Some(error) = preview_error {
+        return Err(error);
+    }
+    let projection = projection?;
     diagnostic(
         appearance,
         StyleRole::Warning,
@@ -873,6 +913,23 @@ fn direct_refresh_can_fallback(error: &(dyn std::error::Error + 'static)) -> boo
                     | zdirstat::api::Error::DirectResnapshot
             )
         ) {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+fn direct_refresh_cancelled(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if matches!(
+            cause.downcast_ref::<zdirstat::api::Error>(),
+            Some(zdirstat::api::Error::Cancelled)
+        ) || cause
+            .downcast_ref::<io::Error>()
+            .is_some_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        {
             return true;
         }
         current = cause.source();
@@ -1508,7 +1565,7 @@ fn dispatch(
         appearance
     };
     let mut skip_direct_refresh = false;
-    if mode == ScanMode::ServerRefresh && !show_cli_preview && output.is_some() {
+    if mode == ScanMode::ServerRefresh && output.is_some() {
         match select_direct_server(config.as_ref().expect("indexed config"), options, root) {
             Ok(Some((client, scope))) => {
                 let result = render_remote_fresh_mft(
@@ -1522,9 +1579,13 @@ fn dispatch(
                         glyphs,
                         appearance,
                     },
+                    show_cli_preview,
                 );
                 match result {
                     Ok(()) => return ExitCode::SUCCESS,
+                    Err(error) if show_cli_preview && direct_refresh_cancelled(error.as_ref()) => {
+                        return ExitCode::from(130);
+                    }
                     Err(error) if direct_refresh_can_fallback(error.as_ref()) => {
                         match api_cli::configured_walk_supports(&client, &scope) {
                             Ok(true) => skip_direct_refresh = true,
@@ -1730,37 +1791,6 @@ fn dispatch(
         }
     };
     if show_cli_preview
-        && mode == ScanMode::ServerRefresh
-        && matches!(output, Some(Output::Stdout))
-        && snapshot
-            .as_ref()
-            .err()
-            .is_some_and(|error| direct_snapshot_limit(error.as_ref()))
-    {
-        return match select_direct_server(config.as_ref().expect("indexed config"), options, root) {
-            Ok(Some((client, scope))) => finish(
-                render_remote_fresh_mft(
-                    options,
-                    &scope,
-                    &client,
-                    DirectRender {
-                        output: output.take().expect("stdout selected"),
-                        metric,
-                        age_source,
-                        glyphs,
-                        appearance,
-                    },
-                ),
-                appearance,
-            ),
-            Ok(None) => finish(
-                Err("direct MFT scope is no longer available".into()),
-                appearance,
-            ),
-            Err(error) => finish(Err(error), appearance),
-        };
-    }
-    if show_cli_preview
         && matches!(mode, ScanMode::LocalExisting | ScanMode::ServerExisting)
         && matches!(output, Some(Output::Stdout))
         && snapshot
@@ -1964,6 +1994,13 @@ mod automatic_index_tests {
             &zdirstat::api::Error::DirectSnapshotLimit
         ));
         assert!(!direct_refresh_can_fallback(&io::Error::other("unrelated")));
+        assert!(direct_refresh_cancelled(&zdirstat::api::Error::Cancelled));
+        assert!(direct_refresh_cancelled(&io::Error::from(
+            io::ErrorKind::Interrupted
+        )));
+        assert!(!direct_refresh_cancelled(
+            &zdirstat::api::Error::DirectSnapshotLimit
+        ));
     }
 
     #[test]
