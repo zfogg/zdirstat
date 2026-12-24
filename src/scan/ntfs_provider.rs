@@ -1669,6 +1669,38 @@ mod tests {
             }
         }
 
+        // Ordinary files need the same freshness evidence: agreement between
+        // two raw reads alone cannot establish that either read is current.
+        let ordinary = first_path.join("file.txt");
+        let ordinary_object = native::observe(&ordinary).unwrap().0.object.unwrap();
+        let ordinary_reference = u64::try_from(ordinary_object.file).unwrap();
+        let before = stream
+            .read_record(ordinary_reference & 0x0000_ffff_ffff_ffff)
+            .unwrap();
+        assert_eq!(before.entry.file_reference.get(), ordinary_reference);
+        assert!(!before.entry.is_sparse && !before.entry.is_compressed);
+        let evidence =
+            super::ntfs::batched_evidence(&raw_mft, &before.entry, before.metadata, &mut None)
+                .unwrap();
+        let before_observation =
+            observation(&ordinary, &before.entry, &evidence, first_object.volume);
+        verify_windows_file_freshness(&first_pinned, &before_observation).unwrap();
+        let new_length = before.entry.real_size.checked_add(37).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ordinary)
+            .unwrap();
+        file.set_len(new_length).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(std::fs::metadata(&ordinary).unwrap().len(), new_length);
+        assert_eq!(
+            verify_windows_file_freshness(&first_pinned, &before_observation)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
         let first_device = device_for_immediate_child(&first_root).unwrap();
         let second_device = device_for_immediate_child(&second_root).unwrap();
         assert_ne!(first_device, second_device);
