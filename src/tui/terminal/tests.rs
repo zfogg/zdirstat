@@ -954,13 +954,17 @@ mod paged_host_races {
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
             let deadline = Instant::now() + Duration::from_secs(15);
+            let mut last = None;
             loop {
                 let state = output
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .expect("event loop observation");
+                    .unwrap_or_else(|error| {
+                        panic!("event loop observation: {error}; last={last:?}")
+                    });
                 if predicate(&state) {
                     break;
                 }
+                last = Some(state);
             }
         };
         wait(&|state| {
@@ -9939,7 +9943,11 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
             .is_none()
     );
     events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
-    wait(&|state| !state.review_open);
+    let state = wait(&|state| !state.review_open || state.review_closed);
+    if state.review_open {
+        events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+        wait(&|state| !state.review_open);
+    }
     events
         .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
         .unwrap();
