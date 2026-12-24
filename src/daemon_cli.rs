@@ -602,6 +602,19 @@ async fn monitor_managed_direct(
                     loading: None,
                 });
             }
+            DirectSupervisorStatus::Stopping { message } => {
+                deferred_background = None;
+                periodic = None;
+                recovery.ready();
+                api.progress(api::Progress {
+                    root: root.to_owned(),
+                    phase: RefreshPhase::Queued,
+                    observed: 0,
+                    issues: 0,
+                    message: Some(format!("Waiting for direct MFT worker to stop: {message}")),
+                    loading: None,
+                });
+            }
             DirectSupervisorStatus::WaitingForChanges { .. } => {
                 deferred_background = None;
                 periodic = None;
@@ -881,6 +894,20 @@ fn fallback_to_walk(
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+async fn stop_direct_candidate(
+    candidate: &mut api::direct_supervisor::DirectCandidate,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool {
+    if *stop.borrow() {
+        return false;
+    }
+    tokio::select! {
+        _ = stop.changed() => false,
+        _ = candidate.shutdown() => !*stop.borrow(),
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
     reason = "service mode and root policy are independent"
@@ -917,6 +944,9 @@ pub(super) async fn classify_managed_root(
     };
     let candidate_root = candidate.root().to_owned();
     let Some(sender) = candidate.sender() else {
+        if !stop_direct_candidate(&mut candidate, &mut stop).await {
+            return;
+        }
         fallback("direct MFT candidate stopped".into());
         return;
     };
@@ -939,6 +969,7 @@ pub(super) async fn classify_managed_root(
                     message: Some(error.to_string()),
                     loading: None,
                 });
+                let _ = stop_direct_candidate(&mut candidate, &mut stop).await;
                 return;
             }
         }
@@ -970,6 +1001,9 @@ pub(super) async fn classify_managed_root(
             }
             DirectCandidateState::Failed { message } => {
                 drop(registration.take());
+                if !stop_direct_candidate(&mut candidate, &mut stop).await {
+                    return;
+                }
                 fallback(message);
                 return;
             }
@@ -978,6 +1012,9 @@ pub(super) async fn classify_managed_root(
     }
     if legacy.is_some() {
         if !background {
+            if !stop_direct_candidate(&mut candidate, &mut stop).await {
+                return;
+            }
             fallback(
                 "existing index retained until a background direct traversal is available".into(),
             );
@@ -989,12 +1026,18 @@ pub(super) async fn classify_managed_root(
         };
         if !matches!(checked, Ok(Ok(()))) {
             drop(registration.take());
+            if !stop_direct_candidate(&mut candidate, &mut stop).await {
+                return;
+            }
             fallback("direct MFT candidate could not be verified for migration".into());
             return;
         }
         let instance = match api.attach_direct(candidate_root.clone(), sender.clone()) {
             Ok(instance) => instance,
             Err(error) => {
+                if !stop_direct_candidate(&mut candidate, &mut stop).await {
+                    return;
+                }
                 fallback(error.to_string());
                 return;
             }
@@ -1016,6 +1059,9 @@ pub(super) async fn classify_managed_root(
                 armed: true,
             },
             Err(error) => {
+                if !stop_direct_candidate(&mut candidate, &mut stop).await {
+                    return;
+                }
                 fallback(error.to_string());
                 return;
             }
@@ -1029,6 +1075,9 @@ pub(super) async fn classify_managed_root(
             }
             Err(error) => {
                 drop(registration);
+                if !stop_direct_candidate(&mut candidate, &mut stop).await {
+                    return;
+                }
                 fallback(error.to_string());
                 return;
             }
@@ -1584,6 +1633,71 @@ mod tests {
         .expect("recovery must fall back");
         assert!(message.contains("recovery did not succeed"));
         assert_eq!(attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn managed_direct_waits_for_failed_worker_before_fallback() {
+        use std::{sync::Arc, time::Duration};
+        use zdirstat::api::{
+            self,
+            direct_supervisor::{DirectSupervisor, DirectSupervisorStatus},
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk))).unwrap();
+        let (existing, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let instance = api.attach_direct(root.clone(), existing).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), move || {
+            let wait = wait.lock().unwrap().take().unwrap();
+            api::direct_mft::spawn_direct_worker(1, move |_requests| {
+                let _ = wait.recv();
+                Ok(())
+            })
+        });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(
+                *status.borrow_and_update(),
+                DirectSupervisorStatus::Stopping { .. }
+            ) {
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let (_stop, mut stopped) = tokio::sync::watch::channel(false);
+        let monitor_api = api.clone();
+        let monitor_root = root.clone();
+        let mut monitor = tokio::spawn(async move {
+            super::monitor_managed_direct(
+                supervisor,
+                &monitor_root,
+                &monitor_api,
+                &mut stopped,
+                Duration::from_millis(30),
+                false,
+                Duration::from_secs(900),
+            )
+            .await
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut monitor)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        let failure = tokio::time::timeout(Duration::from_secs(3), monitor)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(failure.is_some());
+        assert_eq!(api.bridge_direct_source(&root).unwrap().instance, instance);
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

@@ -187,6 +187,26 @@ impl DirectCandidate {
         }
     }
 
+    /// Stop a candidate and wait for its worker before admitting a fallback.
+    /// Dropping this future leaves the worker signalled and does not block the
+    /// caller during an explicit service shutdown.
+    pub async fn shutdown(&mut self) {
+        if let Some(sender) = &self.sender {
+            sender.shutdown();
+        }
+        while self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        self.sender.take();
+    }
+
     /// Verify a ready candidate before removing its legacy walk index.
     /// A source with unknown continuity is not eligible for the handoff.
     pub async fn verify_for_migration(&mut self) -> io::Result<()> {
@@ -259,6 +279,17 @@ impl DirectCandidate {
                 "candidate continuity is unknown",
             ));
         }
+        if let Some(instance) = &instance
+            && self
+                .sender
+                .as_ref()
+                .is_none_or(|sender| !api.owns_direct(&self.root, instance, sender))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "direct MFT startup registration changed",
+            ));
+        }
         let initial = self.take_ready().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -266,15 +297,6 @@ impl DirectCandidate {
             )
         })?;
         let root = self.root.clone();
-        if let Some(instance) = &instance
-            && !api.owns_direct(&root, instance, &initial.0)
-        {
-            initial.0.shutdown();
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "direct MFT startup registration changed",
-            ));
-        }
         let worker_root = root.clone();
         let history = std::sync::Mutex::new(InitialTraversalHistory {
             finished: false,
@@ -340,6 +362,7 @@ pub enum DirectSupervisorStatus {
     Ready { instance: String },
     WaitingForChanges { instance: String },
     Recovering { message: String },
+    Stopping { message: String },
     StorageExhausted { message: String },
     Stopped,
 }
@@ -535,6 +558,24 @@ async fn pause(stop: &mut watch::Receiver<bool>, duration: Duration) -> bool {
     }
 }
 
+/// Do not announce a failed registration as stopped while its worker can
+/// still be reading the root. Shutdown remains responsive to service stop.
+async fn stop_unregistered_worker(
+    sender: &DirectRequestSender,
+    worker: JoinHandle<io::Result<()>>,
+    stop: &mut watch::Receiver<bool>,
+) {
+    sender.shutdown();
+    while !worker.is_finished() && !*stop.borrow() {
+        if !pause(stop, Duration::from_millis(25)).await {
+            break;
+        }
+    }
+    if worker.is_finished() {
+        let _ = worker.join();
+    }
+}
+
 struct ChangeGate {
     last: Option<tokio::time::Instant>,
     interval: Duration,
@@ -621,26 +662,28 @@ async fn run<F>(
         let current = match registration {
             Ok(current) => current,
             Err(error) => {
-                sender.shutdown();
                 if let Some(request) = restarting.take() {
                     request.finish(Err(io::Error::other(format!(
                         "could not register direct MFT replacement: {error}"
                     ))));
                 }
-                status.send_replace(DirectSupervisorStatus::Recovering {
+                status.send_replace(DirectSupervisorStatus::Stopping {
                     message: error.to_string(),
                 });
                 // Another owner or an explicit removal wins. Never overwrite it.
+                stop_unregistered_worker(&sender, worker, &mut stop).await;
                 break;
             }
         };
         instance = Some(current.clone());
         if let Err(error) = api.bind_direct_restarter(&root, &current, Arc::new(restarter.clone()))
         {
-            sender.shutdown();
+            let message = error.to_string();
             if let Some(request) = restarting.take() {
                 request.finish(Err(error));
             }
+            status.send_replace(DirectSupervisorStatus::Stopping { message });
+            stop_unregistered_worker(&sender, worker, &mut stop).await;
             break;
         }
         status.send_replace(DirectSupervisorStatus::Starting);
@@ -772,22 +815,12 @@ async fn run<F>(
         sender.shutdown();
         // Do not overlap two workers for the same root. Stop remains
         // responsive if a native operation has not returned yet.
-        let stopping_since = tokio::time::Instant::now();
-        let mut reported_stall = false;
+        if !worker.is_finished() {
+            status.send_replace(DirectSupervisorStatus::Stopping {
+                message: "waiting for the previous direct MFT worker to stop".into(),
+            });
+        }
         while !worker.is_finished() && !*stop.borrow() {
-            if !reported_stall && stopping_since.elapsed() >= Duration::from_millis(250) {
-                status.send_if_modified(|state| {
-                    if matches!(state, DirectSupervisorStatus::Recovering { .. }) {
-                        false
-                    } else {
-                        *state = DirectSupervisorStatus::Recovering {
-                            message: "waiting for the previous direct MFT worker to stop".into(),
-                        };
-                        true
-                    }
-                });
-                reported_stall = true;
-            }
             if !pause(&mut stop, Duration::from_millis(25)).await {
                 break;
             }
@@ -902,6 +935,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_registration_waits_for_worker_before_stopping() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let (existing, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let existing_instance = api.attach_direct(root.clone(), existing).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), move || {
+            let wait = wait.lock().unwrap().take().unwrap();
+            api::direct_mft::spawn_direct_worker(1, move |_requests| {
+                let _ = wait.recv();
+                Ok(())
+            })
+        });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if matches!(&*status.borrow_and_update(), DirectSupervisorStatus::Stopping { message } if message.contains("already registered")) { break; }
+                status.changed().await.unwrap();
+            }
+        }).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), status.changed())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            api.bridge_direct_source(&root).unwrap().instance,
+            existing_instance
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(*status.borrow_and_update(), DirectSupervisorStatus::Stopped) {
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            api.bridge_direct_source(&root).unwrap().instance,
+            existing_instance
+        );
+        supervisor.shutdown().await;
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn failed_candidate_adoption_retains_worker_until_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let (existing, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let instance = api.attach_direct(root.clone(), existing).unwrap();
+        let (sender, requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        sender.mark_test_observed();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let _requests = requests;
+            let _ = wait.recv();
+            Ok(())
+        });
+        let mut candidate = DirectCandidate {
+            root,
+            sender: Some(sender),
+            worker: Some(worker),
+            failure: None,
+            settings: Some(ObservedSettings {
+                max_directories: 1,
+                stream_capacity: 1,
+                startup_entries_per_window: 1,
+                startup_window: Duration::from_secs(1),
+                estimate_initial_rate: false,
+            }),
+        };
+        assert!(candidate.supervise_registered(api, instance).is_err());
+        assert!(candidate.sender().is_some());
+        let shutdown = candidate.shutdown();
+        tokio::pin!(shutdown);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut shutdown)
+                .await
+                .is_err()
+        );
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), &mut shutdown)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn migration_requires_ready_observed_or_fenced_and_verified_source() {
         let valid = Arc::new(AtomicBool::new(true));
         let (sender, worker) = api::direct_mft::spawn_direct_worker(2, {
@@ -978,7 +1104,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stalled_replacement_reports_recovery_and_shutdown_remains_responsive() {
+    async fn stalled_replacement_reports_stopping_and_shutdown_remains_responsive() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
@@ -1019,7 +1145,7 @@ mod tests {
         let _restart = supervisor.restarter().try_restart(&instance).unwrap();
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
-                if matches!(&*status.borrow_and_update(), DirectSupervisorStatus::Recovering { message } if message.contains("previous direct MFT worker")) {
+                if matches!(&*status.borrow_and_update(), DirectSupervisorStatus::Stopping { message } if message.contains("previous direct MFT worker")) {
                     break;
                 }
                 status.changed().await.unwrap();
