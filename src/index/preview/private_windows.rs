@@ -174,12 +174,9 @@ mod tests {
         FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, WRITE_DAC,
     };
 
-    fn fixture() -> tempfile::TempDir {
+    fn fixture() -> PrivateDirectory {
         let base = default_parent().unwrap();
-        tempfile::Builder::new()
-            .prefix("zdirstat-acl-test-")
-            .tempdir_in(base)
-            .unwrap()
+        PrivateDirectory::create(&base).unwrap()
     }
 
     #[test]
