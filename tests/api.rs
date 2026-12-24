@@ -4947,12 +4947,28 @@ async fn requested_directory_cache_reopens_and_catches_up_after_restart() {
     );
     tokio::time::timeout(WAIT, async {
         loop {
-            let latest = client
+            let response = client
                 .snapshot(&requested)
                 .await
-                .unwrap()
-                .snapshot
-                .unwrap()
+                .unwrap();
+            if response.snapshot.is_none() {
+                let read = Index::read_existing(data.join("index.sqlite3")).unwrap();
+                let entry = read.by_path(&root, &requested).unwrap();
+                let subtree = entry.as_ref().map(|entry| {
+                    read.completed_subtree_scan(&root, entry.entry.id).unwrap()
+                });
+                panic!(
+                    "retained requested snapshot disappeared: previous_root={:?}, roots={:?}, direct_root={:?}, direct_report={:?}, root={:?}, entry={entry:?}, root_report={:?}, subtree_report={subtree:?}, watermark={:?}",
+                    old.root(),
+                    read.roots().unwrap(),
+                    read.by_path(&requested, &requested).unwrap(),
+                    read.completed_scan(&requested).unwrap(),
+                    read.by_path(&root, &root).unwrap(),
+                    read.completed_scan(&root).unwrap(),
+                    read.watermark(),
+                );
+            }
+            let latest = response.snapshot.unwrap()
                 .into_snapshot()
                 .unwrap();
             if latest.root().subtree_bytes.apparent == zdirstat::snapshot::Bytes::Known(16) {

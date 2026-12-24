@@ -1656,6 +1656,14 @@ fn retained_unobserved_snapshot(
     data
 }
 
+fn retained_observations(snapshot: crate::snapshot::Snapshot) -> Option<SnapshotData> {
+    let root = snapshot.root().id;
+    let has_observed_descendants = snapshot
+        .entries()
+        .any(|entry| entry.id != root && entry.observed_at.is_some());
+    has_observed_descendants.then(|| retained_unobserved_snapshot(snapshot, Vec::new()))
+}
+
 async fn snapshot(
     State(api): State<Api>,
     request: Result<Json<RootRequest>, JsonRejection>,
@@ -1691,7 +1699,7 @@ async fn snapshot(
                         && !snapshot.root().stale =>
                 {
                     match read.completed_scan(&indexed)? {
-                        None => None,
+                        None => retained_observations(snapshot),
                         Some(scan) if scan.issues.is_empty() => {
                             Some(retained_unobserved_snapshot(snapshot, Vec::new()))
                         }
@@ -1737,7 +1745,8 @@ async fn snapshot(
                                         retained_unobserved_snapshot(subtree, Vec::new())
                                     })
                             } else {
-                                None
+                                read.snapshot_subtree(&indexed, entry.entry.id)?
+                                    .and_then(retained_observations)
                             }
                         }
                         Some(scan) if scan.issues.is_empty() => read
@@ -4408,6 +4417,27 @@ mod tests {
         let api = Api::new(index.clone(), Arc::new(OneRoot(root.clone()))).unwrap();
         let client = crate::api::Client::in_process(api.clone());
         assert!(client.snapshot(&child).await.unwrap().snapshot.is_none());
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let file = crate::scan::observe_file(&child.join("file")).unwrap().0;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation: file,
+                    coverage: Coverage::Complete,
+                }],
+            )])
+            .unwrap();
+        let provisional = client.snapshot(&child).await.unwrap().snapshot.unwrap();
+        assert!(provisional.completed_scan.is_none());
+        assert!(provisional.entries.iter().all(|entry| entry.stale));
+        assert!(
+            provisional
+                .entries
+                .iter()
+                .any(|entry| entry.path == child.join("file"))
+        );
 
         let update = index
             .scan_subtree(&root, child_id, |_| ControlFlow::Continue(()))
@@ -4635,9 +4665,33 @@ mod tests {
                 }],
             )])
             .unwrap();
-        let api = Api::new(first, Arc::new(OneRoot(root.clone()))).unwrap();
+        let api = Api::new(first.clone(), Arc::new(OneRoot(root.clone()))).unwrap();
         let client = crate::api::Client::in_process(api.clone());
         assert!(client.snapshot(&root).await.unwrap().snapshot.is_none());
+        let revision = first.read().unwrap().root_revision(&root).unwrap();
+        let changes = [&child, &child.join("file")]
+            .into_iter()
+            .map(|path| Change::Put {
+                observation: crate::scan::observe_file(path).unwrap().0,
+                coverage: Coverage::Complete,
+            })
+            .collect();
+        first
+            .commit_revision(&[Update::changes(root.clone(), revision, changes)])
+            .unwrap();
+        let data = client.snapshot(&root).await.unwrap().snapshot.unwrap();
+        assert!(data.completed_scan.is_none());
+        assert!(data.entries.iter().all(|entry| entry.stale));
+        assert!(
+            data.entries
+                .iter()
+                .any(|entry| entry.path == child.join("file"))
+        );
+        assert!(
+            data.issues
+                .iter()
+                .any(|issue| issue.path == root && issue.kind == std::io::ErrorKind::WouldBlock)
+        );
         api.stop();
     }
 
