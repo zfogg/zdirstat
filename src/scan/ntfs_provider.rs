@@ -501,6 +501,7 @@ impl PinnedScopedIndex {
 #[allow(dead_code)]
 pub(crate) struct PinnedScopedIndex {
     root: PathBuf,
+    requested_root: PathBuf,
     retained_root: std::fs::File,
     object: ObjectId,
     reference: u64,
@@ -541,7 +542,8 @@ impl PinnedScopedIndex {
         if flow.cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
-        let root = dunce::canonicalize(root)?;
+        let requested_root = std::path::absolute(root)?;
+        let root = dunce::canonicalize(&requested_root)?;
         let retained_root = native::open_mft_root(&root)?;
         let (observation, _) = native::observe_mft_root(&root, &retained_root)?;
         if observation.kind != EntryKind::Directory {
@@ -564,6 +566,7 @@ impl PinnedScopedIndex {
             .get();
         let source = Self {
             root,
+            requested_root,
             retained_root,
             object,
             reference,
@@ -601,6 +604,8 @@ impl PinnedScopedIndex {
     /// `raw` must be created from this source's pinned volume.
     pub(crate) fn verify_pinned_root(&self, raw: &ntfs_mft::RawMft<'_>) -> io::Result<()> {
         verify_windows_root_path(&self.retained_root, &self.root, self.object)?;
+        let requested = dunce::canonicalize(&self.requested_root)?;
+        verify_windows_root_path(&self.retained_root, &requested, self.object)?;
         let record = (self.object.file as u64) & 0x0000_ffff_ffff_ffff;
         let entry = raw
             .read_record(record)
@@ -1609,8 +1614,7 @@ mod tests {
             alias.push(first_device.clone()).unwrap();
             assert_eq!(query_dos_device(&name).unwrap(), Some(first_device.clone()));
             verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
-            let mut scoped = PinnedScopedIndex::open(&first_path).unwrap();
-            scoped.root = alias_path.clone();
+            let scoped = PinnedScopedIndex::open(&alias_path).unwrap();
             scoped.open_verified_volume().unwrap();
             alias.remove_last().unwrap();
             assert!(query_dos_device(&name).unwrap().is_none());
