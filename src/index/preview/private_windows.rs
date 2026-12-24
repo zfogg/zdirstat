@@ -190,6 +190,41 @@ mod tests {
         PrivateDirectory::create(&base).unwrap()
     }
 
+    fn probe_descriptor(parent: &Path, name: &str, sddl: &str) -> io::Result<()> {
+        let sddl: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+        // SAFETY: sddl is terminated and descriptor is writable.
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let path = parent.join(name);
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: name and attributes are live for the call.
+        let created = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) };
+        let error = (created == 0).then(io::Error::last_os_error);
+        // SAFETY: the descriptor was allocated by Windows.
+        unsafe {
+            LocalFree(descriptor.cast());
+        }
+        if let Some(error) = error {
+            return Err(error);
+        }
+        std::fs::remove_dir(path)
+    }
+
     #[test]
     fn preview_directory_has_private_inheritable_acl_and_is_removed() {
         let parent = fixture();
@@ -204,6 +239,20 @@ mod tests {
             );
             drop(validation);
             std::fs::remove_dir(&probe).unwrap();
+        }
+        if crate::util::elevation::is_elevated().unwrap() {
+            for (name, descriptor) in [
+                ("probe-owner", "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"),
+                (
+                    "probe-deny",
+                    "D:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+                ),
+            ] {
+                eprintln!(
+                    "nested preview {name}: {:?}",
+                    probe_descriptor(parent.path(), name, descriptor)
+                );
+            }
         }
         let private = PrivateDirectory::create(parent.path()).unwrap();
         let path = private.path().to_owned();
