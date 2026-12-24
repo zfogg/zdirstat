@@ -14,8 +14,10 @@ The implementation here uses the existing MIT-licensed `ntfs-mft` parser and
 Windows retrieval pointers to apply the sequential-read and parent-reference
 design to an explicitly chosen Windows MFT scan, including a selected subtree.
 The whole-volume path uses independent readers in parallel when Windows reports
-no seek penalty; otherwise it uses a sequential extent reader. Windows volume
-reads use overlapped handles, with each reader waiting for its own operation.
+no seek penalty; otherwise it uses a sequential extent reader. Retrieval
+pointers provide ordering hints; MFT bytes always come from the pinned volume
+source, including if the drive letter changes while the scan starts. Windows
+volume reads use overlapped handles, with each reader waiting for its own operation.
 WinDirStat's source is
 GPL-3.0-or-later; no WinDirStat source is incorporated. A live MFT pass is not
 a snapshot: unverified continuity and incomplete metadata remain partial.
