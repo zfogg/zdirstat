@@ -39,12 +39,11 @@ jobs:
         if: ${{ runner.os == 'Windows' && !cancelled() && steps.lint.outcome == 'success' }}
         shell: pwsh
         run: ./scripts/ci-ntfs-clone.ps1
-      - name: Check managed MFT fallback ownership
+      - name: Check Windows preview handles and managed MFT fallback ownership
         if: ${{ runner.os == 'Windows' && !cancelled() && steps.lint.outcome == 'success' }}
         shell: bash
         run: |
-          cargo test --locked --lib creation_is_exclusive_and_handle_blocks_replacement
-          cargo test --locked --lib handle_deletion_rejects_nonempty_directory_and_keeps_name_pinned
+          cargo test --locked --lib private_windows::atomic_create:: -- --nocapture
           cargo test --locked --lib stale_managed_selection_cannot_publish_attach_or_admit_walk
           cargo test --locked --lib walk_completion_cannot_be_overwritten_by_admission_status
           cargo test --locked --lib existing_walk_keeps_its_progress_when_selected_as_fallback

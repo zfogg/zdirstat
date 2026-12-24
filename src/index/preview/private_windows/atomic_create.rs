@@ -10,8 +10,8 @@ use windows_sys::{
     Wdk::{
         Foundation::OBJECT_ATTRIBUTES,
         Storage::FileSystem::{
-            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
-            FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+            FILE_CREATE, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
         },
     },
     Win32::{
@@ -99,6 +99,86 @@ fn create(parent: &File, name: &str, descriptor: PSECURITY_DESCRIPTOR) -> io::Re
     if status_block.Information != 2 {
         return Err(io::Error::other(
             "native directory creation did not create a new object",
+        ));
+    }
+    Ok(file)
+}
+
+/// Open only a known SQLite file, without following a reparse point. The
+/// directory must already be held private and pinned by the caller.
+fn open_sidecar(directory: &File, name: &str) -> io::Result<File> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if !matches!(
+        name,
+        "preview.sqlite" | "preview.sqlite-wal" | "preview.sqlite-shm" | "preview.sqlite-journal"
+    ) {
+        return Err(invalid_name());
+    }
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    let length = (wide.len() * 2) as u16;
+    let object_name = UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: directory.as_raw_handle(),
+        ObjectName: &object_name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: ptr::null(),
+    };
+    let mut handle = ptr::null_mut();
+    let mut status_block = IO_STATUS_BLOCK::default();
+    // SAFETY: the directory and argument buffers live through this synchronous
+    // call; an unexpected pending result aborts this test-only process.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            &attributes,
+            &mut status_block,
+            ptr::null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if status == 0x103 {
+        std::process::abort();
+    }
+    if status != 0 {
+        if !handle.is_null() {
+            // SAFETY: a non-null output handle belongs to this operation.
+            unsafe { CloseHandle(handle) };
+        }
+        if status > 0 {
+            return Err(io::Error::other(
+                "native sidecar open returned an unexpected informational status",
+            ));
+        }
+        // SAFETY: Windows maps the returned NTSTATUS to a Win32 error.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    // SAFETY: a successful open returns an owned file handle.
+    let file = unsafe { File::from_raw_handle(handle) };
+    if status_block.Information != 1 {
+        return Err(io::Error::other(
+            "native sidecar open did not open an existing object",
+        ));
+    }
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "preview sidecar is not a regular file",
         ));
     }
     Ok(file)
@@ -289,4 +369,155 @@ fn handle_deletion_rejects_nonempty_directory_and_keeps_name_pinned() {
         std::fs::read(path.join("replacement")).unwrap(),
         b"preserved"
     );
+}
+
+#[test]
+fn sidecar_cleanup_is_relative_bounded_and_respects_open_handles() {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL,
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let parent = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_ADD_SUBDIRECTORY | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(temporary.path())
+        .unwrap();
+    let name = ".zdirstat-preview-00112233445566778899aabbccddeeff";
+    let path = temporary.path().join(name);
+    let directory = create(&parent, name, ptr::null_mut()).unwrap();
+    let sidecar = path.join("preview.sqlite-wal");
+    let unknown = path.join("unrelated");
+    std::fs::write(&sidecar, b"sidecar").unwrap();
+    std::fs::write(&unknown, b"keep").unwrap();
+    for invalid in ["unrelated", "../preview.sqlite", "preview.sqlite:stream"] {
+        assert_eq!(
+            open_sidecar(&directory, invalid).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+    let blocker = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&sidecar)
+        .unwrap();
+    assert_eq!(
+        open_sidecar(&directory, "preview.sqlite-wal")
+            .unwrap_err()
+            .raw_os_error(),
+        Some(32)
+    );
+    drop(blocker);
+    let file = open_sidecar(&directory, "preview.sqlite-wal").unwrap();
+    assert!(std::fs::rename(&sidecar, path.join("moved")).is_err());
+    mark_delete(&file).unwrap();
+    assert!(open_sidecar(&directory, "preview.sqlite-wal").is_err());
+    drop(file);
+    assert!(!sidecar.exists());
+    assert_eq!(std::fs::read(&unknown).unwrap(), b"keep");
+    assert!(
+        mark_delete(&directory).is_err(),
+        "unknown entry must not be deleted"
+    );
+    std::fs::remove_file(&unknown).unwrap();
+    mark_delete(&directory).unwrap();
+    drop(directory);
+    assert!(!path.exists());
+}
+
+#[test]
+fn closed_sqlite_preview_files_can_be_removed_by_handle() {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL,
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let parent = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_ADD_SUBDIRECTORY | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(temporary.path())
+        .unwrap();
+    let name = ".zdirstat-preview-aabbccddeeff00112233445566778899";
+    let path = temporary.path().join(name);
+    let directory = create(&parent, name, ptr::null_mut()).unwrap();
+    let connection = rusqlite::Connection::open(path.join("preview.sqlite")).unwrap();
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode.to_ascii_lowercase(), "wal");
+    connection
+        .execute_batch("CREATE TABLE sample(value TEXT); INSERT INTO sample VALUES ('preview');")
+        .unwrap();
+    assert!(path.join("preview.sqlite-wal").is_file());
+    assert!(path.join("preview.sqlite-shm").is_file());
+    let value: String = connection
+        .query_row("SELECT value FROM sample", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(value, "preview");
+    connection.close().unwrap();
+    let mut removed_main = false;
+    for filename in [
+        "preview.sqlite-wal",
+        "preview.sqlite-shm",
+        "preview.sqlite-journal",
+        "preview.sqlite",
+    ] {
+        match open_sidecar(&directory, filename) {
+            Ok(file) => {
+                mark_delete(&file).unwrap();
+                drop(file);
+                removed_main |= filename == "preview.sqlite";
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => panic!("cannot remove {filename}: {error}"),
+        }
+    }
+    assert!(removed_main, "the actual SQLite database was not removed");
+    mark_delete(&directory).unwrap();
+    drop(directory);
+    assert!(!path.exists());
+}
+
+#[test]
+fn sidecar_open_does_not_follow_a_file_symlink() {
+    use std::{
+        fs::OpenOptions,
+        os::windows::fs::{OpenOptionsExt, symlink_file},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL,
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let outside = temporary.path().join("outside");
+    std::fs::write(&outside, b"preserve").unwrap();
+    let parent = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_ADD_SUBDIRECTORY | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(temporary.path())
+        .unwrap();
+    let name = ".zdirstat-preview-11223344556677889900aabbccddeeff";
+    let path = temporary.path().join(name);
+    let directory = create(&parent, name, ptr::null_mut()).unwrap();
+    let link = path.join("preview.sqlite");
+    // Confirm the same name and access work for a regular file first.
+    std::fs::write(&link, b"control").unwrap();
+    drop(open_sidecar(&directory, "preview.sqlite").unwrap());
+    std::fs::remove_file(&link).unwrap();
+    match symlink_file(&outside, &link) {
+        Ok(()) => {}
+        Err(error) if error.raw_os_error() == Some(1314) => {
+            eprintln!("skipped: Windows symlink creation privilege is unavailable");
+            return;
+        }
+        Err(error) => panic!("cannot create reparse fixture: {error}"),
+    }
+    assert!(open_sidecar(&directory, "preview.sqlite").is_err());
+    assert_eq!(std::fs::read(&outside).unwrap(), b"preserve");
+    std::fs::remove_file(&link).unwrap();
+    mark_delete(&directory).unwrap();
+    drop(directory);
+    assert_eq!(std::fs::read(&outside).unwrap(), b"preserve");
 }
