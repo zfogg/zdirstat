@@ -1748,7 +1748,7 @@ async fn stage(
     )
     .await
     .map_err(|_| "selection start timed out; remote stage ownership is unknown".to_owned())?
-    .map_err(|e| format!("selection start failed; remote stage ownership is unknown: {e}"))?;
+    .map_err(|error| crate::tui::selection_union::selection_start_failure(&error, false))?;
     let staged: Result<SelectionResult, String> = async {
         let mut offset = 0;
         while offset < count {
