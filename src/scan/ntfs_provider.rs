@@ -1027,10 +1027,27 @@ mod tests {
         file.sync_all().unwrap();
         drop(file);
         let mut inspector = None;
-        let error =
-            super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector)
-                .expect_err("raw MFT did not expose the flushed file change");
+        let pinned_result =
+            super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector);
+        // Diagnose whether an independently opened, identity-checked volume
+        // sees a newer record than the retained source. This is a fixture
+        // probe only; production readers remain pinned to their original handle.
+        let reopened = volume_for(&sparse_alias).unwrap();
+        verify_windows_root_volume(&reopened, &first_root, first_object).unwrap();
+        let reopened_mft = reopened.raw_mft().unwrap();
+        let reopened_result =
+            super::ntfs::batched_evidence(&reopened_mft, &old.entry, old.metadata, &mut None);
+        eprintln!(
+            "retained MFT result: {pinned_result:?}; reopened MFT result: {reopened_result:?}"
+        );
+        let error = pinned_result.expect_err("raw MFT did not expose the flushed file change");
         assert!(error.to_string().contains("changed during verification"));
+        assert!(
+            reopened_result
+                .expect_err("reopened MFT did not expose the flushed file change")
+                .to_string()
+                .contains("changed during verification")
+        );
 
         let first_device = device_for_immediate_child(&first_root).unwrap();
         let second_device = device_for_immediate_child(&second_root).unwrap();
