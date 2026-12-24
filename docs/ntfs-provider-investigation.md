@@ -22,9 +22,13 @@ WinDirStat's source is
 GPL-3.0-or-later; no WinDirStat source is incorporated. A live MFT pass is not
 a snapshot: unverified continuity and incomplete metadata remain partial.
 
-The Windows raw-MFT provider currently falls back before scanning: the native
-root handle is not yet bound to the pinned raw volume strongly enough to rule
-out a drive remap to a cloned NTFS volume. Ordinary scans remain available.
+The Windows foreground and staged raw-MFT providers currently fall back before
+scanning. A disposable cloned-volume fixture now exercises root-to-volume
+binding and drive-alias remapping, but it does not establish coherent live
+reads, journal continuity, or safe publication after the root changes.
+Ordinary readable directories remain scannable without elevation. The managed
+direct-MFT service has a separate provisional source when raw access is
+available; its observed continuity is not a completed-scan proof.
 
 Issue [#68](https://github.com/zfogg/zdirstat/issues/68) proposes a fast
 whole-volume scanner. This document records the investigation and remaining
@@ -93,9 +97,21 @@ distribution license or replace a transitive dependency and provenance review.
 The GPL conclusion above applies to `dirstats-ntfs`, not automatically to
 these alternatives.
 
-PR #73 reports Windows tests on an earlier commit and a warm WSL NTFS image
-comparison. Its description identifies an elevated Windows rerun, proof of
-actual MFT selection, and progressive TUI/service integration as outstanding.
+On `dbff4795`, the hosted Windows cloned-volume fixture passed the independent
+root identity and alias-remap checks and the foreground/staged 21-hard-link
+tests, including changed-base, missing-name and cancellation cases. A
+nonresident attribute list produced 21 names in the sequential pass and only
+four in the ordinary fresh stream. The verifier now compares the fixed-up base
+bytes from the same reread used to enrich names, then checks that the previously
+observed names match and that no fresh-stream name is absent. This remains a
+change detector, not a journal fence or proof of name completeness. The
+fixture also leaves some extension-record and directory sizes explicitly
+unknown; it compares every claimed apparent size and selected allocation cases
+against the native scan rather than equating unknown values with zero.
+
+PR #73 reports Windows tests on earlier commits and a warm WSL NTFS image
+comparison. Production-scale live continuity, actual MFT selection, and the
+combined TUI/service acceptance remain outstanding.
 Issue #68 additionally requires a matched Windows comparison with WinDirStat,
 including counts, discrepancies, peak memory and separate scan, conversion,
 indexing and usable-TUI timings, with cold and warm runs when practical. The
