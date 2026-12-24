@@ -45,6 +45,7 @@ fn fixture(_: &Snapshot, request: FrameRequest) -> Result<MapFrame, FrameError> 
         // A zoom-dependent layout from the fixture double exposes the member.
         group.id = TileId::Entry(snapshot::TINY);
         group.members.clear();
+        group.member_count = 0;
     }
     let pane = request.pane;
     let columns = pane.right - pane.left;

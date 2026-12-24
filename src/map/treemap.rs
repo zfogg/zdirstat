@@ -301,9 +301,10 @@ impl Tile {
     ) -> Option<TileDetails<'a>> {
         match self.id {
             TileId::Entry(id) => TileDetails::for_entry_with_age(snapshot, id, age_source),
-            TileId::Group(id) => {
+            TileId::Group(id) if self.member_count == self.members.len() => {
                 TileDetails::for_group_with_age(snapshot, id.parent, &self.members, age_source)
             }
+            TileId::Group(_) => None,
         }
     }
 }
@@ -623,6 +624,7 @@ impl Treemap {
             age: tree.age(root.id, &[]).age,
             style: StyleRole::SiblingGroup(root.id),
             members: Vec::new(),
+            member_count: 0,
         }];
         while let Some(tile) = pending.pop() {
             if let TileId::Entry(id) = tile.id
@@ -662,6 +664,7 @@ impl Treemap {
                             weight: part.weight,
                             age: tree.age(age_id, &part.members).age,
                             style: StyleRole::SiblingGroup(sibling_group),
+                            member_count: part.members.len(),
                             members: part.members,
                         })
                     }));

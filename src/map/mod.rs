@@ -78,6 +78,8 @@ pub struct Tile {
     pub rect: LayoutRect,
     /// Children represented by a group, in stable sibling order. Empty for entry tiles.
     pub members: Vec<EntryId>,
+    /// Total children represented by this group, even when IDs are paged.
+    pub member_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -249,7 +249,7 @@ pub fn encode_png(
     for tile in &layout.tiles {
         if matches!(tile.id, TileId::Group(_)) {
             groups += 1;
-            members += tile.members.len();
+            members += tile.member_count;
         }
         let rect = snap(tile.rect, bounds, map)?;
         if rect.width() == 0 || rect.height() == 0 {
@@ -324,7 +324,7 @@ pub fn encode_png(
                 canvas.path_text(label.left, label.top, scale, label.width(), ink, &name)
             }
             TileId::Group(_) => {
-                let count = tile.members.len();
+                let count = tile.member_count;
                 let full = format!("Other items ({count})");
                 let name = if text_width(&full, scale) <= label.width() {
                     full

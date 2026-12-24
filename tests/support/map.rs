@@ -39,6 +39,7 @@ fn tile(
         weight: Bytes::Known(weight),
         rect,
         members: Vec::new(),
+        member_count: 0,
     }
 }
 
@@ -88,6 +89,7 @@ pub fn layout() -> Layout {
                 style: StyleRole::SiblingGroup(TINY),
                 rect: rect(72.0, 0.0, 80.0, 60.0),
                 members: vec![TINY, ALIAS],
+                member_count: 2,
             },
         ],
     }
