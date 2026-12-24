@@ -1093,6 +1093,72 @@ mod tests {
             }
         }
 
+        let first_device = device_for_immediate_child(&first_root).unwrap();
+        let second_device = device_for_immediate_child(&second_root).unwrap();
+        assert_ne!(first_device, second_device);
+        let (mut alias, letter) = TemporaryDosAlias::unused().unwrap();
+        let name = alias.name.clone();
+        let alias_path = PathBuf::from(format!("{letter}:\\fixture"));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            alias.push(first_device.clone()).unwrap();
+            assert_eq!(query_dos_device(&name).unwrap(), Some(first_device));
+            verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
+            alias.remove_last().unwrap();
+            assert!(query_dos_device(&name).unwrap().is_none());
+            alias.push(second_device.clone()).unwrap();
+            assert_eq!(query_dos_device(&name).unwrap(), Some(second_device));
+            let remapped = native::open_mft_root(&alias_path).unwrap();
+            assert_eq!(
+                native::file_identity(&remapped).unwrap(),
+                Some(first_object)
+            );
+            assert_eq!(
+                verify_windows_root_path(&first_root, &alias_path, first_object)
+                    .unwrap_err()
+                    .to_string(),
+                "NTFS scan root changed"
+            );
+
+            // Remap only after traversal has reported completion. The later
+            // root check must still reject the generation and discard its
+            // disk-backed stage, even though observations were published.
+            alias.remove_last().unwrap();
+            alias.push(first_device.clone()).unwrap();
+            let staging = tempfile::tempdir().unwrap();
+            let mut observed = false;
+            let mut switched = false;
+            let result = scan_staged_verified(&alias_path, 2, staging.path(), |event| {
+                observed |= matches!(event, ScanEvent::Observed(_));
+                if matches!(event, ScanEvent::TraversalFinished) {
+                    alias.remove_last().unwrap();
+                    alias.push(second_device.clone()).unwrap();
+                    assert_eq!(
+                        query_dos_device(&name).unwrap(),
+                        Some(second_device.clone())
+                    );
+                    switched = true;
+                }
+                ControlFlow::Continue(())
+            });
+            assert!(observed && switched);
+            assert_eq!(
+                result
+                    .err()
+                    .expect("remapped generation was accepted")
+                    .to_string(),
+                "NTFS scan root changed"
+            );
+            assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+        }));
+        let cleanup = alias.clear();
+        if let Err(panic) = result {
+            if let Err(error) = cleanup {
+                eprintln!("DOS drive alias cleanup failed: {error}");
+            }
+            std::panic::resume_unwind(panic);
+        }
+        cleanup.unwrap();
+
         // Integration probe: a normal filesystem write may not be visible
         // immediately to a raw MFT reader, even after a flush. Treat lack of
         // visibility as a failed probe rather than proof of no change.
@@ -1172,41 +1238,6 @@ mod tests {
                 .to_string()
                 .contains("changed during verification")
         );
-
-        let first_device = device_for_immediate_child(&first_root).unwrap();
-        let second_device = device_for_immediate_child(&second_root).unwrap();
-        assert_ne!(first_device, second_device);
-        let (mut alias, letter) = TemporaryDosAlias::unused().unwrap();
-        let name = alias.name.clone();
-        let alias_path = PathBuf::from(format!("{letter}:\\fixture"));
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            alias.push(first_device.clone()).unwrap();
-            assert_eq!(query_dos_device(&name).unwrap(), Some(first_device));
-            verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
-            alias.remove_last().unwrap();
-            assert!(query_dos_device(&name).unwrap().is_none());
-            alias.push(second_device.clone()).unwrap();
-            assert_eq!(query_dos_device(&name).unwrap(), Some(second_device));
-            let remapped = native::open_mft_root(&alias_path).unwrap();
-            assert_eq!(
-                native::file_identity(&remapped).unwrap(),
-                Some(first_object)
-            );
-            assert_eq!(
-                verify_windows_root_path(&first_root, &alias_path, first_object)
-                    .unwrap_err()
-                    .to_string(),
-                "NTFS scan root changed"
-            );
-        }));
-        let cleanup = alias.clear();
-        if let Err(panic) = result {
-            if let Err(error) = cleanup {
-                eprintln!("DOS drive alias cleanup failed: {error}");
-            }
-            std::panic::resume_unwind(panic);
-        }
-        cleanup.unwrap();
     }
 
     #[test]
