@@ -74,6 +74,36 @@ try {
     $null = New-Item -ItemType Directory -Path $root -ErrorAction Stop
     [IO.File]::WriteAllText((Join-Path $root 'file.txt'), 'clone fixture')
     $null = New-Item -ItemType HardLink -Path (Join-Path $root 'alias.txt') -Target (Join-Path $root 'file.txt') -ErrorAction Stop
+    # Keep accounting cases separate from the clone identity fixture so both
+    # can be compared against a native scan of their exact scope.
+    $accounting = Join-Path (Split-Path -Parent $root) 'accounting'
+    $null = New-Item -ItemType Directory -Path $accounting -ErrorAction Stop
+    $sparse = Join-Path $accounting 'sparse.bin'
+    [IO.File]::WriteAllBytes($sparse, [byte[]]::new(0))
+    & fsutil.exe sparse setflag $sparse
+    if ($LASTEXITCODE -ne 0) { throw 'Could not mark the fixture file sparse.' }
+    if (!((Get-Item -LiteralPath $sparse).Attributes -band [IO.FileAttributes]::SparseFile)) {
+        throw 'The sparse fixture attribute was not set.'
+    }
+    $sparseStream = [IO.File]::OpenWrite($sparse)
+    try {
+        $sparseStream.SetLength(4MB)
+        $null = $sparseStream.Seek(2MB, [IO.SeekOrigin]::Begin)
+        $sparseStream.WriteByte(42)
+    } finally { $sparseStream.Dispose() }
+    $compressed = Join-Path $accounting 'compressed.bin'
+    [IO.File]::WriteAllBytes($compressed, [byte[]]::new(128KB))
+    & compact.exe /c /i $compressed
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compress the fixture file.' }
+    if (!((Get-Item -LiteralPath $compressed).Attributes -band [IO.FileAttributes]::Compressed)) {
+        throw 'The compressed fixture attribute was not set.'
+    }
+    $withStream = Join-Path $accounting 'streams.txt'
+    [IO.File]::WriteAllText($withStream, 'primary')
+    [IO.File]::WriteAllText(($withStream + ':extra'), 'alternate stream')
+    if ([IO.File]::ReadAllText(($withStream + ':extra')) -ne 'alternate stream') {
+        throw 'The alternate stream fixture was not written.'
+    }
     Dismount-DiskImage -ImagePath $first | Out-Null
 
     [IO.File]::Copy($first, $second)

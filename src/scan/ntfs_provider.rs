@@ -823,6 +823,70 @@ mod tests {
                 .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
         );
 
+        // Real NTFS size semantics: compare each native path and apparent
+        // size, and ensure any claimed allocation agrees with the native
+        // observation. Unknown or partial evidence must stay explicit.
+        let accounting = volume_root.join("accounting");
+        let native_accounting = NativeSnapshotProvider
+            .scan(&accounting, None, |_| ControlFlow::Continue(()))
+            .unwrap();
+        assert_eq!(native_accounting.root().coverage, Coverage::Complete);
+        assert!(native_accounting.issues().is_empty());
+        let mft_accounting = scan_verified(&accounting, None, 2, |_| ControlFlow::Continue(()))
+            .unwrap()
+            .snapshot;
+        assert_eq!(fields(&mft_accounting), fields(&native_accounting));
+        for name in ["sparse.bin", "compressed.bin", "streams.txt"] {
+            let path = accounting.join(name);
+            let native = native_accounting
+                .entries()
+                .find(|entry| entry.path == path)
+                .unwrap();
+            let mft = mft_accounting
+                .entries()
+                .find(|entry| entry.path == path)
+                .unwrap();
+            let Bytes::Known(native_bytes) = native.observed_bytes.allocated else {
+                panic!("native allocation is unavailable for {name}");
+            };
+            if name != "streams.txt" {
+                let Bytes::Known(apparent) = native.observed_bytes.apparent else {
+                    panic!("native apparent size is unavailable for {name}");
+                };
+                assert!(
+                    native_bytes < apparent,
+                    "{name} fixture is not space-saving"
+                );
+                assert_eq!(
+                    mft.observed_bytes.allocated,
+                    Bytes::Known(native_bytes),
+                    "{name}"
+                );
+            } else {
+                match mft.observed_bytes.allocated {
+                    Bytes::Known(mft_bytes) => assert_eq!(mft_bytes, native_bytes, "{name}"),
+                    Bytes::Partial(mft_bytes) => assert!(mft_bytes <= native_bytes, "{name}"),
+                    Bytes::Unknown => panic!("MFT allocation is unavailable for {name}"),
+                }
+            }
+        }
+        for (name, expected_size) in [
+            ("sparse.bin", 4 * 1024 * 1024),
+            ("compressed.bin", 128 * 1024),
+            ("streams.txt", 7),
+        ] {
+            let entry = mft_accounting
+                .entries()
+                .find(|entry| entry.path == accounting.join(name))
+                .unwrap();
+            assert_eq!(
+                entry.observed_bytes.apparent,
+                Bytes::Known(expected_size),
+                "{name}"
+            );
+        }
+        assert_eq!(mft_accounting.root().coverage, Coverage::Partial);
+
         let first_device = device_for_immediate_child(&first_root).unwrap();
         let second_device = device_for_immediate_child(&second_root).unwrap();
         assert_ne!(first_device, second_device);
