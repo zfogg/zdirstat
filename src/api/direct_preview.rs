@@ -223,7 +223,8 @@ async fn load_fresh_direct_inner(
                 if let Some(publish) = publish.as_mut() {
                     gate.changed();
                     if gate.take_ready(std::time::Instant::now()) {
-                        match preview.snapshot() {
+                        match preview.snapshot_bounded(MAX_PREVIEW_ENTRIES, MAX_PREVIEW_PATH_BYTES)
+                        {
                             Ok(snapshot) => {
                                 client.verify_direct_mft_root(&root, &instance).await?;
                                 if publish(Some(snapshot)).is_break() {
@@ -233,7 +234,7 @@ async fn load_fresh_direct_inner(
                                 }
                             }
                             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(error.into()),
+                            Err(error) => return Err(preview_error(error)),
                         }
                     }
                 }
@@ -245,7 +246,9 @@ async fn load_fresh_direct_inner(
             }
             DirectLiveEvent::Finished { .. } => {
                 client.verify_direct_mft_root(&root, &instance).await?;
-                let snapshot = preview.snapshot()?;
+                let snapshot = preview
+                    .snapshot_bounded(MAX_PREVIEW_ENTRIES, MAX_PREVIEW_PATH_BYTES)
+                    .map_err(preview_error)?;
                 client.verify_direct_mft_root(&root, &instance).await?;
                 progress.report(crate::loading::LoadingProgress {
                     kind: crate::loading::LoadingKind::Files,
@@ -582,6 +585,7 @@ impl DirectPreview {
 
     /// Materialize the selected scope for a noninteractive renderer. The
     /// temporary index is read in pages; allocation failures are explicit.
+    #[cfg(test)]
     pub(crate) fn snapshot(&mut self) -> io::Result<Snapshot> {
         self.snapshot_bounded(usize::MAX, usize::MAX)
     }

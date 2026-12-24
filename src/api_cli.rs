@@ -1117,6 +1117,9 @@ pub(super) fn open_server_refreshed(
         };
         match direct {
             Ok(snapshot) => return require_refreshed_entries(snapshot),
+            Err(api::Error::DirectSnapshotLimit) => {
+                return Err(Box::new(api::Error::DirectSnapshotLimit));
+            }
             Err(
                 error @ (api::Error::DirectUnavailable
                 | api::Error::DirectRestartFailed(_)

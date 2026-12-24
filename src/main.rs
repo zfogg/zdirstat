@@ -1730,6 +1730,37 @@ fn dispatch(
         }
     };
     if show_cli_preview
+        && mode == ScanMode::ServerRefresh
+        && matches!(output, Some(Output::Stdout))
+        && snapshot
+            .as_ref()
+            .err()
+            .is_some_and(|error| direct_snapshot_limit(error.as_ref()))
+    {
+        return match select_direct_server(config.as_ref().expect("indexed config"), options, root) {
+            Ok(Some((client, scope))) => finish(
+                render_remote_fresh_mft(
+                    options,
+                    &scope,
+                    &client,
+                    DirectRender {
+                        output: output.take().expect("stdout selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    },
+                ),
+                appearance,
+            ),
+            Ok(None) => finish(
+                Err("direct MFT scope is no longer available".into()),
+                appearance,
+            ),
+            Err(error) => finish(Err(error), appearance),
+        };
+    }
+    if show_cli_preview
         && matches!(mode, ScanMode::LocalExisting | ScanMode::ServerExisting)
         && matches!(output, Some(Output::Stdout))
         && snapshot
