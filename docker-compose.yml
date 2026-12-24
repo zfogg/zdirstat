@@ -2,6 +2,7 @@ name: zdirstat-telemetry
 
 services:
   spaniel:
+    stop_grace_period: 2m
     labels:
       wud.trigger.docker.local.enabled: "true"
     image: ${ZDIRSTAT_SPANIEL_IMAGE:-ghcr.io/zfogg/spaniel:latest}
