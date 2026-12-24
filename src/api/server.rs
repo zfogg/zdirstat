@@ -4349,7 +4349,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(event, StreamEvent::Resnapshot { watermark, reason: Gap::Missing } if watermark == reset)
+            matches!(event, StreamEvent::Resnapshot { watermark, reason: Gap::Missing } if watermark == reset),
+            "unexpected event after retiring a root: {event:?}"
         );
         let snapshot = client.snapshot(&retained).await.unwrap().snapshot.unwrap();
         assert!(

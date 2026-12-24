@@ -2065,7 +2065,7 @@ mod tests {
         let indexer = crate::api::Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
         let scans = Arc::new(AtomicUsize::new(0));
         let workers = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let supervisor = crate::api::direct_supervisor::DirectSupervisor::start(
+        let supervisor = crate::api::direct_supervisor::DirectSupervisor::start_with_interval(
             indexer.clone(),
             root.clone(),
             {
@@ -2098,6 +2098,7 @@ mod tests {
                     Ok((sender, worker))
                 }
             },
+            Duration::from_secs(30),
         );
         let mut status = supervisor.subscribe();
         let mut first = tokio::time::timeout(Duration::from_secs(5), async {
