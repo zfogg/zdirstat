@@ -509,6 +509,38 @@ impl DirectRecovery {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+async fn drain_direct_for_fallback(
+    supervisor: api::direct_supervisor::DirectSupervisor,
+    root: &Path,
+    api: &Api,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    token: Option<&api::ManagedBackendToken>,
+    message: String,
+) -> Option<String> {
+    match supervisor.shutdown_for_fallback(stop).await {
+        Ok(()) => Some(message),
+        Err(error) => {
+            if !*stop.borrow() {
+                let progress = api::Progress {
+                    root: root.to_owned(),
+                    phase: RefreshPhase::Failed,
+                    observed: 0,
+                    issues: 1,
+                    message: Some(format!("Could not safely stop direct MFT: {error}")),
+                    loading: None,
+                };
+                if let Some(token) = token {
+                    api.managed_progress(token, progress);
+                } else {
+                    api.progress(progress);
+                }
+            }
+            None
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[expect(
     clippy::too_many_arguments,
     reason = "supervisor, ownership, shutdown and reconciliation controls are independent"
@@ -522,6 +554,36 @@ async fn monitor_managed_direct(
     background: bool,
     reconcile_interval: Duration,
     token: Option<&api::ManagedBackendToken>,
+) -> Option<String> {
+    monitor_managed_direct_with_start(
+        supervisor,
+        root,
+        api,
+        stop,
+        limit,
+        background,
+        reconcile_interval,
+        token,
+        |api, root, instance| api.start_background_direct(root, instance),
+    )
+    .await
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the injected start operation is independent of supervisor controls"
+)]
+async fn monitor_managed_direct_with_start(
+    supervisor: api::direct_supervisor::DirectSupervisor,
+    root: &Path,
+    api: &Api,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    limit: Duration,
+    background: bool,
+    reconcile_interval: Duration,
+    token: Option<&api::ManagedBackendToken>,
+    start_background: impl Fn(&Api, &Path, &str) -> io::Result<bool>,
 ) -> Option<String> {
     use api::direct_supervisor::DirectSupervisorStatus;
     let report = |progress| {
@@ -552,7 +614,7 @@ async fn monitor_managed_direct(
                 recovery.ready();
                 api.direct_ready_progress(root, &instance);
                 if background {
-                    match api.start_background_direct(root, &instance) {
+                    match start_background(api, root, &instance) {
                         Ok(true) => deferred_background = None,
                         Ok(false) => deferred_background = Some(instance.clone()),
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
@@ -563,8 +625,15 @@ async fn monitor_managed_direct(
                             deferred_background = None
                         }
                         Err(error) => {
-                            supervisor.shutdown().await;
-                            return Some(format!("could not start direct MFT traversal: {error}"));
+                            return drain_direct_for_fallback(
+                                supervisor,
+                                root,
+                                api,
+                                stop,
+                                token,
+                                format!("could not start direct MFT traversal: {error}"),
+                            )
+                            .await;
                         }
                     }
                     if api
@@ -602,8 +671,15 @@ async fn monitor_managed_direct(
                 deferred_background = None;
                 periodic = None;
                 if recovery.failed(Instant::now(), limit) {
-                    supervisor.shutdown().await;
-                    return Some(format!("direct MFT recovery did not succeed: {message}"));
+                    return drain_direct_for_fallback(
+                        supervisor,
+                        root,
+                        api,
+                        stop,
+                        token,
+                        format!("direct MFT recovery did not succeed: {message}"),
+                    )
+                    .await;
                 }
                 report(api::Progress {
                     root: root.to_owned(),
@@ -644,8 +720,15 @@ async fn monitor_managed_direct(
                 return Some("direct MFT supervisor stopped".into());
             }
             DirectSupervisorStatus::StorageExhausted { message } => {
-                supervisor.shutdown().await;
-                return Some(format!("direct MFT temporary storage is full: {message}"));
+                return drain_direct_for_fallback(
+                    supervisor,
+                    root,
+                    api,
+                    stop,
+                    token,
+                    format!("direct MFT temporary storage is full: {message}"),
+                )
+                .await;
             }
         }
         let recovery_wait = recovery
@@ -655,14 +738,16 @@ async fn monitor_managed_direct(
             _ = stop.changed() => { supervisor.shutdown().await; return None; }
             changed = status.changed() => {
                 if changed.is_err() {
-                    supervisor.shutdown().await;
-                    return Some("direct MFT supervisor stopped".into());
+                    return drain_direct_for_fallback(
+                        supervisor, root, api, stop, token,
+                        "direct MFT supervisor stopped".into(),
+                    ).await;
                 }
             }
             _ = tokio::time::sleep(recovery_wait), if recovering => {}
             _ = tokio::time::sleep(Duration::from_millis(500)), if deferred_background.is_some() => {
                 if let Some(instance) = deferred_background.take() {
-                    match api.start_background_direct(root, &instance) {
+                    match start_background(api, root, &instance) {
                         Ok(true) => {},
                         Ok(false) => deferred_background = Some(instance),
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
@@ -670,8 +755,10 @@ async fn monitor_managed_direct(
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
                         Err(error) => {
-                            supervisor.shutdown().await;
-                            return Some(format!("could not start direct MFT traversal: {error}"));
+                            return drain_direct_for_fallback(
+                                supervisor, root, api, stop, token,
+                                format!("could not start direct MFT traversal: {error}"),
+                            ).await;
                         }
                     }
                 }
@@ -1772,6 +1859,182 @@ mod tests {
         .expect("recovery must fall back");
         assert!(message.contains("recovery did not succeed"));
         assert_eq!(attempts.load(Ordering::Acquire), 1);
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn background_start_failure_drains_worker_before_walk_admission() {
+        background_start_failure_case(false).await;
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn service_stop_interrupts_background_failure_without_walk_admission() {
+        background_start_failure_case(true).await;
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    async fn background_start_failure_case(interrupt: bool) {
+        use std::{
+            io,
+            ops::ControlFlow,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+        use zdirstat::api::{
+            self,
+            direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
+        };
+        struct Source;
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<zdirstat::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<zdirstat::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+        let exited = Arc::new(AtomicBool::new(false));
+        let supervisor =
+            api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+                let exited = exited.clone();
+                move || {
+                    let wait = wait.lock().unwrap().take().unwrap();
+                    let entered = entered.lock().unwrap().take().unwrap();
+                    let exited = exited.clone();
+                    api::direct_mft::spawn_direct_worker(2, move |requests| {
+                        api::direct_mft::serve_direct_requests(&mut Source, requests);
+                        let _ = entered.send(());
+                        let _ = wait.recv();
+                        exited.store(true, Ordering::Release);
+                        Ok(())
+                    })
+                }
+            });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                *status.borrow_and_update(),
+                api::direct_supervisor::DirectSupervisorStatus::Ready { .. }
+            ) {
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let monitor_root = root.clone();
+        let monitor_api = api.clone();
+        let monitor_walk = walk.clone();
+        let mut monitor = tokio::spawn(async move {
+            let result = super::monitor_managed_direct_with_start(
+                supervisor,
+                &monitor_root,
+                &monitor_api,
+                &mut stopped,
+                Duration::from_secs(5),
+                true,
+                Duration::from_secs(900),
+                None,
+                |_, _, _| Err(io::Error::other("injected background start failure")),
+            )
+            .await;
+            if let Some(message) = &result {
+                // The test's synthetic supervisor attaches without a managed
+                // token. Reserve a new token after it has detached, then use
+                // the real walk-admission function.
+                let token = monitor_api
+                    .begin_managed_classification(&monitor_root)
+                    .unwrap();
+                super::fallback_to_walk(
+                    &monitor_root,
+                    &monitor_api,
+                    &token,
+                    &monitor_walk,
+                    false,
+                    &stopped,
+                    message,
+                );
+            }
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(5), blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(api.bridge_direct_source(&root).is_some());
+        assert!(walk.roots().is_empty());
+        assert!(!exited.load(Ordering::Acquire));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut monitor)
+                .await
+                .is_err()
+        );
+        if interrupt {
+            stop.send_replace(true);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), &mut monitor)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(walk.roots().is_empty());
+            release.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(3), &mut monitor)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                result
+                    .unwrap()
+                    .contains("injected background start failure")
+            );
+            assert_eq!(walk.roots(), vec![root]);
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !exited.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

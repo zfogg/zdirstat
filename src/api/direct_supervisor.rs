@@ -454,6 +454,9 @@ pub enum DirectSupervisorStatus {
 /// instance ID; the prior worker is stopped and joined before another starts.
 pub struct DirectSupervisor {
     stop: watch::Sender<bool>,
+    force_stop: watch::Sender<bool>,
+    draining: bool,
+    runtime: tokio::runtime::Handle,
     status: watch::Receiver<DirectSupervisorStatus>,
     restarter: DirectRestarter,
     task: Option<tokio::task::JoinHandle<()>>,
@@ -593,7 +596,9 @@ impl DirectSupervisor {
     where
         F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
     {
+        let runtime = tokio::runtime::Handle::current();
         let (stop, stopped) = watch::channel(false);
+        let (force_stop, force_stopped) = watch::channel(false);
         let (updates, status) = watch::channel(DirectSupervisorStatus::Starting);
         let (requests, restarts) = mpsc::channel(1);
         let restarter = DirectRestarter {
@@ -601,21 +606,26 @@ impl DirectSupervisor {
             pending: Arc::new(AtomicBool::new(false)),
             status: status.clone(),
         };
-        let task = tokio::spawn(run(
-            api,
-            root,
-            registration,
-            factory,
-            SupervisorChannels {
-                stop: stopped,
-                status: updates,
-                restarts,
-                restarter: restarter.clone(),
-                change_interval,
-            },
-        ));
+        let channels = SupervisorChannels {
+            stop: stopped,
+            force_stop: force_stopped,
+            status: updates,
+            restarts,
+            restarter: restarter.clone(),
+            change_interval,
+        };
+        // A dropped drain future must not close the force-stop channel while
+        // this task is still waiting for its worker.
+        let force_guard = force_stop.clone();
+        let task = tokio::spawn(async move {
+            let _force_guard = force_guard;
+            run(api, root, registration, factory, channels).await;
+        });
         Self {
             stop,
+            force_stop,
+            draining: false,
+            runtime,
             status,
             restarter,
             task: Some(task),
@@ -630,16 +640,94 @@ impl DirectSupervisor {
         self.restarter.clone()
     }
 
+    /// Stop promptly when the containing service is shutting down. A blocked
+    /// native worker may outlive this method; do not use it to admit fallback.
     pub async fn shutdown(mut self) {
+        self.force_stop.send_replace(true);
         self.stop.send_replace(true);
         if let Some(task) = self.task.take() {
             let _ = task.await;
+        }
+    }
+
+    /// Cancel the direct source and wait for its worker before admitting a
+    /// replacement backend. Service shutdown is the only early-exit path.
+    pub fn shutdown_for_fallback(
+        mut self,
+        service_stop: &watch::Receiver<bool>,
+    ) -> impl std::future::Future<Output = io::Result<()>> + Send + 'static {
+        // Establish the drain before returning a future that may never be polled.
+        self.draining = true;
+        self.stop.send_replace(true);
+        let mut service_stop = service_stop.clone();
+        let mut relay_stop = service_stop.clone();
+        let mut relay_status = self.status.clone();
+        let relay_force = self.force_stop.clone();
+        // Keep service-stop responsiveness even if the caller drops the drain
+        // future. The relay ends when the supervisor finishes or panics.
+        self.runtime.spawn(async move {
+            loop {
+                if *relay_stop.borrow() {
+                    relay_force.send_replace(true);
+                    return;
+                }
+                if matches!(
+                    *relay_status.borrow(),
+                    DirectSupervisorStatus::Stopped
+                        | DirectSupervisorStatus::StorageExhausted { .. }
+                ) {
+                    return;
+                }
+                tokio::select! {
+                    changed = relay_stop.changed() => if changed.is_err() {
+                        relay_force.send_replace(true);
+                        return;
+                    },
+                    changed = relay_status.changed() => if changed.is_err() { return; },
+                }
+            }
+        });
+        async move {
+            let Some(mut task) = self.task.take() else {
+                return Err(io::Error::other(
+                    "direct MFT supervisor task is unavailable",
+                ));
+            };
+            loop {
+                if *service_stop.borrow() {
+                    self.force_stop.send_replace(true);
+                    let _ = task.await;
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "service stopping",
+                    ));
+                }
+                tokio::select! {
+                    result = &mut task => {
+                        result.map_err(|error| io::Error::other(format!("direct MFT supervisor failed: {error}")))?;
+                        if *service_stop.borrow() {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "service stopping"));
+                        }
+                        return Ok(());
+                    }
+                    changed = service_stop.changed() => {
+                        if changed.is_err() {
+                            self.force_stop.send_replace(true);
+                            let _ = task.await;
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "service stop signal closed"));
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
 impl Drop for DirectSupervisor {
     fn drop(&mut self) {
+        if !self.draining {
+            self.force_stop.send_replace(true);
+        }
         self.stop.send_replace(true);
     }
 }
@@ -659,11 +747,11 @@ async fn pause(stop: &mut watch::Receiver<bool>, duration: Duration) -> bool {
 async fn stop_unregistered_worker(
     sender: &DirectRequestSender,
     worker: JoinHandle<io::Result<()>>,
-    stop: &mut watch::Receiver<bool>,
+    force_stop: &mut watch::Receiver<bool>,
 ) {
     sender.shutdown();
-    while !worker.is_finished() && !*stop.borrow() {
-        if !pause(stop, Duration::from_millis(25)).await {
+    while !worker.is_finished() && !*force_stop.borrow() {
+        if !pause(force_stop, Duration::from_millis(25)).await {
             break;
         }
     }
@@ -690,6 +778,7 @@ impl ChangeGate {
 
 struct SupervisorChannels {
     stop: watch::Receiver<bool>,
+    force_stop: watch::Receiver<bool>,
     status: watch::Sender<DirectSupervisorStatus>,
     restarts: mpsc::Receiver<RestartRequest>,
     restarter: DirectRestarter,
@@ -707,6 +796,7 @@ async fn run<F>(
 {
     let SupervisorChannels {
         mut stop,
+        mut force_stop,
         status,
         mut restarts,
         restarter,
@@ -767,7 +857,7 @@ async fn run<F>(
                     message: error.to_string(),
                 });
                 // Another owner or an explicit removal wins. Never overwrite it.
-                stop_unregistered_worker(&sender, worker, &mut stop).await;
+                stop_unregistered_worker(&sender, worker, &mut force_stop).await;
                 break;
             }
         };
@@ -779,7 +869,7 @@ async fn run<F>(
                 request.finish(Err(error));
             }
             status.send_replace(DirectSupervisorStatus::Stopping { message });
-            stop_unregistered_worker(&sender, worker, &mut stop).await;
+            stop_unregistered_worker(&sender, worker, &mut force_stop).await;
             break;
         }
         status.send_replace(DirectSupervisorStatus::Starting);
@@ -916,8 +1006,8 @@ async fn run<F>(
                 message: "waiting for the previous direct MFT worker to stop".into(),
             });
         }
-        while !worker.is_finished() && !*stop.borrow() {
-            if !pause(&mut stop, Duration::from_millis(25)).await {
+        while !worker.is_finished() && !*force_stop.borrow() {
+            if !pause(&mut force_stop, Duration::from_millis(25)).await {
                 break;
             }
         }
@@ -1199,6 +1289,300 @@ mod tests {
         fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
             Ok(Vec::new())
         }
+    }
+
+    #[tokio::test]
+    async fn fallback_shutdown_retains_the_root_until_the_worker_exits() {
+        fallback_shutdown_case(false).await;
+    }
+
+    #[tokio::test]
+    async fn service_shutdown_interrupts_fallback_drain_without_admission() {
+        fallback_shutdown_case(true).await;
+    }
+
+    #[tokio::test]
+    async fn dropped_unpolled_fallback_drain_keeps_worker_ownership() {
+        dropped_drain_case(false, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn dropped_polled_fallback_drain_keeps_worker_ownership() {
+        dropped_drain_case(true, false, false).await;
+    }
+
+    #[tokio::test]
+    async fn service_stop_reaches_a_dropped_fallback_drain() {
+        dropped_drain_case(true, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn service_stop_reaches_an_unpolled_fallback_drain() {
+        dropped_drain_case(false, true, false).await;
+    }
+
+    #[tokio::test]
+    async fn service_stop_reaches_drain_constructed_outside_runtime() {
+        dropped_drain_case(false, true, true).await;
+    }
+
+    #[tokio::test]
+    async fn panicked_supervisor_never_authorizes_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = api::Api::new(index, Arc::new(NoRoots)).unwrap();
+        let supervisor = DirectSupervisor::start(api, root, || panic!("injected supervisor panic"));
+        let mut status = supervisor.subscribe();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), status.changed())
+                .await
+                .unwrap()
+                .is_err()
+        );
+        let (_stop, stopped) = watch::channel(false);
+        let error = supervisor
+            .shutdown_for_fallback(&stopped)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("supervisor failed"));
+    }
+
+    async fn dropped_drain_case(poll: bool, stop_after_drop: bool, outside_runtime: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = api::Api::new(index, Arc::new(NoRoots)).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+        let exited = Arc::new(AtomicBool::new(false));
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), {
+            let exited = exited.clone();
+            move || {
+                let wait = wait.lock().unwrap().take().unwrap();
+                let entered = entered.lock().unwrap().take().unwrap();
+                let exited = exited.clone();
+                api::direct_mft::spawn_direct_worker(2, move |requests| {
+                    api::direct_mft::serve_direct_requests(
+                        &mut Fake {
+                            generation: 0,
+                            first_valid: Arc::new(AtomicBool::new(true)),
+                        },
+                        requests,
+                    );
+                    let _ = entered.send(());
+                    let _ = wait.recv();
+                    exited.store(true, Ordering::Release);
+                    Ok(())
+                })
+            }
+        });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                *status.borrow_and_update(),
+                DirectSupervisorStatus::Ready { .. }
+            ) {
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let mut drain = if outside_runtime {
+            let stopped = stopped.clone();
+            std::thread::spawn(move || drop(supervisor.shutdown_for_fallback(&stopped)))
+                .join()
+                .unwrap();
+            None
+        } else {
+            Some(Box::pin(supervisor.shutdown_for_fallback(&stopped)))
+        };
+        tokio::time::timeout(Duration::from_secs(5), blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        if poll {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), drain.as_mut().unwrap())
+                    .await
+                    .is_err()
+            );
+        }
+        drop(drain);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(api.bridge_direct_source(&root).is_some());
+        assert!(api.begin_managed_classification(&root).is_err());
+        assert!(!exited.load(Ordering::Acquire));
+        if stop_after_drop {
+            stop.send_replace(true);
+        } else {
+            release.send(()).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !matches!(*status.borrow_and_update(), DirectSupervisorStatus::Stopped) {
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(api.bridge_direct_source(&root).is_none());
+        if stop_after_drop {
+            assert!(!exited.load(Ordering::Acquire));
+            release.send(()).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !exited.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_token_cannot_admit_walk_until_direct_worker_drains() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = api::Api::new(index, Arc::new(NoRoots)).unwrap();
+        let token = api.begin_managed_classification(&root).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
+            api::direct_mft::serve_direct_requests(
+                &mut Fake {
+                    generation: 0,
+                    first_valid: Arc::new(AtomicBool::new(true)),
+                },
+                requests,
+            );
+            let _ = entered.send(());
+            let _ = wait.recv();
+            Ok(())
+        })
+        .unwrap();
+        let instance = api
+            .attach_managed_direct(root.clone(), sender.clone(), &token)
+            .unwrap();
+        let initial = Arc::new(std::sync::Mutex::new(Some((sender, worker))));
+        let supervisor =
+            DirectSupervisor::start_inner(api.clone(), root.clone(), Some(instance), move || {
+                initial
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| io::Error::other("unexpected restart"))
+            });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                *status.borrow_and_update(),
+                DirectSupervisorStatus::Ready { .. }
+            ) {
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let (_stop, mut stopped) = watch::channel(false);
+        let drain = supervisor.shutdown_for_fallback(&mut stopped);
+        tokio::pin!(drain);
+        tokio::select! {
+            result = &mut drain => panic!("drain returned while worker was blocked: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), blocked) => result.unwrap().unwrap(),
+        }
+        let attempted = AtomicBool::new(false);
+        let before = api.admit_managed_walk(&token, &root, || {
+            attempted.store(true, Ordering::Release);
+            Ok(true)
+        });
+        assert!(before.is_err());
+        assert!(!attempted.load(Ordering::Acquire));
+        assert!(api.bridge_direct_source(&root).is_some());
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), &mut drain)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(api.bridge_direct_source(&root).is_none());
+        assert!(
+            api.admit_managed_walk(&token, &root, || {
+                attempted.store(true, Ordering::Release);
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert!(attempted.load(Ordering::Acquire));
+    }
+
+    async fn fallback_shutdown_case(interrupt: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = api::Api::new(index, Arc::new(NoRoots)).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), move || {
+            let wait = wait.lock().unwrap().take().unwrap();
+            let entered = entered.lock().unwrap().take().unwrap();
+            api::direct_mft::spawn_direct_worker(2, move |requests| {
+                api::direct_mft::serve_direct_requests(
+                    &mut Fake {
+                        generation: 0,
+                        first_valid: Arc::new(AtomicBool::new(true)),
+                    },
+                    requests,
+                );
+                let _ = entered.send(());
+                let _ = wait.recv();
+                Ok(())
+            })
+        });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                *status.borrow_and_update(),
+                DirectSupervisorStatus::Ready { .. }
+            ) {
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let (stop, mut stopped) = watch::channel(false);
+        let drain = supervisor.shutdown_for_fallback(&mut stopped);
+        tokio::pin!(drain);
+        tokio::select! {
+            result = &mut drain => panic!("drain returned while worker was blocked: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(5), blocked) => result.unwrap().unwrap(),
+        }
+        assert!(api.bridge_direct_source(&root).is_some());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut drain)
+                .await
+                .is_err()
+        );
+        if interrupt {
+            stop.send_replace(true);
+            let error = tokio::time::timeout(Duration::from_secs(3), &mut drain)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+            release.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), &mut drain)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert!(api.bridge_direct_source(&root).is_none());
     }
 
     #[tokio::test]
@@ -1579,8 +1963,18 @@ mod tests {
         assert!(client.verify_direct_mft_root(&root, &first).await.is_err());
         client.verify_direct_mft_root(&root, &second).await.unwrap();
         assert_eq!(count.load(Ordering::Acquire), 2);
+        assert_eq!(active.load(Ordering::Acquire), 1);
         supervisor.shutdown().await;
-        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert!(client.direct_mft_roots().await.unwrap().is_empty());
+        // Service shutdown is intentionally responsive even if a native call
+        // has not returned. This cooperative fake must nevertheless exit.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while active.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cooperative direct worker did not stop");
     }
 
     #[tokio::test]
