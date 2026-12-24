@@ -26,6 +26,7 @@ pub(crate) struct Record {
     pub reference: u64,
     pub directory: bool,
     pub reparse: bool,
+    pub needs_native_check: bool,
     pub observation: Observation,
 }
 
@@ -105,8 +106,30 @@ impl MftStage {
         reparse: bool,
         observation: &Observation,
     ) -> io::Result<()> {
+        self.insert_record_with_native_check(
+            number,
+            reference,
+            directory,
+            reparse,
+            false,
+            observation,
+        )
+    }
+
+    pub fn insert_record_with_native_check(
+        &mut self,
+        number: u64,
+        reference: u64,
+        directory: bool,
+        reparse: bool,
+        needs_native_check: bool,
+        observation: &Observation,
+    ) -> io::Result<()> {
         let number = i64::try_from(number).map_err(io::Error::other)?;
-        let data = bincode::serialize(observation).map_err(io::Error::other)?;
+        // This database is private to one scan and is never reopened after it
+        // ends. Keep the verification requirement beside the staged value.
+        let data =
+            bincode::serialize(&(observation, needs_native_check)).map_err(io::Error::other)?;
         MftInsertRecord::builder()
             .number(number)
             .reference(reference as i64)
@@ -177,12 +200,14 @@ impl MftStage {
             .optional(&self.connection)
             .map_err(io::Error::other)?
             .map(|row| {
+                let (observation, needs_native_check): (Observation, bool) =
+                    bincode::deserialize(&row.observation).map_err(io::Error::other)?;
                 Ok(Record {
                     reference: row.reference as u64,
                     directory: row.directory != 0,
                     reparse: row.reparse != 0,
-                    observation: bincode::deserialize(&row.observation)
-                        .map_err(io::Error::other)?,
+                    needs_native_check,
+                    observation,
                 })
             })
             .transpose()
@@ -319,7 +344,14 @@ mod tests {
         let restored = stage.record(42).unwrap().unwrap();
         assert_eq!(restored.reference, u64::MAX);
         assert_eq!(restored.observation, observation);
+        assert!(!restored.needs_native_check);
         assert!(stage.record(43).unwrap().is_none());
+        stage
+            .insert_record_with_native_check(43, 7, false, false, true, &observation)
+            .unwrap();
+        let restored = stage.record(43).unwrap().unwrap();
+        assert!(restored.needs_native_check);
+        assert_eq!(restored.observation, observation);
         let root = temp.path().join("root");
         assert_eq!(stage.append_path(42, &root, None).unwrap(), 0);
         assert_eq!(stage.next_path().unwrap().unwrap().path, root);

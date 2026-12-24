@@ -2690,6 +2690,8 @@ fn stage_scoped(
                             if previous.reference != entry.file_reference.get()
                                 || previous.directory != entry.is_directory
                                 || previous.reparse != entry.is_reparse_point
+                                || previous.needs_native_check
+                                    != (entry.is_sparse || entry.is_compressed)
                                 || old.kind != value.kind
                                 || old.object != value.object
                                 || old.links != value.links
@@ -2702,11 +2704,12 @@ fn stage_scoped(
                                 ));
                             }
                         } else {
-                            staged.insert_record(
+                            staged.insert_record_with_native_check(
                                 entry.record_number,
                                 entry.file_reference.get(),
                                 entry.is_directory,
                                 entry.is_reparse_point,
+                                entry.is_sparse || entry.is_compressed,
                                 &value,
                             )?;
                             stage_expected_names(staged, &entry)?;
@@ -2854,11 +2857,12 @@ fn scan_staged_verified(
                         .metadata
                         .is_none_or(|metadata| !present_complete(metadata.file_names));
                 let value = observation(Path::new(""), entry, evidence, root_object.volume);
-                staged.insert_record(
+                staged.insert_record_with_native_check(
                     entry.record_number,
                     entry.file_reference.get(),
                     entry.is_directory,
                     entry.is_reparse_point,
+                    entry.is_sparse || entry.is_compressed,
                     &value,
                 )?;
                 if entry.record_number >= 24 {
@@ -2945,11 +2949,12 @@ fn scan_staged_verified(
                             incomplete |= uncertain;
                             let value =
                                 observation(Path::new(""), entry, &evidence, root_object.volume);
-                            staged.insert_record(
+                            staged.insert_record_with_native_check(
                                 entry.record_number,
                                 entry.file_reference.get(),
                                 entry.is_used && entry.is_directory,
                                 entry.is_reparse_point,
+                                entry.is_sparse || entry.is_compressed,
                                 &value,
                             )?;
                             if entry.is_used
@@ -3048,6 +3053,43 @@ fn scan_staged_verified(
     let current_root = native::observe(&root)?.0;
     if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root changed during the scan"));
+    }
+    #[cfg(windows)]
+    {
+        // The staging database contains volume-wide records. Resolve the
+        // selected paths first, then verify only their file references before
+        // emitting observations or committing any staged metadata.
+        let total = volume.raw_mft().map_err(io::Error::other)?.record_count();
+        let mut after = -1;
+        loop {
+            let page = staged.paths(after)?;
+            if page.is_empty() {
+                break;
+            }
+            if on_event(ScanEvent::MftProgress {
+                processed: total,
+                total,
+                verifying: true,
+            })
+            .is_break()
+            {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+            }
+            for item in page {
+                after = item.position;
+                if item.parent.is_none() {
+                    continue;
+                }
+                let record = staged
+                    .record(item.record)?
+                    .ok_or_else(|| io::Error::other("missing staged MFT record"))?;
+                if !record.directory && record.needs_native_check {
+                    let mut observation = record.observation;
+                    observation.path = item.path;
+                    verify_windows_file_freshness(&volume, &observation)?;
+                }
+            }
+        }
     }
     let mut scan = Scan::new(&mut on_event);
     scan.stage = Some(DiskTree::new(staging_directory)?);
