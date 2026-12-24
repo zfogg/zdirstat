@@ -28,6 +28,106 @@ public static class ZdirstatTokenInfo {
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool LogonUserW(string user, string domain, IntPtr password, int logonType, int provider, out IntPtr token);
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes {
+        public int Length;
+        public IntPtr Descriptor;
+        public int Inherit;
+    }
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool ImpersonateLoggedOnUser(IntPtr token);
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool RevertToSelf();
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool ConvertStringSecurityDescriptorToSecurityDescriptorW(string text, uint revision, out IntPtr descriptor, IntPtr size);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr memory);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CreateDirectoryW(string path, ref SecurityAttributes attributes);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateDirectoryW")]
+    private static extern bool CreateDirectoryInherited(string path, IntPtr attributes);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool RemoveDirectoryW(string path);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+
+    private static uint TokenValue(IntPtr token, int kind) {
+        uint value, returned;
+        if (!GetTokenInformation(token, kind, out value, sizeof(uint), out returned))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return value;
+    }
+    private static string AccessResult(string path, uint access) {
+        IntPtr handle = CreateFileW(path, access, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (handle == new IntPtr(-1)) return "denied/error " + Marshal.GetLastWin32Error();
+        CloseHandle(handle);
+        return "GRANTED";
+    }
+    // A uniquely named, empty fixture only. Both logons are for the same
+    // disposable account; never change group policy or use the caller token
+    // for the test observations.
+    public static string ProbePreviewAcl(string user, IntPtr password) {
+        IntPtr full, limited;
+        if (!LogonUserW(user, ".", password, 4, 0, out full))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            if (!LogonUserW(user, ".", password, 2, 0, out limited))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            try {
+                if (!SameUser(full, limited) || TokenValue(full, 20) == 0 || TokenValue(limited, 20) != 0)
+                    throw new InvalidOperationException("fixture did not obtain same-user elevated and limited tokens");
+                string root = System.IO.Path.Combine(System.IO.Path.GetPathRoot(Environment.SystemDirectory), "zdirstat-acl-" + Guid.NewGuid().ToString("N"));
+                string inherited = System.IO.Path.Combine(root, "inherited");
+                string explicitChild = System.IO.Path.Combine(root, "explicit");
+                IntPtr descriptor;
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAD:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1, out descriptor, IntPtr.Zero))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                bool rootCreated = false, inheritedCreated = false, explicitCreated = false;
+                bool impersonating = false;
+                string result = null;
+                var failures = new System.Collections.Generic.List<Exception>();
+                try {
+                    SecurityAttributes attributes = new SecurityAttributes { Length = Marshal.SizeOf(typeof(SecurityAttributes)), Descriptor = descriptor };
+                    if (!ImpersonateLoggedOnUser(full)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    impersonating = true;
+                    if (!CreateDirectoryW(root, ref attributes)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    rootCreated = true;
+                    explicitCreated = CreateDirectoryW(explicitChild, ref attributes);
+                    int explicitError = explicitCreated ? 0 : Marshal.GetLastWin32Error();
+                    if (!CreateDirectoryInherited(inherited, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    inheritedCreated = true;
+                    if (!RevertToSelf()) Environment.FailFast("Could not restore hosted fixture thread identity");
+                    impersonating = false;
+                    if (!ImpersonateLoggedOnUser(limited)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                    impersonating = true;
+                    result = "full elevation type " + TokenValue(full, 18) + " (" + TokenShape(full) + "); limited elevation type " + TokenValue(limited, 18) + " (" + TokenShape(limited) + "); same user True; explicit child error " + explicitError + "; limited root READ_CONTROL " + AccessResult(root, 0x00020000)
+                        + "; root list " + AccessResult(root, 0x00000001)
+                        + "; root add-file " + AccessResult(root, 0x00000002)
+                        + "; inherited READ_CONTROL " + AccessResult(inherited, 0x00020000)
+                        + "; inherited list " + AccessResult(inherited, 0x00000001)
+                        + "; inherited add-file " + AccessResult(inherited, 0x00000002)
+                        + "; inherited write-dac " + AccessResult(inherited, 0x00040000)
+                        + "; inherited write-owner " + AccessResult(inherited, 0x00080000)
+                        + "; inherited delete " + AccessResult(inherited, 0x00010000);
+                } catch (Exception error) {
+                    failures.Add(error);
+                } finally {
+                    // An unknown impersonation state must not continue into account cleanup.
+                    // This is restricted to a disposable hosted runner; FailFast can leave
+                    // its temporary account and directories for VM teardown.
+                    if (impersonating && !RevertToSelf()) Environment.FailFast("Could not restore hosted fixture thread identity");
+                    LocalFree(descriptor);
+                    // Clean up exactly the names this fixture created; no recursive deletion.
+                    if (explicitCreated && !RemoveDirectoryW(explicitChild)) failures.Add(new Win32Exception(Marshal.GetLastWin32Error()));
+                    if (inheritedCreated && !RemoveDirectoryW(inherited)) failures.Add(new Win32Exception(Marshal.GetLastWin32Error()));
+                    if (rootCreated && !RemoveDirectoryW(root)) failures.Add(new Win32Exception(Marshal.GetLastWin32Error()));
+                }
+                if (failures.Count != 0) throw new AggregateException("preview ACL fixture failed", failures);
+                return result;
+            } finally { CloseHandle(limited); }
+        } finally { CloseHandle(full); }
+    }
+
     private static IntPtr UserInformation(IntPtr token) {
         uint size;
         bool query = GetTokenBuffer(token, 1, IntPtr.Zero, 0, out size);
@@ -171,6 +271,7 @@ try {
     if (@(Find-FixtureMembers $administrators $sid).Count -ne 1) { throw 'Fixture administrator membership was not verified' }
     $passwordPointer = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($password)
     Write-Host "Disposable administrator interactive token: $([ZdirstatTokenInfo]::DescribeLogon($user, $passwordPointer, 2))"
+    Write-Host "Disposable same-user preview ACL probe: $([ZdirstatTokenInfo]::ProbePreviewAcl($user, $passwordPointer))"
     # Batch and service logons can be subject to different local user-rights
     # policies. Report a denial without granting rights or changing policy.
     foreach ($probe in @(@('batch', 4), @('service', 5))) {
