@@ -24,6 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const MAX_RENAMES: usize = 4096;
 const MAX_PAGES: usize = 4;
+const MAX_BATCH_EVENTS: usize = 4096;
+const MAX_BATCH_PATH_BYTES: usize = 4 * 1024 * 1024;
 const OBJECT_HINT: &str = "zdirstat-usn-object-v1:";
 
 #[derive(Debug)]
@@ -68,6 +70,63 @@ pub(crate) struct JournalWatch {
 #[derive(Default)]
 struct Events {
     old_names: HashMap<u128, PathBuf>,
+}
+
+/// All records in a poll have been read before any event is delivered. A root
+/// invalidation therefore covers the whole poll, including earlier events.
+struct JournalBatch<'a> {
+    root: &'a Path,
+    events: Vec<Event>,
+    path_bytes: usize,
+    invalidate_root: bool,
+}
+
+impl<'a> JournalBatch<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            events: Vec::new(),
+            path_bytes: 0,
+            invalidate_root: false,
+        }
+    }
+
+    fn push(&mut self, event: Event) {
+        if self.invalidate_root {
+            return;
+        }
+        let root_invalidated = event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            && event.paths.len() == 1
+            && event.paths[0] == self.root;
+        let path_bytes = event.paths.iter().try_fold(0usize, |total, path| {
+            total.checked_add(path.as_os_str().len().checked_mul(2)?)
+        });
+        if root_invalidated
+            || self.events.len() >= MAX_BATCH_EVENTS
+            || path_bytes
+                .is_none_or(|bytes| bytes > MAX_BATCH_PATH_BYTES.saturating_sub(self.path_bytes))
+        {
+            self.events.clear();
+            self.invalidate_root = true;
+            return;
+        }
+        self.path_bytes += path_bytes.unwrap();
+        self.events.push(event);
+    }
+
+    fn publish(self, mut visit: impl FnMut(Event)) -> bool {
+        if self.invalidate_root {
+            visit(
+                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                    .add_path(self.root.to_owned()),
+            );
+        } else {
+            for event in self.events {
+                visit(event);
+            }
+        }
+        self.invalidate_root
+    }
 }
 
 impl Events {
@@ -417,6 +476,8 @@ impl JournalWatch {
         excluded: impl Fn(&Path) -> bool,
         mut visit: impl FnMut(Event),
     ) -> io::Result<bool> {
+        let mut batch = JournalBatch::new(&self.root);
+        let mut caught_up = false;
         for _ in 0..MAX_PAGES {
             let page = self
                 .journal
@@ -465,14 +526,19 @@ impl JournalWatch {
                     })?,
                 };
                 if let Some(event) = event {
-                    visit(event);
+                    batch.push(event);
                 }
             }
             if page.caught_up {
-                return Ok(true);
+                caught_up = true;
+                break;
             }
         }
-        Ok(false)
+        if batch.publish(&mut visit) {
+            // A collapsed or overflowed batch cannot preserve rename pairing.
+            self.events.old_names.clear();
+        }
+        Ok(caught_up)
     }
 }
 
@@ -777,6 +843,58 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn journal_batch_preserves_order_or_invalidates_the_entire_poll() {
+        let root = Path::new(r"C:\watched");
+        let first = Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("first"));
+        let second = Event::new(EventKind::Remove(RemoveKind::File)).add_path(root.join("second"));
+        let mut ordered = JournalBatch::new(root);
+        ordered.push(first.clone());
+        ordered.push(second.clone());
+        let mut published = Vec::new();
+        assert!(!ordered.publish(|event| published.push(event)));
+        assert_eq!(published.len(), 2);
+        assert_eq!(published[0].kind, first.kind);
+        assert_eq!(published[0].paths, first.paths);
+        assert_eq!(published[1].kind, second.kind);
+        assert_eq!(published[1].paths, second.paths);
+
+        let mut invalidated = JournalBatch::new(root);
+        invalidated.push(first);
+        invalidated.push(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(root.to_owned()),
+        );
+        invalidated.push(second);
+        let mut published = Vec::new();
+        assert!(invalidated.publish(|event| published.push(event)));
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].paths, [root.to_owned()]);
+        assert_eq!(
+            published[0].kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        );
+
+        let mut overflow = JournalBatch::new(root);
+        for _ in 0..=MAX_BATCH_EVENTS {
+            overflow
+                .push(Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("item")));
+        }
+        let mut published = Vec::new();
+        assert!(overflow.publish(|event| published.push(event)));
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].paths, [root.to_owned()]);
+
+        let mut path_overflow = JournalBatch::new(root);
+        path_overflow.path_bytes = MAX_BATCH_PATH_BYTES - 1;
+        path_overflow
+            .push(Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("item")));
+        let mut published = Vec::new();
+        assert!(path_overflow.publish(|event| published.push(event)));
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].paths, [root.to_owned()]);
     }
 
     #[test]
