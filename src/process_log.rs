@@ -17,7 +17,7 @@ pub fn directory() -> PathBuf {
         .filter(|path| path.is_absolute())
         .or_else(|| {
             std::env::home_dir()
-                .filter(|home| home.is_absolute())
+                .filter(|home| home.is_absolute() && home.is_dir())
                 .map(|home| home.join(".local/state"))
         })
         .unwrap_or_else(std::env::temp_dir)

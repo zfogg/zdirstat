@@ -1146,8 +1146,13 @@ fn select_scan_mode(
         (Some(false), true, _) => Err("--indexed=false conflicts with --server"),
         (Some(false), false, true) => Ok(ScanMode::LocalRefresh),
         (Some(false), false, false) => Ok(ScanMode::LocalScan),
-        (Some(true), true, _) => Ok(ScanMode::ServerExisting),
-        (Some(true), false, _) => Ok(ScanMode::LocalExisting),
+        (Some(true), true, _) => Ok(ScanMode::ServerLive),
+        (Some(true), false, true) => Ok(ScanMode::LocalExisting),
+        (Some(true), false, false) => Ok(if probe() {
+            ScanMode::ServerLive
+        } else {
+            ScanMode::LocalExisting
+        }),
         (None, false, true) => Ok(ScanMode::LocalRefresh),
         (None, true, _) => Ok(ScanMode::ServerLive),
         (None, false, false) => Ok(if probe() {
@@ -1330,15 +1335,6 @@ fn dispatch(
         Ok(mode) => mode,
         Err(error) => return finish(Err(error.into()), appearance),
     };
-    if options.get_flag("tui")
-        && mode == ScanMode::ServerExisting
-        && (!io::stdin().is_terminal() || !io::stdout().is_terminal())
-    {
-        return finish(
-            Err("the disk map requires an interactive terminal".into()),
-            appearance,
-        );
-    }
     let indexed = mode == ScanMode::ServerLive;
     if options.get_flag("tui") && mode == ScanMode::ServerRefresh {
         let result = (|| {
@@ -1537,10 +1533,7 @@ fn dispatch(
     } else {
         None
     };
-    let config = if matches!(
-        mode,
-        ScanMode::ServerLive | ScanMode::ServerExisting | ScanMode::ServerRefresh
-    ) {
+    let config = if matches!(mode, ScanMode::ServerLive | ScanMode::ServerRefresh) {
         match config_cli::startup(options) {
             Ok(config) => Some(config),
             Err(error) => return finish(Err(error), appearance),
@@ -1551,7 +1544,8 @@ fn dispatch(
     let show_cli_preview = matches!(output, Some(Output::Stdout))
         && matches!(
             mode,
-            ScanMode::ServerExisting
+            ScanMode::ServerLive
+                | ScanMode::ServerExisting
                 | ScanMode::LocalExisting
                 | ScanMode::ServerRefresh
                 | ScanMode::LocalScan
@@ -1604,7 +1598,10 @@ fn dispatch(
             Err(error) => return finish(Err(error), appearance),
         }
     }
-    if mode == ScanMode::ServerExisting && !show_cli_preview && output.is_some() {
+    if matches!(mode, ScanMode::ServerExisting | ScanMode::ServerLive)
+        && !show_cli_preview
+        && output.is_some()
+    {
         let direct = select_direct_server(config.as_ref().expect("indexed config"), options, root);
         match direct {
             Ok(Some((client, root))) => {
@@ -1667,18 +1664,30 @@ fn dispatch(
             Err(error) => return finish(Err(error), appearance),
         }
     }
+    let direct_live_preview = if mode == ScanMode::ServerLive && show_cli_preview {
+        match select_direct_server(config.as_ref().expect("indexed config"), options, root) {
+            Ok(direct) => direct.is_some(),
+            Err(error) => return finish(Err(error), appearance),
+        }
+    } else {
+        false
+    };
     let snapshot = match mode {
-        ScanMode::ServerLive => {
+        ScanMode::ServerLive if !direct_live_preview => {
             api_cli::open(config.as_ref().expect("indexed config"), options, root)
         }
-        ScanMode::ServerExisting
+        ScanMode::ServerLive
+        | ScanMode::ServerExisting
         | ScanMode::LocalExisting
         | ScanMode::ServerRefresh
         | ScanMode::LocalScan => {
             let cooperative_cancel = show_cli_preview
                 && (matches!(
                     mode,
-                    ScanMode::LocalExisting | ScanMode::ServerExisting | ScanMode::ServerRefresh
+                    ScanMode::LocalExisting
+                        | ScanMode::ServerExisting
+                        | ScanMode::ServerRefresh
+                        | ScanMode::ServerLive
                 ) || (mode == ScanMode::LocalScan
                     && local_input::expand_home(root).is_ok_and(|path| path.is_dir())));
             let preview = show_cli_preview
@@ -1720,7 +1729,7 @@ fn dispatch(
                             Some(cancellation.clone()),
                             skip_direct_refresh,
                         )
-                    } else if mode == ScanMode::ServerExisting {
+                    } else if mode == ScanMode::ServerExisting || direct_live_preview {
                         api_cli::open_existing(
                             config.as_ref().expect("indexed config"),
                             options,
@@ -1767,7 +1776,7 @@ fn dispatch(
                         None,
                         skip_direct_refresh,
                     )
-                } else if mode == ScanMode::ServerExisting {
+                } else if mode == ScanMode::ServerExisting || direct_live_preview {
                     api_cli::open_existing(
                         config.as_ref().expect("indexed config"),
                         options,
@@ -1794,9 +1803,10 @@ fn dispatch(
             api_cli::open_local_refreshed(options, root).map(|snapshot| (snapshot, None))
         }
     };
-    if show_cli_preview
+    if ((show_cli_preview
         && matches!(mode, ScanMode::LocalExisting | ScanMode::ServerExisting)
-        && matches!(output, Some(Output::Stdout))
+        && matches!(output, Some(Output::Stdout)))
+        || (mode == ScanMode::ServerLive && output.is_some()))
         && snapshot
             .as_ref()
             .err()
@@ -1823,7 +1833,7 @@ fn dispatch(
                     &scope,
                     &client,
                     DirectRender {
-                        output: output.take().expect("stdout selected"),
+                        output: output.take().expect("text output selected"),
                         metric,
                         age_source,
                         glyphs,
@@ -1890,10 +1900,7 @@ fn dispatch(
                 let config = config.map_or_else(|| config_cli::startup(options), Ok)?;
                 if matches!(
                     mode,
-                    ScanMode::LocalExisting
-                        | ScanMode::ServerExisting
-                        | ScanMode::LocalRefresh
-                        | ScanMode::ServerRefresh
+                    ScanMode::LocalExisting | ScanMode::LocalRefresh | ScanMode::ServerRefresh
                 ) {
                     return tui::run_existing_appearance(
                         std::slice::from_ref(&snapshot),
@@ -2045,8 +2052,7 @@ mod automatic_index_tests {
         let probes = Cell::new(0);
         for (flag, server, expected) in [
             (Some(false), false, ScanMode::LocalScan),
-            (Some(true), false, ScanMode::LocalExisting),
-            (Some(true), true, ScanMode::ServerExisting),
+            (Some(true), true, ScanMode::ServerLive),
             (None, true, ScanMode::ServerLive),
         ] {
             assert_eq!(
@@ -2059,6 +2065,21 @@ mod automatic_index_tests {
             );
         }
         assert_eq!(probes.get(), 0);
+        assert_eq!(
+            select_scan_mode(Some(true), false, false, false, || true).unwrap(),
+            ScanMode::ServerLive
+        );
+        assert_eq!(
+            select_scan_mode(Some(true), false, false, false, || false).unwrap(),
+            ScanMode::LocalExisting
+        );
+        assert_eq!(
+            select_scan_mode(Some(true), false, true, false, || panic!(
+                "explicit file must not probe"
+            ))
+            .unwrap(),
+            ScanMode::LocalExisting
+        );
         assert_eq!(
             select_scan_mode(None, false, true, false, || panic!(
                 "explicit file must not probe"

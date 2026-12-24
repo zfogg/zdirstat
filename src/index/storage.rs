@@ -786,6 +786,55 @@ impl Read {
             .collect()
     }
 
+    /// Materialize one indexed directory without loading unrelated branches.
+    pub(crate) fn snapshot_subtree(
+        &self,
+        root: &Path,
+        id: EntryId,
+    ) -> Result<Option<Snapshot>, Error> {
+        let Some(directory) = self
+            .entry(root, id)?
+            .filter(|entry| entry.entry.kind == EntryKind::Directory)
+        else {
+            return Ok(None);
+        };
+        let reference_at = self
+            .root_reference(root)?
+            .ok_or(Error::Invalid("indexed root has no reference time"))?;
+        let scan = self.completed_scan(root)?;
+        let times = scan.as_ref().map_or(
+            SnapshotTimes {
+                started_at: reference_at,
+                finished_at: reference_at,
+                reference_at,
+            },
+            |scan| SnapshotTimes {
+                reference_at,
+                ..scan.times
+            },
+        );
+        let mut issues = scan.map_or_else(Vec::new, |scan| scan.issues);
+        for scan in self.completed_subtree_scans(root)? {
+            issues.retain(|issue| !issue.path.starts_with(&scan.path));
+            issues.extend(scan.scan.issues);
+        }
+        issues.retain(|issue| issue.path.starts_with(&directory.entry.path));
+        let entries: Vec<_> = self
+            .subtree(root, id)?
+            .into_iter()
+            .map(|indexed| {
+                let mut entry = indexed.entry;
+                if entry.id == id {
+                    entry.parent = None;
+                }
+                entry
+            })
+            .collect();
+        Snapshot::new(id, entries, times, ByteAttribution::OncePerObject, issues)
+            .map(Some)
+            .map_err(Error::Snapshot)
+    }
+
     /// Read a stable page of one root in ascending entry-ID order. Pass the last
     /// returned ID as the next cursor and keep the same Read for every page.
     pub fn entries_after(

@@ -140,7 +140,12 @@ fn executable_exposes_the_same_volume_view_and_validates_options() {
     let tmp = tempfile::tempdir().unwrap();
     let image = tmp.path().join("report 文.qcow2");
     qcow_header(&image, 0);
-    let run = || Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+    let run = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+        command.env("PROGRAMDATA", tmp.path().join("programdata"));
+        command.env("APPDATA", tmp.path().join("appdata"));
+        command
+    };
     let output = run()
         .args(["--volumes", "--disk-image"])
         .arg(&image)

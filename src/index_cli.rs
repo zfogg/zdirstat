@@ -21,7 +21,17 @@ impl IndexerControl for IndexerBridgeControl {
     }
 
     fn refresh(&self, root: &std::path::Path) -> api::RefreshReply {
-        if !self.roots.iter().any(|configured| configured == root) {
+        if !self.roots.iter().any(|configured| {
+            let configured = dunce::simplified(configured);
+            let root = dunce::simplified(root);
+            configured == root
+                || root.strip_prefix(configured).is_ok_and(|relative| {
+                    relative.components().next().is_some()
+                        && relative
+                            .components()
+                            .all(|part| matches!(part, std::path::Component::Normal(_)))
+                })
+        }) {
             return api::RefreshReply::Busy;
         }
         IndexerControl::refresh(&self.walk, root)
