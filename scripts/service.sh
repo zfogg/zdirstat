@@ -242,10 +242,6 @@ install_files() {
     umask 022
     mkdir -p "$program" "$config_dir" "$(dirname -- "$definition")"
     mkdir -m 700 -p "$data"
-    if [ "$scope" = system ] && [ -z "$stage" ]; then
-        chown "$identity:$group" "$data"
-        chmod 700 "$data"
-    fi
     if [ -e "$config" ] && [ -n "$source_config" ]; then
         if [ -n "$validate_config" ]; then
             set -- service __validate-install-config --existing "$config" --candidate "$source_config" --scope "$scope"
@@ -262,6 +258,12 @@ install_files() {
     # subsequent start runs the new binary, and --start=false leaves it down.
     if [ -z "$stage" ] && [ -e "$definition" ]; then
         stop
+    fi
+    # Do not change ownership underneath a running old service, and do not
+    # change it if the stop or writer-lease preflight fails.
+    if [ "$scope" = system ] && [ -z "$stage" ]; then
+        chown "$identity:$group" "$data"
+        chmod 700 "$data"
     fi
     tmp=$(mktemp "$program/.install.XXXXXXXX")
     trap 'rm -f -- "$tmp"' EXIT

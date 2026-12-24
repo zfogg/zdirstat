@@ -100,6 +100,44 @@ if (stop); then exit 1; fi
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn failed_reinstall_stop_does_not_change_state_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let definition = temp.path().join("existing.service");
+    fs::write(&definition, b"existing").unwrap();
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("install_files() {").unwrap();
+    let end = script[start..].find("require_install() {").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+die() {{ echo "$*" >&2; exit 1; }}
+absolute() {{ :; }}
+mkdir() {{ :; }}
+chown() {{ echo ownership-changed; }}
+chmod() {{ echo mode-changed; }}
+stop() {{ echo stop-attempted; return 1; }}
+{}
+binary=/bin/sh; source_config=; validate_config=; check_root=; check_method=; check_port=
+scope=system; stage=; identity=fixture; group=fixture
+program=/unused; config_dir=/unused; data=/unused; config=/unused/config
+definition=$ZDIRSTAT_TEST_DEFINITION
+install_files
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh")
+        .args(["-c", &check])
+        .env("ZDIRSTAT_TEST_DEFINITION", definition)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("stop-attempted"));
+    assert!(!stdout.contains("ownership-changed") && !stdout.contains("mode-changed"));
+}
+
 fn script() -> Command {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     if cfg!(windows) {
