@@ -1423,7 +1423,9 @@ mod tests {
             .completed_scan(&root)
             .unwrap()
             .unwrap();
-        assert!(completed.times.started_at > prior_scan.times.finished_at);
+        // The fixture delays a root read during the new traversal, so its
+        // finish time must advance even on clocks with coarse resolution.
+        assert!(completed.times.finished_at > prior_scan.times.finished_at);
         assert!(completed.issues.is_empty());
     }
 
