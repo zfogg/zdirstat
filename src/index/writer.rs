@@ -1032,7 +1032,7 @@ impl<'a> Writer<'a> {
     }
 
     fn note_replacement(
-        &self,
+        &mut self,
         path: &NativePath,
         previous: Option<&Record>,
         metadata: &Metadata,
@@ -1055,6 +1055,38 @@ impl<'a> Writer<'a> {
         }
         if replacement && let Some(previous) = previous {
             self.forget_subtree_scan(previous.id)?;
+        }
+        if replacement && *path == self.root {
+            let existing = ReadRootScan::builder()
+                .path(&self.root.0)
+                .max_bytes(MAX_PAYLOAD_BYTES.into())
+                .build()
+                .optional(self.db)?;
+            if let Some(row) = existing.filter(|row| row.size >= 0) {
+                if row.size > i64::from(MAX_PAYLOAD_BYTES) {
+                    return Err(Error::limit(
+                        "root scan report",
+                        MAX_PAYLOAD_BYTES,
+                        "encoded bytes",
+                    ));
+                }
+                let old: Scan = bincode::deserialize(&row.scan)?;
+                let invalidated = Scan::new(
+                    old.decode()?.times,
+                    &[crate::snapshot::ScanIssue {
+                        path: path.decode()?,
+                        kind: std::io::ErrorKind::Other,
+                        message: "root identity changed; the previous scan no longer applies"
+                            .into(),
+                    }],
+                );
+                UpdateRootScan::builder()
+                    .path(&self.root.0)
+                    .scan(Some(&encode_payload("scan report", &invalidated)?))
+                    .build()
+                    .execute(self.db)?;
+                self.scan = Some(invalidated);
+            }
         }
         Ok(replacement && old.is_some_and(|old| old.kind == EntryKind::Directory))
     }

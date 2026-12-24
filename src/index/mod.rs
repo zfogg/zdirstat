@@ -978,6 +978,59 @@ impl Read {
 #[cfg(test)]
 mod staged_scan_tests {
     #[test]
+    fn replaced_root_does_not_retain_clean_scan_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = super::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_some()
+        );
+        let (mut replacement, issues) = crate::scan::observe_file(&root).unwrap();
+        assert!(issues.is_empty());
+        let old = replacement.object.expect("root identity");
+        replacement.object = Some(crate::snapshot::ObjectId {
+            volume: old.volume,
+            file: old.file ^ 1,
+        });
+        replacement.observed_at += std::time::Duration::from_secs(1);
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let commit = index
+            .commit(&[super::Update::changes(
+                root.clone(),
+                revision,
+                vec![super::Change::Put {
+                    observation: replacement,
+                    coverage: crate::snapshot::Coverage::Unobserved,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        let evidence = index.read().unwrap().completed_scan(&root).unwrap();
+        assert!(
+            evidence.is_none_or(|scan| !scan.issues.is_empty()),
+            "old clean evidence survived root replacement"
+        );
+        assert!(
+            commit.roots[0]
+                .completed_scan
+                .as_ref()
+                .is_some_and(|scan| !scan.issues.is_empty()),
+            "live consumers did not receive the invalidation"
+        );
+    }
+
+    #[test]
     fn completed_initial_walk_publishes_only_complete_root_evidence() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");

@@ -550,7 +550,7 @@ impl Scan {
         }
     }
 
-    fn decode(self) -> Result<CompletedScan, Error> {
+    pub(super) fn decode(self) -> Result<CompletedScan, Error> {
         let [started_at, finished_at, reference_at] = self.times;
         Ok(CompletedScan {
             times: SnapshotTimes {
