@@ -1398,6 +1398,14 @@ fn verify_native_follow_observation(raw: &crate::scan::Observation) -> io::Resul
         (raw.bytes.apparent, native.bytes.apparent),
         (Bytes::Known(a), Bytes::Known(b)) if a == b
     );
+    let conflicting_allocation = matches!(
+        (raw.bytes.allocated, native.bytes.allocated),
+        (Bytes::Known(a), Bytes::Known(b)) if a != b
+    );
+    let conflicting_creation = matches!(
+        (raw.created_at, native.created_at),
+        (Some(a), Some(b)) if a != b
+    );
     if !issues.is_empty()
         || raw.kind != EntryKind::File
         || native.kind != EntryKind::File
@@ -1408,6 +1416,8 @@ fn verify_native_follow_observation(raw: &crate::scan::Observation) -> io::Resul
         || raw.modified_at.is_none()
         || raw.modified_at != native.modified_at
         || !matching_size
+        || conflicting_allocation
+        || conflicting_creation
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -6293,16 +6303,31 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("file");
         std::fs::write(&path, b"fresh contents").unwrap();
-        let (mut observation, issues) = crate::scan::observe_file(&path).unwrap();
+        let (observation, issues) = crate::scan::observe_file(&path).unwrap();
         assert!(issues.is_empty());
         verify_native_follow_observation(&observation).unwrap();
-        observation.bytes.apparent = crate::snapshot::Bytes::Known(0);
+        let mut stale = observation.clone();
+        stale.bytes.apparent = crate::snapshot::Bytes::Known(0);
         assert_eq!(
-            verify_native_follow_observation(&observation)
-                .unwrap_err()
-                .kind(),
+            verify_native_follow_observation(&stale).unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+        if let crate::snapshot::Bytes::Known(allocation) = observation.bytes.allocated {
+            let mut stale = observation.clone();
+            stale.bytes.allocated = crate::snapshot::Bytes::Known(allocation ^ 1);
+            assert_eq!(
+                verify_native_follow_observation(&stale).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        if let Some(created) = observation.created_at {
+            let mut stale = observation;
+            stale.created_at = Some(created + std::time::Duration::from_secs(1));
+            assert_eq!(
+                verify_native_follow_observation(&stale).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]
