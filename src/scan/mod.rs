@@ -193,6 +193,20 @@ pub(crate) struct ScanTree {
     pub observations: HashMap<EntryId, (Coverage, Option<u64>)>,
 }
 
+fn publish_provider<T>(
+    value: T,
+    provider: &'static str,
+    on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<T> {
+    if on_event(ScanEvent::Provider(provider)).is_break() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    Ok(value)
+}
+
 /// Native traversal retained on disk for index reconciliation. Unlike a
 /// `ScanTree`, this has not constructed or accounted an in-memory snapshot.
 pub(crate) struct StagedScan {
@@ -553,13 +567,11 @@ impl NativeSnapshotProvider {
                     };
                     match fast {
                         Ok(tree) => {
-                            if on_event(ScanEvent::Provider("windows-directory")).is_break() {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::Interrupted,
-                                    "filesystem scan cancelled",
-                                ));
-                            }
-                            return Ok(tree.snapshot);
+                            return publish_provider(
+                                tree.snapshot,
+                                "windows-directory",
+                                &mut on_event,
+                            );
                         }
                         Err(error) if published || error.kind() == io::ErrorKind::Interrupted => {
                             return Err(error);
@@ -569,10 +581,7 @@ impl NativeSnapshotProvider {
                 }
                 self.scan(root, previous, on_event)
             }
-            Ok(tree) => {
-                let _ = on_event(ScanEvent::Provider("ntfs-mft"));
-                Ok(tree.snapshot)
-            }
+            Ok(tree) => publish_provider(tree.snapshot, "ntfs-mft", &mut on_event),
             Err(error) => Err(error),
         }
     }
@@ -1437,6 +1446,25 @@ fn account(nodes: &mut [Node]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_provider_notification_discards_the_result() {
+        let mut cancel = |event: ScanEvent<'_>| match event {
+            ScanEvent::Provider("ntfs-mft") => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        };
+        assert_eq!(
+            publish_provider((), "ntfs-mft", &mut cancel)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        let mut continue_scan = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        assert_eq!(
+            publish_provider(7, "ntfs-mft", &mut continue_scan).unwrap(),
+            7
+        );
+    }
 
     fn observation(path: PathBuf, kind: EntryKind, object: Option<ObjectId>) -> Observation {
         Observation {

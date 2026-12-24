@@ -273,7 +273,7 @@ fn scan_scoped<R, F, P>(
     on_event: &mut P,
 ) -> io::Result<ScanTree>
 where
-    R: io::Read + io::Seek + Send,
+    R: ScopedReader,
     F: Fn() -> io::Result<Volume> + Sync,
     P: FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 {
@@ -382,9 +382,43 @@ where
     scan.finish(previous, started)
 }
 
+#[cfg(windows)]
+trait ScopedReader: io::Read + io::Seek {}
+#[cfg(windows)]
+impl<T: io::Read + io::Seek> ScopedReader for T {}
+#[cfg(not(windows))]
+trait ScopedReader: io::Read + io::Seek + Send {}
+#[cfg(not(windows))]
+impl<T: io::Read + io::Seek + Send> ScopedReader for T {}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with an NTFS image"]
+    fn scoped_index_reader_stays_pinned_after_source_path_replacement() {
+        let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("volume.img");
+        std::fs::copy(image, &path).unwrap();
+        let volume = Volume::from_fixture_image(&path).unwrap();
+        let source = volume.pinned_source().unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let expected = mft.read_record(5).unwrap().unwrap().file_reference.get();
+        std::fs::rename(&path, temp.path().join("original.img")).unwrap();
+        std::fs::write(&path, [0u8; 512]).unwrap();
+
+        for candidate in [&volume, &source.open().unwrap()] {
+            let raw = candidate.raw_mft().unwrap();
+            let reader = raw
+                .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                .unwrap();
+            let mut index = super::super::ntfs_index::DirectoryIndex::new(reader).unwrap();
+            assert_eq!(index.volume_serial(), mft.volume_serial());
+            assert_eq!(index.root_reference().unwrap(), expected);
+        }
+    }
 
     #[test]
     fn resident_lower_bound_agrees_with_windows_allocation_units() {
@@ -626,6 +660,7 @@ pub(super) fn scan(
     let root_record = (root_object.file as u64) & 0x0000_ffff_ffff_ffff;
     let volume = volume_for(&root).map_err(io::Error::other)?;
     let scoped = root_record != 5;
+    #[cfg(not(windows))]
     let mut scoped_reader = if scoped {
         Some(super::ntfs_volume::open(&volume)?)
     } else {
@@ -658,6 +693,15 @@ pub(super) fn scan(
     let mft_volume = &volume;
     let mft = mft_volume.raw_mft().map_err(io::Error::other)?;
     #[cfg(windows)]
+    let mut scoped_reader = if scoped {
+        Some(
+            mft.volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                .map_err(io::Error::other)?,
+        )
+    } else {
+        None
+    };
+    #[cfg(windows)]
     if mft.volume_serial() != root_object.volume {
         return Err(io::Error::other("NTFS MFT volume does not match scan root"));
     }
@@ -682,7 +726,9 @@ pub(super) fn scan(
         }
         #[cfg(windows)]
         {
-            let reader = super::ntfs_volume::open(&volume)?;
+            let reader = mft
+                .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                .map_err(io::Error::other)?;
             let index = super::ntfs_index::DirectoryIndex::new(reader)?;
             if index.volume_serial() != root_object.volume {
                 return Err(io::Error::other("NTFS volume does not match scan root"));
@@ -766,18 +812,19 @@ pub(super) fn scan(
             let candidate = pinned_source.open().map_err(io::Error::other)?;
             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             let candidate = volume_for(&root).map_err(io::Error::other)?;
+            let raw = candidate.raw_mft().map_err(io::Error::other)?;
             #[cfg(windows)]
             {
-                let reader = super::ntfs_volume::open(&candidate)?;
+                if raw.volume_serial() != root_object.volume {
+                    return Err(io::Error::other("NTFS worker MFT volume changed"));
+                }
+                let reader = raw
+                    .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                    .map_err(io::Error::other)?;
                 let index = super::ntfs_index::DirectoryIndex::new(reader)?;
                 if index.volume_serial() != root_object.volume {
                     return Err(io::Error::other("NTFS worker volume changed"));
                 }
-            }
-            let raw = candidate.raw_mft().map_err(io::Error::other)?;
-            #[cfg(windows)]
-            if raw.volume_serial() != root_object.volume {
-                return Err(io::Error::other("NTFS worker MFT volume changed"));
             }
             let entry = raw
                 .read_record(root_record)
@@ -1026,6 +1073,7 @@ fn stage_scoped(
 ) -> io::Result<(bool, Vec<(PathBuf, io::Error)>)> {
     use super::ntfs_index::{DirectoryIndex, Namespace, Visit};
     use std::path::Component;
+    #[cfg(not(windows))]
     let reader = super::ntfs_volume::open(volume)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let pinned_device = reader.pin_device()?;
@@ -1044,6 +1092,10 @@ fn stage_scoped(
     let mft = pinned_volume.raw_mft().map_err(io::Error::other)?;
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mft = volume.raw_mft().map_err(io::Error::other)?;
+    #[cfg(windows)]
+    let reader = mft
+        .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+        .map_err(io::Error::other)?;
     let number = (root_object.file as u64) & 0x0000_ffff_ffff_ffff;
     let root_entry = mft
         .read_record(number)
@@ -1178,9 +1230,15 @@ fn stage_scoped(
                         if !matched && extended_index.is_none() {
                             #[cfg(any(target_os = "linux", target_os = "macos"))]
                             let source = &pinned_volume;
-                            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                             let source = &volume;
-                            let index = DirectoryIndex::new(super::ntfs_volume::open(source)?)?;
+                            #[cfg(not(windows))]
+                            let reader = super::ntfs_volume::open(source)?;
+                            #[cfg(windows)]
+                            let reader = mft
+                                .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                                .map_err(io::Error::other)?;
+                            let index = DirectoryIndex::new(reader)?;
                             #[cfg(windows)]
                             index.verify_volume_serial(root_object.volume)?;
                             extended_index = Some(index);
@@ -1315,7 +1373,9 @@ pub(super) fn scan_staged(
         if cfg!(windows) {
             #[cfg(windows)]
             {
-                let source = super::ntfs_volume::open(&volume)?;
+                let source = mft
+                    .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                    .map_err(io::Error::other)?;
                 let index = super::ntfs_index::DirectoryIndex::new(source)?;
                 if index.volume_serial() != root_object.volume {
                     return Err(io::Error::other("NTFS volume does not match scan root"));
