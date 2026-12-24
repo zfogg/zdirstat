@@ -91,15 +91,13 @@ pub(crate) struct DirectTraversalStage {
     since_space_check: usize,
     next_pass: i64,
     active_passes: usize,
+    root: EntryId,
+    root_path: PathBuf,
 }
 
 /// Disk-backed membership proof for one replay of an already observed directory.
 /// Dropping an incomplete pass discards its marks; it never proves continuity
 /// against changes on the live volume.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "direct map adapter integration")
-)]
 pub(crate) struct DirectoryPass {
     stage: Arc<Mutex<DirectTraversalStage>>,
     directory: EntryId,
@@ -110,12 +108,7 @@ pub(crate) struct DirectoryPass {
     failed: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "direct map adapter integration")
-)]
 impl DirectoryPass {
-    /// `path` must be the trusted path obtained from the settled parent chain.
     pub fn begin(
         stage: Arc<Mutex<DirectTraversalStage>>,
         directory: EntryId,
@@ -127,19 +120,7 @@ impl DirectoryPass {
                 "too many direct MFT directory passes".into(),
             ));
         }
-        let id = directory.0.to_be_bytes();
-        let kind: Option<i64> = locked
-            .connection
-            .query_row(
-                "SELECT kind FROM seen WHERE id = ?1",
-                params![id.as_slice()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(storage)?;
-        if kind != Some(entry_kind(EntryKind::Directory)) {
-            return Err(Error::DirectResnapshot);
-        }
+        locked.verify_directory_path(directory, &path)?;
         let expected = locked.child_count(directory)?;
         let token = locked
             .next_pass
@@ -336,10 +317,40 @@ fn record_hardlink(
 }
 
 impl DirectTraversalStage {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "direct map adapter integration")
-    )]
+    fn verify_directory_path(&self, mut id: EntryId, mut path: &Path) -> Result<(), Error> {
+        let mut query = self
+            .connection
+            .prepare_cached("SELECT parent, name, kind FROM seen WHERE id = ?1")
+            .map_err(storage)?;
+        for _ in 0..4096 {
+            if id == self.root {
+                return if path == self.root_path {
+                    Ok(())
+                } else {
+                    Err(Error::DirectResnapshot)
+                };
+            }
+            let bytes = id.0.to_be_bytes();
+            let row: Option<(Vec<u8>, Vec<u8>, i64)> = query
+                .query_row(params![bytes.as_slice()], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional()
+                .map_err(storage)?;
+            let (parent, name, kind) = row.ok_or(Error::DirectResnapshot)?;
+            let actual_name = path.file_name().ok_or(Error::DirectResnapshot)?;
+            if kind != entry_kind(EntryKind::Directory)
+                || name != NativePath::new(Path::new(actual_name)).0
+            {
+                return Err(Error::DirectResnapshot);
+            }
+            let parent: [u8; 8] = parent.try_into().map_err(|_| Error::DirectResnapshot)?;
+            id = EntryId(u64::from_be_bytes(parent));
+            path = path.parent().ok_or(Error::DirectResnapshot)?;
+        }
+        Err(Error::DirectResnapshot)
+    }
+
     fn child_count(&self, parent: EntryId) -> Result<i64, Error> {
         let id = parent.0.to_be_bytes();
         self.connection
@@ -367,7 +378,7 @@ impl DirectTraversalStage {
         let connection = Connection::open(&file).map_err(storage)?;
         connection.execute_batch(
             "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
-             CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, object BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
+             CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, object BLOB, links BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
              CREATE TABLE directory_pass (pass INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY(pass, id)) WITHOUT ROWID;\
              CREATE TABLE objects (identity BLOB PRIMARY KEY, singleton INTEGER NOT NULL, links BLOB, observed INTEGER NOT NULL) WITHOUT ROWID;\
              CREATE TABLE hardlinks (identity BLOB PRIMARY KEY, owner BLOB NOT NULL, parent BLOB NOT NULL, metadata BLOB NOT NULL, consistent INTEGER NOT NULL, settled INTEGER NOT NULL) WITHOUT ROWID;\
@@ -382,6 +393,8 @@ impl DirectTraversalStage {
             since_space_check: 0,
             next_pass: 0,
             active_passes: 0,
+            root,
+            root_path: path.to_owned(),
         };
         stage
             .connection
@@ -421,7 +434,7 @@ impl DirectTraversalStage {
         {
             let mut insert_seen = transaction
                 .prepare_cached(
-                    "INSERT INTO seen(id, parent, name, kind, digest, object) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO seen(id, parent, name, kind, digest, object, links) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 )
                 .map_err(storage)?;
             let mut insert_object = transaction.prepare_cached(
@@ -446,13 +459,15 @@ impl DirectTraversalStage {
                     .then_some(entry.object)
                     .flatten()
                     .map(object_key);
+                let links = indexed.links.map(u64::to_be_bytes);
                 match insert_seen.execute(params![
                     id.as_slice(),
                     parent_bytes.as_slice(),
                     name.0,
                     entry_kind(entry.kind),
                     digest.as_ref().map(|value| value.as_slice()),
-                    object.as_ref().map(|value| value.as_slice())
+                    object.as_ref().map(|value| value.as_slice()),
+                    links.as_ref().map(|value| value.as_slice())
                 ]) {
                     Ok(_) => {}
                     Err(rusqlite::Error::SqliteFailure(error, _))
@@ -577,6 +592,25 @@ impl DirectTraversalStage {
             .map_err(storage)?
             .ok_or(Error::DirectResnapshot)?;
         validate_seen_identity(stored, entry)
+    }
+
+    pub fn verify_observed_indexed(&self, indexed: &IndexedEntry) -> Result<(), Error> {
+        self.verify_observed_entry(&indexed.entry)?;
+        let id = indexed.entry.id.0.to_be_bytes();
+        let stored: Option<Option<Vec<u8>>> = self
+            .connection
+            .query_row(
+                "SELECT links FROM seen WHERE id = ?1",
+                params![id.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage)?;
+        let links = indexed.links.map(u64::to_be_bytes);
+        if stored.flatten().as_deref() != links.as_ref().map(|value| value.as_slice()) {
+            return Err(Error::DirectResnapshot);
+        }
+        Ok(())
     }
 
     pub fn directory_total(&self, id: EntryId) -> Result<Option<Vec<u8>>, Error> {
@@ -816,14 +850,29 @@ mod tests {
         let mut stage = DirectTraversalStage::new(EntryId(1), &root, protected.path()).unwrap();
         let first = entry(2, 1, root.join("first"), EntryKind::File);
         let second = entry(3, 1, root.join("second"), EntryKind::File);
+        let nested = entry(4, 1, root.join("dir"), EntryKind::Directory);
         stage
-            .append(EntryId(1), &[first.clone(), second.clone()], 0)
+            .append(
+                EntryId(1),
+                &[first.clone(), second.clone(), nested.clone()],
+                0,
+            )
             .unwrap();
         let stage = Arc::new(Mutex::new(stage));
+
+        assert!(matches!(
+            DirectoryPass::begin(stage.clone(), EntryId(4), root.join("wrong").join("dir")),
+            Err(Error::DirectResnapshot)
+        ));
+        DirectoryPass::begin(stage.clone(), EntryId(4), root.join("dir"))
+            .unwrap()
+            .finish(&|| false)
+            .unwrap();
 
         let mut pass = DirectoryPass::begin(stage.clone(), EntryId(1), root.clone()).unwrap();
         pass.record(&second.entry, &|| false).unwrap();
         pass.record(&first.entry, &|| false).unwrap();
+        pass.record(&nested.entry, &|| false).unwrap();
         pass.finish(&|| false).unwrap();
 
         let mut pass = DirectoryPass::begin(stage.clone(), EntryId(1), root.clone()).unwrap();

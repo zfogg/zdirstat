@@ -204,10 +204,6 @@ pub(super) struct DirectReadTotals {
 impl DirectReadTotals {
     /// A complete, settled pass can be projected entry by entry only while
     /// both counters remain unchanged. This is not a live-continuity proof.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "bounded direct-map source integration")
-    )]
     pub fn settled_generation(&self) -> Result<(u64, u64), api::Error> {
         let state = self
             .state
@@ -222,10 +218,6 @@ impl DirectReadTotals {
     /// Project one observation from that same completed traversal without
     /// materializing its siblings. Non-root entries must match the recorded
     /// identity and file-observation digest.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "bounded direct-map source integration")
-    )]
     pub fn project_settled_entry(
         &self,
         indexed: &IndexedEntry,
@@ -270,7 +262,7 @@ impl DirectReadTotals {
             stage
                 .lock()
                 .map_err(|_| api::Error::DirectResnapshot)?
-                .verify_observed_entry(item)?;
+                .verify_observed_indexed(indexed)?;
         }
         let (entry, age) = state.project_entry(item, Some(&stage))?;
         if cancelled() {
@@ -283,6 +275,29 @@ impl DirectReadTotals {
             result.earliest_file_birth = age.and_then(|value| value.created);
         }
         Ok(result)
+    }
+
+    pub(super) fn stage_for_generation(
+        &self,
+        handle: &api::DirectDirectoryHandle,
+        generation: (u64, u64),
+    ) -> Result<Arc<Mutex<crate::api::direct_traversal_stage::DirectTraversalStage>>, api::Error>
+    {
+        if handle.instance != self.instance || handle.id != self.root || handle.path != self.path {
+            return Err(api::Error::DirectResnapshot);
+        }
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| api::Error::DirectResnapshot)?;
+        if !self.settle_hardlinks
+            || !state.valid
+            || !state.complete
+            || (state.epoch, state.version) != generation
+        {
+            return Err(api::Error::DirectResnapshot);
+        }
+        state.stage.clone().ok_or(api::Error::DirectResnapshot)
     }
 
     pub fn new(handle: &api::DirectDirectoryHandle) -> Self {
@@ -707,6 +722,12 @@ mod tests {
         changed_file.entry.observed_bytes.apparent = Bytes::Partial(10);
         assert!(matches!(
             totals.project_settled_entry(&changed_file, generation, &|| false),
+            Err(api::Error::DirectResnapshot)
+        ));
+        let mut changed_links = file.clone();
+        changed_links.links = Some(2);
+        assert!(matches!(
+            totals.project_settled_entry(&changed_links, generation, &|| false),
             Err(api::Error::DirectResnapshot)
         ));
         let mut falsely_complete = file.clone();

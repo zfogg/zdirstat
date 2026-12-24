@@ -8,6 +8,11 @@ pub mod colors;
 mod config;
 #[cfg(windows)]
 mod console_modes;
+#[allow(
+    dead_code,
+    reason = "direct map source awaiting CLI and TUI integration"
+)]
+mod direct_map;
 mod direct_totals;
 mod file_editor;
 mod file_target;
