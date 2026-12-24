@@ -4344,10 +4344,18 @@ mod tests {
         ));
         let reset = index.retire_root(&retired, expected).unwrap();
         api.publish_revisions(&[reset]).unwrap();
-        let event = tokio::time::timeout(Duration::from_secs(5), stream.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        // Subscriptions also send an initial progress frame. It can race with
+        // the retirement publication and is unrelated to the required reset.
+        let event = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match stream.recv().await.unwrap() {
+                    StreamEvent::Progress { .. } => continue,
+                    event => break event,
+                }
+            }
+        })
+        .await
+        .unwrap();
         assert!(
             matches!(event, StreamEvent::Resnapshot { watermark, reason: Gap::Missing } if watermark == reset),
             "unexpected event after retiring a root: {event:?}"
