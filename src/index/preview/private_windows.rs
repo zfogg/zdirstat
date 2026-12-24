@@ -48,10 +48,12 @@ impl PrivateDirectory {
         let ancestors =
             parent::pin(&parent).map_err(|error| stage_error("validate parent", error))?;
         // An elevated user's ordinary SID is also present in its unelevated
-        // token. Use the Administrators owner and suppress implicit owner ACL
-        // changes on descendants, while allowing System and Administrators.
+        // token. The directory itself has the trusted Administrators owner;
+        // deny implicit owner ACL changes on descendants, which may instead
+        // be owned by that ordinary SID. The deny is inherit-only so it does
+        // not obstruct creation of another protected directory here.
         let sddl = if crate::util::elevation::is_elevated()? {
-            "O:BAD:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
+            "O:BAD:P(D;OICIIO;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
         } else {
             "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
         };
@@ -253,7 +255,7 @@ mod tests {
         }
         assert!(sddl.starts_with("D:P"), "{sddl}");
         if crate::util::elevation::is_elevated().unwrap() {
-            assert!(sddl.contains("(D;OICI;"), "{sddl}");
+            assert!(sddl.contains("(D;OICIIO;"), "{sddl}");
         }
         assert_eq!(sddl.matches("OICI").count(), 3, "{sddl}");
         for sid in ["OW", "SY", "BA"] {
@@ -262,8 +264,47 @@ mod tests {
         for sid in ["WD", "AU", "BU"] {
             assert!(!sddl.contains(&format!(";;;{sid})")), "{sddl}");
         }
-        std::fs::write(path.join("probe"), b"owned").unwrap();
-        std::fs::remove_file(path.join("probe")).unwrap();
+        let file_path = path.join("probe");
+        std::fs::write(&file_path, b"owned").unwrap();
+        if crate::util::elevation::is_elevated().unwrap() {
+            let name: Vec<u16> = file_path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut child_descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let status = unsafe {
+                GetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut child_descriptor,
+                )
+            };
+            assert_eq!(status, 0);
+            let mut child_text = ptr::null_mut();
+            let mut child_length = 0;
+            let converted = unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    child_descriptor,
+                    SDDL_REVISION_1,
+                    DACL_SECURITY_INFORMATION,
+                    &mut child_text,
+                    &mut child_length,
+                )
+            };
+            assert_ne!(converted, 0);
+            let child_sddl = String::from_utf16_lossy(unsafe {
+                std::slice::from_raw_parts(child_text, child_length as usize)
+            });
+            unsafe {
+                LocalFree(child_text.cast());
+                LocalFree(child_descriptor.cast());
+            }
+            assert!(child_sddl.contains(";;;OW)"), "{child_sddl}");
+            assert!(child_sddl.contains("(D;"), "{child_sddl}");
+        }
+        std::fs::remove_file(file_path).unwrap();
         drop(private);
         assert!(!path.exists());
     }
