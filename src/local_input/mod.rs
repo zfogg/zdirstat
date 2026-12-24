@@ -140,6 +140,8 @@ pub(super) struct ScanProgress {
     found: u64,
     sized: u64,
     used_mft: bool,
+    fallback_reason: Option<&'static str>,
+    provider: Option<&'static str>,
     enabled: bool,
 }
 
@@ -156,6 +158,8 @@ impl ScanProgress {
             found: 0,
             sized: 0,
             used_mft: false,
+            fallback_reason: None,
+            provider: None,
             enabled,
         }
     }
@@ -172,7 +176,12 @@ impl ScanProgress {
                 self.tracker
                     .update(LoadingKind::Files, self.sized, Some(self.found))
             }
-            ScanEvent::Provider("ntfs-mft") => self.used_mft = true,
+            ScanEvent::Provider(provider) => {
+                self.provider = Some(*provider);
+                self.used_mft = *provider == "ntfs-mft";
+            }
+            ScanEvent::ProviderStarting(provider) => self.provider = Some(*provider),
+            ScanEvent::FallbackReason(reason) => self.fallback_reason = Some(reason),
             ScanEvent::FileFound => {
                 self.found += 1;
                 self.tracker
@@ -187,6 +196,7 @@ impl ScanProgress {
                 );
             }
             ScanEvent::Fallback => {
+                self.provider = None;
                 self.found = 0;
                 self.sized = 0;
                 self.tracker.update(LoadingKind::Files, 0, Some(0));
@@ -199,6 +209,13 @@ impl ScanProgress {
 impl Drop for ScanProgress {
     fn drop(&mut self) {
         drop(self.animation.take());
+        if let Some(reason) = self.fallback_reason {
+            if let Some(provider) = self.provider {
+                eprintln!("NTFS MFT fallback: {reason}; scanner: {provider}");
+            } else {
+                eprintln!("NTFS MFT fallback: {reason}");
+            }
+        }
         if self.enabled && self.used_mft && io::stderr().is_terminal() {
             eprintln!("Scanned using NTFS MFT");
         }

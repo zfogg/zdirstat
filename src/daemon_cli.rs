@@ -417,7 +417,16 @@ async fn serve(
                 phase,
                 observed: progress.observed,
                 issues: progress.issues,
-                message: progress.error,
+                message: progress.error.or_else(|| {
+                    match (progress.provider, progress.fallback_reason) {
+                        (Some(provider), Some(reason)) => {
+                            Some(format!("Scanner: {provider}; NTFS MFT fallback: {reason}"))
+                        }
+                        (Some(provider), None) => Some(format!("Scanner: {provider}")),
+                        (None, Some(reason)) => Some(format!("NTFS MFT fallback: {reason}")),
+                        (None, None) => None,
+                    }
+                }),
             });
         },
         move |preview| preview_api.preview(preview),

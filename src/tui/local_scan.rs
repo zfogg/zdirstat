@@ -37,6 +37,8 @@ pub(super) struct LocalScanView {
     pub active: bool,
     pub following: bool,
     pub problem: Option<String>,
+    pub fallback_reason: Option<&'static str>,
+    pub provider: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -120,9 +122,9 @@ fn finish_local_refresh(
 }
 
 impl LocalScanView {
-    #[cfg(test)]
     fn fail_generation(&mut self, initial: Option<Arc<Snapshot>>, message: String) {
         self.snapshot = initial;
+        self.paged_ready = None;
         self.problem = Some(message);
     }
 }
@@ -171,6 +173,8 @@ impl LocalScanFeed {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -279,6 +283,8 @@ impl LocalScanFeed {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -318,6 +324,7 @@ impl LocalScanFeed {
                             generation: next_generation,
                         } => {
                             generation = *next_generation;
+                            state.provider = None;
                             found = 0;
                             sized = 0;
                             preview = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
@@ -328,6 +335,24 @@ impl LocalScanFeed {
                                 completed: 0,
                                 total: Some(0),
                             };
+                            None
+                        }
+                        LoadingEvent::FallbackReason {
+                            generation: current,
+                            reason,
+                        } if *current == generation => {
+                            state.fallback_reason = Some(*reason);
+                            None
+                        }
+                        LoadingEvent::ProviderStarting {
+                            generation: current,
+                            name,
+                        }
+                        | LoadingEvent::Provider {
+                            generation: current,
+                            name,
+                        } if *current == generation => {
+                            state.provider = Some(*name);
                             None
                         }
                         LoadingEvent::Started { .. } => {
@@ -510,6 +535,8 @@ impl LocalScanFeed {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -572,6 +599,7 @@ impl LocalScanFeed {
                                 };
                             }
                             ScanEvent::Fallback => {
+                                state.provider = None;
                                 found = 0;
                                 sized = 0;
                                 match crate::index::preview::PreviewIndex::new(root.clone()) {
@@ -589,6 +617,14 @@ impl LocalScanFeed {
                                     total: Some(0),
                                 };
                                 state.problem = None;
+                                updates.send_replace(state.clone());
+                            }
+                            ScanEvent::FallbackReason(reason) => {
+                                state.fallback_reason = Some(*reason);
+                                updates.send_replace(state.clone());
+                            }
+                            ScanEvent::ProviderStarting(provider) | ScanEvent::Provider(provider) => {
+                                state.provider = Some(*provider);
                                 updates.send_replace(state.clone());
                             }
                             ScanEvent::Issue(issue)
@@ -681,8 +717,7 @@ impl LocalScanFeed {
                         state.problem = Some("Refresh is incomplete; showing only newly observed entries".into());
                     }
                     Err(error) => {
-                        state.snapshot = Some(placeholder);
-                        state.problem = Some(error.to_string());
+                        state.fail_generation(Some(placeholder), error.to_string());
                     }
                 }
                 updates.send_replace(state.clone());
@@ -691,7 +726,9 @@ impl LocalScanFeed {
                         Ok(mut follower) => {
                             while !cancelled.load(Ordering::Acquire) {
                                 let (latest, closed) = follower.poll();
-                                if let Some(latest) = latest {
+                                if let Some(mut latest) = latest {
+                                    latest.fallback_reason = state.fallback_reason;
+                                    latest.provider = state.provider;
                                     updates.send_replace(latest);
                                 }
                                 if closed {
@@ -723,6 +760,8 @@ impl LocalScanFeed {
             active: true,
             following: true,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -807,9 +846,17 @@ mod tests {
         let initial = LocalScanFeed::placeholder(root.path()).unwrap();
         let other = tempfile::tempdir().unwrap();
         let provisional = LocalScanFeed::placeholder(other.path()).unwrap();
+        let disk_preview =
+            crate::index::preview::PreviewIndex::new(other.path().to_owned()).unwrap();
         let mut view = LocalScanView {
             snapshot: Some(provisional),
-            paged_ready: None,
+            paged_ready: Some(PagedLocalReady {
+                database: disk_preview.database(),
+                root: other.path().to_owned(),
+                revision: crate::index::Revision(1),
+                preview: Some(disk_preview.owner()),
+                database_owner: None,
+            }),
             authority: None,
             progress: LoadingProgress {
                 kind: LoadingKind::Files,
@@ -819,9 +866,12 @@ mod tests {
             active: false,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         view.fail_generation(Some(initial.clone()), "scan failed".into());
         assert!(Arc::ptr_eq(view.snapshot.as_ref().unwrap(), &initial));
+        assert!(view.paged_ready.is_none());
         assert_eq!(view.problem.as_deref(), Some("scan failed"));
     }
 
@@ -836,6 +886,8 @@ mod tests {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (sender, view) = watch::channel(initial.clone());
         let mut feed = LocalScanFeed {
@@ -876,6 +928,36 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < deadline, "local scan did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mft_fallback_reason_survives_the_local_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one"), b"one").unwrap();
+        let feed = LocalScanFeed::start_ephemeral(dir.path().to_path_buf(), true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state = feed.view.borrow().clone();
+            if let Some(preview) = state
+                .paged_ready
+                .as_ref()
+                .and_then(|ready| ready.preview.as_ref())
+            {
+                preview.acknowledge();
+            }
+            if !state.active {
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                assert_eq!(
+                    state.fallback_reason,
+                    Some("root-to-volume identity is unverified")
+                );
+                assert_eq!(state.provider, Some("walk"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "local refresh did not finish");
             thread::sleep(Duration::from_millis(10));
         }
     }

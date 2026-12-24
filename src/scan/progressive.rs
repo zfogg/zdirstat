@@ -23,6 +23,10 @@ pub enum LoadingEvent {
     Reset {
         generation: u64,
     },
+    FallbackReason {
+        generation: u64,
+        reason: &'static str,
+    },
     Started {
         generation: u64,
         root: PathBuf,
@@ -53,6 +57,10 @@ pub enum LoadingEvent {
         coverage: Coverage,
     },
     Provider {
+        generation: u64,
+        name: &'static str,
+    },
+    ProviderStarting {
         generation: u64,
         name: &'static str,
     },
@@ -102,6 +110,9 @@ impl LoadingScan {
                         generation += 1;
                         Some(LoadingEvent::Reset { generation })
                     }
+                    ScanEvent::FallbackReason(reason) => {
+                        Some(LoadingEvent::FallbackReason { generation, reason })
+                    }
                     ScanEvent::Started(root) => Some(LoadingEvent::Started {
                         generation,
                         root: root.to_owned(),
@@ -135,6 +146,9 @@ impl LoadingScan {
                             path: path.to_owned(),
                             coverage,
                         })
+                    }
+                    ScanEvent::ProviderStarting(name) => {
+                        Some(LoadingEvent::ProviderStarting { generation, name })
                     }
                     ScanEvent::Provider(name) => Some(LoadingEvent::Provider { generation, name }),
                     ScanEvent::TraversalFinished => None,

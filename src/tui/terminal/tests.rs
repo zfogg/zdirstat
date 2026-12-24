@@ -2928,8 +2928,8 @@ mod paged_host_races {
         }
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
-        let state_dir = root.join("service state");
-        fs::create_dir_all(&state_dir).unwrap();
+        let child_dir = root.join("items");
+        fs::create_dir_all(&child_dir).unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let trusted_cleanup_roots = if trusted {
             vec![crate::cleanup::NativeCleanupRoot::capture(&root).unwrap()]
@@ -2938,11 +2938,12 @@ mod paged_host_races {
         };
         if replace_root {
             fs::rename(&root, temp.path().join("old-root")).unwrap();
-            fs::create_dir_all(root.join("service state")).unwrap();
+            fs::create_dir_all(root.join("items")).unwrap();
         }
         let authorized = trusted && !replace_root;
-        let state_dir = root.join("service state");
-        let file = state_dir.join("terminal-disposable");
+        let state_dir = temp.path().join("service state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let file = root.join("items").join("terminal-disposable");
         fs::write(&file, b"disposable").unwrap();
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -9086,6 +9087,8 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
         active: true,
         following: false,
         problem: None,
+        fallback_reason: None,
+        provider: None,
     };
     let (feed, updates) = LocalScanFeed::fixture(initial.clone());
     let (events, input) = std::sync::mpsc::channel();
@@ -9266,6 +9269,7 @@ fn large_local_refresh_handoff_quarantines_preview_marks() {
             .is_none()
     );
     events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
+    wait(&|state| !state.review_open);
     events
         .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
         .unwrap();
@@ -9298,6 +9302,8 @@ fn local_preview_renders_before_actions_are_enabled() {
         active: true,
         following: false,
         problem: None,
+        fallback_reason: None,
+        provider: None,
     };
     let (feed, updates) = LocalScanFeed::fixture(initial.clone());
     let (events, input) = std::sync::mpsc::channel();
@@ -9368,6 +9374,165 @@ fn local_preview_renders_before_actions_are_enabled() {
             .is_ok()
     );
     ui.join().unwrap();
+}
+
+#[test]
+fn fallback_status_survives_handoff_without_hiding_action_messages() {
+    use ratatui::widgets::Paragraph;
+    let mut terminal = Terminal::new(TestBackend::new(100, 2)).unwrap();
+    let reason = "root-to-volume identity is unverified";
+    let render = |terminal: &mut Terminal<TestBackend>, message: Option<&str>| {
+        let text = local_status_line(
+            None,
+            Some("walk"),
+            Some(reason),
+            message,
+            0,
+            crate::map::Glyphs::Ascii,
+        )
+        .unwrap();
+        terminal
+            .draw(|frame| frame.render_widget(Paragraph::new(text), frame.area()))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>()
+    };
+    let status = render(&mut terminal, None);
+    assert!(status.contains("Scanner: walk; MFT fallback: root-to-volume identity is unverified"));
+    let message = render(&mut terminal, Some("Action completed"));
+    assert!(message.contains("Action completed"));
+    assert!(!message.contains("MFT fallback"));
+    let active = LocalScanView {
+        snapshot: None,
+        paged_ready: None,
+        authority: None,
+        progress: crate::loading::LoadingProgress {
+            kind: crate::loading::LoadingKind::Files,
+            completed: 3,
+            total: None,
+        },
+        active: true,
+        following: false,
+        problem: None,
+        fallback_reason: Some(reason),
+        provider: Some("walk"),
+    };
+    let line = local_status_line(
+        Some(&active),
+        Some("walk"),
+        Some(reason),
+        None,
+        0,
+        crate::map::Glyphs::Ascii,
+    )
+    .unwrap();
+    assert!(line.contains("Scanning files") && line.contains("walk") && line.contains(reason));
+}
+
+#[test]
+fn failed_local_generation_closes_an_installed_preview() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("fresh"), b"data").unwrap();
+    let database = temp.path().join("index.db");
+    let index = crate::index::Index::open(&database).unwrap();
+    let before = index.read().unwrap().watermark();
+    let mut preview = crate::index::preview::PreviewIndex::new(root.clone()).unwrap();
+    let root_observation = crate::scan::observe_file(&root).unwrap().0;
+    let file_observation = crate::scan::observe_file(&root.join("fresh")).unwrap().0;
+    preview
+        .accept(crate::scan::ScanEvent::Observed(&root_observation))
+        .unwrap();
+    preview
+        .accept(crate::scan::ScanEvent::Observed(&file_observation))
+        .unwrap();
+    preview.flush().unwrap();
+    let initial = LocalScanView {
+        snapshot: None,
+        paged_ready: Some(crate::tui::local_scan::PagedLocalReady {
+            database: preview.database(),
+            root: root.clone(),
+            revision: preview.revision(),
+            preview: Some(preview.owner()),
+            database_owner: None,
+        }),
+        authority: None,
+        progress: crate::loading::LoadingProgress {
+            kind: crate::loading::LoadingKind::Files,
+            completed: 1,
+            total: None,
+        },
+        active: true,
+        following: false,
+        problem: None,
+        fallback_reason: None,
+        provider: None,
+    };
+    let (feed, updates) = LocalScanFeed::fixture(initial.clone());
+    let (_events, input) = std::sync::mpsc::channel();
+    let (observations, output) = std::sync::mpsc::channel();
+    let (finished, result) = std::sync::mpsc::channel();
+    let ui_root = root.clone();
+    let ui = std::thread::spawn(move || {
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let options = Options::default();
+        let app = MapApp::shared(
+            LocalScanFeed::placeholder(&ui_root).unwrap(),
+            options,
+            TerminalMapSource::new(palette),
+        );
+        let workspace = Workspace {
+            local_scan: Some(feed),
+            local_after_scan: true,
+            observer: Some(observations),
+            ..Workspace::default()
+        };
+        let mut terminal =
+            Terminal::new(paged_host_races::IoTestBackend(TestBackend::new(80, 24))).unwrap();
+        let mut session = Session::default();
+        let mut reader = Some(MapInput::from_test(input));
+        let value = event_loop_inner(
+            &mut terminal,
+            &mut session,
+            &mut reader,
+            Some(app),
+            options,
+            None,
+            Some((workspace, None, palette)),
+            false,
+            NonZeroU16::new(20).unwrap(),
+        );
+        let _ = finished.send(value.map_err(|error| error.to_string()));
+    });
+    updates.send_replace(initial.clone());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = output
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        if state.local_preview && preview.owner().installed() {
+            break;
+        }
+    }
+    assert!(preview.owner().installed());
+    let mut failed = initial;
+    failed.active = false;
+    failed.paged_ready = None;
+    failed.problem = Some("root identity changed".into());
+    updates.send_replace(failed);
+    let outcome = result.recv_timeout(Duration::from_secs(15)).unwrap();
+    assert!(outcome.unwrap_err().contains("root identity changed"));
+    ui.join().unwrap();
+    assert_eq!(index.read().unwrap().watermark(), before);
 }
 
 #[test]

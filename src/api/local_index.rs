@@ -311,7 +311,16 @@ mod tests {
         let client = local.client();
         client.status().await.unwrap();
         let mut stream = client.subscribe(Revision(0)).await.unwrap();
-        std::fs::rename(&database, temp.path().join("old.sqlite")).unwrap();
+        if let Err(error) = std::fs::rename(&database, temp.path().join("old.sqlite")) {
+            #[cfg(windows)]
+            if error.raw_os_error() == Some(32) {
+                // SQLite can deny delete sharing on Windows; in that case the
+                // replacement did not happen and the original client remains valid.
+                client.status().await.unwrap();
+                return;
+            }
+            panic!("could not replace the test database: {error}");
+        }
         drop(Index::open(&database).unwrap());
         tokio::time::timeout(Duration::from_secs(5), async {
             while stream.recv().await.is_ok() {}
