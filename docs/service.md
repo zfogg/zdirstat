@@ -319,7 +319,14 @@ holds its worker slot until it exits. A journal read failure invalidates the
 provisional generation. A reader polls sooner when its bounded batch leaves
 journal pages pending; this does not raise the client rendering rate. A matching Windows USN
 journal position by itself also cannot prove an unchanged live snapshot,
-because repeated writes through an open handle may be coalesced. If the root
+because repeated writes through an open handle may be coalesced.
+On a disposable Windows NTFS fixture, a sparse file's new length was visible
+through the filesystem API after its writer was flushed and closed while two
+raw MFT reads still agreed on the older record. Comparing raw records alone
+therefore does not prove that live file metadata is current; direct results
+remain provisional and cannot authorize retirement of a walk index on that
+basis.
+If the root
 or its backing device cannot be accessed, the indexer reports the reason and
 uses walk. A running direct source retries transient failures; if recovery
 continues to fail for at least 15 seconds, it detaches the direct source and
