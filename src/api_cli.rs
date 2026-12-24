@@ -1158,10 +1158,12 @@ fn refresh_local_index(
         return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
     }
     let update = update?;
+    progress.saving_index();
     index.commit_revision_cancellable(&[update], Arc::clone(&cancellation))?;
     let read = index.read()?;
     let mut after = None;
-    let mut found = false;
+    let mut loaded = 0_u64;
+    progress.loading_index(0, None);
     loop {
         if cancellation.load(std::sync::atomic::Ordering::Acquire) {
             return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
@@ -1170,7 +1172,8 @@ fn refresh_local_index(
         if page.is_empty() {
             break;
         }
-        found = true;
+        loaded = loaded.saturating_add(page.len() as u64);
+        progress.loading_index(loaded, None);
         if page.iter().any(|entry| entry.entry.stale) {
             return Err(
                 "refresh retained stale entries; a refreshed-only view is unavailable".into(),
@@ -1178,12 +1181,15 @@ fn refresh_local_index(
         }
         after = page.last().map(|entry| entry.entry.id);
     }
-    if !found {
+    if loaded == 0 {
         return Err("refresh produced no committed snapshot".into());
     }
     if snapshot {
+        progress.loading_index(0, Some(loaded));
         let snapshot = read
-            .snapshot_cancellable(&root, &cancellation)?
+            .snapshot_cancellable_with_progress(&root, &cancellation, || {
+                progress.advance_loading(1)
+            })?
             .ok_or("refresh produced no committed snapshot")?;
         return require_refreshed_entries(snapshot).map(Some);
     }

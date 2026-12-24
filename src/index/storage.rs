@@ -1373,6 +1373,17 @@ impl Read {
         root: &Path,
         cancelled: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<Snapshot>, Error> {
+        self.snapshot_cancellable_with_progress(root, cancelled, || {})
+    }
+
+    /// Report each entry materialized while honoring foreground cancellation.
+    #[doc(hidden)]
+    pub fn snapshot_cancellable_with_progress(
+        &self,
+        root: &Path,
+        cancelled: &std::sync::atomic::AtomicBool,
+        mut advance: impl FnMut(),
+    ) -> Result<Option<Snapshot>, Error> {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             return Err(Error::Scan(io::Error::from(io::ErrorKind::Interrupted)));
         }
@@ -1380,6 +1391,7 @@ impl Read {
             if cancelled.load(std::sync::atomic::Ordering::Acquire) {
                 Err(Error::Scan(io::Error::from(io::ErrorKind::Interrupted)))
             } else {
+                advance();
                 Ok(())
             }
         })
