@@ -197,6 +197,12 @@ mod tests {
         let inherited = std::fs::create_dir(&probe);
         eprintln!("nested preview inherited-ACL creation: {inherited:?}");
         if inherited.is_ok() {
+            let validation = parent::pin(&probe);
+            eprintln!(
+                "nested preview inherited-ACL validation: {:?}",
+                validation.as_ref().map(|_| ())
+            );
+            drop(validation);
             std::fs::remove_dir(&probe).unwrap();
         }
         let private = PrivateDirectory::create(parent.path()).unwrap();
