@@ -199,6 +199,9 @@ async fn follow(
                 continue;
             }
         };
+        // A restarted service can allocate generations from a new sequence.
+        // The previous stream has ended and its preview was cleared on disconnect.
+        replica.preview_generation = None;
         let mut replay_to = replica.revision;
         state.refresh_problem = None;
         let refresh = async {
@@ -281,7 +284,7 @@ async fn follow(
                     snapshot,
                     problem,
                 }) => {
-                    replica.preview(
+                    let accepted = replica.preview(
                         &mut state,
                         &root,
                         &preview_root,
@@ -289,7 +292,8 @@ async fn follow(
                         base,
                         snapshot.map(|data| *data),
                     );
-                    if preview_root == root
+                    if accepted
+                        && preview_root == root
                         && replica.revision == base
                         && !replica.dirty
                         && let Some(problem) = problem
@@ -519,6 +523,7 @@ mod tests;
 #[derive(Default)]
 struct Replica {
     revision: Revision,
+    preview_generation: Option<(Revision, u64)>,
     snapshot: Option<Arc<Snapshot>>,
     entries: BTreeMap<EntryId, Entry>,
     paths: BTreeMap<PathBuf, EntryId>,
@@ -532,17 +537,24 @@ struct Replica {
 
 impl Replica {
     fn preview(
-        &self,
+        &mut self,
         state: &mut LiveView,
         root: &Path,
         preview_root: &Path,
         generation: u64,
         base: Revision,
         data: Option<crate::api::SnapshotData>,
-    ) {
-        if preview_root != root || self.revision != base || self.dirty {
-            return;
+    ) -> bool {
+        if preview_root != root
+            || self.revision != base
+            || self.dirty
+            || self
+                .preview_generation
+                .is_some_and(|(current_base, current)| current_base == base && generation < current)
+        {
+            return false;
         }
+        self.preview_generation = Some((base, generation));
         match data {
             Some(data) => match data.into_snapshot() {
                 Ok(snapshot) if snapshot.root().path == root => {
@@ -556,12 +568,13 @@ impl Replica {
             None if state
                 .preview
                 .as_ref()
-                .is_some_and(|(current, _)| *current == generation) =>
+                .is_some_and(|(current, _)| *current <= generation) =>
             {
                 state.preview = None;
             }
             None => {}
         }
+        true
     }
     fn reset(&mut self, root: &Path, response: SnapshotResponse) -> Result<(), FrameError> {
         let mut initialized = Self {
