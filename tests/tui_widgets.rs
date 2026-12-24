@@ -115,6 +115,45 @@ fn fixture(_: &Snapshot, request: FrameRequest) -> Result<MapFrame, FrameError> 
 
 type App<'a> = MapApp<'a, fn(&Snapshot, FrameRequest) -> Result<MapFrame, FrameError>>;
 
+fn paged_group_fixture(snapshot: &Snapshot, request: FrameRequest) -> Result<MapFrame, FrameError> {
+    let mut frame = fixture(snapshot, request)?;
+    if let Some(group) = frame
+        .layout
+        .tiles
+        .iter_mut()
+        .find(|tile| tile.id == map::SMALL_ITEMS)
+    {
+        group.member_count += 1;
+    }
+    Ok(frame)
+}
+
+#[test]
+fn incomplete_group_does_not_open_as_a_complete_list() {
+    let seed = snapshot::snapshot(Path::new("seed"));
+    let area = Rect::new(0, 0, 40, 12);
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    let mut app: App<'_> = MapApp::new(&seed, Options::default(), paged_group_fixture);
+    draw(&mut app, &mut terminal);
+    app.event(
+        mouse(MouseEventKind::Down(MouseButton::Left), 38, 5),
+        area,
+        2.0,
+    )
+    .unwrap();
+    app.event(
+        mouse(MouseEventKind::Up(MouseButton::Left), 38, 5),
+        area,
+        2.0,
+    )
+    .unwrap();
+    assert_eq!(app.state().selection(), Some(map::SMALL_ITEMS));
+    assert_eq!(
+        app.event(key(KeyCode::Enter), area, 2.0).unwrap(),
+        Outcome::Wait
+    );
+}
+
 fn draw(app: &mut MapApp<'_, impl FrameSource>, terminal: &mut Terminal<TestBackend>) {
     terminal
         .draw(|frame| app.draw(frame, 2.0).unwrap())

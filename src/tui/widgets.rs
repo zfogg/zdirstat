@@ -672,7 +672,10 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
     }
 
     pub(super) fn group_members(&self, id: TileId) -> Option<Vec<EntryId>> {
-        self.groups.get(&id).map(|group| group.members.clone())
+        self.groups
+            .get(&id)
+            .filter(|group| group.member_count == group.members.len())
+            .map(|group| group.members.clone())
     }
 
     pub(super) fn open_group_page(&mut self, target: TileId, entries: Vec<EntryId>) {
@@ -1682,7 +1685,12 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             .group()
             .filter(|(group, _)| *group == id)
             .map(|(_, members)| members)
-            .or_else(|| self.groups.get(&id).map(|tile| tile.members.as_slice()))
+            .or_else(|| {
+                self.groups
+                    .get(&id)
+                    .filter(|tile| tile.member_count == tile.members.len())
+                    .map(|tile| tile.members.as_slice())
+            })
             .unwrap_or_default();
         let source = self.options.age_source;
         let metric = self.area_metric();
