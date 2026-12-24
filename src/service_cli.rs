@@ -306,6 +306,11 @@ pub fn command() -> Command {
                 Arg::new("check-port")
                     .long("check-port")
                     .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("check-relocation")
+                    .long("check-relocation")
+                    .action(ArgAction::SetTrue),
             ),
     );
     command = command.subcommand(
@@ -358,6 +363,11 @@ struct InstallConfig {
 #[serde(default)]
 struct InstallApi {
     port: Option<u16>,
+    ca_file: Option<PathBuf>,
+    token_file: Option<PathBuf>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_key_password_file: Option<PathBuf>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -553,6 +563,26 @@ fn validate_install_config(options: &ArgMatches) -> RunResult {
     crate::daemon_cli::validate_managed_config(existing_path)?;
     let existing = load(existing_path)?;
     let candidate = load(options.get_one::<PathBuf>("candidate").unwrap())?;
+    if options.get_flag("check-relocation") {
+        if existing.daemon.index_file.is_some() {
+            return Err("Existing service uses a custom index_file; migrate it explicitly before moving the service.".into());
+        }
+        let paths = existing.daemon.roots.iter().chain(
+            [
+                &existing.daemon.index_file,
+                &existing.api.ca_file,
+                &existing.api.token_file,
+                &existing.api.tls_cert,
+                &existing.api.tls_key,
+                &existing.api.tls_key_password_file,
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        if paths.into_iter().any(|path| path.is_relative()) {
+            return Err("Existing service configuration contains relative paths; make them absolute before moving the configuration.".into());
+        }
+    }
     let user = options
         .get_one::<String>("scope")
         .is_some_and(|scope| scope == "user");
@@ -840,6 +870,36 @@ fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
 #[cfg(test)]
 mod scope_tests {
     use super::{command, migrate_index, migrate_index_after_check, scope};
+
+    #[test]
+    fn config_relocation_rejects_relative_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let path = temp.path().join("config.toml");
+        let root = serde_json::to_string(&root).unwrap();
+        let run = |extra: &str| {
+            std::fs::write(&path, format!("[daemon]\nroots = [{root}]\n{extra}")).unwrap();
+            let matches = command()
+                .try_get_matches_from([
+                    std::ffi::OsString::from("service"),
+                    "__validate-install-config".into(),
+                    "--existing".into(),
+                    path.as_os_str().to_owned(),
+                    "--candidate".into(),
+                    path.as_os_str().to_owned(),
+                    "--scope".into(),
+                    "system".into(),
+                    "--check-relocation".into(),
+                ])
+                .unwrap();
+            super::validate_install_config(matches.subcommand().unwrap().1)
+        };
+        assert!(run("").is_ok());
+        assert!(run("index_file = 'relative.sqlite'\n").is_err());
+        assert!(run(&format!("index_file = {root}\n")).is_err());
+        assert!(run("[api]\ntoken_file = 'relative.token'\n").is_err());
+    }
 
     #[cfg(windows)]
     #[test]

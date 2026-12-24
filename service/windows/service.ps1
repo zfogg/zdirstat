@@ -123,6 +123,12 @@ function Get-ProgramDirectory([string] $Base, [string] $Name) {
     return Join-Path (Join-Path (Join-Path $Base 'instances') $Name) 'bin'
 }
 
+function Test-SameServicePath([string] $Left, [string] $Right) {
+    [StringComparer]::OrdinalIgnoreCase.Equals(
+        ([IO.Path]::GetFullPath($Left)).TrimEnd('\'),
+        ([IO.Path]::GetFullPath($Right)).TrimEnd('\'))
+}
+
 function Replace-InstalledExecutable([string] $Temporary, [string] $Destination, [string] $Backup) {
     [IO.File]::Replace($Temporary, $Destination, $Backup)
 }
@@ -583,11 +589,16 @@ try {
         }
     }
     $config = Join-Path $configDirectory 'config.toml'
+    $requestedConfig = $config
+    $requestedData = $data
+    $requestedLogDirectory = $logDirectory
     $approvedHash = ''
+    $registeredHash = ''
     # Preserve the registered state paths and approved config hash.
     $registration = if (!$stage -and $scope -eq 'system') { Find-Service } else { $null }
     $task = if (!$stage -and $scope -eq 'user') { Find-Task } else { $null }
     $relocateProgram = $null
+    $relocateLegacyState = $false
     if ($registration -or $task) {
         $registeredLine = if ($registration) { $registration.PathName } else { (Quote-Argument $task.Actions[0].Execute) + ' ' + $task.Actions[0].Arguments }
         $parts = Split-CommandLine $registeredLine
@@ -606,7 +617,12 @@ try {
         $configDirectory = Split-Path -Parent $config
         $data = Absolute-Path $values['--data-dir']
         $logDirectory = Absolute-Path $values['--log-dir']
-        if ($values.ContainsKey('--config-sha256')) { $approvedHash = $values['--config-sha256'] }
+        if ($values.ContainsKey('--config-sha256')) { $approvedHash = $values['--config-sha256']; $registeredHash = $approvedHash }
+        if ($action -eq 'Install' -and $scope -eq 'system' -and
+            (Test-SameServicePath $data $programDataState) -and
+            (Test-SameServicePath $config $programDataConfig)) {
+            $relocateLegacyState = $true
+        }
     }
     $log = if ($registration -or $task) {
         "$logDirectory (existing registration; filename depends on installed version)"
@@ -708,6 +724,7 @@ try {
             }
             Assert-RegularFile $config
             Assert-RegularFile $executable
+            if ($relocateLegacyState) { Assert-AdminOnlyInstallPath $config $true }
             $configForValidation = $config
             if ($scope -eq 'system' -and (Test-Path -LiteralPath $config -PathType Leaf)) {
                 $existingConfigSnapshot = Copy-VerifiedConfig $config $program '' $protectedInstall
@@ -760,11 +777,67 @@ try {
                 Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $existingConfigSnapshot $legacyData (Join-Path $legacyConfigDirectory 'config.toml')
                 Assert-ConfigMatchesSnapshot $config $existingConfigSnapshot
             }
-            if ($relocateProgram -and $registration) {
+            if ($relocateLegacyState) {
+                if (Test-Path -LiteralPath (Join-Path $configDirectory '.env')) {
+                    throw 'The registered configuration has an adjacent .env file; migrate its settings explicitly before moving the service.'
+                }
+                if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $requestedConfig) '.env')) {
+                    throw 'The destination configuration has an adjacent .env file; review its settings before moving the service.'
+                }
+                if ($registeredHash -and $registeredHash -ine
+                    ([BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $existingConfigSnapshot))).Replace('-', ''))) {
+                    throw 'The registered legacy configuration changed; reinstall only after reviewing it.'
+                }
+                & $source service __validate-install-config --existing $existingConfigSnapshot --candidate $existingConfigSnapshot --scope system --check-relocation
+                if ($LASTEXITCODE -ne 0) { throw 'The registered configuration cannot be moved without changing its meaning.' }
+                if (Test-Path -LiteralPath $requestedConfig) {
+                    Assert-RegularFile $requestedConfig
+                    Assert-ConfigMatchesSnapshot $requestedConfig $existingConfigSnapshot
+                }
+                if (Test-Path -LiteralPath (Join-Path $requestedData 'index.sqlite3')) {
+                    throw "The new state directory '$requestedData' already has an index; both indexes were retained."
+                }
+            }
+            if (($relocateProgram -or $relocateLegacyState) -and $registration) {
                 $previousState = (Get-Service -Name $backendName).Status
                 $restoreServiceOnError = $previousState -in @('Running', 'StartPending')
             }
             if ($registration -or $task) { Stop-Instance }
+            if ($relocateLegacyState) {
+                # The old service is stopped and its writer lease is released.
+                # Keep the original files and registration until the new copy
+                # and executable are ready and the SCM update succeeds.
+                Assert-ConfigMatchesSnapshot $config $existingConfigSnapshot
+                if ($registeredHash -and $registeredHash -ine
+                    ([BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $existingConfigSnapshot))).Replace('-', ''))) {
+                    throw 'The registered legacy configuration changed; reinstall only after reviewing it.'
+                }
+                Ensure-Directory (Split-Path -Parent $requestedConfig)
+                if (Test-Path -LiteralPath $requestedConfig) {
+                    Assert-RegularFile $requestedConfig
+                    Assert-ConfigMatchesSnapshot $requestedConfig $existingConfigSnapshot
+                } else {
+                    [IO.File]::Copy($existingConfigSnapshot, $requestedConfig, $false)
+                    Assert-ConfigMatchesSnapshot $requestedConfig $existingConfigSnapshot
+                }
+                Ensure-AdminOnlyDirectory $requestedData
+                Ensure-AdminOnlyDirectory $requestedLogDirectory
+                if (Test-Path -LiteralPath (Join-Path $requestedData 'index.sqlite3')) {
+                    throw "The new state directory '$requestedData' already has an index; both indexes were retained."
+                }
+                if (Test-Path -LiteralPath (Join-Path $data 'index.sqlite3') -PathType Leaf) {
+                    & $source service __migrate-index --source-data $data --target-data $requestedData --source-config $existingConfigSnapshot --expected-config $existingConfigSnapshot
+                    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $requestedData 'index.sqlite3') -PathType Leaf)) {
+                        throw 'Could not migrate the registered system index; the original was retained.'
+                    }
+                }
+                Assert-ConfigMatchesSnapshot $config $existingConfigSnapshot
+                Assert-ConfigMatchesSnapshot $requestedConfig $existingConfigSnapshot
+                $config = $requestedConfig
+                $configDirectory = Split-Path -Parent $config
+                $data = $requestedData
+                $logDirectory = $requestedLogDirectory
+            }
             if ($relocateProgram) {
                 # Keep the original executable and registration intact until
                 # the replacement is copied and the SCM update is fenced.

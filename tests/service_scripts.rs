@@ -630,6 +630,118 @@ if (!$failed -or [IO.File]::ReadAllText($snapshot) -ne 'validated') { throw 'Cha
 
 #[cfg(windows)]
 #[test]
+fn windows_registered_legacy_state_moves_without_removing_original() {
+    use std::ops::ControlFlow;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let old = temp.path().join("old");
+    let target = temp.path().join("target");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&old).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = zdirstat::index::Index::open(old.join("index.sqlite3")).unwrap();
+    index
+        .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+        .unwrap();
+    drop(index);
+    let config = temp.path().join("old.toml");
+    fs::write(
+        &config,
+        format!(
+            "[daemon]\nroots = [{}]\n",
+            serde_json::to_string(&root).unwrap()
+        ),
+    )
+    .unwrap();
+    let snapshot = temp.path().join("snapshot.toml");
+    fs::copy(&config, &snapshot).unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+foreach ($name in @('Get-BinaryHash', 'Assert-ConfigMatchesSnapshot', 'Assert-RegularFile')) {
+    $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$block = $ast.Find({ param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Extent.Text -like '*__migrate-index*' -and $node.Extent.Text -like '*$relocateLegacyState*' }, $true)
+if (!$block) { throw 'Legacy state migration block missing' }
+function Ensure-Directory([string] $Path) { [void] [IO.Directory]::CreateDirectory($Path) }
+function Ensure-AdminOnlyDirectory([string] $Path) { [void] [IO.Directory]::CreateDirectory($Path) }
+$relocateLegacyState = $true; $registeredHash = ''
+$config = $env:ZDIRSTAT_OLD_CONFIG; $existingConfigSnapshot = $env:ZDIRSTAT_SNAPSHOT
+$requestedConfig = Join-Path $env:ZDIRSTAT_FIXTURE 'new/config.toml'
+$data = $env:ZDIRSTAT_OLD_STATE; $requestedData = $env:ZDIRSTAT_TARGET
+$requestedLogDirectory = Join-Path $requestedData 'logs'; $source = $env:ZDIRSTAT_BINARY
+. ([scriptblock]::Create($block.Extent.Text))
+if ($data -ne $requestedData -or $config -ne $requestedConfig -or !(Test-Path -LiteralPath (Join-Path $data 'index.sqlite3'))) { throw 'New registration paths or index missing' }
+if (!(Test-Path -LiteralPath (Join-Path $env:ZDIRSTAT_OLD_STATE 'index.sqlite3'))) { throw 'Old index was removed' }
+$data = $env:ZDIRSTAT_OLD_STATE; $config = $env:ZDIRSTAT_OLD_CONFIG
+$failed = $false
+try { . ([scriptblock]::Create($block.Extent.Text)) } catch { $failed = $true }
+if (!$failed -or !(Test-Path -LiteralPath (Join-Path $data 'index.sqlite3'))) { throw 'Existing destination index was overwritten or old index removed' }
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", check])
+        .env("ZDIRSTAT_SERVICE_SCRIPT", script)
+        .env("ZDIRSTAT_FIXTURE", temp.path())
+        .env("ZDIRSTAT_OLD_CONFIG", &config)
+        .env("ZDIRSTAT_SNAPSHOT", snapshot)
+        .env("ZDIRSTAT_OLD_STATE", &old)
+        .env("ZDIRSTAT_TARGET", &target)
+        .env("ZDIRSTAT_BINARY", env!("CARGO_BIN_EXE_zdirstat"))
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let migrated = zdirstat::index::Index::open_existing(target.join("index.sqlite3")).unwrap();
+    assert!(
+        migrated
+            .read()
+            .unwrap()
+            .by_path(&root, &root.join("file"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_legacy_service_path_matching_is_exact() {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+$function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-SameServicePath' }, $true)
+. ([scriptblock]::Create($function.Extent.Text))
+if (!(Test-SameServicePath 'C:\ProgramData\zdirstat\service\zdirstat\state' 'c:\programdata\zdirstat\service\zdirstat\state\')) { throw 'Equivalent paths did not match' }
+if (Test-SameServicePath 'C:\ProgramData\zdirstat\service\other\state' 'C:\ProgramData\zdirstat\service\zdirstat\state') { throw 'Different instances matched' }
+if (Test-SameServicePath 'C:\ProgramData\zdirstat\service\zdirstat\state-old' 'C:\ProgramData\zdirstat\service\zdirstat\state') { throw 'Prefix paths matched' }
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", check])
+        .env("ZDIRSTAT_SERVICE_SCRIPT", script)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_system_control_fallback_uses_verified_copy() {
     let temporary = tempfile::tempdir().unwrap();
     let script =
