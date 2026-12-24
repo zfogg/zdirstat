@@ -1080,7 +1080,6 @@ pub(super) fn projection_reducer(
         identities.push(frame.page.directory.clone());
     }
     super::paged_projection::PagedProjection::new(
-        &std::env::temp_dir(),
         frame.snapshot.root().path.clone(),
         frame.page.watermark,
         frame.page.directory.entry.id,
