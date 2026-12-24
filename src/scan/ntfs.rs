@@ -172,10 +172,30 @@ pub(crate) fn batched_evidence(
         })?;
         #[cfg(all(test, windows))]
         let entry = &test_entry;
-        if inspector.is_none() {
-            *inspector = Some(MftInspector::new(mft)?);
-        }
-        let evidence = inspector.as_mut().unwrap().inspect(entry);
+        #[cfg(windows)]
+        let evidence = {
+            // A duplicate of a retained volume handle can continue to expose
+            // stale filesystem metadata. Reopen the same object, never the
+            // drive path, before checking sparse/compressed allocation. This
+            // is still not a journal fence or an atomic live snapshot.
+            let _ = inspector;
+            let volume = mft.reopen_volume_object().map_err(io::Error::other)?;
+            let fresh = volume.raw_mft().map_err(io::Error::other)?;
+            if fresh.volume_serial() != mft.volume_serial()
+                || fresh.file_record_size() != mft.file_record_size()
+                || fresh.cluster_size() != mft.cluster_size()
+            {
+                return Err(io::Error::other("reopened NTFS volume geometry changed"));
+            }
+            MftInspector::new(&fresh)?.inspect(entry)
+        };
+        #[cfg(not(windows))]
+        let evidence = {
+            if inspector.is_none() {
+                *inspector = Some(MftInspector::new(mft)?);
+            }
+            inspector.as_mut().unwrap().inspect(entry)
+        };
         if evidence.changed_or_unreadable {
             return Err(io::Error::other(
                 "NTFS sparse or compressed record changed during verification",

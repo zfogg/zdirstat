@@ -115,6 +115,16 @@ pub struct RawMft<'a> {
 }
 
 impl<'a> RawMft<'a> {
+    /// Reopen the same Windows volume object without resolving its path.
+    /// Reopening does not create a snapshot or prove live metadata freshness.
+    ///
+    /// # Errors
+    /// Returns an error if Windows cannot reopen the volume object.
+    #[cfg(windows)]
+    pub fn reopen_volume_object(&self) -> Result<Volume, MftError> {
+        self.volume.reopen_object()
+    }
+
     /// Create a volume reader using this MFT's discovered sector geometry.
     fn volume_reader(&self, buffer_bytes: NonZeroUsize) -> Result<VolumeReader, MftError> {
         VolumeReader::new(self.volume, self.boot.bytes_per_sector as u64, buffer_bytes)

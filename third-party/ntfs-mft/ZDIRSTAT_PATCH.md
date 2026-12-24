@@ -12,6 +12,8 @@ It also exposes an owned positional volume reader for same-volume directory
 index traversal, without asserting that the reader is transferable across threads.
 This keeps independent readers bound to the originally opened volume instead of
 resolving a potentially changed drive letter or mount path again.
+On Windows it also exposes a read-only reopen of the same volume object for
+record verification. Reopening is not a filesystem consistency guarantee.
 The patch also exposes cache invalidation and controlled mutable reader access
 for record verification. These discard only process-local cached bytes; they
 do not flush filesystem metadata or provide a consistent live snapshot.

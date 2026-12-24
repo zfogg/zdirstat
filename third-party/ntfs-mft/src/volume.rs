@@ -94,11 +94,13 @@ impl Volume {
         })
     }
 
-    /// Reopen the existing Windows object for a disposable-fixture probe.
-    /// This does not resolve the original drive letter again.
-    #[cfg(all(windows, feature = "fixture-image"))]
-    #[doc(hidden)]
-    pub fn reopen_fixture_object(&self) -> Result<Self, MftError> {
+    /// Reopen the same Windows object read-only without resolving its path.
+    /// This does not create a snapshot or guarantee filesystem cache freshness.
+    ///
+    /// # Errors
+    /// Returns an error if Windows cannot reopen the existing object.
+    #[cfg(windows)]
+    pub fn reopen_object(&self) -> Result<Self, MftError> {
         use windows::Win32::Storage::FileSystem::ReOpenFile;
         // SAFETY: the original volume handle is live, the requested access is
         // read-only, and the returned handle is uniquely owned by Volume.

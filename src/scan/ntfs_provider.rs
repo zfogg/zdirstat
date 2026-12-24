@@ -1187,21 +1187,21 @@ mod tests {
             native::observe(&sparse_path).unwrap().0.bytes.apparent,
             Bytes::Known(4 * 1024 * 1024 + 1)
         );
+        let direct_result = super::ntfs::MftInspector::new(&raw_mft)
+            .map(|mut inspector| inspector.inspect(&old.entry));
         let mut inspector = None;
-        let pinned_result =
+        let verified_result =
             super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector);
         // Probe a new file object opened from the retained volume handle,
         // before any path-based reopen can affect volume visibility.
         let handle_reopen_result = (|| -> io::Result<_> {
-            let reopened = first_volume
-                .reopen_fixture_object()
-                .map_err(io::Error::other)?;
+            let reopened = first_volume.reopen_object().map_err(io::Error::other)?;
             verify_windows_root_volume(&reopened, &first_root, first_object)?;
             let reopened_mft = reopened.raw_mft().map_err(io::Error::other)?;
-            super::ntfs::batched_evidence(&reopened_mft, &old.entry, old.metadata, &mut None)
+            Ok(super::ntfs::MftInspector::new(&reopened_mft)?.inspect(&old.entry))
         })();
-        let retained_after_handle_reopen =
-            super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut None);
+        let retained_after_handle_reopen = super::ntfs::MftInspector::new(&raw_mft)
+            .map(|mut inspector| inspector.inspect(&old.entry));
         // Diagnose whether an independently opened, identity-checked volume
         // sees a newer record than the retained source. This is a fixture
         // probe only; production readers remain pinned to their original handle.
@@ -1210,10 +1210,10 @@ mod tests {
         let reopened_mft = reopened.raw_mft().unwrap();
         let reopened_result =
             super::ntfs::batched_evidence(&reopened_mft, &old.entry, old.metadata, &mut None);
-        let retained_after_reopen =
-            super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut None);
+        let retained_after_reopen = super::ntfs::MftInspector::new(&raw_mft)
+            .map(|mut inspector| inspector.inspect(&old.entry));
         eprintln!(
-            "retained MFT: {pinned_result:?}; handle reopen: {handle_reopen_result:?}; retained after handle reopen: {retained_after_handle_reopen:?}; path reopen: {reopened_result:?}; retained after path reopen: {retained_after_reopen:?}"
+            "direct retained MFT: {direct_result:?}; same-object verification: {verified_result:?}; handle reopen: {handle_reopen_result:?}; retained after handle reopen: {retained_after_handle_reopen:?}; path reopen: {reopened_result:?}; retained after path reopen: {retained_after_reopen:?}"
         );
         // Run this experiment after the raw-reader probes so the control code
         // cannot alter their setup.
@@ -1233,7 +1233,8 @@ mod tests {
             (Err(error), _) | (_, Err(error)) => Err(error.to_string()),
         };
         eprintln!("filesystem control record changed: {control_changed:?}");
-        let error = pinned_result.expect_err("raw MFT did not expose the flushed file change");
+        let error = verified_result
+            .expect_err("same-object verification did not expose the flushed file change");
         assert!(error.to_string().contains("changed during verification"));
         assert!(
             reopened_result
