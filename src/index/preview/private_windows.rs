@@ -203,6 +203,66 @@ mod tests {
         {
             return;
         }
+        let inherited = parent.join("diagnostic-inherited-child");
+        match std::fs::create_dir(&inherited) {
+            Ok(()) => {
+                let name: Vec<u16> = inherited.as_os_str().encode_wide().chain(Some(0)).collect();
+                let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+                let status = unsafe {
+                    GetNamedSecurityInfoW(
+                        name.as_ptr(),
+                        SE_FILE_OBJECT,
+                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        &mut descriptor,
+                    )
+                };
+                if status == 0 {
+                    let mut text = ptr::null_mut();
+                    let mut length = 0u32;
+                    let converted = unsafe {
+                        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                            descriptor,
+                            SDDL_REVISION_1,
+                            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                            &mut text,
+                            &mut length,
+                        )
+                    };
+                    if converted != 0 {
+                        let value = String::from_utf16_lossy(unsafe {
+                            std::slice::from_raw_parts(text, length as usize)
+                        });
+                        eprintln!("nested preview ACL diagnostic inherited descriptor: {value}");
+                        unsafe { LocalFree(text.cast()) };
+                    } else {
+                        eprintln!(
+                            "nested preview ACL diagnostic inherited conversion: {}",
+                            io::Error::last_os_error()
+                        );
+                    }
+                    unsafe { LocalFree(descriptor.cast()) };
+                } else {
+                    eprintln!("nested preview ACL diagnostic inherited query: {status}");
+                }
+                match parent::pin(&inherited) {
+                    Ok(guard) => {
+                        eprintln!("nested preview ACL diagnostic inherited guard: accepted");
+                        drop(guard);
+                    }
+                    Err(error) => {
+                        eprintln!("nested preview ACL diagnostic inherited guard: {error}")
+                    }
+                }
+                if let Err(error) = std::fs::remove_dir(&inherited) {
+                    eprintln!("nested preview ACL diagnostic inherited cleanup: {error}");
+                }
+            }
+            Err(error) => eprintln!("nested preview ACL diagnostic inherited creation: {error}"),
+        }
         for (label, sddl) in [
             (
                 "administrator owner without owner-rights deny",
