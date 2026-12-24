@@ -4,6 +4,7 @@ use crate::{
     index::{Change, Error, Index, IndexedEntry, Read},
     scan::{Observation, ScanEvent, observe_file},
     snapshot::{Coverage, EntryKind, ObjectId},
+    telemetry::{self, Outcome},
 };
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -639,12 +640,40 @@ fn run_with_observer(
     observe: &impl Fn(&Path) -> io::Result<(Observation, Vec<io::Error>)>,
 ) -> Result<bool, Error> {
     let (index, root, root_object) = scan;
-    let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
     let checkpoint = index.initial_scan(root, root_object)?;
     let completed = checkpoint.is_complete()?;
     if completed {
         return Ok(false);
     }
+    let operation = telemetry::operation("scan");
+    let attached = operation.attach();
+    let result = run_pending(scan, runtime, status, report, preview, observe, checkpoint);
+    drop(attached);
+    operation.finish(match &result {
+        Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted => Outcome::Cancelled,
+        Err(_) => Outcome::Error,
+        Ok(_) => Outcome::Success,
+    });
+    result
+}
+
+fn run_pending(
+    scan: (&Index, &Path, Option<ObjectId>),
+    runtime: (
+        &Arc<Shared>,
+        &Pacer,
+        &Pacer,
+        &SyncSender<CommitRequest>,
+        &Settings,
+    ),
+    status: &mut Progress,
+    report: &impl Fn(Progress),
+    preview: (&impl Fn(Preview), bool),
+    observe: &impl Fn(&Path) -> io::Result<(Observation, Vec<io::Error>)>,
+    checkpoint: crate::index::initial_scan::InitialScan,
+) -> Result<bool, Error> {
+    let (index, root, root_object) = scan;
+    let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
     let (publish_preview, preview_enabled) = preview;
     let generation = shared.active_preview_generation(root).unwrap_or_else(|| {
         super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
