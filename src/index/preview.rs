@@ -1402,6 +1402,7 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         #[cfg(not(windows))]
         let root = dunce::canonicalize(fixture.path()).unwrap();
+        drop(PreviewDirectory::create(Some(&root)).expect("create preview in preferred parent"));
         let preview = PreviewIndex::new_in(root.clone(), &root).unwrap();
         let database = preview.database();
         assert!(dunce::canonicalize(&database).unwrap().starts_with(&root));
