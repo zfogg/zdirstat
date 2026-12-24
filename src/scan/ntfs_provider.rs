@@ -546,6 +546,22 @@ impl DirectRootSelection {
         &self.requested
     }
 
+    fn verify_current(&self) -> io::Result<()> {
+        let current = dunce::canonicalize(&self.requested)?;
+        verify_windows_root_path(&self.retained, &current, self.object)?;
+        verify_windows_root_path(&self.retained, &self.root, self.object)
+    }
+
+    fn verify_open_root(&self, root: &std::fs::File) -> io::Result<()> {
+        self.verify_current()?;
+        if native::file_identity(root)? != Some(self.object)
+            || windows_device_path(root)? != windows_device_path(&self.retained)?
+        {
+            return Err(io::Error::other("NTFS scan root changed"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_scope(&self, source: &PinnedScopedIndex) -> io::Result<()> {
         let current = dunce::canonicalize(&self.requested)?;
         verify_windows_root_path(&self.retained, &current, self.object)?;
@@ -1304,7 +1320,7 @@ mod tests {
         assert_eq!(first_file.1, alias_file.1);
         assert!(first_file.1.is_some());
         for worker_limit in [1, 8] {
-            let tree = scan_verified(&first_path, None, worker_limit, |_| {
+            let tree = scan_with_selection(&first_path, None, worker_limit, |_| {
                 ControlFlow::Continue(())
             })
             .unwrap();
@@ -1356,7 +1372,8 @@ mod tests {
         );
 
         let volume_root = first_path.parent().unwrap();
-        let full = scan_verified(volume_root, None, 8, |_| ControlFlow::Continue(())).unwrap();
+        let full =
+            scan_with_selection(volume_root, None, 8, |_| ControlFlow::Continue(())).unwrap();
         let full_fields = fields(&full.snapshot);
         for path in [first_path.join("file.txt"), first_path.join("alias.txt")] {
             assert_eq!(full_fields.get(&path), expected.get(&path));
@@ -1406,9 +1423,10 @@ mod tests {
         }
         assert_eq!(native_accounting.root().coverage, Coverage::Complete);
         assert!(native_accounting.issues().is_empty());
-        let mft_accounting = scan_verified(&accounting, None, 2, |_| ControlFlow::Continue(()))
-            .unwrap()
-            .snapshot;
+        let mft_accounting =
+            scan_verified(&accounting, None, 2, |_| ControlFlow::Continue(()), None)
+                .unwrap()
+                .snapshot;
         assert_eq!(fields(&mft_accounting), fields(&native_accounting));
         for name in ["sparse.bin", "compressed.bin", "streams.txt"] {
             let path = accounting.join(name);
@@ -1632,7 +1650,7 @@ mod tests {
                     if staged {
                         scan_staged_verified(&accounting, 2, staging.path(), &mut event).map(|_| ())
                     } else {
-                        scan_verified(&accounting, None, 2, &mut event).map(|_| ())
+                        scan_verified(&accounting, None, 2, &mut event, None).map(|_| ())
                     }
                 },
             );
@@ -1692,6 +1710,25 @@ mod tests {
             assert!(scoped.open_verified_volume().is_err());
             let second_scope = PinnedScopedIndex::open(&alias_path).unwrap();
             assert!(selection.verify_scope(&second_scope).is_err());
+            let mut early_observation = false;
+            let changed_before_start = scan_verified(
+                &alias_path,
+                None,
+                2,
+                |event| {
+                    early_observation |= matches!(event, ScanEvent::Observed(_));
+                    ControlFlow::Continue(())
+                },
+                Some(&selection),
+            );
+            assert_eq!(
+                changed_before_start
+                    .err()
+                    .expect("replacement was accepted")
+                    .to_string(),
+                "NTFS scan root changed"
+            );
+            assert!(!early_observation);
             assert_eq!(
                 verify_windows_root_path(&first_root, &alias_path, first_object)
                     .unwrap_err()
@@ -1730,6 +1767,26 @@ mod tests {
                 "NTFS scan root changed"
             );
             assert_eq!(std::fs::read_dir(staging.path()).unwrap().count(), 0);
+
+            alias.remove_last().unwrap();
+            alias.push(first_device.clone()).unwrap();
+            let mut foreground_switched = false;
+            let result = scan_with_selection(&alias_path, None, 2, |event| {
+                if matches!(event, ScanEvent::TraversalFinished) {
+                    alias.remove_last().unwrap();
+                    alias.push(second_device.clone()).unwrap();
+                    foreground_switched = true;
+                }
+                ControlFlow::Continue(())
+            });
+            assert!(foreground_switched);
+            assert_eq!(
+                result
+                    .err()
+                    .expect("foreground accepted a replaced root")
+                    .to_string(),
+                "NTFS scan root changed"
+            );
         }));
         let cleanup = alias.clear();
         if let Err(panic) = result {
@@ -2246,7 +2303,28 @@ pub(super) fn scan(
 ) -> io::Result<ScanTree> {
     #[cfg(windows)]
     require_windows_root_volume_binding()?;
-    scan_verified(root, previous, worker_limit, on_event)
+    scan_with_selection(root, previous, worker_limit, on_event)
+}
+
+fn scan_with_selection(
+    root: &Path,
+    previous: Option<&Snapshot>,
+    worker_limit: usize,
+    on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<ScanTree> {
+    #[cfg(windows)]
+    let selection = DirectRootSelection::capture(root)?;
+    let result = scan_verified(
+        root,
+        previous,
+        worker_limit,
+        on_event,
+        #[cfg(windows)]
+        Some(&selection),
+    )?;
+    #[cfg(windows)]
+    selection.verify_current()?;
+    Ok(result)
 }
 
 // The production entry point retains the Windows safety gate. Unit tests on
@@ -2256,6 +2334,7 @@ fn scan_verified(
     previous: Option<&Snapshot>,
     worker_limit: usize,
     mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    #[cfg(windows)] selection: Option<&DirectRootSelection>,
 ) -> io::Result<ScanTree> {
     let started = SystemTime::now();
     let root = absolute_root(root)?;
@@ -2267,6 +2346,10 @@ fn scan_verified(
     }
     #[cfg(windows)]
     let retained_root = native::open_mft_root(&root)?;
+    #[cfg(windows)]
+    if let Some(selection) = selection {
+        selection.verify_open_root(&retained_root)?;
+    }
     #[cfg(windows)]
     let (root_observation, root_issues) = native::observe_mft_root(&root, &retained_root)?;
     #[cfg(not(windows))]
