@@ -461,6 +461,12 @@ fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
 #[tokio::test]
 async fn daemon_mft_fallback_reports_provider_reason_and_metrics() {
     use zdirstat::api::Client;
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        eprintln!(
+            "skipped: this test requires an unelevated token; the NTFS provider requires elevation"
+        );
+        return;
+    }
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path().join("scan-root");
     let state = fixture.path().join("state");

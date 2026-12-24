@@ -2411,7 +2411,7 @@ mod tests {
             #[cfg(windows)]
             None,
             None,
-            api,
+            api.clone(),
             walk.clone(),
             100,
             false,
@@ -2421,7 +2421,17 @@ mod tests {
             stopped,
         )
         .await;
-        assert_eq!(walk.roots(), vec![root]);
+        assert_eq!(walk.roots(), vec![root.clone()]);
+        let status = zdirstat::api::Client::in_process(api)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.progress.iter().any(|progress| {
+            progress.root == root
+                && progress.message.as_deref().is_some_and(|message| {
+                    message.contains("Backend: walk; direct MFT unavailable")
+                })
+        }));
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
