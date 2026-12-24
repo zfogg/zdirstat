@@ -1,7 +1,7 @@
 # Managed indexing
 
 The managed service watches configured directories and keeps a last-known map in
-SQLite. Normal scans use a live configured service when it covers the requested root, and otherwise scan in process. Use `--server HOST` to select a service explicitly. Adding `--indexed` uses its existing committed snapshot without requesting a refresh. `--indexed` without `--server` reads a local index, optionally selected with `--index-file`. During the first scan there may
+SQLite. Normal scans and `--indexed` use a live configured service when it covers the requested path. Normal scans otherwise run in process; `--indexed` falls back to an existing local index. Use `--server HOST` to select a service explicitly and `--index-file` to select a local index. During the first scan there may
 be no committed snapshot yet. Status reports progress and the last committed
 revision while a scan runs. Initial and reconciliation scan status includes the issue count and
 up to three affected paths and error kinds as they are encountered; if the scan
@@ -491,7 +491,9 @@ batches start at least 500 ms apart. Changes arriving during a batch join
 the next batch. Explicit forced refreshes do not wait for this watcher schedule.
 Foreground and direct-MFT sources use their own refresh behavior.
 
-Each native scan uses one metadata worker. The full and changed traversal
+During reconciliation the scanner checks directory contents and file metadata. A requested subtree can be committed before its parent scan completes and seeded into that parent with partial coverage. A broad scan may rebase only over its own seed commits; unrelated revisions still require a retry.
+
+Each native scan uses one metadata worker. The full, changed, and priority request traversal
 slots share the observation budget. Individual filesystem operations can
 block and each scanner can issue a burst of up to 32 metadata reads before
 pacing. OS service settings additionally lower CPU

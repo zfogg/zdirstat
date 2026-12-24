@@ -798,6 +798,9 @@ fn unelevated_local_index_defaults_to_user_service_state() {
         .arg("--indexed")
         .current_dir(temp.path())
         .env("LOCALAPPDATA", temp.path())
+        .env("PROGRAMDATA", temp.path().join("programdata"))
+        .env("APPDATA", temp.path().join("appdata"))
+        .env("ZDIRSTAT_ENDPOINT", "http://127.0.0.1:1")
         .env("OTEL_SDK_DISABLED", "true")
         .output()
         .unwrap();

@@ -8,7 +8,7 @@ use crate::operation_metrics::{Count, Level, Size, measured};
 use crate::telemetry::{self, KeyValue};
 use crate::{
     accounting::{incomplete, sum},
-    snapshot::{ByteSizes, EntryKind, ObjectId},
+    snapshot::{ByteSizes, Bytes, EntryKind, ObjectId},
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, HashSet};
@@ -32,7 +32,177 @@ fn check_cancelled(cancelled: Option<&AtomicBool>) -> Result<(), Error> {
 #[derive(Debug)]
 pub(super) enum Changes {
     Incremental(Vec<Change>),
+    Seed(Box<Seed>),
     Refresh(Box<Refresh>),
+}
+
+/// A bounded-memory, parent-first copy of a committed requested subtree.
+#[derive(Debug)]
+pub(super) struct Seed {
+    entries: tempfile::NamedTempFile,
+    count: usize,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SeedEntry {
+    path: NativePath,
+    metadata: Metadata,
+}
+
+impl Seed {
+    pub(super) fn prepare(
+        read: &Read,
+        parent: &Path,
+        source: &Path,
+        staging_directory: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Self>, Error> {
+        let relative = match dunce::simplified(source).strip_prefix(dunce::simplified(parent)) {
+            Ok(relative) if relative.components().next().is_some() => relative,
+            _ => return Ok(None),
+        };
+        if read.completed_scan(parent)?.is_some() {
+            return Ok(None);
+        }
+        let target = parent.join(relative);
+        let Some(cached_root) = read.by_path(source, source)? else {
+            return Ok(None);
+        };
+        if cached_root.entry.stale
+            || cached_root.entry.coverage != Coverage::Complete
+            || cached_root.entry.kind != EntryKind::Directory
+            || cached_root.entry.object.is_none()
+            || read
+                .completed_scan(source)?
+                .is_none_or(|scan| !scan.issues.is_empty())
+        {
+            return Ok(None);
+        }
+        if read
+            .by_path(parent, &target)?
+            .is_some_and(|entry| entry.direct_coverage == Coverage::Complete && !entry.entry.stale)
+        {
+            return Ok(None);
+        }
+        crate::scan::check_directory(&cached_root.entry)?;
+        let mut ancestors = target
+            .parent()
+            .into_iter()
+            .flat_map(Path::ancestors)
+            .take_while(|path| path.starts_with(parent))
+            .map(Path::to_path_buf)
+            .collect::<Vec<_>>();
+        ancestors.reverse();
+        if ancestors.first().is_none_or(|path| path != parent) {
+            return Ok(None);
+        }
+        let mut entries = tempfile::Builder::new()
+            .prefix("zdirstat-seed-")
+            .tempfile_in(staging_directory)?;
+        let mut output = BufWriter::new(entries.as_file_mut());
+        let mut count = 0;
+        let mut checks = Vec::new();
+        for path in ancestors {
+            if cancelled() {
+                return Err(
+                    io::Error::new(io::ErrorKind::Interrupted, "index seed cancelled").into(),
+                );
+            }
+            let (observation, issues) = crate::scan::observe_file(&path)?;
+            if !issues.is_empty()
+                || observation.kind != EntryKind::Directory
+                || observation.object.is_none()
+            {
+                return Ok(None);
+            }
+            if let Some(existing) = read.by_path(parent, &path)? {
+                if existing.entry.stale
+                    || existing.entry.kind != EntryKind::Directory
+                    || existing.entry.object != observation.object
+                {
+                    return Ok(None);
+                }
+            } else {
+                let metadata = Metadata {
+                    kind: observation.kind,
+                    object: observation.object,
+                    links: observation.links,
+                    bytes: observation.bytes,
+                    observed: Some(observation.observed_at.into()),
+                    object_observed: Some(observation.observed_at.into()),
+                    modified: observation.modified_at.map(Stamp::from),
+                    created: observation.created_at.map(Stamp::from),
+                    direct: Coverage::Unobserved,
+                    stale: false,
+                };
+                bincode::serialize_into(
+                    &mut output,
+                    &SeedEntry {
+                        path: NativePath::new(&path),
+                        metadata,
+                    },
+                )?;
+                count += 1;
+            }
+            checks.push((path, observation.object));
+        }
+        let mut valid = true;
+        read.visit_query_entries::<Error>(source, Some(source), None, &mut |indexed| {
+            if cancelled() {
+                return Err(
+                    io::Error::new(io::ErrorKind::Interrupted, "index seed cancelled").into(),
+                );
+            }
+            let entry = indexed.entry;
+            if entry.stale
+                || indexed.direct_coverage != Coverage::Complete
+                || entry.observed_at.is_none()
+            {
+                valid = false;
+                return Ok(ControlFlow::Break(()));
+            }
+            let relative = dunce::simplified(&entry.path)
+                .strip_prefix(dunce::simplified(source))
+                .map_err(|_| Error::Invalid("cached seed path is outside its root"))?;
+            let metadata = Metadata {
+                kind: entry.kind,
+                object: entry.object,
+                links: indexed.links,
+                bytes: entry.observed_bytes,
+                observed: entry.observed_at.map(Stamp::from),
+                object_observed: entry.observed_at.map(Stamp::from),
+                modified: entry.modified_at.map(Stamp::from),
+                created: entry.created_at.map(Stamp::from),
+                direct: indexed.direct_coverage,
+                stale: false,
+            };
+            bincode::serialize_into(
+                &mut output,
+                &SeedEntry {
+                    path: NativePath::new(&target.join(relative)),
+                    metadata,
+                },
+            )?;
+            count += 1;
+            Ok(ControlFlow::Continue(()))
+        })?;
+        if !valid {
+            return Ok(None);
+        }
+        crate::scan::check_directory(&cached_root.entry)?;
+        for (path, identity) in checks {
+            let (current, issues) = crate::scan::observe_file(&path)?;
+            if !issues.is_empty()
+                || current.kind != EntryKind::Directory
+                || current.object != identity
+            {
+                return Ok(None);
+            }
+        }
+        output.flush()?;
+        drop(output);
+        Ok(Some(Self { entries, count }))
+    }
 }
 
 #[derive(Debug)]
@@ -44,6 +214,8 @@ pub(super) struct Refresh {
     entries: tempfile::NamedTempFile,
     entry_count: usize,
     removed_count: usize,
+    pub(super) missing_prior: bool,
+    pub(super) allow_seed_rebase: bool,
 }
 
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -153,8 +325,12 @@ impl Refresh {
             Ok(())
         })?;
 
+        let mut missing_prior = false;
         visit_prior_records(read, &root_key, path, &check_cancelled, |record| {
             let native_path = record.path.decode()?;
+            if stage.find(&native_path)?.is_none() {
+                missing_prior = true;
+            }
             if stage.find(&native_path)?.is_none()
                 && retain_staged_prior(
                     &stage,
@@ -226,6 +402,8 @@ impl Refresh {
             entries,
             entry_count,
             removed_count,
+            missing_prior,
+            allow_seed_rebase: false,
         })
     }
 }
@@ -654,6 +832,34 @@ fn prepare_update<'a>(
             }
             writer.incremental = !changes.is_empty();
         }
+        Changes::Seed(seed) => {
+            let mut input = BufReader::new(seed.entries.reopen()?);
+            for _ in 0..seed.count {
+                let entry: SeedEntry = bincode::deserialize_from(&mut input)?;
+                let metadata = entry.metadata;
+                let observation = Observation {
+                    path: entry.path.decode()?,
+                    kind: metadata.kind,
+                    object: metadata.object,
+                    links: metadata.links,
+                    bytes: metadata.bytes,
+                    observed_at: metadata
+                        .observed
+                        .ok_or(Error::Invalid("seed observation has no time"))?
+                        .decode()?,
+                    modified_at: metadata.modified.map(Stamp::decode).transpose()?,
+                    created_at: metadata.created.map(Stamp::decode).transpose()?,
+                };
+                writer.apply(
+                    &path,
+                    &Change::Put {
+                        observation,
+                        coverage: metadata.direct,
+                    },
+                )?;
+            }
+            writer.incremental = seed.count != 0;
+        }
         Changes::Refresh(refresh) => {
             if writers.get(&writer.root).is_some_and(|prior| {
                 prior.incremental
@@ -1060,20 +1266,53 @@ impl<'a> Writer<'a> {
                 ),
                 None => refresh.parent,
             };
-            if !entry.metadata.stale {
-                let at = entry.metadata.observed.unwrap_or(finished);
-                self.stamp(&entry.path, at)?;
-                self.note_replacement(&entry.path, entry.previous.as_ref(), &entry.metadata, at)?;
-                if refresh.subtree.is_some() {
-                    self.stage_object(&entry.metadata, false, true)?;
+            let mut metadata = entry.metadata.clone();
+            if refresh.allow_seed_rebase
+                && let Some(previous) = &entry.previous
+                && metadata.object.is_some()
+                && (metadata.kind != EntryKind::File
+                    || (metadata.modified.is_some()
+                        && matches!(metadata.bytes.apparent, Bytes::Known(_))))
+            {
+                let old = &previous.data.metadata;
+                let mut comparable = metadata.clone();
+                comparable.observed = old.observed;
+                comparable.object_observed = old.object_observed;
+                comparable.direct = old.direct;
+                if comparable == *old && old.observed > metadata.observed {
+                    // The seed observed this identical object after the broad
+                    // traversal did. Retain the newer observation while applying
+                    // the traversal's completed directory coverage.
+                    metadata.observed = old.observed;
+                    metadata.object_observed = old.object_observed;
                 }
             }
-            self.put(
-                entry.path.clone(),
-                parent,
-                entry.metadata.clone(),
-                entry.previous.clone(),
-            )?;
+            if !metadata.stale {
+                let at = metadata.observed.unwrap_or(finished);
+                self.stamp(&entry.path, at)?;
+                self.note_replacement(&entry.path, entry.previous.as_ref(), &metadata, at)?;
+                if refresh.subtree.is_some() {
+                    self.stage_object(&metadata, false, true)?;
+                }
+            }
+            if let Some(previous) = &entry.previous
+                && metadata.object.is_some()
+                && (metadata.kind != EntryKind::File
+                    || (metadata.modified.is_some()
+                        && matches!(metadata.bytes.apparent, Bytes::Known(_))))
+            {
+                // Checking metadata again advances the path clock and scan report,
+                // but an unchanged observation need not rewrite the entry or its
+                // ancestor rollups. Keep the original observation time so callers
+                // can distinguish a new observation from reused cached metadata.
+                let mut comparable = metadata.clone();
+                comparable.observed = previous.data.metadata.observed;
+                comparable.object_observed = previous.data.metadata.object_observed;
+                if comparable == previous.data.metadata {
+                    metadata = comparable;
+                }
+            }
+            self.put(entry.path.clone(), parent, metadata, entry.previous.clone())?;
         }
         for _ in 0..refresh.removed_count {
             check_cancelled(self.cancelled)?;

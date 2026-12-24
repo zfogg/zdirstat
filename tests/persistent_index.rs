@@ -1319,6 +1319,56 @@ fn subtree_refresh_skips_unrelated_rows_and_merges_disjoint_scans_in_one_revisio
 }
 
 #[test]
+fn refresh_reuses_unchanged_metadata_and_updates_changed_files() {
+    let f = Fixture::new();
+    fs::write(f.root.join("unchanged"), b"same").unwrap();
+    fs::write(f.root.join("changed"), b"old").unwrap();
+    let initial = f
+        .index
+        .scan(&f.root, |_| ControlFlow::Continue(()))
+        .unwrap();
+    f.index.commit(&[initial]).unwrap();
+    let before = f.index.read().unwrap();
+    let unchanged = before
+        .by_path(&f.root, &f.root.join("unchanged"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    drop(before);
+    fs::write(f.root.join("changed"), b"new contents").unwrap();
+    let update = f
+        .index
+        .scan(&f.root, |_| ControlFlow::Continue(()))
+        .unwrap();
+    let commit = f.index.commit(&[update]).unwrap().unwrap();
+    let after = f.index.read().unwrap();
+    assert_eq!(
+        after
+            .by_path(&f.root, &f.root.join("unchanged"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_at,
+        unchanged.observed_at
+    );
+    assert!(
+        !commit.roots[0].entries.iter().any(
+            |delta| matches!(delta, EntryDelta::Upsert(entry) if entry.entry.id == unchanged.id)
+        )
+    );
+    assert_eq!(
+        after
+            .by_path(&f.root, &f.root.join("changed"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_bytes
+            .apparent,
+        Bytes::Known(12)
+    );
+}
+
+#[test]
 fn subtree_refresh_retains_unavailable_children_and_rejects_changed_enclosing_directories() {
     let f = Fixture::new();
     let outer = f.root.join("outer");
