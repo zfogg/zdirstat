@@ -556,6 +556,60 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires two mounted NTFS clones and raw volume access"]
+    fn live_root_device_proof_rejects_cloned_volume() {
+        let first_path = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_CLONE_A").unwrap());
+        let second_path = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_CLONE_B").unwrap());
+        assert_eq!(first_path.file_name(), second_path.file_name());
+        assert!(
+            first_path
+                .parent()
+                .is_some_and(|parent| parent.parent().is_none())
+        );
+        assert!(
+            second_path
+                .parent()
+                .is_some_and(|parent| parent.parent().is_none())
+        );
+        let first_root = native::open_mft_root(&first_path).unwrap();
+        let second_root = native::open_mft_root(&second_path).unwrap();
+        let first_object = native::observe_mft_root(&first_path, &first_root)
+            .unwrap()
+            .0
+            .object
+            .unwrap();
+        let second_object = native::observe_mft_root(&second_path, &second_root)
+            .unwrap()
+            .0
+            .object
+            .unwrap();
+        assert_eq!(
+            first_object, second_object,
+            "fixture must preserve serial and reference"
+        );
+        assert_ne!(
+            windows_device_path(&first_root).unwrap(),
+            windows_device_path(&second_root).unwrap(),
+            "fixture must use two distinct mounted devices"
+        );
+        let first_volume = volume_for(&first_path).unwrap();
+        let second_volume = volume_for(&second_path).unwrap();
+        let first_pinned = first_volume.pinned_source().unwrap().open().unwrap();
+        let second_pinned = second_volume.pinned_source().unwrap().open().unwrap();
+        verify_windows_root_volume(&first_pinned, &first_root, first_object).unwrap();
+        verify_windows_root_volume(&second_pinned, &second_root, second_object).unwrap();
+        for error in [
+            verify_windows_root_volume(&first_pinned, &second_root, second_object).unwrap_err(),
+            verify_windows_root_volume(&second_pinned, &first_root, first_object).unwrap_err(),
+        ] {
+            assert_eq!(
+                error.to_string(),
+                "NTFS root and volume identities disagree"
+            );
+        }
+    }
+
+    #[test]
     fn unproven_windows_root_volume_binding_fails_closed() {
         assert_eq!(
             require_windows_root_volume_binding().unwrap_err().kind(),

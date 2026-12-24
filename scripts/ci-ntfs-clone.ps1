@@ -1,0 +1,159 @@
+# Disposable GitHub-hosted Windows runner only. The environment checks below
+# prevent accidents; they are not a security boundary against spoofed variables.
+# Never run this on a machine with valuable disks or concurrent disk operations.
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+    $env:RUNNER_OS -ne 'Windows' -or [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+    throw 'NTFS clone fixture requires a disposable GitHub-hosted Windows runner.'
+}
+$runnerTemp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+$workspace = [IO.Path]::GetFullPath((Join-Path $runnerTemp ('zdirstat-ntfs-clone-' + [guid]::NewGuid().ToString())))
+if (!$workspace.StartsWith($runnerTemp.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    throw 'Fixture path is outside the runner temporary directory.'
+}
+$null = New-Item -ItemType Directory -Path $workspace -ErrorAction Stop
+$first = Join-Path $workspace 'first.vhd'
+$second = Join-Path $workspace 'second.vhd'
+$diskpartFile = Join-Path $workspace 'create.txt'
+
+function Get-VerifiedFixtureDisk([string] $Image, [bool] $Raw) {
+    $imageObject = Get-DiskImage -ImagePath $Image -ErrorAction Stop
+    if (!$imageObject.Attached) { throw "Fixture image is not attached: $Image" }
+    $disks = @($imageObject | Get-Disk -ErrorAction Stop)
+    if ($disks.Count -ne 1) { throw "Expected exactly one disk for $Image." }
+    $disk = $disks[0]
+    if ($disk.IsBoot -or $disk.IsSystem -or $disk.Size -ne 128MB -or
+        [string] $disk.BusType -ne 'File Backed Virtual' -or
+        ($Raw -and [string] $disk.PartitionStyle -ne 'RAW')) {
+        throw "Refusing to modify an unexpected disk for $Image."
+    }
+    return $disk
+}
+
+function Get-FixtureRoot([string] $Image) {
+    $disk = Get-VerifiedFixtureDisk $Image $false
+    $partitions = @($disk | Get-Partition | Where-Object { $_.DriveLetter })
+    if ($partitions.Count -ne 1) { throw "Expected one mounted fixture partition for $Image." }
+    $partition = $partitions[0]
+    $volume = $partition | Get-Volume -ErrorAction Stop
+    if ($volume.FileSystem -ne 'NTFS') { throw "Fixture is not NTFS: $Image" }
+    return (Join-Path ($partition.DriveLetter + ':\') 'fixture')
+}
+
+$fixtureError = $null
+try {
+    # DiskPart creates the image file only. It is not given a disk-selection or
+    # formatting command; subsequent operations use the verified image object.
+    [IO.File]::WriteAllText($diskpartFile, "create vdisk file=`"$first`" maximum=128 type=fixed`r`nexit`r`n")
+    & diskpart.exe /s $diskpartFile
+    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $first -PathType Leaf)) {
+        throw 'Could not create the disposable fixed VHD.'
+    }
+    if ((Get-Item -LiteralPath $first).Length -ne 128MB + 512) {
+        throw 'Unexpected fixed VHD length.'
+    }
+    Mount-DiskImage -ImagePath $first -StorageType VHD -Access ReadWrite | Out-Null
+    $disk = Get-VerifiedFixtureDisk $first $true
+    if ($disk.IsOffline) {
+        Set-Disk -InputObject $disk -IsOffline $false
+        $disk = Get-VerifiedFixtureDisk $first $true
+    }
+    $initialized = Initialize-Disk -InputObject $disk -PartitionStyle MBR -PassThru
+    $disk = Get-VerifiedFixtureDisk $first $false
+    if ($initialized.UniqueId -ne $disk.UniqueId -or [string] $disk.PartitionStyle -ne 'MBR') {
+        throw 'The initialized disk no longer matches the fixture image.'
+    }
+    $partition = New-Partition -InputObject $disk -UseMaximumSize -AssignDriveLetter -MbrType IFS
+    $disk = Get-VerifiedFixtureDisk $first $false
+    if ($partition.DiskNumber -ne $disk.Number -or !$partition.DriveLetter) {
+        throw 'The new partition no longer matches the fixture image.'
+    }
+    $partition | Format-Volume -FileSystem NTFS -Force -Confirm:$false | Out-Null
+    $root = Get-FixtureRoot $first
+    $null = New-Item -ItemType Directory -Path $root -ErrorAction Stop
+    [IO.File]::WriteAllText((Join-Path $root 'file.txt'), 'clone fixture')
+    Dismount-DiskImage -ImagePath $first | Out-Null
+
+    [IO.File]::Copy($first, $second)
+    # A fixed VHD contains raw disk sectors followed by its footer. Change the
+    # clone's MBR disk signature and VHD identifier so Windows can mount both;
+    # the NTFS filesystem, serial, records and file references remain identical.
+    $stream = [IO.File]::Open($second, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+    try {
+        if ($stream.Length -ne 128MB + 512) { throw 'Unexpected clone length.' }
+        $footer = [byte[]]::new(512)
+        [void] $stream.Seek(-512, [IO.SeekOrigin]::End)
+        if ($stream.Read($footer, 0, $footer.Length) -ne $footer.Length -or
+            [Text.Encoding]::ASCII.GetString($footer, 0, 8) -ne 'conectix' -or
+            $footer[60] -ne 0 -or $footer[61] -ne 0 -or $footer[62] -ne 0 -or $footer[63] -ne 2) {
+            throw 'Clone is not a fixed VHD.'
+        }
+        [void] $stream.Seek(510, [IO.SeekOrigin]::Begin)
+        if ($stream.ReadByte() -ne 0x55 -or $stream.ReadByte() -ne 0xaa) { throw 'Clone has no MBR signature.' }
+        [void] $stream.Seek(440, [IO.SeekOrigin]::Begin)
+        $signatureByte = $stream.ReadByte()
+        if ($signatureByte -lt 0) { throw 'Missing MBR disk signature.' }
+        [void] $stream.Seek(440, [IO.SeekOrigin]::Begin)
+        $stream.WriteByte([byte] ($signatureByte -bxor 0x80))
+        [Array]::Copy([guid]::NewGuid().ToByteArray(), 0, $footer, 68, 16)
+        [Array]::Clear($footer, 64, 4)
+        [uint64] $sum = 0
+        foreach ($byte in $footer) { $sum += $byte }
+        [uint32] $checksum = [uint32]::MaxValue - [uint32] ($sum -band 0xffffffff)
+        $checksumBytes = [BitConverter]::GetBytes($checksum)
+        if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($checksumBytes) }
+        [Array]::Copy($checksumBytes, 0, $footer, 64, 4)
+        [void] $stream.Seek(-512, [IO.SeekOrigin]::End)
+        $stream.Write($footer, 0, $footer.Length)
+        $stream.Flush()
+    } finally { $stream.Dispose() }
+
+    Mount-DiskImage -ImagePath $first -StorageType VHD -Access ReadWrite | Out-Null
+    Mount-DiskImage -ImagePath $second -StorageType VHD -Access ReadWrite | Out-Null
+    $diskA = Get-VerifiedFixtureDisk $first $false
+    $diskB = Get-VerifiedFixtureDisk $second $false
+    if ($diskA.Number -eq $diskB.Number -or $diskA.UniqueId -eq $diskB.UniqueId) {
+        throw 'Cloned images did not mount as distinct disks.'
+    }
+    $env:ZDIRSTAT_NTFS_CLONE_A = Get-FixtureRoot $first
+    $env:ZDIRSTAT_NTFS_CLONE_B = Get-FixtureRoot $second
+    if (!(Test-Path -LiteralPath $env:ZDIRSTAT_NTFS_CLONE_A -PathType Container) -or
+        !(Test-Path -LiteralPath $env:ZDIRSTAT_NTFS_CLONE_B -PathType Container)) {
+        throw 'Cloned fixture directories are unavailable.'
+    }
+    $env:CARGO_TERM_COLOR = 'never'
+    $testOutput = & cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_rejects_cloned_volume -- --exact --ignored --nocapture 2>&1
+    $testExit = $LASTEXITCODE
+    $testOutput | ForEach-Object { Write-Host "$_" }
+    $passed = @($testOutput | Where-Object {
+        "$_" -like '*test scan::ntfs_provider::tests::live_root_device_proof_rejects_cloned_volume ... ok*'
+    }).Count -eq 1
+    if ($testExit -ne 0 -or !$passed) { throw 'Cloned-volume identity test did not pass exactly once.' }
+} catch {
+    $fixtureError = $_
+} finally {
+    $cleanupErrors = [Collections.Generic.List[string]]::new()
+    foreach ($image in @($second, $first)) {
+        try {
+            if (Test-Path -LiteralPath $image -PathType Leaf) {
+                $imageObject = Get-DiskImage -ImagePath $image -ErrorAction Stop
+                if ($imageObject.Attached) {
+                    Dismount-DiskImage -ImagePath $image | Out-Null
+                    if ((Get-DiskImage -ImagePath $image -ErrorAction Stop).Attached) {
+                        throw "Fixture image remains attached: $image"
+                    }
+                }
+                [IO.File]::Delete($image)
+            }
+        } catch { $cleanupErrors.Add("$image`: $($_.Exception.Message)") }
+    }
+    try { [IO.File]::Delete($diskpartFile) } catch { $cleanupErrors.Add($_.Exception.Message) }
+    try { [IO.Directory]::Delete($workspace) } catch { $cleanupErrors.Add($_.Exception.Message) }
+    if ($cleanupErrors.Count) {
+        $message = "Fixture cleanup failed: $($cleanupErrors -join '; ')"
+        if ($null -eq $fixtureError) { throw $message }
+        [Console]::Error.WriteLine($message)
+    }
+}
+if ($null -ne $fixtureError) { throw $fixtureError }
