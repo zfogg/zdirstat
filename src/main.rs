@@ -736,8 +736,9 @@ fn render_remote_fresh_mft(
     let treemap = treemap.with_age_source(age_source);
     let mut preview_error = None;
     let projection = if let Some(preview) = preview.as_mut() {
-        let mut publish = |snapshot: Option<Snapshot>| match match snapshot {
-            Some(snapshot) => preview.draw(&snapshot),
+        let mut publish = |frame: Option<tui::FreshPreviewFrame>| match match frame {
+            Some(tui::FreshPreviewFrame::Snapshot(snapshot)) => preview.draw(&snapshot),
+            Some(tui::FreshPreviewFrame::Paged(projection)) => preview.draw_paged(&projection),
             None => preview.clear(),
         } {
             Ok(()) => std::ops::ControlFlow::Continue(()),
@@ -752,6 +753,7 @@ fn render_remote_fresh_mft(
             &treemap,
             map_options,
             progress.as_ref(),
+            metrics.bounds(clip.right, clip.bottom.saturating_sub(1)),
             &mut publish,
         )
     } else {

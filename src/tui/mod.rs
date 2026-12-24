@@ -10,7 +10,8 @@ mod config;
 mod console_modes;
 mod direct_map;
 pub use direct_map::{
-    DirectMapOptions, layout_direct_existing, layout_direct_fresh, layout_direct_fresh_with_preview,
+    DirectMapOptions, FreshPreviewFrame, layout_direct_existing, layout_direct_fresh,
+    layout_direct_fresh_with_preview,
 };
 mod direct_totals;
 mod file_editor;

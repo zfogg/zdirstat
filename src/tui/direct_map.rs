@@ -569,6 +569,7 @@ pub fn layout_direct_fresh(
 struct FreshPreviewBounds {
     entries: usize,
     path_bytes: usize,
+    layout: Option<crate::map::LayoutRect>,
 }
 
 impl Default for FreshPreviewBounds {
@@ -576,19 +577,26 @@ impl Default for FreshPreviewBounds {
         Self {
             entries: api::direct_preview::MAX_PREVIEW_ENTRIES,
             path_bytes: api::direct_preview::MAX_PREVIEW_PATH_BYTES,
+            layout: None,
         }
     }
 }
 
 /// Render provisional snapshots while collecting one fresh generation, then
 /// use that same generation for the bounded paged result.
+pub enum FreshPreviewFrame {
+    Snapshot(crate::snapshot::Snapshot),
+    Paged(PagedTreeLayout),
+}
+
 pub fn layout_direct_fresh_with_preview(
     client: &api::Client,
     requested: &Path,
     treemap: &Treemap,
     options: DirectMapOptions,
     progress: &dyn LoadingProgressReporter,
-    publish: &mut dyn FnMut(Option<crate::snapshot::Snapshot>) -> std::ops::ControlFlow<()>,
+    preview_layout: crate::map::LayoutRect,
+    publish: &mut dyn FnMut(Option<FreshPreviewFrame>) -> std::ops::ControlFlow<()>,
 ) -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
     let result = layout_direct_fresh_inner(
         client,
@@ -597,7 +605,10 @@ pub fn layout_direct_fresh_with_preview(
         options,
         progress,
         Some(&mut *publish),
-        FreshPreviewBounds::default(),
+        FreshPreviewBounds {
+            layout: Some(preview_layout),
+            ..FreshPreviewBounds::default()
+        },
     );
     if result.is_err() {
         let _ = publish(None);
@@ -611,9 +622,7 @@ fn layout_direct_fresh_inner(
     treemap: &Treemap,
     options: DirectMapOptions,
     progress: &dyn LoadingProgressReporter,
-    mut publish: Option<
-        &mut dyn FnMut(Option<crate::snapshot::Snapshot>) -> std::ops::ControlFlow<()>,
-    >,
+    mut publish: Option<&mut dyn FnMut(Option<FreshPreviewFrame>) -> std::ops::ControlFlow<()>>,
     preview_bounds: FreshPreviewBounds,
 ) -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
     use crate::flow::{InputFlowThrottle, TimedGate};
@@ -653,6 +662,7 @@ fn layout_direct_fresh_inner(
         std::time::Duration::from_millis(500),
         std::time::Instant::now(),
     );
+    let mut paged_preview = false;
     loop {
         match runtime.block_on(cancellable(&user_cancelled, stream.recv()))? {
             DirectLiveEvent::Batch {
@@ -664,34 +674,61 @@ fn layout_direct_fresh_inner(
                     current.ingest(&entries, &directories)?;
                     preview_gate.changed();
                     if preview_gate.take_ready(std::time::Instant::now()) {
-                        match current
-                            .snapshot_bounded(preview_bounds.entries, preview_bounds.path_bytes)
-                        {
-                            Ok(snapshot) => {
+                        let snapshot = if paged_preview {
+                            None
+                        } else {
+                            Some(current.snapshot_bounded(
+                                preview_bounds.entries,
+                                preview_bounds.path_bytes,
+                            ))
+                        };
+                        match snapshot {
+                            None => {}
+                            Some(Ok(snapshot)) => {
                                 runtime.block_on(cancellable(
                                     &user_cancelled,
                                     client.verify_direct_mft_root(&root, stream.instance()),
                                 ))?;
-                                if publish
-                                    .as_mut()
-                                    .is_some_and(|callback| callback(Some(snapshot)).is_break())
-                                {
+                                if publish.as_mut().is_some_and(|callback| {
+                                    callback(Some(FreshPreviewFrame::Snapshot(snapshot))).is_break()
+                                }) {
                                     return Err(Box::new(api::Error::Cancelled));
                                 }
                             }
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                            Err(error) => match api::direct_preview::preview_error(error) {
+                            Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
+                            Some(Err(error)) => match api::direct_preview::preview_error(error) {
                                 api::Error::DirectSnapshotLimit => {
-                                    preview = None;
-                                    if publish
-                                        .as_mut()
-                                        .is_some_and(|callback| callback(None).is_break())
-                                    {
-                                        return Err(Box::new(api::Error::Cancelled));
-                                    }
+                                    paged_preview = true;
                                 }
                                 error => return Err(Box::new(error)),
                             },
+                        }
+                        if paged_preview && current.publish()? {
+                            let source = index::source::LocalIndexSource {
+                                database: current.database(),
+                                requested: current.scope().to_owned(),
+                            };
+                            let (read, root_path, entry) = source.open_pinned(&user_cancelled)?;
+                            let projection = treemap.layout_streamed_tree(
+                                read,
+                                root_path,
+                                LayoutRequest {
+                                    root: entry.entry.id,
+                                    metric: options.metric,
+                                    bounds: preview_bounds.layout.unwrap_or(options.bounds),
+                                },
+                                options.limits,
+                                &user_cancelled,
+                            )?;
+                            runtime.block_on(cancellable(
+                                &user_cancelled,
+                                client.verify_direct_mft_root(&root, stream.instance()),
+                            ))?;
+                            if publish.as_mut().is_some_and(|callback| {
+                                callback(Some(FreshPreviewFrame::Paged(projection))).is_break()
+                            }) {
+                                return Err(Box::new(api::Error::Cancelled));
+                            }
                         }
                     }
                 }
@@ -1170,14 +1207,53 @@ mod tests {
         })
         .await
         .unwrap();
-        let clears = Arc::new(AtomicUsize::new(0));
+        let paged_frames = Arc::new(AtomicUsize::new(0));
         let run = |api: api::Api, root: PathBuf| {
-            let clears = clears.clone();
+            let paged_frames = paged_frames.clone();
             let worker = std::thread::spawn(move || {
                 let tracker = crate::loading::LoadingTracker::new(LoadingKind::RemoteMftRoot);
-                let mut publish = |snapshot: Option<crate::snapshot::Snapshot>| {
-                    if snapshot.is_none() {
-                        clears.fetch_add(1, Ordering::AcqRel);
+                let mut publish = |frame: Option<FreshPreviewFrame>| {
+                    if let Some(FreshPreviewFrame::Paged(projection)) = frame {
+                        assert!(
+                            projection
+                                .entries
+                                .values()
+                                .any(|entry| entry.entry.path.ends_with("fresh"))
+                        );
+                        assert!(
+                            !projection
+                                .entries
+                                .values()
+                                .any(|entry| entry.entry.path.ends_with("old"))
+                        );
+                        let metrics = crate::map::TerminalMetrics::default();
+                        let clip = crate::map::CellRect {
+                            left: 0,
+                            top: 0,
+                            right: 40,
+                            bottom: 20,
+                        };
+                        let terminal = crate::map::TerminalFrame::quantize(
+                            &projection.layout,
+                            metrics,
+                            crate::map::TerminalViewport::new(clip),
+                        );
+                        let text = crate::map::TerminalText {
+                            glyphs: crate::map::Glyphs::Ascii,
+                        }
+                        .render(
+                            &projection,
+                            &projection.layout,
+                            &terminal,
+                            clip,
+                            ByteMetric::Apparent,
+                        );
+                        assert!(
+                            text.contains("fresh"),
+                            "paged frame must show the newly scanned file: {text}"
+                        );
+                        assert!(!text.contains("old"));
+                        paged_frames.fetch_add(1, Ordering::AcqRel);
                     }
                     ControlFlow::Continue(())
                 };
@@ -1203,6 +1279,7 @@ mod tests {
                     FreshPreviewBounds {
                         entries: 1,
                         path_bytes: usize::MAX,
+                        layout: None,
                     },
                 )
                 .map_err(|error| error.to_string())
@@ -1214,7 +1291,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(clears.load(Ordering::Acquire), 1);
+        assert_eq!(paged_frames.load(Ordering::Acquire), 1);
         assert_eq!(
             generation.load(Ordering::Acquire),
             2,

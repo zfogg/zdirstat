@@ -201,6 +201,92 @@ impl CliPreview {
         Ok(())
     }
 
+    pub fn draw_paged(
+        &mut self,
+        projection: &zdirstat::map::PagedTreeLayout,
+    ) -> Result<(), FrameError> {
+        if self.interrupted() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "preview interrupted").into());
+        }
+        self.gate.changed();
+        while let Some(delay) = self.gate.delay(Instant::now()) {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            if self.gate.take_ready(Instant::now()) {
+                break;
+            }
+        }
+        let _guard = zdirstat::loading::terminal_output_guard();
+        if self.interrupted() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "preview interrupted").into());
+        }
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        if !self.active.load(Ordering::Acquire) {
+            if io::stderr().is_terminal() {
+                execute!(io::stderr(), MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+            }
+            self.active.store(true, Ordering::Release);
+            execute!(out, EnterAlternateScreen, Hide)?;
+        }
+        let ((width, height), pixels) = crate::terminal_viewport();
+        let map_height = height.saturating_sub(1);
+        if width == 0 || map_height == 0 {
+            return Ok(());
+        }
+        let metrics = TerminalMetrics::from_viewport(width, height, pixels);
+        let clip = CellRect {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: map_height,
+        };
+        let frame =
+            TerminalFrame::quantize(&projection.layout, metrics, TerminalViewport::new(clip));
+        let palette = self.appearance.palette(&stdout);
+        let content = TerminalText {
+            glyphs: self.glyphs,
+        }
+        .render_styled(
+            projection,
+            &projection.layout,
+            &frame,
+            clip,
+            self.metric,
+            (
+                |role| palette.anstyle(role),
+                |color| palette.size_anstyle(color),
+            ),
+        );
+        execute!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+        {
+            let mut stream = palette.stream(&mut out, self.appearance.color);
+            stream.write_all(content.as_bytes())?;
+            stream.flush()?;
+        }
+        let completed = projection
+            .entries
+            .get(&projection.layout.root)
+            .map_or(0, |entry| entry.entry.descendants.files);
+        let line = zdirstat::loading::progress_line_for_width(
+            zdirstat::loading::LoadingProgress {
+                kind: self.kind,
+                completed,
+                total: None,
+            },
+            self.frame,
+            matches!(self.glyphs, Glyphs::Utf8),
+            usize::from(width.saturating_sub(1)),
+        );
+        self.frame = self.frame.wrapping_add(1);
+        execute!(out, MoveTo(0, height - 1), Clear(ClearType::CurrentLine))?;
+        out.write_all(line.as_bytes())?;
+        execute!(out, MoveTo(0, height - 1))?;
+        out.flush()?;
+        Ok(())
+    }
+
     /// Discard a provisional frame when its pinned revision changes.
     pub fn clear(&mut self) -> Result<(), FrameError> {
         let _guard = zdirstat::loading::terminal_output_guard();
