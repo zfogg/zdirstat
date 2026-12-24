@@ -14,6 +14,7 @@ import json
 import os
 import pathlib
 import queue
+import re
 import sys
 import tempfile
 import threading
@@ -173,6 +174,22 @@ def cleanup_review(binary, endpoint, root):
                 return pathlib.Path(os.fsdecode(raw))
             raise ValueError(f"unknown indexed path encoding: {encoding}")
 
+        def configured_source(status):
+            matches = []
+            for entry in status["roots"]:
+                if entry.get("configured") is not True:
+                    continue
+                try:
+                    if os.path.samefile(decode_path(entry["root"]), root):
+                        matches.append(entry["root"])
+                except OSError:
+                    continue
+            if len(matches) != 1:
+                raise ValueError(
+                    "fixture ROOT must match exactly one configured indexed source"
+                )
+            return matches[0]
+
         def wait_indexed(paths, label, absent=()):
             wanted = {path.resolve() for path in paths}
             unwanted = {path.resolve() for path in absent}
@@ -183,18 +200,7 @@ def cleanup_review(binary, endpoint, root):
                         endpoint + "/v1/status", timeout=2
                     ) as response:
                         status = json.load(response)
-                    source = next(
-                        (
-                            entry["root"]
-                            for entry in status["roots"]
-                            if os.path.samefile(decode_path(entry["root"]), root)
-                        ),
-                        None,
-                    )
-                    if source is None:
-                        raise ValueError(
-                            "fixture ROOT is not a configured indexed source"
-                        )
+                    source = configured_source(status)
                     request = urllib.request.Request(
                         endpoint + "/v1/scoped-snapshot",
                         data=json.dumps({"root": source, "scope": source}).encode(),
@@ -202,14 +208,15 @@ def cleanup_review(binary, endpoint, root):
                         method="POST",
                     )
                     with urllib.request.urlopen(request, timeout=2) as response:
-                        snapshot = json.load(response).get("snapshot")
+                        page = json.load(response)
+                    snapshot = page.get("snapshot")
                     if snapshot:
                         actual = {
                             decode_path(entry["path"]).resolve()
                             for entry in snapshot["entries"]
                         }
                         if wanted <= actual and not (unwanted & actual):
-                            return
+                            return page["watermark"]
                 except (OSError, urllib.error.HTTPError):
                     pass
                 time.sleep(0.1)
@@ -222,16 +229,7 @@ def cleanup_review(binary, endpoint, root):
         # relies on the running service's live watcher instead.
         with urllib.request.urlopen(endpoint + "/v1/status", timeout=2) as response:
             status = json.load(response)
-        source = next(
-            (
-                entry["root"]
-                for entry in status["roots"]
-                if os.path.samefile(decode_path(entry["root"]), root)
-            ),
-            None,
-        )
-        if source is None:
-            raise ValueError("fixture ROOT is not a configured indexed source")
+        source = configured_source(status)
         refresh = urllib.request.Request(
             endpoint + "/v1/refresh",
             data=json.dumps({"root": source}).encode(),
@@ -394,7 +392,15 @@ def cleanup_review(binary, endpoint, root):
             late.write_bytes(b"late file created after review")
             # Require the service to publish this change while the review is
             # open, rather than racing a delayed filesystem watcher.
-            wait_indexed((late,), "late matching file")
+            late_revision = wait_indexed((late,), "late matching file")
+            wait_for(
+                "review observes late revision",
+                lambda text: any(
+                    (match := re.search(r"revision (\d+)", line))
+                    and int(match.group(1)) >= late_revision
+                    for line in text.splitlines()
+                ),
+            )
             send("\r")
             choice = wait_for(
                 "confirmation choice",
