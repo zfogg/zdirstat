@@ -341,8 +341,13 @@ fn journal_poll_once(
         }
     }) {
         Ok(caught_up) => caught_up,
-        Err(_) => {
+        Err(error) => {
             if !stopped.load(Ordering::Acquire) {
+                eprintln!(
+                    "zdirstat: NTFS journal hint polling failed (kind: {:?}, OS code: {:?}); invalidating the provisional view",
+                    error.kind(),
+                    error.raw_os_error()
+                );
                 state.record(Err(notify::Error::generic(
                     "NTFS journal hints unavailable",
                 )));
@@ -392,7 +397,15 @@ impl State {
         };
         let event = match event {
             Ok(event) if !event.need_rescan() => event,
-            _ => {
+            other => {
+                if !self.failed.load(Ordering::Acquire) {
+                    let reason = if other.is_ok() {
+                        "notification requested a rescan"
+                    } else {
+                        "notification source reported an error"
+                    };
+                    eprintln!("zdirstat: direct MFT {reason}; invalidating the provisional view");
+                }
                 if let Some(pending) = &self.pending {
                     pending.invalidate();
                 }
