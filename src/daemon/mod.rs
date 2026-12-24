@@ -230,6 +230,8 @@ pub enum Preview {
 }
 
 struct RootState {
+    configured: bool,
+    seed_chain: Vec<(Revision, Revision)>,
     pending: BTreeSet<PathBuf>,
     initial_file_hints: BTreeMap<PathBuf, u64>,
     initial_hint_sequence: u64,
@@ -422,6 +424,25 @@ impl Shared {
     fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
+
+    /// Only a contiguous chain of our own subtree seed commits may advance
+    /// an in-flight scan's root revision. Any other writer keeps the conflict.
+    fn permits_seed_rebase(&self, root: &Path, start: Revision, latest: Revision) -> bool {
+        let states = self.roots.lock().unwrap();
+        let Some(state) = states.get(root).filter(|state| state.active) else {
+            return false;
+        };
+        let mut revision = start;
+        for &(before, after) in &state.seed_chain {
+            if revision == before {
+                revision = after;
+            }
+            if revision == latest {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -475,6 +496,8 @@ impl RefreshHandle {
             .into_iter()
             .map(|root| {
                 let state = RootState {
+                    configured: true,
+                    seed_chain: Vec::new(),
                     pending: BTreeSet::new(),
                     initial_file_hints: BTreeMap::new(),
                     initial_hint_sequence: 0,
@@ -513,7 +536,14 @@ impl RefreshHandle {
     }
 
     pub fn roots(&self) -> Vec<PathBuf> {
-        self.0.roots.lock().unwrap().keys().cloned().collect()
+        self.0
+            .roots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, state)| state.configured)
+            .map(|(root, _)| root.clone())
+            .collect()
     }
 
     /// Queue an exact legacy-root retirement on the same thread that commits
@@ -695,6 +725,8 @@ impl RefreshHandle {
         roots.insert(
             root,
             RootState {
+                configured: true,
+                seed_chain: Vec::new(),
                 pending: BTreeSet::new(),
                 initial_file_hints: BTreeMap::new(),
                 initial_hint_sequence: 0,
@@ -770,9 +802,75 @@ impl RefreshHandle {
             return RefreshRequest::Stopping;
         }
         let mut states = self.0.roots.lock().unwrap();
-        let Some(state) = states.get_mut(root) else {
-            return RefreshRequest::UnknownRoot;
-        };
+        if !states.contains_key(root) {
+            let enclosing = states
+                .iter()
+                .filter(|(configured, state)| {
+                    state.configured
+                        && crate::api::mutation_path_in_scope(
+                            dunce::simplified(configured),
+                            dunce::simplified(root),
+                        )
+                })
+                .max_by_key(|(configured, _)| configured.components().count())
+                .map(|(configured, _)| configured.clone());
+            if enclosing.is_none() {
+                return RefreshRequest::UnknownRoot;
+            }
+            if states.values().filter(|state| !state.configured).count() >= MAX_DIRTY_BRANCHES {
+                let idle = states
+                    .iter()
+                    .find(|(_, state)| {
+                        !state.configured
+                            && !state.active
+                            && state.pending.is_empty()
+                            && state.retries.is_empty()
+                            && state.queued_reconcile.is_none()
+                    })
+                    .map(|(path, _)| path.clone());
+                let Some(idle) = idle else {
+                    return RefreshRequest::Stopping;
+                };
+                // The durable cache stays readable. A later request re-admits it
+                // and verifies it again before trusting it as fresh.
+                states.remove(&idle);
+            }
+            let enclosing = enclosing.unwrap();
+            if resolved_root(root).is_err() || !same_filesystem(&enclosing, root) {
+                return RefreshRequest::UnknownRoot;
+            }
+            // A separately committed subtree can finish while the configured root's
+            // initial traversal is still running. It is not an additional access root.
+            let now = Instant::now();
+            states.insert(
+                root.to_path_buf(),
+                RootState {
+                    configured: false,
+                    seed_chain: Vec::new(),
+                    pending: BTreeSet::new(),
+                    initial_file_hints: BTreeMap::new(),
+                    initial_hint_sequence: 0,
+                    initial_hint_overflow: false,
+                    initial_hint_gate: None,
+                    initial_hint_backoff: BTreeMap::new(),
+                    managed_initial_pending: false,
+                    initial_retry_attempts: 0,
+                    managed_change_gate: None,
+                    managed_batch: BTreeSet::new(),
+                    retries: BTreeMap::new(),
+                    ready_at: now,
+                    reconcile_at: now + Duration::from_secs(365 * 24 * 3600),
+                    active: false,
+                    active_generation: None,
+                    last_completed: None,
+                    queued_reconcile: None,
+                    active_reconcile: None,
+                    request_parent: None,
+                    on_demand: true,
+                },
+            );
+        }
+        let state = states.get_mut(root).expect("refresh root exists");
         if state.active
             || state.queued_reconcile.is_some()
             || (state.last_completed.is_none() && !state.on_demand)
@@ -856,6 +954,28 @@ impl RefreshHandle {
         self.0.wake();
         Ok(generation)
     }
+}
+
+fn same_filesystem(root: &Path, requested: &Path) -> bool {
+    let root = dunce::simplified(root);
+    let requested = dunce::simplified(requested);
+    let Ok((base, _)) = observe_file(root) else {
+        return false;
+    };
+    for path in requested.ancestors().take_while(|path| *path != root) {
+        let Ok((entry, _)) = observe_file(path) else {
+            return false;
+        };
+        if entry.kind != EntryKind::Directory
+            || base
+                .object
+                .zip(entry.object)
+                .is_some_and(|(base, entry)| base.volume != entry.volume)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Owns the worker. Dropping it cancels scans, drains any completed update
@@ -1295,13 +1415,26 @@ impl RootWatch {
     }
 
     fn enqueue(&self, shared: &Shared, branch: PathBuf, now: Instant) {
-        shared
-            .roots
-            .lock()
-            .unwrap()
-            .get_mut(&self.path)
-            .unwrap()
-            .enqueue(&self.path, branch, now);
+        let mut states = shared.roots.lock().unwrap();
+        for (root, state) in states.iter_mut() {
+            if root == &self.path
+                || (!state.configured
+                    && dunce::simplified(root).starts_with(dunce::simplified(&self.path)))
+            {
+                let affected = if let Ok(relative) =
+                    dunce::simplified(&branch).strip_prefix(dunce::simplified(root))
+                {
+                    Some(root.join(relative))
+                } else if dunce::simplified(root).starts_with(dunce::simplified(&branch)) {
+                    Some(root.clone())
+                } else {
+                    None
+                };
+                if let Some(affected) = affected {
+                    state.enqueue(root, affected, now);
+                }
+            }
+        }
     }
 
     fn record(&mut self, event: Event, shared: &Shared, read: Option<&Read>) {
@@ -1484,6 +1617,7 @@ impl RootWatch {
 enum ScanClass {
     Reconcile,
     Changed,
+    Demand,
 }
 
 struct ScanOutcome {
@@ -1492,8 +1626,8 @@ struct ScanOutcome {
     update: Result<Update, Error>,
 }
 
-/// At most one traversal for changed paths and one for periodic/initial
-/// reconciliation. Both reserve time from the same observation budget.
+/// Traversals share one observation budget, including the demand slot used
+/// when both background slots are occupied.
 struct Pacer {
     state: Mutex<PacerState>,
 }
@@ -1723,8 +1857,8 @@ fn work(
     let mut watch_at = Instant::now();
     thread::scope(|scope| {
         type Task<'scope> = (Progress, Operation, ScopedJoinHandle<'scope, ScanOutcome>);
-        let mut active: [Option<Task<'_>>; 2] = [None, None];
-        let mut last_roots = [None, None];
+        let mut active: [Option<Task<'_>>; 3] = [None, None, None];
+        let mut last_roots = [None, None, None];
         loop {
             while let Ok(request) = initial_commits.try_recv() {
                 let status = last_progress.lock().unwrap().get(&request.root).cloned();
@@ -1764,8 +1898,15 @@ fn work(
                         update: Err(Error::Invalid("index refresh worker panicked")),
                     });
                     let attached = operation.attach();
-                    let result =
-                        finish_scan(outcome, settings, shared, &mut writer, &publish, &progress);
+                    let result = finish_scan(
+                        outcome,
+                        index,
+                        settings,
+                        shared,
+                        &mut writer,
+                        &publish,
+                        &progress,
+                    );
                     drop(attached);
                     operation.finish(result);
                 }
@@ -1789,9 +1930,11 @@ fn work(
                 .roots
                 .lock()
                 .unwrap()
-                .keys()
-                .filter(|root| !watches.iter().any(|watch| &watch.path == *root))
-                .cloned()
+                .iter()
+                .filter(|(root, state)| {
+                    state.configured && !watches.iter().any(|watch| &watch.path == *root)
+                })
+                .map(|(root, _)| root.clone())
                 .collect();
             if !new_roots.is_empty() {
                 watches.extend(new_roots.into_iter().map(RootWatch::new));
@@ -1830,7 +1973,7 @@ fn work(
                 );
             }
             apply_events(index, &events, &mut watches, shared);
-            for (slot, class) in [ScanClass::Reconcile, ScanClass::Changed]
+            for (slot, class) in [ScanClass::Reconcile, ScanClass::Changed, ScanClass::Demand]
                 .into_iter()
                 .enumerate()
             {
@@ -2052,6 +2195,7 @@ fn sample_state(shared: &Shared, now: Instant) {
 
 fn finish_scan(
     outcome: ScanOutcome,
+    index: &Index,
     settings: &Settings,
     shared: &Shared,
     writer: &mut RuntimeWriter,
@@ -2070,6 +2214,10 @@ fn finish_scan(
         progress(status.clone());
         submit_reporting(writer, update, shared, publish, progress, &status)
     });
+    let committed = result.is_ok();
+    if committed && status.error.is_none() && !shared.stopping() {
+        seed_active_parent(index, shared, writer, publish, &status.root);
+    }
     status.active = false;
     status.committing = false;
     let now = Instant::now();
@@ -2113,6 +2261,9 @@ fn finish_scan(
             }
             base_retry
         };
+        if !state.configured && status.error.is_none() {
+            state.on_demand = false;
+        }
         if status.path == status.root && state.queued_reconcile.is_none() {
             state.reconcile_at = now + settings.reconcile_interval.max(retry_delay);
         }
@@ -2205,6 +2356,61 @@ fn finish_scan(
     outcome
 }
 
+fn seed_active_parent(
+    index: &Index,
+    shared: &Shared,
+    writer: &mut RuntimeWriter,
+    publish: &Publication,
+    source: &Path,
+) {
+    let parent = {
+        let states = shared.roots.lock().unwrap();
+        if states.get(source).is_none_or(|state| state.configured) {
+            return;
+        }
+        states
+            .iter()
+            .filter(|(root, state)| {
+                state.configured
+                    && state.active
+                    && crate::api::mutation_path_in_scope(
+                        dunce::simplified(root),
+                        dunce::simplified(source),
+                    )
+            })
+            .max_by_key(|(root, _)| root.components().count())
+            .map(|(root, _)| root.clone())
+    };
+    let Some(parent) = parent else {
+        return;
+    };
+    let result = (|| -> RunResult {
+        let Some(seed) = index.prepare_cached_seed(&parent, source, &|| shared.stopping())? else {
+            return Ok(());
+        };
+        let before = seed.expected_revision();
+        let watermark = index.read()?.watermark();
+        submit(writer, seed, shared, publish, None, None)?;
+        let after = index.read()?.root_revision(&parent)?;
+        if after.0 == watermark.0.saturating_add(1) && after != before {
+            let mut states = shared.roots.lock().unwrap();
+            if let Some(state) = states.get_mut(&parent).filter(|state| state.active) {
+                // Losing the history only forces an ordinary conflict and retry.
+                if state.seed_chain.len() >= 4096 {
+                    state.seed_chain.clear();
+                }
+                state.seed_chain.push((before, after));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result
+        && !shared.stopping()
+    {
+        eprintln!("could not seed requested subtree {source:?} into {parent:?}: {error}");
+    }
+}
+
 fn apply_events(
     index: &Index,
     events: &Receiver<(usize, Event)>,
@@ -2236,12 +2442,20 @@ fn take_job(
     watches: Option<&[RootWatch]>,
 ) -> Option<(Progress, Context, Option<u64>)> {
     let mut states = shared.roots.lock().unwrap();
+    let demand_ready = |state: &RootState| {
+        !state.active
+            && !state.configured
+            && state.queued_reconcile.is_none()
+            && !state.pending.is_empty()
+            && state.ready_at <= now
+    };
     let eligible = |root: &PathBuf, state: &RootState| {
         !state.active
             && match class {
                 ScanClass::Reconcile => {
                     state.queued_reconcile.is_some() || state.reconcile_at <= now
                 }
+                ScanClass::Demand => false,
                 ScanClass::Changed => {
                     state.queued_reconcile.is_none()
                         && if state.managed_initial_pending {
@@ -2272,132 +2486,149 @@ fn take_job(
                 }
             }
     };
+    let watched_or_requested = |root: &PathBuf, state: &RootState| {
+        watches.is_none_or(|watches| watches.iter().any(|watch| watch.path == **root))
+            || (matches!(class, ScanClass::Reconcile)
+                && !state.configured
+                && state.queued_reconcile.is_some())
+    };
     let root = states
         .iter()
-        .find(|(root, state)| {
-            last_root.is_none_or(|last| root.as_path() > last)
-                && eligible(root, state)
-                && watches.is_none_or(|watches| watches.iter().any(|watch| watch.path == **root))
-        })
+        .find(|(_, state)| demand_ready(state))
         .or_else(|| {
             states.iter().find(|(root, state)| {
-                eligible(root, state)
-                    && watches
-                        .is_none_or(|watches| watches.iter().any(|watch| watch.path == **root))
+                last_root.is_none_or(|last| root.as_path() > last)
+                    && eligible(root, state)
+                    && watched_or_requested(root, state)
             })
+        })
+        .or_else(|| {
+            states
+                .iter()
+                .find(|(root, state)| eligible(root, state) && watched_or_requested(root, state))
         })?
         .0
         .clone();
     let state = states.get_mut(&root).unwrap();
     let mut generation = None;
-    let (path, ready_at, kind) = match class {
-        ScanClass::Reconcile => {
-            let mut path = root.clone();
-            let mut ready_at = state.reconcile_at;
-            let kind = reconcile_class(state.queued_reconcile.is_some());
-            if let Some(request) = state.queued_reconcile.take() {
-                generation = request.generation;
-                state.active_reconcile = Some(request.completion);
-                state.request_parent = request.parent;
-                ready_at = request.queued_at;
-                if state.reconcile_at > now {
-                    // Coalesce overlapping watcher work without dropping an unrelated branch.
-                    path = state
-                        .pending
-                        .iter()
-                        .find(|pending| request.path.starts_with(pending))
-                        .cloned()
-                        .unwrap_or(request.path);
+    let (path, ready_at, kind) = if demand_ready(state) {
+        (
+            state.pending.pop_first().unwrap(),
+            state.ready_at,
+            "requested",
+        )
+    } else {
+        match class {
+            ScanClass::Reconcile => {
+                let mut path = root.clone();
+                let mut ready_at = state.reconcile_at;
+                let kind = reconcile_class(state.queued_reconcile.is_some());
+                if let Some(request) = state.queued_reconcile.take() {
+                    generation = request.generation;
+                    state.active_reconcile = Some(request.completion);
+                    state.request_parent = request.parent;
+                    ready_at = request.queued_at;
+                    if state.reconcile_at > now {
+                        // Coalesce overlapping watcher work without dropping an unrelated branch.
+                        path = state
+                            .pending
+                            .iter()
+                            .find(|pending| request.path.starts_with(pending))
+                            .cloned()
+                            .unwrap_or(request.path);
+                    }
                 }
+                state.pending.retain(|pending| !pending.starts_with(&path));
+                state
+                    .managed_batch
+                    .retain(|pending| !pending.starts_with(&path));
+                (path, ready_at, kind)
             }
-            state.pending.retain(|pending| !pending.starts_with(&path));
-            state
-                .managed_batch
-                .retain(|pending| !pending.starts_with(&path));
-            (path, ready_at, kind)
-        }
-        ScanClass::Changed
-            if state.managed_initial_pending
-                && state
-                    .retries
-                    .get(&root)
-                    .is_some_and(|deadline| *deadline <= now) =>
-        {
-            let ready_at = *state.retries.get(&root)?;
-            (root.clone(), ready_at, "retry")
-        }
-        ScanClass::Changed if state.managed_change_gate.is_some() => {
-            if state.managed_batch.is_empty() {
-                if state.managed_initial_pending && state.initial_retry_attempts > 0 {
-                    // A root-level hint still requires a full retry, but it
-                    // must not hide later exact paths while that retry waits.
-                    let ready = hint_gate::ready_paths(
-                        &state.initial_file_hints,
-                        now,
-                        state.initial_hint_gate,
-                        &state.initial_hint_backoff,
-                    );
-                    for path in ready {
-                        state.initial_file_hints.remove(&path);
+            ScanClass::Changed
+                if state.managed_initial_pending
+                    && state
+                        .retries
+                        .get(&root)
+                        .is_some_and(|deadline| *deadline <= now) =>
+            {
+                let ready_at = *state.retries.get(&root)?;
+                (root.clone(), ready_at, "retry")
+            }
+            ScanClass::Changed if state.managed_change_gate.is_some() => {
+                if state.managed_batch.is_empty() {
+                    if state.managed_initial_pending && state.initial_retry_attempts > 0 {
+                        // A root-level hint still requires a full retry, but it
+                        // must not hide later exact paths while that retry waits.
+                        let ready = hint_gate::ready_paths(
+                            &state.initial_file_hints,
+                            now,
+                            state.initial_hint_gate,
+                            &state.initial_hint_backoff,
+                        );
+                        for path in ready {
+                            state.initial_file_hints.remove(&path);
+                            state.managed_batch.insert(path);
+                        }
+                    }
+                    if state.managed_change_gate.is_none_or(|gate| gate <= now)
+                        && state.ready_at <= now
+                        && (!state.managed_initial_pending || !state.pending.contains(&root))
+                    {
+                        state.managed_batch.append(&mut state.pending);
+                    }
+                    let due: Vec<_> = state
+                        .retries
+                        .iter()
+                        .filter_map(|(path, deadline)| {
+                            (*deadline <= now
+                                && state.managed_change_gate.is_none_or(|gate| gate <= now)
+                                && (!state.managed_initial_pending || path != &root))
+                                .then_some(path.clone())
+                        })
+                        .collect();
+                    for path in due {
+                        state.retries.remove(&path);
                         state.managed_batch.insert(path);
                     }
                 }
-                if state.managed_change_gate.is_none_or(|gate| gate <= now)
-                    && state.ready_at <= now
-                    && (!state.managed_initial_pending || !state.pending.contains(&root))
-                {
-                    state.managed_batch.append(&mut state.pending);
+                if state.managed_initial_pending {
+                    let deferred: Vec<_> = state
+                        .managed_batch
+                        .iter()
+                        .filter(|path| {
+                            state
+                                .initial_hint_backoff
+                                .iter()
+                                .any(|(failed, until)| path.starts_with(failed) && *until > now)
+                        })
+                        .cloned()
+                        .collect();
+                    for path in deferred {
+                        state.managed_batch.remove(&path);
+                        state.note_initial_hint(&root, &path);
+                    }
                 }
-                let due: Vec<_> = state
-                    .retries
-                    .iter()
-                    .filter_map(|(path, deadline)| {
-                        (*deadline <= now
-                            && state.managed_change_gate.is_none_or(|gate| gate <= now)
-                            && (!state.managed_initial_pending || path != &root))
-                            .then_some(path.clone())
-                    })
-                    .collect();
-                for path in due {
-                    state.retries.remove(&path);
-                    state.managed_batch.insert(path);
-                }
-            }
-            if state.managed_initial_pending {
-                let deferred: Vec<_> = state
+                let path = state.managed_batch.pop_first()?;
+                state
                     .managed_batch
-                    .iter()
-                    .filter(|path| {
-                        state
-                            .initial_hint_backoff
-                            .iter()
-                            .any(|(failed, until)| path.starts_with(failed) && *until > now)
-                    })
-                    .cloned()
-                    .collect();
-                for path in deferred {
-                    state.managed_batch.remove(&path);
-                    state.note_initial_hint(&root, &path);
-                }
+                    .retain(|branch| !branch.starts_with(&path));
+                (path, now, "changed")
             }
-            let path = state.managed_batch.pop_first()?;
-            state
-                .managed_batch
-                .retain(|branch| !branch.starts_with(&path));
-            (path, now, "changed")
+            ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => (
+                state.pending.pop_first().unwrap(),
+                state.ready_at,
+                "changed",
+            ),
+            ScanClass::Changed => state
+                .retries
+                .iter()
+                .find(|(_, deadline)| **deadline <= now)
+                .map(|(path, ready_at)| (path.clone(), *ready_at, "retry"))?,
+            ScanClass::Demand => unreachable!("demand jobs have a pending path"),
         }
-        ScanClass::Changed if state.ready_at <= now && !state.pending.is_empty() => (
-            state.pending.pop_first().unwrap(),
-            state.ready_at,
-            "changed",
-        ),
-        ScanClass::Changed => state
-            .retries
-            .iter()
-            .find(|(_, deadline)| **deadline <= now)
-            .map(|(path, ready_at)| (path.clone(), *ready_at, "retry"))?,
     };
     state.retries.retain(|branch, _| !branch.starts_with(&path));
+    state.seed_chain.clear();
     state.active_generation =
         Some(generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed)));
     state.active = true;
@@ -2599,7 +2830,7 @@ fn refresh(
                     .into(),
         });
     }
-    let update = index.prepare_scan_mode(&root, subtree, 1, ntfs_mft, |event| {
+    let update = index.prepare_scan_mode_with_seed_rebase(&root, subtree, 1, ntfs_mft, |start, latest| shared.permits_seed_rebase(&root, start, latest), |event| {
         if shared.stopping() {
             return ControlFlow::Break(());
         }
@@ -3472,7 +3703,7 @@ mod tests {
         let root = handle.roots()[0].clone();
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let publication = Publication::Revisions(Box::new(|_| Ok(())));
-        let mut writer = RuntimeWriter::new(index, &publication);
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
         let settings = Settings {
             roots: vec![root.clone()],
             ntfs_mft: false,
@@ -3502,6 +3733,7 @@ mod tests {
                     retries: BTreeSet::new(),
                     update: Err(Error::Invalid("branch fixture")),
                 },
+                &index,
                 &settings,
                 &handle.0,
                 &mut writer,
@@ -3559,7 +3791,7 @@ mod tests {
         index.commit_revision(&[initial]).unwrap();
         let revision = index.read().unwrap().root_revision(&root).unwrap();
         let publication = Publication::Revisions(Box::new(|_| Ok(())));
-        let mut writer = RuntimeWriter::new(index, &publication);
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
         let settings = Settings {
             roots: vec![root.clone()],
             ntfs_mft: false,
@@ -3584,6 +3816,7 @@ mod tests {
                 retries: BTreeSet::new(),
                 update: Ok(Update::changes(root.clone(), revision, Vec::new())),
             },
+            &index,
             &settings,
             &handle.0,
             &mut writer,
@@ -3708,6 +3941,7 @@ mod tests {
                     retries: BTreeSet::new(),
                     update: Err(Error::Invalid("incomplete fixture")),
                 },
+                &index,
                 &settings,
                 &handle.0,
                 &mut writer,
@@ -3753,6 +3987,7 @@ mod tests {
                 retries: BTreeSet::new(),
                 update: Ok(Update::changes(root.clone(), revision, Vec::new())),
             },
+            &index,
             &settings,
             &handle.0,
             &mut writer,
@@ -5630,6 +5865,37 @@ mod tests {
             take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
         assert_eq!(selected, Some(forced));
         assert_eq!(handle.0.active_preview_generation(&root), Some(forced));
+    }
+
+    #[test]
+    fn queued_forced_refresh_precedes_unstarted_on_demand_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let handle = RefreshHandle::new_on_demand(vec![temp.path().to_owned()]).unwrap();
+        let watches = [RootWatch::new(handle.roots().remove(0))];
+        let child = dunce::canonicalize(child).unwrap();
+        assert_eq!(handle.request_refresh(&child), RefreshRequest::Queued);
+        handle
+            .0
+            .roots
+            .lock()
+            .unwrap()
+            .get_mut(&child)
+            .unwrap()
+            .seed_chain
+            .push((Revision(1), Revision(2)));
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        let forced = handle.force_refresh(&child, completion).unwrap();
+        let now = Instant::now();
+        assert!(take_job(&handle.0, None, now, ScanClass::Demand, Some(&watches)).is_none());
+        assert!(take_job(&handle.0, None, now, ScanClass::Changed, Some(&watches)).is_none());
+        let (job, _, selected) =
+            take_job(&handle.0, None, now, ScanClass::Reconcile, Some(&watches)).unwrap();
+        assert_eq!(job.root, child);
+        assert_eq!(selected, Some(forced));
+        assert_eq!(handle.0.active_preview_generation(&child), Some(forced));
+        assert!(handle.0.roots.lock().unwrap()[&child].seed_chain.is_empty());
     }
 
     #[test]

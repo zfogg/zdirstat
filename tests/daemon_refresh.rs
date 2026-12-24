@@ -12,8 +12,8 @@ use std::{
 
 use zdirstat::{
     daemon::{Progress, RefreshHandle, RefreshRequest, Runtime, Settings},
-    index::Index,
-    snapshot::{ByteMetric, Bytes},
+    index::{EntryDelta, Index},
+    snapshot::{ByteMetric, Bytes, Coverage},
 };
 
 fn until(receiver: &Receiver<Progress>, predicate: impl Fn(&Progress) -> bool) -> Progress {
@@ -658,4 +658,215 @@ fn dirty_branch_commits_while_another_root_is_reconciling() {
     assert_eq!(apparent(&index, large), None);
     drop(runtime);
     assert_eq!(apparent(&index, large), None);
+}
+
+#[test]
+fn requested_directory_commits_while_initial_root_scan_is_running() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("root");
+    let requested = root.join("requested");
+    fs::create_dir_all(&requested).unwrap();
+    fs::write(requested.join("needed"), b"needed").unwrap();
+    fs::write(requested.join("changed"), b"old").unwrap();
+    fs::write(requested.join("linked"), b"shared").unwrap();
+    fs::hard_link(requested.join("linked"), root.join("alias")).unwrap();
+    for number in 0..100 {
+        fs::write(root.join(format!("other-{number:03}")), b"other").unwrap();
+    }
+    let handle = RefreshHandle::new(vec![root]).unwrap();
+    let root = handle.roots()[0].clone();
+    let requested = root.join("requested");
+    let index = Index::open(fixture.path().join("index.sqlite")).unwrap();
+    let settings = Settings {
+        roots: vec![root.clone()],
+        ntfs_mft: false,
+        observations_per_second: NonZeroU32::new(50).unwrap(),
+        ..Settings::default()
+    };
+    let (send, receive) = mpsc::channel();
+    let (committed, commits) = mpsc::channel();
+    let _runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle.clone(),
+        move |batch| {
+            let _ = committed.send(batch.to_vec());
+            Ok(())
+        },
+        move |status| {
+            let _ = send.send(status);
+        },
+    )
+    .unwrap();
+    until(&receive, |status| {
+        status.root == root && status.active && status.observed > 0
+    });
+    assert_eq!(handle.request_refresh(&requested), RefreshRequest::Queued);
+    until(&receive, |status| {
+        status.root == requested && complete(status)
+    });
+    let read = index.read().unwrap();
+    assert!(
+        read.by_path(&requested, &requested.join("needed"))
+            .unwrap()
+            .is_some()
+    );
+    let partial = read
+        .snapshot(&root)
+        .unwrap()
+        .expect("the requested cache seeds the parent");
+    assert_ne!(partial.root().coverage, Coverage::Complete);
+    let seeded = read
+        .by_path(&root, &requested.join("needed"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    let cached_time = read
+        .by_path(&requested, &requested.join("needed"))
+        .unwrap()
+        .unwrap()
+        .entry
+        .observed_at;
+    drop(read);
+    fs::write(requested.join("changed"), b"newer contents").unwrap();
+    until(&receive, |status| status.root == root && complete(status));
+    let read = index.read().unwrap();
+    assert_eq!(
+        read.by_path(&root, &requested.join("needed"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_bytes
+            .apparent,
+        Bytes::Known(6)
+    );
+    assert_eq!(
+        read.by_path(&root, &requested.join("changed"))
+            .unwrap()
+            .unwrap()
+            .entry
+            .observed_bytes
+            .apparent,
+        Bytes::Known(14)
+    );
+    let linked = read
+        .by_path(&root, &requested.join("linked"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    let alias = read
+        .by_path(&root, &root.join("alias"))
+        .unwrap()
+        .unwrap()
+        .entry;
+    assert_eq!(linked.object, alias.object);
+    assert!(matches!(
+        (linked.subtree_bytes.apparent, alias.subtree_bytes.apparent),
+        (Bytes::Known(6), Bytes::Known(0)) | (Bytes::Known(0), Bytes::Known(6))
+    ));
+    let full = commits
+        .try_iter()
+        .flatten()
+        .flat_map(|commit| commit.roots)
+        .find(|delta| delta.root == root && delta.completed_scan.is_some())
+        .expect("broad root commit was published");
+    assert!(
+        !full
+            .entries
+            .iter()
+            .any(|delta| matches!(delta, EntryDelta::Upsert(entry) if entry.entry.id == seeded.id)),
+        "unchanged seeded file was rewritten by the broad scan"
+    );
+    drop(read);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let read = index.read().unwrap();
+        let changed = read
+            .by_path(&requested, &requested.join("changed"))
+            .unwrap()
+            .unwrap();
+        if changed.entry.observed_bytes.apparent == Bytes::Known(14) {
+            assert_eq!(
+                read.by_path(&requested, &requested.join("needed"))
+                    .unwrap()
+                    .unwrap()
+                    .entry
+                    .observed_at,
+                cached_time
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "watcher did not refresh the requested cache"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(handle.roots(), vec![root]);
+}
+
+#[test]
+fn demand_scan_starts_when_both_background_workers_are_busy() {
+    let fixture = tempfile::tempdir().unwrap();
+    let first = fixture.path().join("first");
+    let second = fixture.path().join("second");
+    let wanted = first.join("wanted");
+    fs::create_dir_all(&wanted).unwrap();
+    fs::create_dir_all(&second).unwrap();
+    fs::write(wanted.join("payload"), b"hello").unwrap();
+    for number in 0..100 {
+        fs::write(first.join(format!("file-{number:03}")), b"one").unwrap();
+        fs::write(second.join(format!("file-{number:03}")), b"two").unwrap();
+    }
+    let handle = RefreshHandle::new(vec![first, second]).unwrap();
+    let roots = handle.roots();
+    let first = roots
+        .iter()
+        .find(|root| root.ends_with("first"))
+        .unwrap()
+        .clone();
+    let second = roots
+        .iter()
+        .find(|root| root.ends_with("second"))
+        .unwrap()
+        .clone();
+    let wanted = first.join("wanted");
+    let index = Index::open(fixture.path().join("index.sqlite")).unwrap();
+    let settings = Settings {
+        roots,
+        ntfs_mft: false,
+        observations_per_second: NonZeroU32::new(50).unwrap(),
+        ..Settings::default()
+    };
+    let (send, receive) = mpsc::channel();
+    let _runtime = Runtime::start(
+        index.clone(),
+        settings,
+        handle.clone(),
+        |_| Ok(()),
+        move |status| {
+            let _ = send.send(status);
+        },
+    )
+    .unwrap();
+    until(&receive, |status| {
+        status.root == first && status.active && status.observed > 0
+    });
+    fs::write(second.join("file-000"), b"changed").unwrap();
+    until(&receive, |status| {
+        status.root == second && status.active && status.observed > 0
+    });
+    assert_eq!(handle.request_refresh(&wanted), RefreshRequest::Queued);
+    until(&receive, |status| status.root == wanted && complete(status));
+    let read = index.read().unwrap();
+    assert_ne!(
+        read.snapshot(&first).unwrap().unwrap().root().coverage,
+        Coverage::Complete
+    );
+    assert!(read.snapshot(&second).unwrap().is_none());
+    assert!(
+        read.by_path(&wanted, &wanted.join("payload"))
+            .unwrap()
+            .is_some()
+    );
 }

@@ -795,6 +795,8 @@ fn managed_search_reuses_local_ranking_and_reports_revision_changes() {
     let command = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_zdirstat"));
         cmd.current_dir(&fixture.first)
+            .env("PROGRAMDATA", fixture.first.join("test-programdata"))
+            .env("APPDATA", fixture.first.join("test-appdata"))
             .args(["--endpoint", &endpoint]);
         for var in ["ZDIRSTAT_API_TOKEN_FILE", "ZDIRSTAT_API_CA_FILE"] {
             cmd.env_remove(var);

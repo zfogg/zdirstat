@@ -201,6 +201,10 @@ impl Update {
             changes: writer::Changes::Incremental(changes),
         }
     }
+
+    pub(crate) fn expected_revision(&self) -> Revision {
+        self.expected
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -605,6 +609,28 @@ impl Index {
         Ok(read)
     }
 
+    /// Seed an unfinished parent root from a fully committed requested subtree.
+    /// The update is fenced by the parent's current revision and leaves missing
+    /// ancestors unobserved until the normal traversal reaches them.
+    pub(crate) fn prepare_cached_seed(
+        &self,
+        parent: &Path,
+        source: &Path,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Update>, Error> {
+        let parent = storage::normalized(parent)?;
+        let source = storage::normalized(source)?;
+        let read = self.read()?;
+        let expected = read.root_revision(&parent)?;
+        let seed =
+            writer::Seed::prepare(&read, &parent, &source, self.staging_directory(), cancelled)?;
+        Ok(seed.map(|seed| Update {
+            root: parent,
+            expected,
+            changes: writer::Changes::Seed(Box::new(seed)),
+        }))
+    }
+
     /// Prepare a refresh against a consistent prior snapshot. Events are progress/error
     /// notifications only. Cancellation returns Interrupted and produces no update.
     pub fn scan(
@@ -684,6 +710,51 @@ impl Index {
         cancelled: impl Fn() -> bool,
         progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> Result<Update, Error> {
+        self.prepare_scan_mode_combined(
+            root,
+            subtree,
+            worker_limit,
+            ntfs_mft,
+            cancelled,
+            |_, _| false,
+            progress,
+        )
+    }
+
+    pub(crate) fn prepare_scan_mode_with_seed_rebase(
+        &self,
+        root: &Path,
+        subtree: Option<EntryId>,
+        worker_limit: usize,
+        ntfs_mft: bool,
+        allow_rebase: impl Fn(Revision, Revision) -> bool,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
+        self.prepare_scan_mode_combined(
+            root,
+            subtree,
+            worker_limit,
+            ntfs_mft,
+            || false,
+            allow_rebase,
+            progress,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "scan options and independent cancellation and revision guards"
+    )]
+    fn prepare_scan_mode_combined(
+        &self,
+        root: &Path,
+        subtree: Option<EntryId>,
+        worker_limit: usize,
+        ntfs_mft: bool,
+        cancelled: impl Fn() -> bool,
+        allow_rebase: impl Fn(Revision, Revision) -> bool,
+        progress: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> Result<Update, Error> {
         let root = storage::normalized(root)?;
         let read = self.read()?;
         let expected = read.root_revision(&root)?;
@@ -711,9 +782,17 @@ impl Index {
             .parent()
             .ok_or(Error::Invalid("index has no staging directory"))?;
         let read = self.read()?;
-        let refresh = writer::Refresh::prepare_staged(
+        let mut refresh = writer::Refresh::prepare_staged(
             staged, &read, &root, &path, subtree, parent, staging, &cancelled,
         )?;
+        let latest = read.root_revision(&root)?;
+        refresh.allow_seed_rebase =
+            latest != expected && !refresh.missing_prior && allow_rebase(expected, latest);
+        let expected = if refresh.allow_seed_rebase {
+            latest
+        } else {
+            expected
+        };
         Ok(Update {
             root,
             expected,
@@ -1536,6 +1615,157 @@ mod staged_scan_tests {
                 .apparent,
             crate::snapshot::Bytes::Known(99)
         );
+    }
+
+    #[test]
+    fn seed_rebase_rejects_an_unrelated_parent_revision() {
+        use std::cell::Cell;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("requested")).unwrap();
+        fs::write(root.join("requested/file"), b"cached").unwrap();
+        fs::write(root.join("outside"), b"outside").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let source = root.join("requested");
+        let outside = root.join("outside");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&source, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap();
+        let allowed = Cell::new(None);
+        let mut committed = false;
+        let scan = index
+            .prepare_scan_mode_with_seed_rebase(
+                &root,
+                None,
+                1,
+                false,
+                |start, latest| allowed.get() == Some((start, latest)),
+                |event| {
+                    if !committed && matches!(event, ScanEvent::Observed(_)) {
+                        let seed = index
+                            .prepare_cached_seed(&root, &source, &|| false)
+                            .unwrap()
+                            .unwrap();
+                        let before = seed.expected_revision();
+                        let seeded = index.commit(&[seed]).unwrap().unwrap().revision;
+                        allowed.set(Some((before, seeded)));
+                        let (mut observation, _) = crate::scan::observe_file(&outside).unwrap();
+                        observation.bytes.apparent = crate::snapshot::Bytes::Known(99);
+                        observation.observed_at =
+                            SystemTime::now() + std::time::Duration::from_secs(1);
+                        index
+                            .commit(&[Update::changes(
+                                root.clone(),
+                                seeded,
+                                vec![Change::Put {
+                                    observation,
+                                    coverage: Coverage::Complete,
+                                }],
+                            )])
+                            .unwrap()
+                            .unwrap();
+                        committed = true;
+                    }
+                    ControlFlow::Continue(())
+                },
+            )
+            .unwrap();
+        assert!(committed);
+        assert!(matches!(index.commit(&[scan]), Err(Error::Conflict { .. })));
+        assert_eq!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &outside)
+                .unwrap()
+                .unwrap()
+                .entry
+                .observed_bytes
+                .apparent,
+            crate::snapshot::Bytes::Known(99)
+        );
+    }
+
+    #[test]
+    fn seed_rebase_does_not_overwrite_a_newer_different_observation() {
+        use std::cell::Cell;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("requested")).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let source = root.join("requested");
+        let file = source.join("file");
+        fs::write(&file, b"old").unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let allowed = Cell::new(None);
+        let mut seeded = false;
+        let scan = index.prepare_scan_mode_with_seed_rebase(
+            &root, None, 1, false,
+            |start, latest| allowed.get() == Some((start, latest)),
+            |event| {
+                if !seeded && matches!(event, ScanEvent::Observed(observation) if observation.path == file) {
+                    fs::write(&file, b"new contents").unwrap();
+                    let source_scan = index.scan(&source, |_| ControlFlow::Continue(())).unwrap();
+                    index.commit(&[source_scan]).unwrap().unwrap();
+                    let seed = index.prepare_cached_seed(&root, &source, &|| false).unwrap().unwrap();
+                    let before = seed.expected_revision();
+                    let after = index.commit(&[seed]).unwrap().unwrap().revision;
+                    allowed.set(Some((before, after)));
+                    seeded = true;
+                }
+                ControlFlow::Continue(())
+            },
+        ).unwrap();
+        assert!(seeded);
+        assert!(matches!(index.commit(&[scan]), Err(Error::Stale(_))));
+        assert_eq!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &file)
+                .unwrap()
+                .unwrap()
+                .entry
+                .observed_bytes
+                .apparent,
+            crate::snapshot::Bytes::Known(12)
+        );
+    }
+
+    #[test]
+    fn staged_walk_detects_entries_seeded_after_enumeration() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir_all(root.join("requested")).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let source = root.join("requested");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let staged = NativeSnapshotProvider
+            .scan_index_staged(&root, &[], 1, false, temp.path(), |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        fs::write(source.join("new"), b"new").unwrap();
+        let scan = index.scan(&source, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[scan]).unwrap();
+        let seed = index
+            .prepare_cached_seed(&root, &source, &|| false)
+            .unwrap()
+            .unwrap();
+        index.commit(&[seed]).unwrap();
+        let read = index.read().unwrap();
+        let refresh = writer::Refresh::prepare_staged(
+            staged,
+            &read,
+            &root,
+            &root,
+            None,
+            None,
+            temp.path(),
+            &|| false,
+        )
+        .unwrap();
+        assert!(refresh.missing_prior);
     }
 
     #[test]

@@ -98,7 +98,7 @@ pub(super) fn indexed_args() -> [Arg; 6] {
             .require_equals(true)
             .default_missing_value("true")
             .conflicts_with("volumes")
-            .help("Use existing indexed data without refreshing; false forces an in-process scan"),
+            .help("Use the service index and request catch-up; false forces an in-process scan"),
         Arg::new("server")
             .long("server")
             .value_name("HOST_OR_URL")
@@ -506,8 +506,9 @@ pub(super) fn service_is_live(config: &Config, args: &ArgMatches, requested: &Pa
         let indexed = match status {
             Ok(Ok(status)) => status.roots.iter().any(|entry| {
                 entry.configured != Some(false)
-                    && (dunce::simplified(&entry.root) == dunce::simplified(&root)
-                        || dunce::simplified(&entry.root) == dunce::simplified(&canonical))
+                    && (dunce::simplified(&root).starts_with(dunce::simplified(&entry.root))
+                        || dunce::simplified(&canonical)
+                            .starts_with(dunce::simplified(&entry.root)))
             }),
             _ => false,
         };
@@ -579,7 +580,7 @@ pub(super) fn open(
         return runtime
             .block_on(api::direct_snapshot::load(&client, &root, tracker.as_ref()))
             .map(|snapshot| (snapshot, None))
-            .map_err(|error| connect_error(&client, error).into());
+            .map_err(|error| existing_direct_error(&client, error));
     }
     let cached = runtime
         .block_on(async {
@@ -1397,7 +1398,7 @@ async fn first_snapshot(
                     {
                         break;
                     }
-                    Ok(StreamEvent::Resnapshot { .. }) => break,
+                    Ok(StreamEvent::CommitPaged { .. } | StreamEvent::Resnapshot { .. }) => break,
                     Ok(_) => {}
                     Err(error) if retryable(&error) => break,
                     Err(error) => return Err(connect_error(client, error)),

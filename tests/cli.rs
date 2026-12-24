@@ -141,7 +141,9 @@ fn render(root: &Path) -> Command {
     let mut command = zdirstat();
     // Rendering acceptance checks use the deterministic walk provider, even
     // when the test process has permission to read a live NTFS volume.
-    command.arg("--scan-method=walk").arg(root);
+    command
+        .args(["--indexed=false", "--scan-method=walk"])
+        .arg(root);
     command
 }
 
@@ -961,6 +963,7 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
         }
         let result = render(root)
             .env("PROGRAMDATA", dest.path().join("programdata"))
+            .env("APPDATA", dest.path().join("appdata"))
             .arg("--output-file")
             .arg(&export)
             .output()
@@ -982,6 +985,7 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
     for args in [&[][..], &["--tui"]] {
         let result = render(root)
             .env("PROGRAMDATA", dest.path().join("programdata"))
+            .env("APPDATA", dest.path().join("appdata"))
             .args(args)
             .output()
             .unwrap();

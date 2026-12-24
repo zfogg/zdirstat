@@ -3016,7 +3016,12 @@ fn run_indexed_inner(
             } else {
                 None
             };
-            let feed = PagedFeed::start_read_only(
+            let start_feed = if initial_directory.is_none() {
+                PagedFeed::start_live
+            } else {
+                PagedFeed::start_read_only
+            };
+            let feed = start_feed(
                 client.clone(),
                 crate::api::DirectoryRequest {
                     root,
