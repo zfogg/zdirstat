@@ -1761,6 +1761,64 @@ mod tests {
         assert!(read.snapshot(&root).unwrap().is_none());
     }
     #[test]
+    fn first_scan_emits_preview_before_commit() {
+        use super::*;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("child"), b"data").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            fallback_reason: None,
+            provider: None,
+        };
+        let mut retries = BTreeSet::new();
+        let events = std::sync::Mutex::new(Vec::new());
+        let preview = |event: Preview| {
+            let watermark = index.read().unwrap().watermark();
+            events.lock().unwrap().push((event, watermark));
+        };
+        let update = refresh(
+            &index,
+            &Pacer::new(Settings::default().observations_per_second),
+            &handle.0,
+            &mut status,
+            &mut retries,
+            &|_| {},
+            &preview,
+            (inspect_root, false, true, Some(44)),
+        )
+        .unwrap();
+        let events = events.lock().unwrap();
+        assert!(events.iter().any(|(event, watermark)| matches!(
+            event,
+            Preview::Snapshot {
+                generation: 44,
+                base: Revision(0),
+                ..
+            }
+        ) && *watermark == Revision(0)));
+        assert!(matches!(
+            events.last(),
+            Some((Preview::Clear { generation: 44 }, Revision(0)))
+        ));
+        drop(events);
+        let commit = index.commit(&[update]).unwrap().unwrap();
+        assert!(commit.revision > Revision(0));
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_some());
+    }
+
+    #[test]
     fn failed_refresh_clears_preview_and_does_not_commit() {
         use super::*;
         let fixture = tempfile::tempdir().unwrap();
