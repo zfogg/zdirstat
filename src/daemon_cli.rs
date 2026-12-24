@@ -509,6 +509,10 @@ impl DirectRecovery {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "supervisor, ownership, shutdown and reconciliation controls are independent"
+)]
 async fn monitor_managed_direct(
     supervisor: api::direct_supervisor::DirectSupervisor,
     root: &Path,
