@@ -273,11 +273,12 @@ where
             ));
         }
         #[cfg(windows)]
-        if (record.is_sparse || record.is_compressed)
-            && observation.kind == crate::snapshot::EntryKind::File
-        {
+        if observation.kind == crate::snapshot::EntryKind::File {
             // The parent and exact link have already been authorized and
-            // verified. Raw NTFS records can still lag filesystem metadata.
+            // verified. Raw NTFS records can still lag filesystem metadata,
+            // including ordinary files, and repeated raw reads do not prove
+            // freshness. Keep this check until a stronger continuity proof
+            // can safely avoid the native metadata lookup.
             verify_native_observation(&observation, false)?;
         }
         (self.verify_volume)()?;
@@ -6379,6 +6380,28 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_metadata_comparison_rejects_changed_ordinary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ordinary");
+        std::fs::write(&path, b"before").unwrap();
+        let (old, issues) = crate::scan::observe_file(&path).unwrap();
+        assert!(issues.is_empty());
+        verify_native_observation(&old, false).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(4097).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(
+            verify_native_observation(&old, false).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let (current, issues) = crate::scan::observe_file(&path).unwrap();
+        assert!(issues.is_empty());
+        verify_native_observation(&current, false).unwrap();
     }
 
     #[test]
