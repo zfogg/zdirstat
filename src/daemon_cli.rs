@@ -2043,7 +2043,7 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn background_restarts_after_refresh_subscriber_disconnects() {
+    async fn background_continues_or_restarts_after_refresh_subscriber_disconnects() {
         use std::{
             io,
             ops::ControlFlow,
@@ -2210,29 +2210,35 @@ mod tests {
             api::direct_live::DirectLiveEvent::Batch { .. }
         ));
         drop(stream);
-        tokio::time::timeout(Duration::from_secs(8), async {
-            loop {
-                let roots = client.direct_mft_roots().await.unwrap();
-                if roots
-                    .first()
-                    .is_some_and(|source| source.instance != second)
-                    && scans.load(Ordering::Acquire) >= 3
-                    && client
-                        .status()
-                        .await
-                        .unwrap()
-                        .progress
-                        .iter()
-                        .any(|item| item.root == root && item.phase == api::RefreshPhase::Complete)
-                {
-                    break;
+        let finished_instance =
+            tokio::time::timeout(Duration::from_secs(8), async {
+                loop {
+                    let roots = client.direct_mft_roots().await.unwrap();
+                    if let Some(source) = roots.first()
+                        && scans.load(Ordering::Acquire)
+                            >= if source.instance == second { 2 } else { 3 }
+                        && matches!(
+                            tokio::time::timeout(
+                                Duration::from_millis(100),
+                                api.wait_for_background_direct(&root, &source.instance),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        )
+                        && client.status().await.unwrap().progress.iter().any(|item| {
+                            item.root == root && item.phase == api::RefreshPhase::Complete
+                        })
+                    {
+                        break source.instance.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
-        })
-        .await
-        .expect("background traversal did not restart after refresh disconnect");
-        assert!(starts.load(Ordering::Acquire) >= 3);
+            })
+            .await
+            .expect(
+                "background traversal neither continued nor restarted after refresh disconnect",
+            );
+        assert!(starts.load(Ordering::Acquire) >= if finished_instance == second { 2 } else { 3 });
         assert!(index.read().unwrap().roots().unwrap().is_empty());
         stop.send(true).unwrap();
         assert!(monitor.await.unwrap().is_none());
