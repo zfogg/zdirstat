@@ -415,6 +415,20 @@ fn windows_system_migration_prefers_registered_programdata_and_preserves_source(
     fs::write(target.join("logs/existing.log"), b"keep log").unwrap();
     fs::write(root.join("from-programdata"), b"data").unwrap();
     let root = dunce::canonicalize(root).unwrap();
+    let other_root = temp.path().join("other-root");
+    fs::create_dir(&other_root).unwrap();
+    let expected_config = temp.path().join("validated.toml");
+    let mismatched_config = temp.path().join("mismatched.toml");
+    fs::write(
+        &expected_config,
+        format!("[daemon]\nroots = [{:?}]\n", root.to_string_lossy()),
+    )
+    .unwrap();
+    fs::write(
+        &mismatched_config,
+        format!("[daemon]\nroots = [{:?}]\n", other_root.to_string_lossy()),
+    )
+    .unwrap();
     let old_index = Index::open(old.join("index.sqlite3")).unwrap();
     old_index
         .commit(&[old_index
@@ -437,6 +451,7 @@ foreach ($name in @('Assert-RegularFile', 'Copy-SystemIndexIfNeeded')) {
     Invoke-Expression $definition.Extent.Text
 }
 function Assert-AdminOnlyInstallPath([string] $Path, [bool] $IsFile = $false) { }
+$options = @{}
 $missingConfig = Join-Path $env:ZDIRSTAT_FIXTURE 'missing.toml'
 Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $env:ZDIRSTAT_TARGET $env:ZDIRSTAT_OLD $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
 Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $env:ZDIRSTAT_TARGET $env:ZDIRSTAT_OLD $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
@@ -448,7 +463,11 @@ if (Test-Path -LiteralPath (Join-Path $namedTarget 'index.sqlite3')) { throw 'Na
 $profileTarget = Join-Path $env:ZDIRSTAT_FIXTURE 'profile-target'
 New-Item -ItemType Directory -Path $profileTarget | Out-Null
 Copy-Item -LiteralPath (Join-Path $env:ZDIRSTAT_OLD 'index.sqlite3') -Destination (Join-Path $env:ZDIRSTAT_PROFILE 'index.sqlite3') -Force
-Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $profileTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
+$mismatchTarget = Join-Path $env:ZDIRSTAT_FIXTURE 'mismatch-target'
+New-Item -ItemType Directory -Path $mismatchTarget | Out-Null
+Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $mismatchTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $env:ZDIRSTAT_MISMATCH_CONFIG $env:ZDIRSTAT_LEGACY $missingConfig
+if (Test-Path -LiteralPath (Join-Path $mismatchTarget 'index.sqlite3')) { throw 'Profile index with different roots was imported' }
+Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $profileTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $env:ZDIRSTAT_EXPECTED_CONFIG $env:ZDIRSTAT_LEGACY $missingConfig
 if (!(Test-Path -LiteralPath (Join-Path $profileTarget 'index.sqlite3'))) { throw 'Default profile index was not migrated' }
 "#;
     let result = Command::new("powershell.exe")
@@ -460,6 +479,8 @@ if (!(Test-Path -LiteralPath (Join-Path $profileTarget 'index.sqlite3'))) { thro
         .env("ZDIRSTAT_OLD", &old)
         .env("ZDIRSTAT_PROFILE", &profile)
         .env("ZDIRSTAT_LEGACY", &legacy)
+        .env("ZDIRSTAT_EXPECTED_CONFIG", expected_config)
+        .env("ZDIRSTAT_MISMATCH_CONFIG", mismatched_config)
         .env("OTEL_SDK_DISABLED", "true")
         .output()
         .unwrap();

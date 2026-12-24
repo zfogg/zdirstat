@@ -674,8 +674,6 @@ try {
             if (!$stage -and $scope -eq 'system') {
                 Ensure-Directory $data
                 Assert-AdminOnlyInstallPath $data
-                $profileCandidate = if ($name -eq 'zdirstat') { $profileData } else { '' }
-                if (!$registration) { Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $config $legacyData (Join-Path $legacyConfigDirectory 'config.toml') }
             } elseif (!$stage -and !$registration -and !$task -and (Test-LegacyStateMigration $legacyData $data)) {
                 if (($scope -eq 'system' -and (Find-Service)) -or ($scope -eq 'user' -and (Find-Task))) {
                     throw 'Uninstall the existing service before migrating its state to the new locations.'
@@ -751,6 +749,13 @@ try {
                 }
                 Assert-ConfigMatchesSnapshot $config $existingConfigSnapshot
                 $approvedHash = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $existingConfigSnapshot))).Replace('-', '')
+            }
+            if (!$stage -and $scope -eq 'system' -and !$registration) {
+                # Match any profile index against the same validated snapshot
+                # whose digest will be registered with the system service.
+                $profileCandidate = if ($name -eq 'zdirstat') { $profileData } else { '' }
+                Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $existingConfigSnapshot $legacyData (Join-Path $legacyConfigDirectory 'config.toml')
+                Assert-ConfigMatchesSnapshot $config $existingConfigSnapshot
             }
             if ($relocateProgram -and $registration) {
                 $previousState = (Get-Service -Name $backendName).Status
