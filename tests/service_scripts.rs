@@ -1208,10 +1208,20 @@ mod extensive {
         fn run(&self, verb: &str) -> String {
             let output = self.invoke(verb);
             let stdout = String::from_utf8_lossy(&output.stdout);
+            let diagnostics = if !output.status.success() && cfg!(target_os = "linux") {
+                Command::new("sudo")
+                    .args(["-n", "journalctl", "--no-pager", "-n", "80", "-u"])
+                    .arg(format!("{}.service", self.name))
+                    .output()
+                    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                    .unwrap_or_else(|error| format!("Could not read service journal: {error}"))
+            } else {
+                String::new()
+            };
             assert!(
                 output.status.success(),
-                "{verb} failed:\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
+                "{verb} failed:\n{stdout}\n{}\n{diagnostics}",
+                String::from_utf8_lossy(&output.stderr),
             );
             stdout.into_owned()
         }
