@@ -11,7 +11,7 @@ use std::{io, sync::Arc};
 
 use tokio::sync::watch;
 
-use super::FrozenRevisionReplay;
+use super::{FrozenRevisionReplay, IndexedEvidence};
 use crate::{
     api::{Client, SemanticReplayRequest, StreamEvent, Subscription},
     index::Revision,
@@ -47,6 +47,65 @@ pub struct FrozenReplayStream {
 }
 
 impl FrozenReplayStream {
+    /// Check a restaged inventory against the evidence that created this
+    /// stream. The gate stays closed: queued stream events and a separately
+    /// fenced handoff must still be handled before any mutation can begin.
+    pub fn compare_candidate(
+        &mut self,
+        original: &IndexedEvidence,
+        candidate: &IndexedEvidence,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<bool> {
+        (self.close_gate)();
+        let result = self.compare_candidate_inner(original, candidate, cancelled);
+        if result.is_err() {
+            self.invalid = true;
+            self.proof.invalidate();
+        }
+        result
+    }
+
+    fn compare_candidate_inner(
+        &self,
+        original: &IndexedEvidence,
+        candidate: &IndexedEvidence,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<bool> {
+        if self.invalid || cancelled() {
+            return Err(io::Error::other("frozen replay comparison is unavailable"));
+        }
+        let revision = self
+            .proof
+            .revision()
+            .ok_or_else(|| io::Error::other("frozen replay is not ready"))?;
+        let target = self
+            .target
+            .ok_or_else(|| io::Error::other("frozen stream was not ready"))?;
+        if revision.0 < target.0 || candidate.watermark() != revision {
+            return Ok(false);
+        }
+        let (source_client, source_session) = self
+            .proof
+            .source_binding()
+            .ok_or_else(|| io::Error::other("frozen replay source session is unavailable"))?;
+        let Some((original_client, original_session)) = original.frozen_source() else {
+            return Ok(false);
+        };
+        let Some((candidate_client, candidate_session)) = candidate.frozen_source() else {
+            return Ok(false);
+        };
+        if !source_client.same_source(original_client)
+            || !source_client.same_source(candidate_client)
+            || source_session.session != original_session.session
+            || source_session.instance.as_deref() != Some(self.instance.as_str())
+            || original_session.instance.as_deref() != Some(self.instance.as_str())
+            || candidate_session.instance.as_deref() != Some(self.instance.as_str())
+        {
+            return Ok(false);
+        }
+        original.has_matching_frozen_inventory_cancellable(candidate, cancelled)
+    }
+
     /// Close the caller's gate before connecting. The proof must carry the
     /// client and session that produced its complete inventory. The callback
     /// must be synchronous, nonblocking, idempotent, and valid until drop.

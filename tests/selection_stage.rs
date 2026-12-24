@@ -1071,7 +1071,8 @@ async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
     .bind(api)
     .await
     .unwrap();
-    let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
+    let address = bound.addresses()[0];
+    let client = Client::new(&format!("http://{address}"), None, None).unwrap();
     let server = tokio::spawn(bound.serve(std::future::pending()));
     let session = client
         .selection_start(&SelectionStart {
@@ -1158,6 +1159,75 @@ async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
         matches!(advanced, FrozenReplayStatus::Advanced { revision, reached_initial_target: true, .. } if revision == unrelated.revision)
     );
     assert!(closed.load(Ordering::SeqCst) >= 2);
+
+    let refreshed_session = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity,
+            watermark: unrelated.revision,
+        })
+        .await
+        .unwrap();
+    client
+        .selection_append(&zdirstat::api::SelectionAppend {
+            session: refreshed_session.session.clone(),
+            offset: 0,
+            marks: marks.clone(),
+        })
+        .await
+        .unwrap();
+    let refreshed_summary = client.selection_finish(&refreshed_session).await.unwrap();
+    let refreshed =
+        IndexedEvidence::from_session(temp.path(), &client, &refreshed_session, &refreshed_summary)
+            .await
+            .unwrap();
+    let prior_closes = closed.load(Ordering::SeqCst);
+    assert!(
+        !stream
+            .compare_candidate(&bound_evidence, &bound_evidence, &|| false)
+            .unwrap(),
+        "a candidate from before the replayed revision must not match"
+    );
+    assert!(
+        stream
+            .compare_candidate(&bound_evidence, &refreshed, &|| false)
+            .unwrap()
+    );
+    assert!(closed.load(Ordering::SeqCst) > prior_closes);
+    assert!(
+        !stream
+            .compare_candidate(&evidence, &refreshed, &|| false)
+            .unwrap()
+    );
+    let other_client = Client::new(&format!("http://{address}"), None, None).unwrap();
+    let foreign = IndexedEvidence::from_session(
+        temp.path(),
+        &other_client,
+        &refreshed_session,
+        &refreshed_summary,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !stream
+            .compare_candidate(&bound_evidence, &foreign, &|| false)
+            .unwrap()
+    );
+    let cancelled_proof =
+        FrozenRevisionReplay::new(temp.path(), &bound_evidence, &|| false).unwrap();
+    let (_stop, mut stop_receiver) = tokio::sync::watch::channel(false);
+    let mut cancelled_stream =
+        FrozenReplayStream::connect(cancelled_proof, Arc::new(|| {}), &mut stop_receiver)
+            .await
+            .unwrap();
+    assert!(cancelled_stream.next(&mut stop_receiver).await.is_ok());
+    assert!(
+        cancelled_stream
+            .compare_candidate(&bound_evidence, &refreshed, &|| true)
+            .is_err()
+    );
+    assert!(cancelled_stream.next(&mut stop_receiver).await.is_err());
+    assert!(client.selection_close(&refreshed_session).await.unwrap());
 
     fs::write(folder.join("late.aaa"), b"late inside").unwrap();
     let inside = commit_file_observation(&index, &root, &folder.join("late.aaa"));
