@@ -272,6 +272,14 @@ where
                 "MFT metadata changed during observation",
             ));
         }
+        #[cfg(windows)]
+        if (record.is_sparse || record.is_compressed)
+            && observation.kind == crate::snapshot::EntryKind::File
+        {
+            // The parent and exact link have already been authorized and
+            // verified. Raw NTFS records can still lag filesystem metadata.
+            verify_native_observation(&observation, false)?;
+        }
         (self.verify_volume)()?;
         Ok(observation)
     }
@@ -1392,6 +1400,14 @@ where
 
 #[cfg(windows)]
 fn verify_native_follow_observation(raw: &crate::scan::Observation) -> io::Result<()> {
+    verify_native_observation(raw, true)
+}
+
+#[cfg(windows)]
+fn verify_native_observation(
+    raw: &crate::scan::Observation,
+    require_single_link: bool,
+) -> io::Result<()> {
     use crate::snapshot::{Bytes, EntryKind};
     let (native, issues) = crate::scan::observe_file(&raw.path)?;
     let matching_size = matches!(
@@ -1411,8 +1427,9 @@ fn verify_native_follow_observation(raw: &crate::scan::Observation) -> io::Resul
         || native.kind != EntryKind::File
         || raw.object.is_none()
         || raw.object != native.object
-        || raw.links != Some(1)
-        || native.links != Some(1)
+        || raw.links.is_none()
+        || raw.links != native.links
+        || (require_single_link && raw.links != Some(1))
         || raw.modified_at.is_none()
         || raw.modified_at != native.modified_at
         || !matching_size
@@ -6328,6 +6345,28 @@ mod tests {
                 io::ErrorKind::InvalidData
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_metadata_comparison_preserves_verified_hard_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let alias = temp.path().join("alias");
+        std::fs::write(&first, b"contents").unwrap();
+        std::fs::hard_link(&first, &alias).unwrap();
+        let (mut observation, issues) = crate::scan::observe_file(&first).unwrap();
+        assert!(issues.is_empty());
+        assert_eq!(observation.links, Some(2));
+        verify_native_observation(&observation, false).unwrap();
+        assert!(verify_native_follow_observation(&observation).is_err());
+        observation.bytes.apparent = crate::snapshot::Bytes::Known(0);
+        assert_eq!(
+            verify_native_observation(&observation, false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
     }
 
     #[test]
