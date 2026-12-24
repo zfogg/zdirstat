@@ -163,10 +163,6 @@ impl DirectCandidate {
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "worker policy and pinned selection are independent"
-    )]
     fn observed_impl(
         root: PathBuf,
         max_directories: usize,
