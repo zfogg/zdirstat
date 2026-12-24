@@ -697,16 +697,20 @@ pub(super) fn record_measurements(
 ) -> (EntryKind, ByteSizes, bool) {
     let kind = entry_kind(entry);
     let data = evidence.metadata.map(|metadata| metadata.unnamed_data);
-    let size =
-        if evidence.changed_or_unreadable || (entry.is_reparse_point && kind == EntryKind::File) {
-            None
-        } else {
-            match data {
-                Some(MftFieldState::Present { complete: true }) => Some(entry.real_size),
-                Some(MftFieldState::Absent) => Some(0),
-                _ => None,
-            }
-        };
+    // A directory's native size can include its index allocation. An absent
+    // unnamed $DATA stream does not prove that its native size is zero.
+    let size = if kind == EntryKind::Directory
+        || evidence.changed_or_unreadable
+        || (entry.is_reparse_point && kind == EntryKind::File)
+    {
+        None
+    } else {
+        match data {
+            Some(MftFieldState::Present { complete: true }) => Some(entry.real_size),
+            Some(MftFieldState::Absent) => Some(0),
+            _ => None,
+        }
+    };
     let allocated = if size.is_none() {
         Bytes::Unknown
     } else if entry.is_compressed || entry.is_sparse {
@@ -1301,6 +1305,34 @@ mod tests {
         let native_accounting = NativeSnapshotProvider
             .scan(&accounting, None, |_| ControlFlow::Continue(()))
             .unwrap();
+        assert!(matches!(
+            native_accounting.root().observed_bytes.apparent,
+            Bytes::Known(value) if value > 0
+        ));
+        let directory_object = native_accounting.root().object.unwrap();
+        let directory_mft = first_volume.raw_mft().unwrap();
+        let mut inspector = super::ntfs::MftInspector::new(&directory_mft).unwrap();
+        let directory_entry = inspector
+            .read_reference(
+                &directory_mft,
+                u64::try_from(directory_object.file).unwrap(),
+            )
+            .unwrap();
+        let directory_evidence = inspector.inspect(&directory_entry);
+        let direct = observation(
+            &accounting,
+            &directory_entry,
+            &directory_evidence,
+            directory_object.volume,
+        );
+        let compact =
+            crate::scan::ntfs_compact::Base::from_record(&directory_entry, &directory_evidence)
+                .observation(&accounting, directory_object.volume);
+        for observed in [direct, compact] {
+            assert_eq!(observed.kind, EntryKind::Directory);
+            assert_eq!(observed.bytes.apparent, Bytes::Unknown);
+            assert_eq!(observed.bytes.allocated, Bytes::Unknown);
+        }
         assert_eq!(native_accounting.root().coverage, Coverage::Complete);
         assert!(native_accounting.issues().is_empty());
         let mft_accounting = scan_verified(&accounting, None, 2, |_| ControlFlow::Continue(()))
@@ -1398,23 +1430,39 @@ mod tests {
                 .entries()
                 .find(|entry| entry.path == *path)
                 .unwrap();
-            assert_eq!(
-                (entry.kind, entry.object, entry.observed_bytes.apparent),
-                (expected.0, expected.1, expected.2.apparent),
-                "{}",
-                path.display()
-            );
-            match (entry.observed_bytes.allocated, expected.2.allocated) {
-                // The scoped root uses its native directory observation;
-                // whole-volume MFT records may only supply a lower bound.
-                (Bytes::Partial(actual), Bytes::Known(native))
-                    if entry.kind == EntryKind::Directory =>
-                {
-                    assert!(actual <= native, "{}", path.display());
-                }
-                (actual, expected) => assert_eq!(actual, expected, "{}", path.display()),
+            assert_eq!((entry.kind, entry.object), (expected.0, expected.1));
+            if path == &accounting {
+                // The scoped root is observed through a native handle. The
+                // whole-volume record has no validated directory-index size.
+                assert!(matches!(expected.2.apparent, Bytes::Known(_)));
+                assert_eq!(entry.observed_bytes.apparent, Bytes::Unknown);
+                assert_eq!(entry.observed_bytes.allocated, Bytes::Unknown);
+            } else {
+                assert_eq!(entry.observed_bytes, expected.2, "{}", path.display());
             }
         }
+        let volume_stage = tempfile::tempdir().unwrap();
+        let staged_volume = scan_staged_verified(volume_root, 2, volume_stage.path(), |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        let mut staged_directory = None;
+        staged_volume
+            .stage
+            .visit_nodes(|node| {
+                if node.entry.path == accounting {
+                    staged_directory = Some(node.entry.observed_bytes);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            staged_directory.unwrap(),
+            ByteSizes {
+                apparent: Bytes::Unknown,
+                allocated: Bytes::Unknown,
+            }
+        );
         assert!(
             staged_accounting
                 .issues
