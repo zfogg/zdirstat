@@ -1054,6 +1054,20 @@ mod staged_scan_tests {
         );
         let read = index.read().unwrap();
         assert_eq!(read.completed_scan(&root).unwrap().unwrap().times, times);
+        drop(read);
+        // An earlier no-op update for the same root must not discard the
+        // report from the journal when the writer combines the batch.
+        let batched = index
+            .commit(&[
+                super::Update::changes(root.clone(), commit.revision, Vec::new()),
+                super::Update::completed_initial_walk(root, commit.revision, times),
+            ])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            batched.roots[0].completed_scan.as_ref().unwrap().times,
+            times
+        );
     }
 
     #[test]
