@@ -94,6 +94,28 @@ impl Volume {
         })
     }
 
+    /// Reopen the existing Windows object for a disposable-fixture probe.
+    /// This does not resolve the original drive letter again.
+    #[cfg(all(windows, feature = "fixture-image"))]
+    #[doc(hidden)]
+    pub fn reopen_fixture_object(&self) -> Result<Self, MftError> {
+        use windows::Win32::Storage::FileSystem::ReOpenFile;
+        // SAFETY: the original volume handle is live, the requested access is
+        // read-only, and the returned handle is uniquely owned by Volume.
+        let handle = unsafe {
+            ReOpenFile(
+                self.handle,
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                FILE_FLAG_OVERLAPPED,
+            )
+        }?;
+        Ok(Self {
+            handle,
+            source: self.source.clone(),
+        })
+    }
+
     /// Capture a source that duplicates this open volume, without resolving its
     /// mount point or drive letter again. Each duplicate retains the same OS
     /// file object; raw reads use explicit offsets.
