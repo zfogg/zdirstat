@@ -19,12 +19,12 @@ fn paths() -> &'static Mutex<Vec<PathBuf>> {
     PATHS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-pub(crate) struct InternalDirectory(PathBuf);
+pub(crate) struct InternalDirectory(Vec<PathBuf>);
 
 impl InternalDirectory {
     pub(crate) fn register(path: &Path) -> io::Result<Self> {
-        let path = dunce::canonicalize(path)?;
-        Ok(Self::insert(path))
+        let resolved = dunce::canonicalize(path)?;
+        Ok(Self::insert(resolved, path))
     }
 
     /// Register one known file path, including a sidecar that may not exist
@@ -36,16 +36,33 @@ impl InternalDirectory {
         let name = path.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "internal file has no name")
         })?;
-        Ok(Self::insert(dunce::canonicalize(parent)?.join(name)))
+        Ok(Self::insert(dunce::canonicalize(parent)?.join(name), path))
     }
 
-    fn insert(path: PathBuf) -> Self {
+    fn insert(path: PathBuf, original: &Path) -> Self {
+        let aliases = vec![path];
+        // Temporary paths on Windows may use 8.3 names even though
+        // canonicalization expands them. Watcher events and the temporary
+        // file owner can report either spelling.
+        #[cfg(windows)]
+        let aliases = {
+            let mut aliases = aliases;
+            if original.is_absolute() {
+                let original = dunce::simplified(original).to_path_buf();
+                if !aliases.contains(&original) {
+                    aliases.push(original);
+                }
+            }
+            aliases
+        };
+        #[cfg(not(windows))]
+        let _ = original;
         let mut registered = paths()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        registered.push(path.clone());
+        registered.extend(aliases.iter().cloned());
         HAS_PATHS.store(true, Ordering::Release);
-        Self(path)
+        Self(aliases)
     }
 }
 
@@ -54,8 +71,10 @@ impl Drop for InternalDirectory {
         let mut paths = paths()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(index) = paths.iter().position(|path| path == &self.0) {
-            paths.swap_remove(index);
+        for alias in &self.0 {
+            if let Some(index) = paths.iter().position(|path| path == alias) {
+                paths.swap_remove(index);
+            }
         }
         HAS_PATHS.store(!paths.is_empty(), Ordering::Release);
     }
@@ -96,6 +115,52 @@ pub(crate) fn contains(path: &Path) -> bool {
 mod tests {
     use super::*;
     use std::{fs, ops::ControlFlow};
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_original_spelling_remains_excluded_until_its_last_owner_drops() {
+        let temp = tempfile::tempdir().unwrap();
+        let canonical = temp.path().join("canonical");
+        let original = temp.path().join("original");
+        let first = InternalDirectory::insert(canonical.clone(), &original);
+        let second = InternalDirectory::insert(canonical.clone(), &original);
+        assert!(contains(&canonical.join("child")));
+        assert!(contains(&original.join("child")));
+        assert!(!contains(&temp.path().join("original-other")));
+        drop(first);
+        assert!(contains(&original));
+        drop(second);
+        assert!(!contains(&original));
+        assert!(!contains(&canonical));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_parent_spelling_is_excluded_for_new_sidecar() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("long preview directory name");
+        fs::create_dir(&parent).unwrap();
+        let wide: Vec<u16> = parent.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut output = vec![0u16; 32768];
+        // SAFETY: both buffers are valid and the input is NUL-terminated.
+        let len =
+            unsafe { GetShortPathNameW(wide.as_ptr(), output.as_mut_ptr(), output.len() as u32) }
+                as usize;
+        assert!(len > 0 && len < output.len());
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&output[..len]));
+        let sidecar = short.join("preview.sqlite-wal");
+        let _registration = InternalDirectory::register_file(&sidecar).unwrap();
+        assert!(contains(&sidecar));
+        assert!(contains(
+            &dunce::canonicalize(&parent)
+                .unwrap()
+                .join("preview.sqlite-wal")
+        ));
+        assert!(!contains(&short.join("unrelated")));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
