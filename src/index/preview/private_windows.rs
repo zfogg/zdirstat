@@ -170,14 +170,14 @@ mod tests {
         os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     };
     use windows_sys::Win32::Security::{
-        ACL,
+        ACCESS_DENIED_ACE, ACE_HEADER, ACL,
         Authorization::{
             ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
             SE_FILE_OBJECT, SetSecurityInfo,
         },
-        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, IsWellKnownSid,
+        DACL_SECURITY_INFORMATION, GetAce, GetSecurityDescriptorDacl, IsWellKnownSid,
         OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
-        WinBuiltinAdministratorsSid,
+        WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, WRITE_DAC,
@@ -282,6 +282,47 @@ mod tests {
                 )
             };
             assert_eq!(status, 0);
+            let mut present = 0;
+            let mut defaulted = 0;
+            let mut child_dacl: *mut ACL = ptr::null_mut();
+            // SAFETY: child_descriptor is live and the output pointers are writable.
+            assert_ne!(
+                unsafe {
+                    GetSecurityDescriptorDacl(
+                        child_descriptor,
+                        &mut present,
+                        &mut child_dacl,
+                        &mut defaulted,
+                    )
+                },
+                0
+            );
+            assert_ne!(present, 0);
+            assert!(!child_dacl.is_null());
+            // SAFETY: child_dacl is owned by child_descriptor and remains live.
+            let count = unsafe { (*child_dacl).AceCount };
+            let mut denied_owner_rights = false;
+            for number in 0..u32::from(count) {
+                let mut raw = ptr::null_mut();
+                // SAFETY: number is within the returned ACL and raw is writable.
+                assert_ne!(unsafe { GetAce(child_dacl, number, &mut raw) }, 0);
+                // SAFETY: GetAce returned an entry in the live ACL.
+                let header = unsafe { &*(raw.cast::<ACE_HEADER>()) };
+                if header.AceType == 1 {
+                    // SAFETY: type 1 is ACCESS_DENIED_ACE and its SID begins at SidStart.
+                    let ace = unsafe { &*(raw.cast::<ACCESS_DENIED_ACE>()) };
+                    let sid = ptr::addr_of!(ace.SidStart).cast_mut().cast();
+                    if unsafe { IsWellKnownSid(sid, WinCreatorOwnerRightsSid) } != 0
+                        && ace.Mask & 0x000c_0000 == 0x000c_0000
+                    {
+                        denied_owner_rights = true;
+                    }
+                }
+            }
+            assert!(
+                denied_owner_rights,
+                "descendant must deny WRITE_DAC and WRITE_OWNER to its owner"
+            );
             let mut child_text = ptr::null_mut();
             let mut child_length = 0;
             let converted = unsafe {
