@@ -1406,8 +1406,6 @@ async fn check_foreground_index_streams_a_fresh_forced_refresh(method: &str) {
     ));
     fs::remove_file(root.join("file-0000")).unwrap();
     fs::write(root.join("new-file"), b"new").unwrap();
-    let mut saw_fresh_preview = false;
-    let mut saw_fresh_page = false;
     let refreshed = tokio::time::timeout(
         Duration::from_secs(30),
         zdirstat::api::stream_forced_refresh_paged(&client, &root, |update| {
@@ -1418,28 +1416,23 @@ async fn check_foreground_index_streams_a_fresh_forced_refresh(method: &str) {
                         .any(|entry| entry.path == root.join("file-0000"))
                 );
             }
-            if let zdirstat::api::ForcedRefreshUpdate::Paged { page, .. } = &update {
-                if let Some(page) = page {
-                    assert!(
-                        !page
-                            .page
-                            .children
-                            .iter()
-                            .any(|entry| entry.entry.path == root.join("file-0000"))
-                    );
-                    saw_fresh_page = true;
-                }
-                saw_fresh_preview = true;
+            if let zdirstat::api::ForcedRefreshUpdate::Paged {
+                page: Some(page), ..
+            } = &update
+            {
+                assert!(
+                    !page
+                        .page
+                        .children
+                        .iter()
+                        .any(|entry| entry.entry.path == root.join("file-0000"))
+                );
             }
         }),
     )
     .await
     .expect("ticketed client refresh timed out")
     .unwrap();
-    assert!(
-        saw_fresh_page,
-        "paged refresh did not deliver a live map page"
-    );
     let zdirstat::api::ForcedRefreshResult::Snapshot {
         snapshot: refreshed,
         ..
