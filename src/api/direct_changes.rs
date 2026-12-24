@@ -104,6 +104,7 @@ impl PendingChanges {
             || (matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
                 && event.paths.len() != 2)
         {
+            eprintln!("zdirstat: direct MFT change hints discarded: ambiguous notification");
             *state = None;
             return;
         }
@@ -126,6 +127,9 @@ impl PendingChanges {
                     .components()
                     .any(|part| matches!(part, std::path::Component::ParentDir))
             {
+                eprintln!(
+                    "zdirstat: direct MFT change hints discarded: notification path outside the watched scope"
+                );
                 *state = None;
                 return;
             }
@@ -134,6 +138,7 @@ impl PendingChanges {
                 if hints.paths.len().saturating_add(hints.directories.len()) >= MAX_PRIORITY_PATHS
                     || size > MAX_PRIORITY_BYTES.saturating_sub(*bytes)
                 {
+                    eprintln!("zdirstat: direct MFT change hints discarded: path limit exceeded");
                     *state = None;
                     return;
                 }
@@ -148,6 +153,9 @@ impl PendingChanges {
                 if hints.paths.len().saturating_add(hints.directories.len()) >= MAX_PRIORITY_PATHS
                     || size > MAX_PRIORITY_BYTES.saturating_sub(*bytes)
                 {
+                    eprintln!(
+                        "zdirstat: direct MFT change hints discarded: ancestor limit exceeded"
+                    );
                     *state = None;
                     return;
                 }
