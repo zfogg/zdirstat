@@ -21,8 +21,9 @@ use windows_sys::{
         },
         Security::PSECURITY_DESCRIPTOR,
         Storage::FileSystem::{
-            DELETE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            FILE_TRAVERSE, SYNCHRONIZE,
+            DELETE, FILE_DISPOSITION_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FileDispositionInfo, SYNCHRONIZE,
+            SetFileInformationByHandle,
         },
         System::IO::IO_STATUS_BLOCK,
     },
@@ -103,6 +104,27 @@ fn create(parent: &File, name: &str, descriptor: PSECURITY_DESCRIPTOR) -> io::Re
     Ok(file)
 }
 
+/// Mark the object named by the retained handle for deletion. This deliberately
+/// does not enable POSIX unlink semantics: the name must remain unavailable
+/// until the pin is closed. Callers must already have removed all children.
+fn mark_delete(directory: &File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: directory is a live handle opened with DELETE access, and the
+    // structure has the layout and lifetime required by this information class.
+    if unsafe {
+        SetFileInformationByHandle(
+            directory.as_raw_handle(),
+            FileDispositionInfo,
+            ptr::addr_of!(disposition).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn invalid_name() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -114,11 +136,20 @@ fn invalid_name() -> io::Error {
 fn creation_is_exclusive_and_handle_blocks_replacement() {
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL,
+        FILE_ADD_SUBDIRECTORY, FILE_DELETE_CHILD, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+        READ_CONTROL,
     };
     let temporary = tempfile::tempdir().unwrap();
     let parent = OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_ADD_SUBDIRECTORY | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(temporary.path())
+        .unwrap();
+    // Keep a separate parent handle with DELETE_CHILD from before creation,
+    // as an attacker who retained access to the staging parent could do.
+    let attacker_parent = OpenOptions::new()
+        .access_mode(FILE_TRAVERSE | FILE_DELETE_CHILD | FILE_ADD_SUBDIRECTORY)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(temporary.path())
@@ -154,9 +185,108 @@ fn creation_is_exclusive_and_handle_blocks_replacement() {
         create(&parent, name, ptr::null_mut()).unwrap_err().kind(),
         io::ErrorKind::AlreadyExists
     );
+    // Use the pre-held parent handle for a relative DELETE open, rather than
+    // relying only on path-based operations by the same test process.
+    let mut wide: Vec<u16> = name.encode_utf16().collect();
+    let name_bytes = (wide.len() * 2) as u16;
+    let relative_name = UNICODE_STRING {
+        Length: name_bytes,
+        MaximumLength: name_bytes,
+        Buffer: wide.as_mut_ptr(),
+    };
+    let relative_attributes = OBJECT_ATTRIBUTES {
+        Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: attacker_parent.as_raw_handle(),
+        ObjectName: &relative_name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        SecurityDescriptor: ptr::null(),
+        SecurityQualityOfService: ptr::null(),
+    };
+    let mut relative_handle = ptr::null_mut();
+    let mut relative_status = IO_STATUS_BLOCK::default();
+    // SAFETY: the parent, component and output buffers live for this
+    // synchronous open. A pending result aborts before they are released.
+    let status = unsafe {
+        NtCreateFile(
+            &mut relative_handle,
+            DELETE | FILE_TRAVERSE | SYNCHRONIZE,
+            &relative_attributes,
+            &mut relative_status,
+            ptr::null(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            windows_sys::Wdk::Storage::FileSystem::FILE_OPEN,
+            FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            ptr::null(),
+            0,
+        )
+    };
+    if status == 0x103 {
+        std::process::abort();
+    }
+    if !relative_handle.is_null() {
+        // SAFETY: a non-null output handle is owned by the test.
+        unsafe { CloseHandle(relative_handle) };
+    }
+    assert!(
+        status < 0,
+        "relative delete open unexpectedly succeeded: {status:#x}"
+    );
+    // SAFETY: Windows maps the returned NTSTATUS to a Win32 error.
+    assert_eq!(unsafe { RtlNtStatusToDosError(status) }, 32);
+    let attacker_delete = OpenOptions::new()
+        .access_mode(DELETE | FILE_TRAVERSE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&path)
+        .unwrap_err();
+    assert_eq!(attacker_delete.raw_os_error(), Some(32));
     assert!(std::fs::rename(&path, &moved).is_err());
     assert!(std::fs::remove_dir(&path).is_err());
     drop(child);
     std::fs::rename(&path, &moved).unwrap();
     std::fs::remove_dir(&moved).unwrap();
+    drop(attacker_parent);
+}
+
+#[test]
+fn handle_deletion_rejects_nonempty_directory_and_keeps_name_pinned() {
+    use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL,
+    };
+    let temporary = tempfile::tempdir().unwrap();
+    let parent = OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_ADD_SUBDIRECTORY | READ_CONTROL)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(temporary.path())
+        .unwrap();
+    let name = ".zdirstat-preview-fedcba9876543210fedcba9876543210";
+    let path = temporary.path().join(name);
+    let child = create(&parent, name, ptr::null_mut()).unwrap();
+    let content = path.join("sidecar");
+    std::fs::write(&content, b"fixture").unwrap();
+    assert!(
+        mark_delete(&child).is_err(),
+        "nonempty directory was marked for deletion"
+    );
+    assert_eq!(std::fs::read(&content).unwrap(), b"fixture");
+    std::fs::remove_file(&content).unwrap();
+    mark_delete(&child).unwrap();
+    assert!(
+        create(&parent, name, ptr::null_mut()).is_err(),
+        "name was reusable while pin remained open"
+    );
+    drop(child);
+    assert!(
+        !path.exists(),
+        "marked directory remained after closing its last handle"
+    );
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("replacement"), b"preserved").unwrap();
+    assert_eq!(
+        std::fs::read(path.join("replacement")).unwrap(),
+        b"preserved"
+    );
 }
