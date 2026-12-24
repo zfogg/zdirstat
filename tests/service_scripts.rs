@@ -649,6 +649,9 @@ function Assert-AdminOnlyInstallPath([string] $Path, [bool] $File = $false) {
     $script:checked += $Path
     if ($Path -eq $script:untrusted) { throw 'untrusted file' }
 }
+function New-AdminOnlyFile([string] $Path) {
+    [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+}
 $systemProfile = Join-Path $env:ZDIRSTAT_TEST_ROOT 'protected'
 [IO.Directory]::CreateDirectory($systemProfile) | Out-Null
 $fallback = Join-Path $env:ZDIRSTAT_TEST_ROOT 'fallback.exe'
@@ -686,6 +689,92 @@ if ((Get-ControlExecutable) -ne $fallback) { throw 'User fallback changed' }
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_protected_installer_creates_objects_with_explicit_security() {
+    let temporary = tempfile::tempdir().unwrap();
+    let permissions =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/permissions.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+. $env:ZDIRSTAT_PERMISSIONS_SCRIPT
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+foreach ($name in @('Get-BinaryHash', 'Copy-VerifiedConfig', 'Copy-VerifiedExecutable', 'Install-ExecutableAtomically', 'Replace-InstalledExecutable')) {
+    $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    if (!$function) { throw "Missing function: $name" }
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+foreach ($directory in @($true, $false)) {
+    $acl = New-AdminOnlySecurity $directory
+    Assert-AdminOnlyInstallAcl $acl 'fixture' $true
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544') { throw 'Wrong owner' }
+}
+# The test is unelevated: exercise the real creation methods with the current
+# user standing in for Administrators, without relaxing production security.
+function New-AdminOnlySecurity([bool] $Directory) {
+    $acl = if ($Directory) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl.SetOwner($sid)
+    $acl.SetAccessRuleProtection($true, $false)
+    $inheritance = if ($Directory) { [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit' } else { [Security.AccessControl.InheritanceFlags]::None }
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::FullControl, $inheritance, [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
+    return $acl
+}
+function Assert-AdminOnlyInstallPath([string] $Path, [bool] $File = $false) {
+    if ([IO.Path]::GetFileName($Path) -eq 'untrusted') { throw 'Untrusted fixture path' }
+    if (!(Test-Path -LiteralPath $Path)) { throw 'Missing fixture path' }
+}
+$nested = Join-Path $env:ZDIRSTAT_TEST_ROOT 'nested\child'
+Ensure-AdminOnlyDirectory $nested
+if (!(Test-Path -LiteralPath $nested -PathType Container)) { throw 'Directory was not created' }
+$destination = Join-Path $nested 'service.exe'
+$file = New-AdminOnlyFile $destination
+try { $file.WriteByte(42) } finally { $file.Dispose() }
+$failed = $false
+try { $file = New-AdminOnlyFile $destination; $file.Dispose() } catch { $failed = $true }
+if (!$failed -or [IO.File]::ReadAllBytes($destination)[0] -ne 42) { throw 'Existing file was overwritten' }
+$source = Join-Path $env:ZDIRSTAT_TEST_ROOT 'source'
+[IO.File]::WriteAllText($source, 'verified data')
+$digest = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $source))).Replace('-', '')
+$binaryCopy = Copy-VerifiedExecutable $source $nested $digest (Get-Item $source).Length $true
+$configCopy = Copy-VerifiedConfig $source $nested $digest $true
+if ([IO.File]::ReadAllText($binaryCopy) -ne 'verified data' -or [IO.File]::ReadAllText($configCopy) -ne 'verified data') { throw 'Protected copies differ' }
+$installed = Join-Path $nested 'installed.exe'
+Install-ExecutableAtomically $source $installed (Join-Path $nested 'temporary') (Join-Path $nested 'backup') (Get-BinaryHash $source) $true
+if ([IO.File]::ReadAllText($installed) -ne 'verified data') { throw 'Protected installation differs' }
+[IO.File]::WriteAllText($source, 'replacement')
+Install-ExecutableAtomically $source $installed (Join-Path $nested 'temporary') (Join-Path $nested 'backup') (Get-BinaryHash $source) $true
+if ([IO.File]::ReadAllText($installed) -ne 'replacement') { throw 'Protected replacement differs' }
+$untrusted = Join-Path $env:ZDIRSTAT_TEST_ROOT 'untrusted'
+[void] [IO.Directory]::CreateDirectory($untrusted)
+$failed = $false
+try { Ensure-AdminOnlyDirectory (Join-Path $untrusted 'child') } catch { $failed = $true }
+if (!$failed -or (Test-Path -LiteralPath (Join-Path $untrusted 'child'))) { throw 'Created below an untrusted parent' }
+"#;
+    for shell in ["powershell.exe", "pwsh.exe"] {
+        let root = temporary.path().join(shell);
+        fs::create_dir(&root).unwrap();
+        let result = Command::new(shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", check])
+            .env("ZDIRSTAT_PERMISSIONS_SCRIPT", &permissions)
+            .env(
+                "ZDIRSTAT_SERVICE_SCRIPT",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("service/windows/service.ps1"),
+            )
+            .env("ZDIRSTAT_TEST_ROOT", root)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
 
 #[cfg(windows)]
