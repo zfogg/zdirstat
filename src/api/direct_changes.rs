@@ -343,8 +343,13 @@ fn journal_poll_once(
         Ok(caught_up) => caught_up,
         Err(error) => {
             if !stopped.load(Ordering::Acquire) {
+                let detail = match error.to_string().as_str() {
+                    "cannot resolve journal entry" => "unresolved journal entry",
+                    "unsupported journal change reason" => "unsupported journal change reason",
+                    _ => "journal read or translation error",
+                };
                 eprintln!(
-                    "zdirstat: NTFS journal hint polling failed (kind: {:?}, OS code: {:?}); invalidating the provisional view",
+                    "zdirstat: NTFS journal hint polling failed ({detail}; kind: {:?}, OS code: {:?}); invalidating the provisional view",
                     error.kind(),
                     error.raw_os_error()
                 );
