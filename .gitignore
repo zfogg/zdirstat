@@ -1,2 +1,5 @@
 /target/
 /.sqlc/
+
+# Local service configuration
+/.env
