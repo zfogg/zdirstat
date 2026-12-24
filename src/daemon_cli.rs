@@ -2033,14 +2033,14 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn background_restarts_after_refresh_subscriber_disconnects() {
+    async fn background_continues_after_refresh_subscriber_disconnects() {
         use std::{
             io,
             ops::ControlFlow,
             path::PathBuf,
             sync::{
                 Arc,
-                atomic::{AtomicUsize, Ordering},
+                atomic::{AtomicBool, AtomicUsize, Ordering},
             },
             time::Duration,
         };
@@ -2052,6 +2052,8 @@ mod tests {
             root: PathBuf,
             sent: bool,
             scans: Arc<AtomicUsize>,
+            hold_completion: bool,
+            release: Arc<AtomicBool>,
         }
         impl DirectQuery for Source {
             fn verify(&self) -> io::Result<()> {
@@ -2071,9 +2073,15 @@ mod tests {
                 &mut self,
                 _: usize,
                 _: usize,
-                _: &mut dyn FnMut() -> ControlFlow<()>,
+                cancelled: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<zdirstat::index::IndexedEntry>>> {
                 if self.sent {
+                    while self.hold_completion && !self.release.load(Ordering::Acquire) {
+                        if cancelled().is_break() {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                     return Ok(None);
                 }
                 self.sent = true;
@@ -2118,21 +2126,33 @@ mod tests {
         let api = api::Api::new(index.clone(), Arc::new(super::ManagedRefresh(walk))).unwrap();
         let starts = Arc::new(AtomicUsize::new(0));
         let scans = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _release_on_drop = ReleaseOnDrop(release.clone());
         let supervisor =
             api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
                 let root = root.clone();
                 let starts = starts.clone();
                 let scans = scans.clone();
+                let release = release.clone();
                 move || {
-                    starts.fetch_add(1, Ordering::AcqRel);
+                    let hold_completion = starts.fetch_add(1, Ordering::AcqRel) == 1;
                     let root = root.clone();
                     let scans = scans.clone();
+                    let release = release.clone();
                     api::direct_mft::spawn_direct_worker(2, move |requests| {
                         api::direct_mft::serve_direct_requests(
                             &mut Source {
                                 root,
                                 sent: false,
                                 scans,
+                                hold_completion,
+                                release,
                             },
                             requests,
                         );
@@ -2200,13 +2220,14 @@ mod tests {
             api::direct_live::DirectLiveEvent::Batch { .. }
         ));
         drop(stream);
+        release.store(true, Ordering::Release);
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let roots = client.direct_mft_roots().await.unwrap();
                 if roots
                     .first()
-                    .is_some_and(|source| source.instance != second)
-                    && scans.load(Ordering::Acquire) >= 3
+                    .is_some_and(|source| source.instance == second)
+                    && scans.load(Ordering::Acquire) >= 2
                     && client
                         .status()
                         .await
@@ -2221,8 +2242,8 @@ mod tests {
             }
         })
         .await
-        .expect("background traversal did not restart after refresh disconnect");
-        assert!(starts.load(Ordering::Acquire) >= 3);
+        .expect("background traversal did not finish after refresh disconnect");
+        assert_eq!(starts.load(Ordering::Acquire), 2);
         assert!(index.read().unwrap().roots().unwrap().is_empty());
         stop.send(true).unwrap();
         assert!(monitor.await.unwrap().is_none());

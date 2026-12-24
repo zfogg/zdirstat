@@ -102,6 +102,11 @@ pub struct DirectLiveHub {
 type Observer = Arc<dyn Fn(&DirectLiveEvent) + Send + Sync>;
 
 impl DirectLiveHub {
+    #[cfg(test)]
+    pub(crate) fn receiver_count(&self) -> usize {
+        self.events.receiver_count()
+    }
+
     pub(crate) fn initial_finished(&self) -> bool {
         matches!(
             self.terminal.borrow().as_deref(),

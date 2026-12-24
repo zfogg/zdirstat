@@ -5486,8 +5486,22 @@ mod tests {
             assert!(api.start_background_direct(&root, &replacement).unwrap());
             assert!(api.start_background_direct(&root, &replacement).unwrap());
         }
+        let receiver_count = || {
+            let roots = api.inner.direct.lock().unwrap();
+            let backend = roots.get(&root).unwrap();
+            assert_eq!(backend.instance, replacement);
+            let live = backend.live.lock().unwrap();
+            live.as_ref().unwrap().receiver_count()
+        };
+        assert_eq!(receiver_count(), 2, "background and requesting client");
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        timeout(Duration::from_secs(3), async {
+            while receiver_count() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server did not release the disconnected client receiver");
         release.store(true, Ordering::Release);
         timeout(Duration::from_secs(3), async {
             loop {
