@@ -1571,6 +1571,7 @@ mod tests {
             super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut None).unwrap();
         let old_observation =
             observation(&sparse_path, &old.entry, &old_evidence, first_object.volume);
+        verify_windows_file_freshness(&first_pinned, &old_observation).unwrap();
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&sparse_alias)
@@ -1585,7 +1586,12 @@ mod tests {
             std::fs::metadata(&sparse_path).unwrap().len(),
             4 * 1024 * 1024 + 1
         );
-        assert!(verify_windows_file_freshness(&first_pinned, &old_observation).is_err());
+        assert_eq!(
+            verify_windows_file_freshness(&first_pinned, &old_observation)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
         let mut inspector = None;
         if let Err(error) =
             super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector)
