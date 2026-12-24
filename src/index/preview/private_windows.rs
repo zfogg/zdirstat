@@ -197,6 +197,13 @@ mod tests {
     #[test]
     fn preview_directory_has_private_inheritable_acl_and_is_removed() {
         let parent = fixture();
+        // Distinguish inability to add any child from failure to create one
+        // with the explicit protected security descriptor below.
+        let control = parent.path().join("ordinary-child-control");
+        let guard = parent::pin(parent.path()).unwrap();
+        std::fs::create_dir(&control).expect("ordinary child creation in protected parent");
+        std::fs::remove_dir(&control).unwrap();
+        drop(guard);
         let private = PrivateDirectory::create(parent.path()).unwrap();
         let path = private.path().to_owned();
         let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
