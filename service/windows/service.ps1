@@ -44,6 +44,50 @@ function Ensure-Directory([string] $Path) {
     }
 }
 
+function Replace-InstalledExecutable([string] $Temporary, [string] $Destination, [string] $Backup) {
+    [IO.File]::Replace($Temporary, $Destination, $Backup)
+}
+
+# A name collision must not delete a file this invocation did not create.
+# As with the rest of installation, the destination directory must be trusted.
+function Install-ExecutableAtomically([string] $Source, [string] $Destination, [string] $Temporary, [string] $Backup) {
+    $temporaryCreated = $false
+    $backupCreated = $false
+    $replacementAttempted = $false
+    $replacementCompleted = $false
+    try {
+        $sourceStream = [IO.File]::Open($Source, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+        try {
+            $temporaryStream = [IO.File]::Open($Temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $temporaryCreated = $true
+            try { $sourceStream.CopyTo($temporaryStream) } finally { $temporaryStream.Dispose() }
+        } finally { $sourceStream.Dispose() }
+        if (Test-Path -LiteralPath $Destination) {
+            $backupStream = [IO.File]::Open($Backup, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $backupCreated = $true
+            $backupStream.Dispose()
+            $replacementAttempted = $true
+            try {
+                Replace-InstalledExecutable $Temporary $Destination $Backup
+            } catch {
+                throw "Executable replacement failed; preserve '$Temporary' and '$Backup' for recovery: $($_.Exception.Message)"
+            }
+            $replacementCompleted = $true
+            $temporaryCreated = $false
+        } else {
+            [IO.File]::Move($Temporary, $Destination)
+            $temporaryCreated = $false
+        }
+    } finally {
+        # ReplaceFile can fail after moving the old destination to Backup.
+        # Preserve both names when replacement was attempted but failed.
+        if (!$replacementAttempted -or $replacementCompleted) {
+            if ($temporaryCreated -and (Test-Path -LiteralPath $Temporary)) { Remove-Item -LiteralPath $Temporary }
+            if ($backupCreated -and (Test-Path -LiteralPath $Backup)) { Remove-Item -LiteralPath $Backup }
+        }
+    }
+}
+
 function Assert-RegularFile([string] $Path) {
     if ((Test-Path -LiteralPath $Path) -and
         ((Get-Item -LiteralPath $Path -Force).Attributes -band ([IO.FileAttributes]::ReparsePoint -bor [IO.FileAttributes]::Directory))) {
@@ -406,17 +450,7 @@ try {
                 }
                 $temporary = Join-Path $program ([IO.Path]::GetRandomFileName())
                 $backup = Join-Path $program ([IO.Path]::GetRandomFileName())
-                try {
-                    [IO.File]::Copy($source, $temporary)
-                    if (Test-Path -LiteralPath $executable) {
-                        [IO.File]::Replace($temporary, $executable, $backup)
-                    } else {
-                        [IO.File]::Move($temporary, $executable)
-                    }
-                } finally {
-                    if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
-                    if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup }
-                }
+                Install-ExecutableAtomically $source $executable $temporary $backup
             }
             if ($scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))) {
                 Assert-AdminOnlyInstallPath $executable $true

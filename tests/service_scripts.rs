@@ -111,6 +111,71 @@ fn system_service_rejects_user_writable_executable_directory() {
 
 #[cfg(windows)]
 #[test]
+fn windows_executable_install_preserves_colliding_files() {
+    let temporary = tempfile::tempdir().unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+$function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Install-ExecutableAtomically' }, $true)
+if (!$function) { throw 'Installer function not found' }
+. ([scriptblock]::Create($function.Extent.Text))
+$replace = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Replace-InstalledExecutable' }, $true)
+if (!$replace) { throw 'Replacement function not found' }
+. ([scriptblock]::Create($replace.Extent.Text))
+$source = Join-Path $env:ZDIRSTAT_TEST_ROOT 'source'
+$destination = Join-Path $env:ZDIRSTAT_TEST_ROOT 'installed'
+$temporary = Join-Path $env:ZDIRSTAT_TEST_ROOT 'temporary'
+$backup = Join-Path $env:ZDIRSTAT_TEST_ROOT 'backup'
+[IO.File]::WriteAllText($source, 'new')
+[IO.File]::WriteAllText($destination, 'old')
+[IO.File]::WriteAllText($temporary, 'other temporary')
+[IO.File]::WriteAllText($backup, 'other backup')
+$failed = $false
+try { Install-ExecutableAtomically $source $destination $temporary $backup } catch { $failed = $true }
+if (!$failed -or [IO.File]::ReadAllText($temporary) -ne 'other temporary' -or [IO.File]::ReadAllText($backup) -ne 'other backup' -or [IO.File]::ReadAllText($destination) -ne 'old') { throw 'Temporary collision changed existing files' }
+[IO.File]::Delete($temporary)
+$failed = $false
+try { Install-ExecutableAtomically $source $destination $temporary $backup } catch { $failed = $true }
+if (!$failed -or [IO.File]::Exists($temporary) -or [IO.File]::ReadAllText($backup) -ne 'other backup' -or [IO.File]::ReadAllText($destination) -ne 'old') { throw 'Backup collision changed existing files' }
+[IO.File]::Delete($backup)
+Install-ExecutableAtomically $source $destination $temporary $backup
+if ([IO.File]::ReadAllText($destination) -ne 'new' -or [IO.File]::Exists($temporary) -or [IO.File]::Exists($backup)) { throw 'Replacement failed' }
+[IO.File]::Delete($destination)
+Install-ExecutableAtomically $source $destination $temporary $backup
+if ([IO.File]::ReadAllText($destination) -ne 'new' -or [IO.File]::Exists($temporary) -or [IO.File]::Exists($backup)) { throw 'Initial install failed' }
+[IO.File]::WriteAllText($destination, 'old original')
+function Replace-InstalledExecutable([string] $Temporary, [string] $Destination, [string] $Backup) {
+    [IO.File]::Delete($Backup)
+    [IO.File]::Move($Destination, $Backup)
+    throw 'Simulated replacement failure after moving the original'
+}
+$failed = $false
+try { Install-ExecutableAtomically $source $destination $temporary $backup } catch { $failed = $true }
+if (!$failed -or [IO.File]::Exists($destination) -or [IO.File]::ReadAllText($backup) -ne 'old original' -or [IO.File]::ReadAllText($temporary) -ne 'new') { throw 'Replacement failure lost recovery files' }
+"#;
+    for shell in ["powershell.exe", "pwsh.exe"] {
+        let root = temporary.path().join(shell);
+        fs::create_dir(&root).unwrap();
+        let result = Command::new(shell)
+            .args(["-NoProfile", "-Command", check])
+            .env("ZDIRSTAT_SERVICE_SCRIPT", &script)
+            .env("ZDIRSTAT_TEST_ROOT", &root)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[cfg(windows)]
+#[test]
 fn standard_program_files_passes_system_service_acl_preflight() {
     let permissions =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/permissions.ps1");
