@@ -1,5 +1,6 @@
 //! Bounded directory replays for the provisional direct-MFT map.
 use std::{
+    collections::HashMap,
     future::Future,
     io,
     path::{Path, PathBuf},
@@ -481,13 +482,21 @@ impl FreshStream {
 struct FreshSelection {
     service: api::DirectDirectoryHandle,
     scope: PathBuf,
+    ancestors: HashMap<PathBuf, crate::snapshot::EntryId>,
     handle: Option<api::DirectDirectoryHandle>,
     stream: Option<FreshStream>,
 }
 
 impl FreshSelection {
     fn new(service: api::DirectDirectoryHandle, scope: PathBuf) -> Result<Self, api::Error> {
-        if service.id.0 != 1 || service.path != service.root || !scope.starts_with(&service.root) {
+        if service.id.0 != 1
+            || service.path != service.root
+            || !service.root.is_absolute()
+            || !scope.starts_with(&service.root)
+            || scope
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
             return Err(api::Error::DirectResnapshot);
         }
         let handle = (scope == service.root).then(|| service.clone());
@@ -495,9 +504,11 @@ impl FreshSelection {
             .as_ref()
             .map(|handle| FreshStream::new(handle, scope.clone()))
             .transpose()?;
+        let ancestors = HashMap::from([(service.root.clone(), service.id)]);
         Ok(Self {
             service,
             scope,
+            ancestors,
             handle,
             stream,
         })
@@ -507,9 +518,37 @@ impl FreshSelection {
         &mut self,
         entries: Vec<IndexedEntry>,
         cancelled: &dyn Fn() -> bool,
-    ) -> Result<u64, api::Error> {
+    ) -> Result<(u64, Vec<IndexedEntry>), api::Error> {
         let mut scoped = Vec::new();
         for indexed in entries {
+            if indexed.entry.path != self.service.root
+                && self.scope.starts_with(&indexed.entry.path)
+            {
+                let parent_path = indexed
+                    .entry
+                    .path
+                    .parent()
+                    .ok_or(api::Error::DirectResnapshot)?;
+                let expected_parent = self
+                    .ancestors
+                    .get(parent_path)
+                    .copied()
+                    .ok_or(api::Error::DirectResnapshot)?;
+                if indexed.entry.kind != EntryKind::Directory
+                    || indexed.entry.parent != Some(expected_parent)
+                    || indexed.entry.id == expected_parent
+                    || indexed.entry.stale
+                    || indexed.entry.coverage == Coverage::Complete
+                    || indexed.direct_coverage == Coverage::Complete
+                    || self.ancestors.values().any(|id| *id == indexed.entry.id)
+                    || self
+                        .ancestors
+                        .insert(indexed.entry.path.clone(), indexed.entry.id)
+                        .is_some()
+                {
+                    return Err(api::Error::DirectResnapshot);
+                }
+            }
             if indexed.entry.path == self.scope {
                 if self.handle.is_some() || indexed.entry.kind != EntryKind::Directory {
                     return Err(api::Error::DirectResnapshot);
@@ -533,7 +572,10 @@ impl FreshSelection {
         if let Some(stream) = &mut self.stream {
             stream.ingest(&scoped, cancelled)?;
         }
-        Ok(self.stream.as_ref().map_or(0, |stream| stream.files))
+        Ok((
+            self.stream.as_ref().map_or(0, |stream| stream.files),
+            scoped,
+        ))
     }
 
     fn finish(self) -> Result<(api::DirectDirectoryHandle, FreshStream), api::Error> {
@@ -650,14 +692,8 @@ fn layout_direct_fresh_inner(
         continuity: stream.continuity(),
     };
     let mut selection = FreshSelection::new(service_handle, scope.clone())?;
-    let mut preview = if publish.is_some() {
-        Some(api::direct_preview::DirectPreview::new(
-            root.clone(),
-            scope.clone(),
-        )?)
-    } else {
-        None
-    };
+    let preview_enabled = publish.is_some();
+    let mut preview = None;
     let mut preview_gate = TimedGate::new(
         std::time::Duration::from_millis(500),
         std::time::Instant::now(),
@@ -665,14 +701,27 @@ fn layout_direct_fresh_inner(
     let mut paged_preview = false;
     loop {
         match runtime.block_on(cancellable(&user_cancelled, stream.recv()))? {
-            DirectLiveEvent::Batch {
-                entries,
-                directories,
-                ..
-            } => {
+            DirectLiveEvent::Batch { entries, .. } => {
+                let (files, scoped) = selection.ingest(entries, &user_cancelled)?;
+                let mut started_preview = false;
+                if preview_enabled
+                    && preview.is_none()
+                    && let Some(handle) = &selection.handle
+                {
+                    preview = Some(api::direct_preview::DirectPreview::new_at(
+                        scope.clone(),
+                        scope.clone(),
+                        handle.id,
+                    )?);
+                    started_preview = true;
+                }
                 if let Some(current) = preview.as_mut() {
-                    current.ingest(&entries, &directories)?;
-                    preview_gate.changed();
+                    // Directory progress is advisory; totals are derived from
+                    // scoped observations, never from siblings outside scope.
+                    current.ingest(&scoped, &[])?;
+                    if started_preview || !scoped.is_empty() {
+                        preview_gate.changed();
+                    }
                     if preview_gate.take_ready(std::time::Instant::now()) {
                         let snapshot = if paged_preview {
                             None
@@ -732,7 +781,6 @@ fn layout_direct_fresh_inner(
                         }
                     }
                 }
-                let files = selection.ingest(entries, &user_cancelled)?;
                 progress.report(LoadingProgress {
                     kind: LoadingKind::Files,
                     completed: files,
@@ -1031,15 +1079,38 @@ mod tests {
             missing_parent.ingest(vec![inside.clone()], &|| false),
             Err(api::Error::DirectResnapshot)
         ));
+        let mut forged_parent = FreshSelection::new(service.clone(), scope.clone()).unwrap();
+        let mut forged_directory = directory.clone();
+        forged_directory.entry.parent = Some(EntryId(99));
+        assert!(matches!(
+            forged_parent.ingest(vec![forged_directory], &|| false),
+            Err(api::Error::DirectResnapshot)
+        ));
         let mut selection = FreshSelection::new(service, scope.clone()).unwrap();
-        assert_eq!(
-            selection
-                .ingest(vec![outside.clone(), directory, inside], &|| false)
-                .unwrap(),
-            1
-        );
+        let (files, scoped) = selection
+            .ingest(vec![outside.clone(), directory, inside], &|| false)
+            .unwrap();
+        assert_eq!(files, 1);
         let (handle, fresh) = selection.finish().unwrap();
         assert_eq!(handle.id, EntryId(2));
+        let mut preview =
+            api::direct_preview::DirectPreview::new_at(scope.clone(), scope.clone(), handle.id)
+                .unwrap();
+        preview.ingest(&scoped, &[]).unwrap();
+        let provisional = preview.snapshot().unwrap();
+        assert_eq!(
+            provisional
+                .entries()
+                .filter(|entry| entry.kind == EntryKind::File)
+                .count(),
+            1
+        );
+        assert!(
+            provisional
+                .entries()
+                .all(|entry| entry.path.starts_with(&scope))
+        );
+        assert_eq!(provisional.root().subtree_bytes.apparent, Bytes::Partial(7));
         assert!(fresh.totals.finish_batch(256).unwrap());
         let generation = fresh.totals.settled_generation().unwrap();
         let root = fresh
