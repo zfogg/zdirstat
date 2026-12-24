@@ -503,10 +503,55 @@ pub(crate) struct PinnedScopedIndex {
     root: PathBuf,
     requested_root: PathBuf,
     retained_root: std::fs::File,
+    selection: Option<std::sync::Arc<DirectRootSelection>>,
     object: ObjectId,
     reference: u64,
     record_capacity: u64,
     pinned: ntfs_mft::volume::PinnedVolumeSource,
+}
+
+#[cfg(windows)]
+pub(crate) struct DirectRootSelection {
+    requested: PathBuf,
+    root: PathBuf,
+    retained: std::fs::File,
+    object: ObjectId,
+}
+
+#[cfg(windows)]
+impl DirectRootSelection {
+    pub(crate) fn capture(path: &Path) -> io::Result<Self> {
+        let requested = std::path::absolute(path)?;
+        let root = dunce::canonicalize(&requested)?;
+        let retained = native::open_mft_root(&root)?;
+        let (observation, _) = native::observe_mft_root(&root, &retained)?;
+        let object = observation
+            .object
+            .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+        let current = dunce::canonicalize(&requested)?;
+        verify_windows_root_path(&retained, &current, object)?;
+        Ok(Self {
+            requested,
+            root,
+            retained,
+            object,
+        })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn requested(&self) -> &Path {
+        &self.requested
+    }
+
+    pub(crate) fn verify_scope(&self, source: &PinnedScopedIndex) -> io::Result<()> {
+        let current = dunce::canonicalize(&self.requested)?;
+        verify_windows_root_path(&self.retained, &current, self.object)?;
+        verify_windows_root_path(&self.retained, &source.root, self.object)?;
+        verify_windows_root_path(&source.retained_root, &self.root, self.object)
+    }
 }
 
 #[cfg(windows)]
@@ -568,6 +613,7 @@ impl PinnedScopedIndex {
             root,
             requested_root,
             retained_root,
+            selection: None,
             object,
             reference,
             record_capacity: raw.record_count(),
@@ -580,6 +626,15 @@ impl PinnedScopedIndex {
 
     pub(crate) fn root_reference(&self) -> u64 {
         self.reference
+    }
+
+    pub(crate) fn bind_selection(
+        &mut self,
+        selection: std::sync::Arc<DirectRootSelection>,
+    ) -> io::Result<()> {
+        selection.verify_scope(self)?;
+        self.selection = Some(selection);
+        Ok(())
     }
     pub(crate) fn root_path(&self) -> &Path {
         &self.root
@@ -603,6 +658,9 @@ impl PinnedScopedIndex {
 
     /// `raw` must be created from this source's pinned volume.
     pub(crate) fn verify_pinned_root(&self, raw: &ntfs_mft::RawMft<'_>) -> io::Result<()> {
+        if let Some(selection) = &self.selection {
+            selection.verify_scope(self)?;
+        }
         verify_windows_root_path(&self.retained_root, &self.root, self.object)?;
         let requested = dunce::canonicalize(&self.requested_root)?;
         verify_windows_root_path(&self.retained_root, &requested, self.object)?;
@@ -1614,7 +1672,9 @@ mod tests {
             alias.push(first_device.clone()).unwrap();
             assert_eq!(query_dos_device(&name).unwrap(), Some(first_device.clone()));
             verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
-            let scoped = PinnedScopedIndex::open(&alias_path).unwrap();
+            let selection = std::sync::Arc::new(DirectRootSelection::capture(&alias_path).unwrap());
+            let mut scoped = PinnedScopedIndex::open(&alias_path).unwrap();
+            scoped.bind_selection(selection.clone()).unwrap();
             scoped.open_verified_volume().unwrap();
             alias.remove_last().unwrap();
             assert!(query_dos_device(&name).unwrap().is_none());
@@ -1630,6 +1690,8 @@ mod tests {
             );
             assert!(alias_path.join("second-only.txt").exists());
             assert!(scoped.open_verified_volume().is_err());
+            let second_scope = PinnedScopedIndex::open(&alias_path).unwrap();
+            assert!(selection.verify_scope(&second_scope).is_err());
             assert_eq!(
                 verify_windows_root_path(&first_root, &alias_path, first_object)
                     .unwrap_err()

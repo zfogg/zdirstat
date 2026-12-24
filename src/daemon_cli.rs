@@ -914,6 +914,7 @@ async fn stop_direct_candidate(
 )]
 pub(super) async fn classify_managed_root(
     root: PathBuf,
+    #[cfg(windows)] selected: Option<api::direct_supervisor::SelectedDirectRoot>,
     legacy: Option<(PathBuf, zdirstat::index::Revision)>,
     api: Api,
     walk: RefreshHandle,
@@ -928,14 +929,34 @@ pub(super) async fn classify_managed_root(
     let fallback_stop = stop.clone();
     let fallback =
         |message: String| fallback_to_walk(&root, &api, &walk, on_demand, &fallback_stop, &message);
-    let mut candidate = match DirectCandidate::observed_with_policy(
+    #[cfg(windows)]
+    let candidate = selected
+        .ok_or_else(|| std::io::Error::other("configured root identity could not be pinned"))
+        .and_then(|selected| {
+            if selected.root() != root {
+                return Err(std::io::Error::other(
+                    "configured root changed during selection",
+                ));
+            }
+            DirectCandidate::observed_selected_with_policy(
+                selected,
+                1_000_000,
+                8,
+                observations_per_second,
+                Duration::from_secs(1),
+                estimate_initial_rate,
+            )
+        });
+    #[cfg(unix)]
+    let candidate = DirectCandidate::observed_with_policy(
         root.clone(),
         1_000_000,
         8,
         observations_per_second,
         Duration::from_secs(1),
         estimate_initial_rate,
-    ) {
+    );
+    let mut candidate = match candidate {
         Ok(candidate) => candidate,
         Err(error) => {
             fallback(error.to_string());
@@ -1118,6 +1139,26 @@ pub(super) async fn classify_managed_root(
     }
 }
 
+#[cfg(windows)]
+pub(super) fn select_configured_root(
+    root: &std::path::Path,
+    selections: &[Option<api::direct_supervisor::SelectedDirectRoot>],
+) -> Option<api::direct_supervisor::SelectedDirectRoot> {
+    if selections.iter().any(Option::is_none) {
+        return None;
+    }
+    let mut matching = selections
+        .iter()
+        .flatten()
+        .filter(|selected| selected.root() == root);
+    let first = matching.next().cloned();
+    if matching.next().is_some() {
+        None
+    } else {
+        first
+    }
+}
+
 async fn serve(
     shutdown: Shutdown,
     config_path: &Path,
@@ -1127,8 +1168,17 @@ async fn serve(
     config_mode: (Option<&str>, bool),
     ntfs_mft: Option<bool>,
 ) -> RunResult {
-    let config = FileConfig::read_or_default(config_path, config_mode.0, config_mode.1)?;
-    let mut settings = config.refresh_settings(config_path, data_dir)?;
+    let config = FileConfig::read_or_default(config_path, config_mode.0, config_mode.1).map_err(
+        |error| {
+            format!(
+                "could not read service configuration {}: {error}",
+                config_path.display()
+            )
+        },
+    )?;
+    let mut settings = config
+        .refresh_settings(config_path, data_dir)
+        .map_err(|error| format!("could not resolve service settings: {error}"))?;
     if let Some(ntfs_mft) = ntfs_mft {
         settings.ntfs_mft = ntfs_mft;
     }
@@ -1140,10 +1190,37 @@ async fn serve(
         .index_file
         .clone()
         .unwrap_or_else(|| data_dir.join("index.sqlite3"));
-    let (lease, database) = WriterLease::acquire_for_index(data_dir, &requested_database)?;
+    let (lease, database) =
+        WriterLease::acquire_for_index(data_dir, &requested_database).map_err(|error| {
+            format!(
+                "could not acquire service index {}: {error}",
+                requested_database.display()
+            )
+        })?;
     settings.index_file = Some(database.clone());
-    let index = Index::open(&database)?;
-    let mut control = Control::create(data_dir)?;
+    let index = Index::open(&database).map_err(|error| {
+        format!(
+            "could not open service index {}: {error}",
+            database.display()
+        )
+    })?;
+    let mut control = Control::create(data_dir).map_err(|error| {
+        format!(
+            "could not create service control in {}: {error}",
+            data_dir.display()
+        )
+    })?;
+    #[cfg(windows)]
+    let selections: Vec<_> = settings
+        .roots
+        .iter()
+        .map(|root| {
+            settings
+                .ntfs_mft
+                .then(|| api::direct_supervisor::SelectedDirectRoot::capture(root).ok())
+                .flatten()
+        })
+        .collect();
     let configured = RefreshHandle::new(settings.roots.clone())?.roots();
     let internal_paths = Some(
         zdirstat::daemon::ServiceInternalPaths::register(
@@ -1173,11 +1250,22 @@ async fn serve(
                 let legacy = legacy
                     .map(|path| read.root_revision(&path).map(|revision| (path, revision)))
                     .transpose()?;
-                candidates.push((root.clone(), legacy));
+                #[cfg(windows)]
+                let selected = select_configured_root(root, &selections);
+                candidates.push((
+                    root.clone(),
+                    legacy,
+                    #[cfg(windows)]
+                    selected,
+                    #[cfg(not(windows))]
+                    (),
+                ));
             }
             None => walk_roots.push(root.clone()),
         }
     }
+    #[cfg(windows)]
+    drop(selections);
     drop(read);
     if classify {
         for root in &walk_roots {
@@ -1230,9 +1318,15 @@ async fn serve(
     let mut classifications = Vec::new();
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if classify {
-        for (root, legacy) in candidates {
+        for candidate in candidates {
+            #[cfg(windows)]
+            let (root, legacy, selected) = candidate;
+            #[cfg(not(windows))]
+            let (root, legacy, ()) = candidate;
             classifications.push(tokio::spawn(classify_managed_root(
                 root,
+                #[cfg(windows)]
+                selected,
                 legacy,
                 api.clone(),
                 refresh.clone(),
@@ -2267,6 +2361,8 @@ mod tests {
         let (_stop, stopped) = tokio::sync::watch::channel(false);
         super::classify_managed_root(
             root.clone(),
+            #[cfg(windows)]
+            None,
             None,
             api,
             walk.clone(),
@@ -2314,6 +2410,8 @@ mod tests {
         assert!(result.is_none());
         super::classify_managed_root(
             root,
+            #[cfg(windows)]
+            None,
             None,
             api,
             walk.clone(),
@@ -2341,6 +2439,9 @@ mod tests {
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         index.commit(&[scan]).unwrap();
         let expected = index.read().unwrap().root_revision(&root).unwrap();
+        #[cfg(windows)]
+        let selected =
+            Some(zdirstat::api::direct_supervisor::SelectedDirectRoot::capture(&root).unwrap());
         std::fs::rename(&root, temp.path().join("offline")).unwrap();
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api =
@@ -2349,6 +2450,8 @@ mod tests {
         let (_stop, stopped) = tokio::sync::watch::channel(false);
         super::classify_managed_root(
             root.clone(),
+            #[cfg(windows)]
+            selected,
             Some((root.clone(), expected)),
             api,
             walk.clone(),
@@ -2369,6 +2472,21 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn configured_root_selection_rejects_ambiguous_or_missing_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let selected =
+            zdirstat::api::direct_supervisor::SelectedDirectRoot::capture(temp.path()).unwrap();
+        let root = selected.root().to_owned();
+        assert!(super::select_configured_root(&root, &[Some(selected.clone())]).is_some());
+        assert!(
+            super::select_configured_root(&root, &[Some(selected.clone()), Some(selected.clone())])
+                .is_none()
+        );
+        assert!(super::select_configured_root(&root, &[Some(selected), None]).is_none());
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]

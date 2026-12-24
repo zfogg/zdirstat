@@ -5668,6 +5668,8 @@ pub fn spawn_observed_scoped_mft(
     startup_entries_per_window: usize,
     startup_window: std::time::Duration,
 ) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
+    #[cfg(windows)]
+    let selection = std::sync::Arc::new(crate::scan::DirectRootSelection::capture(&root)?);
     spawn_observed_scoped_mft_with_policy(
         root,
         max_directories,
@@ -5678,6 +5680,8 @@ pub fn spawn_observed_scoped_mft(
         None,
         None,
         None,
+        #[cfg(windows)]
+        Some(selection),
     )
 }
 
@@ -5696,6 +5700,7 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
     priority_hints: Option<super::direct_changes::ChangeHints>,
     continuous_hints: Option<std::sync::Arc<super::direct_changes::ContinuousHints>>,
     retired_directories: Option<RetiredDirectories>,
+    #[cfg(windows)] selection: Option<std::sync::Arc<crate::scan::DirectRootSelection>>,
 ) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
     StartupRootFlow::new(
         &std::sync::atomic::AtomicBool::new(false),
@@ -5754,9 +5759,16 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
                 let mut flow =
                     StartupRootFlow::new(&stopped, startup_entries_per_window, startup_window)?;
                 flow.progress = Some(&startup.entries_inspected);
-                let source = std::sync::Arc::new(crate::scan::PinnedScopedIndex::open_with_flow(
-                    &root, &flow,
-                )?);
+                let source = crate::scan::PinnedScopedIndex::open_with_flow(&root, &flow)?;
+                #[cfg(windows)]
+                let source = {
+                    let mut source = source;
+                    if let Some(selection) = &selection {
+                        source.bind_selection(selection.clone())?;
+                    }
+                    source
+                };
+                let source = std::sync::Arc::new(source);
                 if stopped.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
                 }
