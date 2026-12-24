@@ -648,4 +648,157 @@ mod tests {
         api.detach_direct(&root).unwrap();
         worker.join().unwrap().unwrap();
     }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a read-only NTFS image with sample/hello.txt and sample/sub/hardlink.txt"]
+    fn local_direct_map_reads_real_ntfs_image_without_a_snapshot() {
+        use crate::api::direct_mft::{
+            self, Checkpoint, DirectoryNode, Guarded, MemoryFrontier, QuerySession, Raw,
+            VerifiedObservation, WithMetadata,
+        };
+        use crate::scan::ntfs_index::DirectoryIndex;
+        use std::{num::NonZeroUsize, ops::ControlFlow};
+        struct NoRefresh;
+        impl api::Refresh for NoRefresh {
+            fn roots(&self) -> Vec<std::path::PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> api::RefreshReply {
+                panic!("unexpected refresh")
+            }
+        }
+        let image = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = api::Api::new(index, Arc::new(NoRefresh)).unwrap();
+        let worker_root = root.clone();
+        let (sender, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+            let volume = ntfs_mft::Volume::from_fixture_image(&image).map_err(io::Error::other)?;
+            let mft = volume.raw_mft().map_err(io::Error::other)?;
+            let mut index = DirectoryIndex::new(
+                mft.volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
+                    .map_err(io::Error::other)?,
+            )?;
+            let volume_root = index.root_reference()?;
+            let mut sample = None;
+            index.visit_children(
+                volume_root,
+                || false,
+                |child| {
+                    if child.directory
+                        && String::from_utf16(&child.name).ok().as_deref() == Some("sample")
+                    {
+                        sample = Some(child.reference);
+                    }
+                    ControlFlow::Continue(())
+                },
+            )?;
+            let reference = sample.ok_or_else(|| io::Error::other("sample directory missing"))?;
+            let metadata = VerifiedObservation::new(&mft, index, mft.volume_serial(), || Ok(()))?;
+            let checkpoint = Checkpoint {
+                instance: [1; 16],
+                volume: [2; 16],
+                journal: 1,
+                generation: 1,
+                continuity: DirectContinuity::Observed,
+            };
+            let guarded = Guarded::new(
+                Raw(&mft),
+                || Ok(checkpoint.clone()),
+                |_, path: &Path| {
+                    if path.starts_with(&worker_root) {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                },
+            );
+            let source = WithMetadata::new(
+                guarded,
+                |parent: &Path, link: &direct_mft::LinkIdentity| metadata.read(parent, link),
+                |_, path: &Path| {
+                    if path.starts_with(&worker_root) {
+                        Ok(())
+                    } else {
+                        Err(io::ErrorKind::PermissionDenied.into())
+                    }
+                },
+            );
+            let mut query = QuerySession::new(
+                source,
+                DirectoryNode {
+                    reference,
+                    id: 1,
+                    path: worker_root.clone(),
+                },
+                MemoryFrontier::new(128)?,
+                128,
+            )?;
+            direct_mft::serve_direct_requests(&mut query, requests);
+            Ok(())
+        })
+        .unwrap();
+        sender.mark_test_observed();
+        api.attach_direct(root.clone(), sender).unwrap();
+        let client = api::Client::in_process(api.clone())
+            .with_direct_stage_directory(protected.path().to_owned());
+        let tracker = crate::loading::LoadingTracker::new(LoadingKind::LocalMftRoot);
+        let layout = layout_direct_existing(
+            &client,
+            &root,
+            &Treemap::with_minimum_footprint(1, 1),
+            DirectMapOptions {
+                metric: ByteMetric::Apparent,
+                bounds: LayoutRect {
+                    left: 0.0,
+                    top: 0.0,
+                    right: 80.0,
+                    bottom: 40.0,
+                },
+                limits: StagedTreeLimits {
+                    max_children: 100,
+                    max_retained: 100,
+                },
+            },
+            &tracker,
+        )
+        .unwrap();
+        let root_entry = &layout.entries[&EntryId(1)].entry;
+        assert_eq!(root_entry.descendants.files, 2);
+        assert_eq!(root_entry.subtree_bytes.apparent, Bytes::Partial(5));
+        assert_eq!(root_entry.coverage, Coverage::Partial);
+        assert!(
+            layout
+                .entries
+                .values()
+                .any(|entry| entry.entry.path.ends_with("hello.txt"))
+        );
+        let metrics = crate::map::TerminalMetrics::default();
+        let clip = crate::map::CellRect {
+            left: 0,
+            top: 0,
+            right: 80,
+            bottom: 20,
+        };
+        let frame = crate::map::TerminalFrame::quantize(
+            &layout.layout,
+            metrics,
+            crate::map::TerminalViewport::new(clip),
+        );
+        let text = crate::map::TerminalText {
+            glyphs: crate::map::Glyphs::Ascii,
+        }
+        .render(&layout, &layout.layout, &frame, clip, ByteMetric::Apparent);
+        assert!(text.contains("hello.txt"), "{text}");
+        assert!(text.contains("Coverage: partial"), "{text}");
+        assert!(
+            text.contains("Unknown apparent bytes: count unavailable"),
+            "{text}"
+        );
+        api.detach_direct(&root).unwrap();
+        worker.join().unwrap().unwrap();
+    }
 }
