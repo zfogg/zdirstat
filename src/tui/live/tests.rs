@@ -3852,6 +3852,15 @@ async fn until(feed: &mut LiveFeed, predicate: impl Fn(&LiveView) -> bool) -> Li
 
 #[tokio::test]
 async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
+    check_invalid_batch_recovery(false).await;
+}
+
+#[tokio::test]
+async fn duplicate_live_entry_reopens_snapshot_and_keeps_map_history() {
+    check_invalid_batch_recovery(true).await;
+}
+
+async fn check_invalid_batch_recovery(duplicate: bool) {
     let (_temp, root, _, snapshot) = indexed_tree();
     let first = response(&snapshot, 1);
     let last = response(&snapshot, 2);
@@ -3861,9 +3870,14 @@ async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
         .unwrap()
         .clone();
     let selected = broken.id;
-    broken.parent = Some(EntryId(999));
+    let entries = if duplicate {
+        vec![upsert(broken.clone()), upsert(broken)]
+    } else {
+        broken.parent = Some(EntryId(999));
+        vec![upsert(broken)]
+    };
     let invalid = serde_json::to_string(&StreamEvent::Commit {
-        commit: commit(&root, 2, vec![upsert(broken)]),
+        commit: commit(&root, 2, entries),
     })
     .unwrap();
     let (observe, mut seen) = mpsc::unbounded_channel();
