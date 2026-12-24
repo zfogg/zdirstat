@@ -372,4 +372,76 @@ mod tests {
         assert!(invalidated);
         assert_eq!(index.read().unwrap().watermark(), revision);
     }
+
+    #[test]
+    fn limited_preview_invalidates_then_streamed_map_uses_committed_data() {
+        struct SmallPreview(LocalIndexSource);
+        impl SnapshotSource for SmallPreview {
+            fn load(
+                &mut self,
+                progress: &dyn LoadingReporter,
+                publish: &mut dyn FnMut(Snapshot) -> ControlFlow<()>,
+            ) -> Result<Snapshot, Box<dyn std::error::Error + Send + Sync>> {
+                self.0
+                    .load_cancellable_with_preview_limit(progress, &|| false, publish, 1)
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"committed").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite3");
+        let index = super::super::Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let mut source = SmallPreview(LocalIndexSource {
+            database,
+            requested: root.clone(),
+        });
+        let tracker = crate::loading::LoadingTracker::new(crate::loading::LoadingKind::LocalIndex);
+        let mut invalidated = false;
+        let error = source
+            .load_with_invalidation(&tracker, &mut |snapshot| {
+                invalidated |= snapshot.is_none();
+                ControlFlow::Continue(())
+            })
+            .unwrap_err();
+        assert!(crate::scan::preview::is_index_preview_limit(error.as_ref()));
+        assert!(invalidated);
+        let (read, indexed_root, entry) = source.0.open_pinned(&|| false).unwrap();
+        assert_eq!(read.watermark(), revision);
+        let request = crate::map::LayoutRequest {
+            root: entry.entry.id,
+            metric: crate::snapshot::ByteMetric::Apparent,
+            bounds: crate::map::LayoutRect {
+                left: 0.0,
+                top: 0.0,
+                right: 80.0,
+                bottom: 48.0,
+            },
+        };
+        let map = crate::map::Treemap::with_minimum_footprint(4, 4)
+            .layout_streamed_tree(
+                read,
+                indexed_root,
+                request,
+                crate::map::StagedTreeLimits {
+                    max_children: 100,
+                    max_retained: 100,
+                },
+                &|| false,
+            )
+            .unwrap();
+        assert!(
+            map.entries
+                .values()
+                .any(|entry| entry.entry.path == root.join("file"))
+        );
+        assert_eq!(
+            map.entries[&request.root].entry.subtree_bytes.apparent,
+            crate::snapshot::Bytes::Known(9)
+        );
+        assert_eq!(index.read().unwrap().watermark(), revision);
+    }
 }

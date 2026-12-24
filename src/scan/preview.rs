@@ -28,6 +28,17 @@ impl std::fmt::Display for IndexPreviewLimit {
 
 impl std::error::Error for IndexPreviewLimit {}
 
+/// Identify this preview's explicit bound without treating unrelated memory
+/// or I/O errors as a request to retry.
+pub fn is_index_preview_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|error| {
+        error.kind() == io::ErrorKind::OutOfMemory
+            && error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<IndexPreviewLimit>())
+    })
+}
+
 /// Provisional data is bounded independently of the underlying scan.
 pub struct ProgressiveSnapshot {
     nodes: Vec<Node>,
@@ -371,6 +382,11 @@ mod tests {
             .accept_indexed(&indexed(entries[1].clone()))
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::OutOfMemory);
+        assert!(is_index_preview_limit(&error));
+        assert!(!is_index_preview_limit(&io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "other allocation failure"
+        )));
         assert!(
             error
                 .get_ref()

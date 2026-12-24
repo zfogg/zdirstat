@@ -617,6 +617,24 @@ fn png_style(appearance: Appearance, role: StyleRole) -> PngStyle {
     }
 }
 
+fn local_index_snapshot_limit(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if matches!(
+            cause.downcast_ref::<zdirstat::index::Error>(),
+            Some(zdirstat::index::Error::LimitExceeded {
+                operation: "scoped snapshot",
+                ..
+            })
+        ) || zdirstat::scan::preview::is_index_preview_limit(cause)
+        {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
 type Dimensions = (u16, u16);
 
 fn terminal_viewport() -> (Dimensions, Option<Dimensions>) {
@@ -1395,6 +1413,33 @@ fn dispatch(
             api_cli::open_local_refreshed(options, root).map(|snapshot| (snapshot, None))
         }
     };
+    if show_cli_preview
+        && mode == ScanMode::LocalExisting
+        && snapshot
+            .as_ref()
+            .err()
+            .is_some_and(|error| local_index_snapshot_limit(error.as_ref()))
+        && matches!(output, Some(Output::Stdout))
+    {
+        match api_cli::use_local_mft(options, root) {
+            Ok(false) => {
+                return finish(
+                    render_local_index_streamed(
+                        options,
+                        root,
+                        output.take().expect("stdout selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    ),
+                    appearance,
+                );
+            }
+            Ok(true) => {}
+            Err(error) => return finish(Err(error), appearance),
+        }
+    }
     let result = snapshot.and_then(|(snapshot, catch_up)| {
         let rendered = || -> Result<(), FrameError> {
             if let Some(archive) = snapshot.archive()
@@ -1475,6 +1520,26 @@ fn finish(result: Result<(), FrameError>, appearance: Appearance) -> ExitCode {
 mod automatic_index_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn local_stream_fallback_only_accepts_snapshot_limits() {
+        let limit = zdirstat::index::Error::LimitExceeded {
+            operation: "scoped snapshot",
+            limit: 100,
+            unit: "entries",
+        };
+        assert!(local_index_snapshot_limit(&limit));
+        let unrelated = zdirstat::index::Error::LimitExceeded {
+            operation: "index page",
+            limit: 100,
+            unit: "entries",
+        };
+        assert!(!local_index_snapshot_limit(&unrelated));
+        assert!(!local_index_snapshot_limit(&io::Error::new(
+            io::ErrorKind::OutOfMemory,
+            "unrelated"
+        )));
+    }
 
     #[test]
     fn foreground_defaults_to_platform_scan_method() {
