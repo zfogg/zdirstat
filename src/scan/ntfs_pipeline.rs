@@ -175,6 +175,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     let mut processed = 0usize;
     let mut extended_index = None;
     let extended_mft = volume.raw_mft().map_err(io::Error::other)?;
+    let mut allocation_inspector = None;
     const INDEX_BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16 * 1024).unwrap();
     super::ntfs_parallel_records::visit(
         &references,
@@ -210,11 +211,12 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                 Err(error) => return Err(error),
             };
             let entry = &record.entry;
-            let evidence = super::ntfs::MftEvidence {
-                metadata: Some(record.metadata),
-                changed_or_unreadable: false,
-                physical_allocation: None,
-            };
+            let evidence = super::ntfs::batched_evidence(
+                &extended_mft,
+                entry,
+                record.metadata,
+                &mut allocation_inspector,
+            )?;
             for &(_, position) in group {
                 let job = &mut jobs[position];
                 let matched = entry.links.iter().any(|link| {

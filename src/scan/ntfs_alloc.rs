@@ -20,7 +20,8 @@ fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
     ))
 }
 
-pub(super) fn physical_allocation(
+#[cfg(test)]
+fn physical_allocation(
     raw: &[u8],
     sequence: u16,
     real_size: u64,
@@ -55,27 +56,59 @@ pub(super) fn physical_allocation(
             .get_mut(trailer..trailer + 2)?
             .copy_from_slice(&replacement.to_le_bytes());
     }
-    let used = usize::try_from(u32_at(&record, 24)?).ok()?;
+    physical_allocation_fixed(&record, sequence, real_size, cluster_size)
+}
+
+/// Interpret the fixed-up base bytes returned by the same successful
+/// `MftStream::read_record` that produced the verified entry.
+pub(super) fn physical_allocation_fixed(
+    record: &[u8],
+    sequence: u16,
+    real_size: u64,
+    cluster_size: u64,
+) -> Option<u64> {
+    if record.get(..4)? != b"FILE"
+        || record.len() % 512 != 0
+        || cluster_size == 0
+        || !cluster_size.is_power_of_two()
+        || u16_at(record, 16)? != sequence
+        || u16_at(record, 22)? & 1 == 0
+        || u64_at(record, 32)? != 0
+        || usize::try_from(u32_at(record, 28)?).ok()? != record.len()
+    {
+        return None;
+    }
+    let usa_offset = usize::from(u16_at(record, 4)?);
+    let usa_count = usize::from(u16_at(record, 6)?);
+    if usa_count != record.len() / 512 + 1 {
+        return None;
+    }
+    let used = usize::try_from(u32_at(record, 24)?).ok()?;
     if used > record.len() {
         return None;
     }
-    let mut offset = usize::from(u16_at(&record, 20)?);
+    let mut offset = usize::from(u16_at(record, 20)?);
     if offset < 48 || usa_offset.checked_add(usa_count.checked_mul(2)?)? > offset {
         return None;
     }
     let mut result = None;
     let mut terminated = false;
     while offset.checked_add(4)? <= used {
-        let kind = u32_at(&record, offset)?;
+        let kind = u32_at(record, offset)?;
         if kind == u32::MAX {
             terminated = true;
             break;
         }
-        let length = usize::try_from(u32_at(&record, offset + 4)?).ok()?;
+        let length = usize::try_from(u32_at(record, offset + 4)?).ok()?;
         if length < 16 || length % 8 != 0 || offset.checked_add(length)? > used {
             return None;
         }
         let attribute = record.get(offset..offset + length)?;
+        // A list may reference additional unnamed-data extents. This bounded
+        // check only sees the base record, so do not claim a complete total.
+        if kind == 0x20 {
+            return None;
+        }
         if kind == 0x80 && *attribute.get(8)? == 1 && *attribute.get(9)? == 0 {
             if result.is_some()
                 || u64_at(attribute, 16)? != 0
@@ -129,6 +162,9 @@ pub(super) fn physical_allocation(
                 }
             }
             if highest_vcn.checked_add(1)? != logical_clusters {
+                return None;
+            }
+            if logical_clusters.checked_mul(cluster_size)? < real_size {
                 return None;
             }
             let allocated = physical_clusters.checked_mul(cluster_size)?;
@@ -203,5 +239,63 @@ mod tests {
         let mut no_end = valid;
         no_end[144..148].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(physical_allocation(&no_end, 7, 20480, 4096), None);
+    }
+
+    #[test]
+    fn rejects_runlist_that_does_not_cover_logical_size() {
+        let mut incomplete = fixture();
+        incomplete[56 + 48..56 + 56].copy_from_slice(&40960u64.to_le_bytes());
+        assert_eq!(physical_allocation(&incomplete, 7, 40960, 4096), None);
+    }
+
+    #[test]
+    fn rejects_attribute_lists_that_may_hide_additional_extents() {
+        let mut split = fixture();
+        split[144..148].copy_from_slice(&0x20u32.to_le_bytes());
+        split[148..152].copy_from_slice(&16u32.to_le_bytes());
+        split[160..164].copy_from_slice(&u32::MAX.to_le_bytes());
+        split[24..28].copy_from_slice(&164u32.to_le_bytes());
+        assert_eq!(physical_allocation(&split, 7, 20480, 4096), None);
+    }
+
+    #[test]
+    fn allocation_uses_the_same_record_generation_as_the_parser() {
+        use std::{
+            io::{self, Cursor, Read, Seek, SeekFrom},
+            sync::{Arc, Mutex},
+        };
+        struct MutableReader(Arc<Mutex<Cursor<Vec<u8>>>>);
+        impl Read for MutableReader {
+            fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().read(output)
+            }
+        }
+        impl Seek for MutableReader {
+            fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+                self.0.lock().unwrap().seek(position)
+            }
+        }
+        let first = fixture();
+        let mut second = fixture();
+        second[56 + 64..56 + 72].copy_from_slice(&4096u64.to_le_bytes());
+        second[56 + 72..56 + 80].copy_from_slice(&[0x11, 1, 0x10, 0x01, 4, 0, 0, 0]);
+        let shared = Arc::new(Mutex::new(Cursor::new(first)));
+        let options = ntfs_mft::MftStreamOptions::new(1024).unwrap();
+        let mut stream =
+            ntfs_mft::MftStream::from_reader(MutableReader(shared.clone()), options).unwrap();
+        stream.read_record(0).unwrap();
+        *shared.lock().unwrap().get_mut() = second;
+        assert_eq!(
+            physical_allocation_fixed(stream.last_base_record_bytes().unwrap(), 7, 20480, 4096),
+            Some(8192)
+        );
+        stream.read_record(0).unwrap();
+        assert_eq!(
+            physical_allocation_fixed(stream.last_base_record_bytes().unwrap(), 7, 20480, 4096),
+            Some(4096)
+        );
+        shared.lock().unwrap().get_mut().fill(0);
+        assert!(stream.read_record(0).is_err());
+        assert!(stream.last_base_record_bytes().is_none());
     }
 }

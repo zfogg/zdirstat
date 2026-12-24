@@ -159,6 +159,7 @@ pub(super) fn collect(
     let mut stream = MftStream::from_reader(reader, options).map_err(io::Error::other)?;
     let total = stream.record_count();
     let mut entries = Vec::<RawMftEntry>::new();
+    let mut allocation_inspector = None;
     let mut evidence = Vec::new();
     let mut extensions = Vec::new();
     let mut unaccounted_count = 0u64;
@@ -207,11 +208,12 @@ pub(super) fn collect(
         } else {
             super::ntfs::reserve_record_batch(&mut entries, 1)?;
             evidence.try_reserve(1).map_err(io::Error::other)?;
-            evidence.push(MftEvidence {
-                metadata: Some(record.metadata),
-                changed_or_unreadable: false,
-                physical_allocation: None,
-            });
+            evidence.push(super::ntfs::batched_evidence(
+                mft,
+                &entry,
+                record.metadata,
+                &mut allocation_inspector,
+            )?);
             entries.push(entry);
         }
     }

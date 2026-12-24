@@ -448,6 +448,7 @@ pub(super) fn collect(
         unknown_bitmap: mft.record_count().saturating_sub(total),
     };
     let mut extensions = Vec::new();
+    let mut allocation_inspector = None;
     let mut processed = 0u64;
     let ranges = ranges.unwrap_or_else(|| std::iter::once(0..total).collect());
     for number in ranges.into_iter().flatten() {
@@ -494,11 +495,12 @@ pub(super) fn collect(
             }
             reserve_growth(&mut records.bases, 1)?;
             *position = records.bases.len();
-            let evidence = MftEvidence {
-                metadata: Some(record.metadata),
-                changed_or_unreadable: false,
-                physical_allocation: None,
-            };
+            let evidence = super::ntfs::batched_evidence(
+                mft,
+                &entry,
+                record.metadata,
+                &mut allocation_inspector,
+            )?;
             records.bases.push(Base::from_record(&entry, &evidence));
             records.names.add_base(&entry)?;
         }
@@ -564,6 +566,7 @@ where
         unknown_bitmap: mft.record_count().saturating_sub(total),
     };
     let mut extensions = Vec::new();
+    let mut allocation_inspector = None;
     let mut processed = 0u64;
     super::ntfs_parallel_full::visit(
         total,
@@ -611,11 +614,12 @@ where
                 }
                 reserve_growth(&mut records.bases, 1)?;
                 *position = records.bases.len();
-                let evidence = MftEvidence {
-                    metadata: Some(record.metadata),
-                    changed_or_unreadable: false,
-                    physical_allocation: None,
-                };
+                let evidence = super::ntfs::batched_evidence(
+                    mft,
+                    &entry,
+                    record.metadata,
+                    &mut allocation_inspector,
+                )?;
                 records.bases.push(Base::from_record(&entry, &evidence));
                 records.names.add_base(&entry)?;
             }
