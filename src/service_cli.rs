@@ -528,6 +528,8 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         return Err("--system-install-dir applies only to system scope".into());
     }
     let mut config = None;
+    #[cfg(windows)]
+    let mut config_digest = None;
     if verb == "install" && scope == "user" && crate::local_input::is_elevated()? {
         return Err("Install a user service from the intended unelevated user account so its root can be checked with the same permissions.".into());
     }
@@ -573,7 +575,13 @@ pub fn run(matches: &ArgMatches) -> RunResult {
             .get_one::<std::num::NonZeroU16>("port")
             .map_or(zdirstat::api::DEFAULT_PORT, |port| port.get());
         document["api"]["port"] = toml_edit::value(i64::from(port));
-        write!(file, "{document}")?;
+        let contents = document.to_string();
+        file.write_all(contents.as_bytes())?;
+        #[cfg(windows)]
+        {
+            use sha2::{Digest, Sha256};
+            config_digest = Some(hex::encode(Sha256::digest(contents.as_bytes())));
+        }
         file.flush()?;
         config = Some(file.into_temp_path());
     }
@@ -601,6 +609,8 @@ pub fn run(matches: &ArgMatches) -> RunResult {
                 std::env::current_exe()?.into_os_string(),
                 "-Config".into(),
                 config.as_ref().unwrap().as_os_str().to_owned(),
+                "-ConfigDigest".into(),
+                config_digest.as_deref().unwrap().into(),
                 "-ValidateConfig".into(),
             ]);
             if options.get_one::<PathBuf>("root").is_some() {
@@ -706,6 +716,7 @@ mod scope_tests {
     #[cfg(windows)]
     #[test]
     fn powershell_pipe_preserves_native_arguments_and_runs_embedded_installer() {
+        use sha2::{Digest, Sha256};
         use std::os::windows::ffi::OsStringExt;
 
         let powershell = super::powershell_path().unwrap();
@@ -725,14 +736,22 @@ mod scope_tests {
         std::fs::create_dir(&fixture).unwrap();
         let binary = fixture.join("source.exe");
         let stage = fixture.join("stage");
+        let candidate = fixture.join("candidate.toml");
+        let contents = b"[daemon]\nroots = []\n";
+        let digest = hex::encode(Sha256::digest(contents));
         std::fs::write(&binary, b"fixture binary").unwrap();
+        std::fs::write(&candidate, contents).unwrap();
         let arguments = vec![
             "-Install".into(),
             "user".into(),
             "-Name".into(),
             "probe".into(),
             "-Binary".into(),
-            binary.into_os_string(),
+            binary.as_os_str().to_owned(),
+            "-Config".into(),
+            candidate.as_os_str().to_owned(),
+            "-ConfigDigest".into(),
+            digest.clone().into(),
             "-Stage".into(),
             stage.as_os_str().to_owned(),
         ];
@@ -752,6 +771,64 @@ mod scope_tests {
                 .is_some_and(|name| name.starts_with("probe-"))
         );
         assert!(stage.join("bin/zdirstat.exe").is_file());
+        assert_eq!(
+            std::fs::read(stage.join("config/config.toml")).unwrap(),
+            contents
+        );
+        assert_eq!(std::fs::read_dir(stage.join("bin")).unwrap().count(), 1);
+
+        std::fs::write(&candidate, b"[daemon]\nroots = ['/changed']\n").unwrap();
+        let bad_stage = fixture.join("bad-stage");
+        let bad_arguments = vec![
+            "-Install".into(),
+            "user".into(),
+            "-Name".into(),
+            "probe".into(),
+            "-Binary".into(),
+            binary.as_os_str().to_owned(),
+            "-Config".into(),
+            candidate.as_os_str().to_owned(),
+            "-ConfigDigest".into(),
+            digest.into(),
+            "-Stage".into(),
+            bad_stage.as_os_str().to_owned(),
+        ];
+        assert!(
+            !super::run_powershell(source, &bad_arguments)
+                .unwrap()
+                .success()
+        );
+        assert!(!bad_stage.join("config/config.toml").exists());
+        assert_eq!(std::fs::read_dir(bad_stage.join("bin")).unwrap().count(), 0);
+
+        let oversized = vec![b'x'; 1_048_577];
+        std::fs::write(&candidate, &oversized).unwrap();
+        let oversized_stage = fixture.join("oversized-stage");
+        let oversized_arguments = vec![
+            "-Install".into(),
+            "user".into(),
+            "-Name".into(),
+            "probe".into(),
+            "-Binary".into(),
+            binary.as_os_str().to_owned(),
+            "-Config".into(),
+            candidate.as_os_str().to_owned(),
+            "-ConfigDigest".into(),
+            hex::encode(Sha256::digest(&oversized)).into(),
+            "-Stage".into(),
+            oversized_stage.as_os_str().to_owned(),
+        ];
+        assert!(
+            !super::run_powershell(source, &oversized_arguments)
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            std::fs::read_dir(oversized_stage.join("bin"))
+                .unwrap()
+                .count(),
+            0
+        );
     }
 
     #[test]

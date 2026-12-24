@@ -231,6 +231,35 @@ function Get-BinaryHash([string] $Path) {
     }
 }
 
+function Copy-VerifiedConfig([string] $Source, [string] $Directory, [string] $ExpectedDigest) {
+    if ($ExpectedDigest -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid generated configuration digest.' }
+    $destination = Join-Path $Directory ([IO.Path]::GetRandomFileName())
+    $created = $false
+    try {
+        $output = [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        $created = $true
+        try {
+            $inputFile = [IO.File]::OpenRead($Source)
+            try {
+                $buffer = New-Object byte[] 65536
+                $total = 0
+                while (($count = $inputFile.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $total += $count
+                    if ($total -gt 1048576) { throw 'Generated service configuration exceeds its size limit.' }
+                    $output.Write($buffer, 0, $count)
+                }
+                $output.Flush($true)
+            } finally { $inputFile.Dispose() }
+        } finally { $output.Dispose() }
+        $actual = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $destination))).Replace('-', '')
+        if ($actual -ine $ExpectedDigest) { throw 'Generated service configuration changed before installation.' }
+        return $destination
+    } catch {
+        if ($created) { Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
 function Find-Service {
     Get-CimInstance -ClassName Win32_Service -Filter "Name='$backendName'"
 }
@@ -393,16 +422,17 @@ function Stop-Instance {
 }
 
 $restoreServiceOnError = $false
+$verifiedConfig = $null
 try {
     $options = @{}
     for ($index = 0; $index -lt $args.Count; $index++) {
         $argument = [string] $args[$index]
-        if ($argument -notmatch '^-(Help|Install|Start|Stop|Restart|Status|Remove|Scope|Name|Binary|ControlBinary|Config|Stage|InstallDir|ValidateConfig|CheckRoot|CheckMethod|CheckPort)(?:=(.*))?$') {
+        if ($argument -notmatch '^-(Help|Install|Start|Stop|Restart|Status|Remove|Scope|Name|Binary|ControlBinary|Config|ConfigDigest|Stage|InstallDir|ValidateConfig|CheckRoot|CheckMethod|CheckPort)(?:=(.*))?$') {
             throw "Unknown option '$argument'. See -Help."
         }
         $key = $Matches[1]
         if ($options.ContainsKey($key)) { throw "Option '-$key' was given twice." }
-        if ($key -in @('Install', 'Scope', 'Name', 'Binary', 'ControlBinary', 'Config', 'Stage', 'InstallDir')) {
+        if ($key -in @('Install', 'Scope', 'Name', 'Binary', 'ControlBinary', 'Config', 'ConfigDigest', 'Stage', 'InstallDir')) {
             if ($Matches.ContainsKey(2)) {
                 $value = $Matches[2]
             } else {
@@ -429,12 +459,13 @@ try {
     if ($action -eq 'Install') {
         if ($options.ContainsKey('Scope') -and $scope -ne $options['Install']) { throw '-Scope disagrees with -Install.' }
         $scope = $options['Install']
-    } elseif ($options.ContainsKey('Binary') -or $options.ContainsKey('Config') -or $options.ContainsKey('Stage') -or $options.ContainsKey('InstallDir') -or $options.ContainsKey('ValidateConfig') -or $options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) {
+    } elseif ($options.ContainsKey('Binary') -or $options.ContainsKey('Config') -or $options.ContainsKey('ConfigDigest') -or $options.ContainsKey('Stage') -or $options.ContainsKey('InstallDir') -or $options.ContainsKey('ValidateConfig') -or $options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) {
         throw 'Install options require -Install.'
     }
     if ($scope -notin @('system', 'user')) { throw "Invalid service scope '$scope'." }
     if (($options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) -and !$options.ContainsKey('ValidateConfig')) { throw 'Config checks require -ValidateConfig.' }
     if ($options.ContainsKey('ValidateConfig') -and !$options.ContainsKey('Config')) { throw 'Config validation requires -Config.' }
+    if ($options.ContainsKey('ConfigDigest') -and !$options.ContainsKey('Config')) { throw 'Config digest requires -Config.' }
     $scope = $scope.ToLowerInvariant()
     $stage = $options['Stage']
     if ($scope -eq 'system' -and !$stage -and $action -ne 'Status' -and !(Test-Elevated)) {
@@ -561,6 +592,11 @@ try {
             if ($scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))) {
                 Assert-AdminOnlyInstallPath $program
                 if (Test-Path -LiteralPath $executable -PathType Leaf) { Assert-AdminOnlyInstallPath $executable $true }
+            }
+            if ($options.ContainsKey('ConfigDigest')) {
+                $verifiedConfig = Copy-VerifiedConfig (Absolute-Path $options['Config']) $program $options['ConfigDigest']
+                if ($scope -eq 'system' -and !$stage) { Assert-AdminOnlyInstallPath $verifiedConfig $true }
+                $options['Config'] = $verifiedConfig
             }
             Ensure-Directory $configDirectory
             if (!$stage -and $scope -eq 'system') {
@@ -721,4 +757,8 @@ try {
     }
     [Console]::Error.WriteLine($failure)
     exit 1
+} finally {
+    if ($verifiedConfig) {
+        Remove-Item -LiteralPath $verifiedConfig -Force -ErrorAction SilentlyContinue
+    }
 }
