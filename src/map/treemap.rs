@@ -126,6 +126,35 @@ struct Tree<'a> {
     age_source: AgeSource,
 }
 
+/// Accumulates group age evidence without retaining the member identities.
+struct GroupAge {
+    summary: AgeSummary,
+    reference: std::time::SystemTime,
+    source: AgeSource,
+}
+
+impl GroupAge {
+    fn new(reference: std::time::SystemTime, source: AgeSource) -> Self {
+        Self {
+            summary: AgeSummary::default(),
+            reference,
+            source,
+        }
+    }
+
+    fn push(&mut self, entry: &Entry, age: AgeSummary) {
+        self.summary.include(age, self.source);
+        if self.source == AgeSource::Birth && entry.kind == EntryKind::Directory {
+            self.summary
+                .observe(entry.created_at, self.reference, self.source);
+        }
+    }
+
+    fn finish(self) -> AgeEvidence {
+        self.summary.evidence(self.reference, self.source)
+    }
+}
+
 impl<'a> Tree<'a> {
     fn new(snapshot: &'a Snapshot, age_source: AgeSource) -> Self {
         Self {
@@ -186,26 +215,18 @@ impl<'a> Tree<'a> {
     }
 
     fn age(&mut self, id: EntryId, members: &[EntryId]) -> AgeEvidence {
-        let summary = if members.is_empty() {
+        if members.is_empty() {
             self.ensure_age(id);
-            self.ages[&id]
+            self.ages[&id].evidence(self.snapshot.times().reference_at, self.age_source)
         } else {
-            let mut summary = AgeSummary::default();
+            let mut summary = GroupAge::new(self.snapshot.times().reference_at, self.age_source);
             for member in members {
                 self.ensure_age(*member);
-                summary.include(self.ages[member], self.age_source);
                 let entry = self.snapshot.entry(*member).unwrap();
-                if self.age_source == AgeSource::Birth && entry.kind == EntryKind::Directory {
-                    summary.observe(
-                        entry.created_at,
-                        self.snapshot.times().reference_at,
-                        self.age_source,
-                    );
-                }
+                summary.push(entry, self.ages[member]);
             }
-            summary
-        };
-        summary.evidence(self.snapshot.times().reference_at, self.age_source)
+            summary.finish()
+        }
     }
 }
 
@@ -740,6 +761,60 @@ mod lazy_age_tests {
         let mut unknown = GroupSummary::default();
         unknown.push(EntryId(3), Bytes::Unknown);
         assert_eq!(unknown.weight.finish(), Bytes::Unknown);
+    }
+
+    #[test]
+    fn streamed_group_age_preserves_incomplete_and_birth_evidence() {
+        let reference = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100_000);
+        let sizes = ByteSizes {
+            apparent: Bytes::Known(1),
+            allocated: Bytes::Known(1),
+        };
+        let mut entry = Entry {
+            id: EntryId(1),
+            parent: None,
+            path: std::env::temp_dir().join("age-stream"),
+            kind: EntryKind::File,
+            object: None,
+            observed_bytes: sizes,
+            subtree_bytes: sizes,
+            descendants: Counts::default(),
+            observed_at: Some(reference),
+            modified_at: None,
+            created_at: Some(reference),
+            coverage: Coverage::Complete,
+            stale: false,
+        };
+        let mut modified = GroupAge::new(reference, AgeSource::Modification);
+        modified.push(
+            &entry,
+            AgeSummary::for_entry(&entry, reference, AgeSource::Modification),
+        );
+        entry.modified_at = Some(reference + std::time::Duration::from_secs(1));
+        entry.coverage = Coverage::Partial;
+        modified.push(
+            &entry,
+            AgeSummary::for_entry(&entry, reference, AgeSource::Modification),
+        );
+        entry.modified_at = Some(reference);
+        modified.push(
+            &entry,
+            AgeSummary::for_entry(&entry, reference, AgeSource::Modification),
+        );
+        let evidence = modified.finish();
+        assert!(
+            evidence.missing_timestamp && evidence.future_timestamp && evidence.incomplete_scan
+        );
+        assert_eq!(evidence.age.coverage, Coverage::Partial);
+
+        entry.kind = EntryKind::Directory;
+        entry.created_at = Some(reference - std::time::Duration::from_secs(10));
+        let mut birth = GroupAge::new(reference, AgeSource::Birth);
+        birth.push(
+            &entry,
+            AgeSummary::for_entry(&entry, reference, AgeSource::Birth),
+        );
+        assert_eq!(birth.finish().age.timestamp, entry.created_at);
     }
 
     #[test]
