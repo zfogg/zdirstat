@@ -389,6 +389,55 @@ impl TerminalText {
         self.paint_tile_cells(snapshot, layout, frame, clip, true, false)
     }
 
+    /// Render only map rows, without the export heading or legend. Each row
+    /// is independent so an interactive terminal can position it explicitly.
+    pub fn render_map_rows_styled(
+        self,
+        snapshot: &dyn MapView,
+        layout: &Layout,
+        frame: &TerminalFrame,
+        clip: CellRect,
+        styles: (
+            impl Fn(StyleRole) -> anstyle::Style,
+            impl Fn(crate::util::format::SizeColor) -> anstyle::Style,
+        ),
+    ) -> Vec<String> {
+        let (style, size_style) = styles;
+        let styles: HashMap<_, _> = layout
+            .tiles
+            .iter()
+            .map(|tile| (tile.id, style(tile.style)))
+            .collect();
+        self.paint(snapshot, layout, frame, clip)
+            .into_iter()
+            .map(|row| {
+                let mut output = String::new();
+                let mut active = anstyle::Style::new();
+                for cell in row {
+                    let mut next = cell
+                        .tile
+                        .and_then(|id| styles.get(&id).copied())
+                        .unwrap_or_default();
+                    if let Some(color) = cell.size_color {
+                        let number = size_style(color);
+                        if number.get_fg_color().is_some() {
+                            next = next
+                                .fg_color(number.get_fg_color())
+                                .bg_color(number.get_bg_color());
+                        }
+                    }
+                    if active != next {
+                        write!(output, "{active:#}{next}").unwrap();
+                        active = next;
+                    }
+                    output.push_str(&cell.symbol);
+                }
+                write!(output, "{active:#}").unwrap();
+                output
+            })
+            .collect()
+    }
+
     pub(crate) fn paint_tile_cells(
         self,
         snapshot: &dyn MapView,
@@ -633,33 +682,10 @@ impl TerminalText {
                 .unwrap();
             }
         } else {
-            let styles: HashMap<_, _> = layout
-                .tiles
-                .iter()
-                .map(|tile| (tile.id, style(tile.style)))
-                .collect();
-            for row in self.paint(snapshot, layout, frame, clip) {
-                let mut active = anstyle::Style::new();
-                for cell in row {
-                    let mut next = cell
-                        .tile
-                        .and_then(|id| styles.get(&id).copied())
-                        .unwrap_or_default();
-                    if let Some(color) = cell.size_color {
-                        let number = size_style(color);
-                        if number.get_fg_color().is_some() {
-                            next = next
-                                .fg_color(number.get_fg_color())
-                                .bg_color(number.get_bg_color());
-                        }
-                    }
-                    if active != next {
-                        write!(output, "{active:#}{next}").unwrap();
-                        active = next;
-                    }
-                    output.push_str(&cell.symbol);
-                }
-                writeln!(output, "{active:#}").unwrap();
+            for row in
+                self.render_map_rows_styled(snapshot, layout, frame, clip, (&style, &size_style))
+            {
+                writeln!(output, "{row}").unwrap();
             }
         }
         let legend = if snapshot.archive_bytes().is_some() && layout.metric == ByteMetric::Apparent
