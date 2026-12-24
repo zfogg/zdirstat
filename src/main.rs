@@ -557,6 +557,92 @@ fn render_local_index_streamed(
             &format!("{:?}: {}", issue.path, issue.message),
         );
     }
+    render_paged_map(
+        projection, output, metric, glyphs, appearance, metrics, clip,
+    )
+}
+
+/// Render local direct-MFT data without building a full per-file snapshot.
+fn render_local_mft_streamed(
+    options: &ArgMatches,
+    requested: &Path,
+    output: Output<'_>,
+    metric: ByteMetric,
+    age_source: AgeSource,
+    glyphs: Glyphs,
+    appearance: Appearance,
+) -> Result<(), FrameError> {
+    use zdirstat::loading::LoadingKind;
+    let (progress, animation) = api_cli::loading(options, LoadingKind::LocalMftRoot);
+    let database = api_cli::local_database(options)?;
+    if let Output::Text(path) | Output::Png(path, _) = &output
+        && std::fs::canonicalize(path)
+            .ok()
+            .zip(std::fs::canonicalize(&database).ok())
+            .is_some_and(|(destination, database)| destination == database)
+    {
+        return Err("output path refers to the index database".into());
+    }
+    let root = std::path::absolute(local_input::expand_home(requested)?)?;
+    let mut direct = zdirstat::api::LocalDirectMft::open(&root)
+        .map_err(|error| format!("cannot open local MFT for {root:?}: {error}"))?;
+    let (size, pixels) = if matches!(output, Output::Stdout) && io::stdout().is_terminal() {
+        terminal_viewport()
+    } else {
+        ((80, 24), None)
+    };
+    let metrics = TerminalMetrics::from_viewport(size.0, size.1, pixels);
+    let clip = CellRect {
+        left: 0,
+        top: 0,
+        right: size.0,
+        bottom: size.1,
+    };
+    let (treemap, bounds) = match &output {
+        Output::Png(_, options) => (
+            Treemap::with_minimum_footprint(48, 30),
+            options.map_bounds(),
+        ),
+        _ => (metrics.treemap(), metrics.bounds(size.0, size.1)),
+    };
+    let result = tui::layout_direct_existing(
+        &direct.client(),
+        direct.root(),
+        &treemap.with_age_source(age_source),
+        tui::DirectMapOptions {
+            metric,
+            bounds,
+            limits: StagedTreeLimits {
+                max_children: u32::MAX,
+                max_retained: 100_000,
+            },
+        },
+        progress.as_ref(),
+    );
+    let projection = result.map_err(|error| {
+        let reason = direct.failure().unwrap_or_else(|| error.to_string());
+        format!("cannot read local MFT for {root:?}: {reason}. If raw volume access requires elevated privileges, use --server HOST --indexed with an elevated service")
+    })?;
+    drop(animation);
+    diagnostic(
+        appearance,
+        StyleRole::Warning,
+        &format!("scan of {root:?} has partial coverage"),
+    );
+    render_paged_map(
+        projection, output, metric, glyphs, appearance, metrics, clip,
+    )
+}
+
+fn render_paged_map(
+    projection: zdirstat::map::PagedTreeLayout,
+    output: Output<'_>,
+    metric: ByteMetric,
+    glyphs: Glyphs,
+    appearance: Appearance,
+    metrics: TerminalMetrics,
+    clip: CellRect,
+) -> Result<(), FrameError> {
     let frame = TerminalFrame::quantize(&projection.layout, metrics, TerminalViewport::new(clip));
     let text = TerminalText { glyphs };
     match output {
@@ -1284,7 +1370,20 @@ fn dispatch(
                     appearance,
                 );
             }
-            Ok(true) => {}
+            Ok(true) => {
+                return finish(
+                    render_local_mft_streamed(
+                        options,
+                        root,
+                        output.take().expect("text output selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    ),
+                    appearance,
+                );
+            }
             Err(error) => return finish(Err(error), appearance),
         }
     }

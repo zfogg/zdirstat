@@ -539,7 +539,7 @@ where
     unreachable!("snapshot attempts is nonzero")
 }
 
-async fn wait_for_directory<F, Fut>(
+pub(crate) async fn wait_for_directory<F, Fut>(
     mut resolve: F,
     progress: &dyn LoadingReporter,
 ) -> Result<super::DirectDirectoryHandle, Error>

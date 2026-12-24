@@ -1,11 +1,20 @@
 //! Bounded directory replays for the provisional direct-MFT map.
-use std::{future::Future, io, time::Duration};
+use std::{
+    future::Future,
+    io,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
 use crate::{
     api::{self, direct_traversal_stage::DirectoryPass},
     index::{self, IndexedEntry},
-    map::MapDirectorySource,
-    snapshot::EntryKind,
+    loading::{LoadingKind, LoadingProgress, LoadingReporter},
+    map::{
+        LayoutRect, LayoutRequest, MapDirectorySource, PagedTreeLayout, SourceDirectory,
+        StagedTreeLimits, Treemap,
+    },
+    snapshot::{ByteMetric, ByteSizes, Bytes, Counts, Coverage, Entry, EntryKind},
 };
 
 use super::direct_totals::DirectReadTotals;
@@ -33,6 +42,7 @@ trait DirectoryReplay {
 
 struct ClientReplay<'a> {
     client: &'a api::Client,
+    runtime: &'a tokio::runtime::Runtime,
 }
 
 async fn cancellable<T>(
@@ -67,10 +77,7 @@ impl DirectoryReplay for ClientReplay<'_> {
                 "direct map replay must run outside an async runtime",
             ));
         }
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        runtime.block_on(async {
+        self.runtime.block_on(async {
             cancellable(
                 cancel,
                 self.client
@@ -120,6 +127,7 @@ impl<'a> DirectMapSource<'a, ClientReplay<'a>> {
         totals: &'a DirectReadTotals,
         handle: api::DirectDirectoryHandle,
         client: &'a api::Client,
+        runtime: &'a tokio::runtime::Runtime,
     ) -> Result<Self, api::Error> {
         let generation = totals.settled_generation()?;
         totals.stage_for_generation(&handle, generation)?;
@@ -127,7 +135,7 @@ impl<'a> DirectMapSource<'a, ClientReplay<'a>> {
             totals,
             handle,
             generation,
-            replay: ClientReplay { client },
+            replay: ClientReplay { client, runtime },
         })
     }
 }
@@ -173,6 +181,116 @@ impl<R: DirectoryReplay> MapDirectorySource for DirectMapSource<'_, R> {
             .map_err(index_error)?;
         Ok(())
     }
+}
+
+/// Limits and geometry for a local direct-MFT map.
+pub struct DirectMapOptions {
+    pub metric: ByteMetric,
+    pub bounds: LayoutRect,
+    pub limits: StagedTreeLimits,
+}
+
+struct LocalProgress<'a>(&'a dyn LoadingReporter);
+impl LoadingReporter for LocalProgress<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.0.is_cancelled()
+    }
+    fn set_progress(&self, mut progress: LoadingProgress) {
+        progress.kind = match progress.kind {
+            LoadingKind::RemoteMftRoot => LoadingKind::LocalMftRoot,
+            LoadingKind::RemoteMftDirectory => LoadingKind::LocalMftDirectory,
+            other => other,
+        };
+        self.0.set_progress(progress);
+    }
+    fn set_total(&self, total: u64) {
+        self.0.set_total(total);
+    }
+    fn advance(&self, count: u64) {
+        self.0.advance(count);
+    }
+    // Traversal finishing does not mean layout has finished.
+    fn finish(&self) {}
+}
+
+/// Build a provisional map directly from local MFT pages without a full snapshot.
+/// This must run outside a Tokio runtime and does not assert live-volume continuity.
+pub fn layout_direct_existing(
+    client: &api::Client,
+    requested: &Path,
+    treemap: &Treemap,
+    options: DirectMapOptions,
+    progress: &dyn LoadingReporter,
+) -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err("direct map must run outside an async runtime".into());
+    }
+    if client.direct_stage_directory().is_none() {
+        return Err("local MFT staging directory is unavailable".into());
+    }
+    let reporter = LocalProgress(progress);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let handle = runtime.block_on(api::direct_snapshot::wait_for_directory(
+        || client.resolve_direct_mft_directory(requested, 1_000_000),
+        &reporter,
+    ))?;
+    let totals = DirectReadTotals::with_hardlink_settlement(&handle);
+    runtime.block_on(api::direct_snapshot::visit_existing_observed(
+        client, requested, &reporter, &totals,
+    ))?;
+    let generation = totals.settled_generation()?;
+    let unknown = ByteSizes {
+        apparent: Bytes::Unknown,
+        allocated: Bytes::Unknown,
+    };
+    let raw_root = IndexedEntry {
+        entry: Entry {
+            id: handle.id,
+            parent: None,
+            path: handle.path.clone(),
+            kind: EntryKind::Directory,
+            object: None,
+            observed_bytes: unknown,
+            subtree_bytes: unknown,
+            descendants: Counts::default(),
+            observed_at: None,
+            modified_at: None,
+            created_at: None,
+            coverage: Coverage::Partial,
+            stale: false,
+        },
+        links: None,
+        direct_coverage: Coverage::Partial,
+        newest_file_mtime: None,
+        earliest_file_birth: None,
+    };
+    let cancel = || progress.is_cancelled();
+    let root = totals.project_settled_entry(&raw_root, generation, &cancel)?;
+    let source = DirectMapSource::new(&totals, handle.clone(), client, &runtime)?;
+    let layout = treemap.layout_source_tree(
+        SourceDirectory {
+            directory: root,
+            reference_at: SystemTime::now(),
+            source: &source,
+            max_children: options.limits.max_children,
+        },
+        LayoutRequest {
+            root: handle.id,
+            metric: options.metric,
+            bounds: options.bounds,
+        },
+        options.limits.max_retained,
+        &cancel,
+    )?;
+    runtime.block_on(cancellable(
+        &cancel,
+        client.verify_direct_mft_root(&handle.root, &handle.instance),
+    ))?;
+    totals.stage_for_generation(&handle, generation)?;
+    progress.finish();
+    Ok(layout)
 }
 
 #[cfg(test)]
@@ -379,5 +497,155 @@ mod tests {
                 .visit_children(&root, &|| false, &mut |_| Ok(()))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn local_direct_map_reads_pages_without_requesting_a_refresh() {
+        use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
+        use std::{
+            ops::ControlFlow,
+            sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        struct NoRefresh;
+        impl api::Refresh for NoRefresh {
+            fn roots(&self) -> Vec<std::path::PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> api::RefreshReply {
+                panic!("unexpected refresh")
+            }
+        }
+        struct Query {
+            item: IndexedEntry,
+            valid: Arc<AtomicBool>,
+            pages: Arc<AtomicUsize>,
+        }
+        impl DirectQuery for Query {
+            fn verify(&self) -> io::Result<()> {
+                if self.valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("generation invalidated"))
+                }
+            }
+            fn page(
+                &mut self,
+                id: u64,
+                cursor: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                assert_eq!(id, 1);
+                assert!(cursor.is_none());
+                self.pages.fetch_add(1, Ordering::AcqRel);
+                Ok(QueryPage {
+                    entries: vec![self.item.clone()],
+                    next: None,
+                })
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                panic!("unexpected scan")
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                Err(io::ErrorKind::NotFound.into())
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let api = api::Api::new(index, Arc::new(NoRefresh)).unwrap();
+        let item = ObservedLink {
+            id: 2,
+            parent_id: 1,
+            link: LinkIdentity {
+                parent: 1,
+                reference: 2,
+                name: "file".into(),
+            },
+            observation: crate::scan::Observation {
+                path: root.join("file"),
+                kind: EntryKind::File,
+                object: None,
+                links: Some(1),
+                bytes: ByteSizes {
+                    apparent: Bytes::Known(10),
+                    allocated: Bytes::Known(10),
+                },
+                observed_at: SystemTime::UNIX_EPOCH,
+                modified_at: None,
+                created_at: None,
+            },
+        }
+        .into_provisional_indexed();
+        let valid = Arc::new(AtomicBool::new(true));
+        let pages = Arc::new(AtomicUsize::new(0));
+        let (sender, worker) = api::direct_mft::spawn_direct_worker(4, {
+            let valid = valid.clone();
+            let pages = pages.clone();
+            move |requests| {
+                api::direct_mft::serve_direct_requests(&mut Query { item, valid, pages }, requests);
+                Ok(())
+            }
+        })
+        .unwrap();
+        sender.mark_test_observed();
+        api.attach_direct(root.clone(), sender).unwrap();
+        let client = api::Client::in_process(api.clone())
+            .with_direct_stage_directory(protected.path().to_owned());
+        let tracker = crate::loading::LoadingTracker::new(LoadingKind::LocalMftRoot);
+        let make_options = || DirectMapOptions {
+            metric: ByteMetric::Apparent,
+            bounds: LayoutRect {
+                left: 0.0,
+                top: 0.0,
+                right: 40.0,
+                bottom: 20.0,
+            },
+            limits: StagedTreeLimits {
+                max_children: 10,
+                max_retained: 10,
+            },
+        };
+        let layout = layout_direct_existing(
+            &client,
+            &root,
+            &Treemap::with_minimum_footprint(1, 1),
+            make_options(),
+            &tracker,
+        )
+        .unwrap();
+        assert_eq!(
+            layout.entries[&EntryId(2)].entry.subtree_bytes.apparent,
+            Bytes::Partial(10)
+        );
+        assert_eq!(
+            layout.entries[&EntryId(1)].entry.coverage,
+            Coverage::Partial
+        );
+        assert_eq!(layout.unknown_count, None);
+        assert!(pages.load(Ordering::Acquire) >= 3);
+        valid.store(false, Ordering::Release);
+        assert!(
+            layout_direct_existing(
+                &client,
+                &root,
+                &Treemap::with_minimum_footprint(1, 1),
+                make_options(),
+                &tracker
+            )
+            .is_err()
+        );
+        api.detach_direct(&root).unwrap();
+        worker.join().unwrap().unwrap();
     }
 }
