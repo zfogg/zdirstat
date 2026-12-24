@@ -155,6 +155,26 @@ pub struct ScanIssue {
     pub message: String,
 }
 
+pub(crate) const ROOT_IDENTITY_UNVERIFIED_ISSUE: &str =
+    "root identity changed; a complete scan is required";
+pub(crate) const ANCESTOR_SCAN_ISSUE: &str =
+    "an ancestor has incomplete scan evidence; this subtree may be stale";
+pub(crate) const RETAINED_REFRESH_ISSUE: &str =
+    "refresh in progress; retained observations may be stale";
+
+pub(crate) fn project_ancestor_issue(issue: &ScanIssue, scope: &Path) -> ScanIssue {
+    ScanIssue {
+        path: scope.to_owned(),
+        kind: std::io::ErrorKind::Other,
+        message: match issue.message.as_str() {
+            ROOT_IDENTITY_UNVERIFIED_ISSUE => ROOT_IDENTITY_UNVERIFIED_ISSUE,
+            RETAINED_REFRESH_ISSUE => RETAINED_REFRESH_ISSUE,
+            _ => ANCESTOR_SCAN_ISSUE,
+        }
+        .into(),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InvalidSnapshot {
     MissingRoot(EntryId),
@@ -358,8 +378,24 @@ impl Snapshot {
         let issues = self
             .issues
             .iter()
-            .filter(|issue| issue.path.starts_with(&root_path))
-            .cloned()
+            .filter_map(|issue| {
+                if issue.path.starts_with(&root_path) {
+                    Some(issue.clone())
+                // Only fixed, scope-wide evidence can safely follow navigation into
+                // a child. Other ancestor issues may concern unrelated siblings.
+                } else if root_path.starts_with(&issue.path)
+                    && matches!(
+                        issue.message.as_str(),
+                        ROOT_IDENTITY_UNVERIFIED_ISSUE
+                            | ANCESTOR_SCAN_ISSUE
+                            | RETAINED_REFRESH_ISSUE
+                    )
+                {
+                    Some(project_ancestor_issue(issue, &root_path))
+                } else {
+                    None
+                }
+            })
             .collect();
         let mut result = Self::new(root, entries, self.times, self.attribution, issues).ok()?;
         result.indexed_ages = ages;

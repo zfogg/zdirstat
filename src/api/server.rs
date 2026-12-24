@@ -1633,6 +1633,29 @@ async fn status(State(api): State<Api>) -> Result<Json<Status>, Failure> {
     Ok(Json(status))
 }
 
+fn retained_unobserved_snapshot(
+    snapshot: crate::snapshot::Snapshot,
+    ancestor_issues: Vec<crate::snapshot::ScanIssue>,
+) -> SnapshotData {
+    let root = snapshot.root().path.clone();
+    let mut data = SnapshotData::from_snapshot(snapshot, None, Vec::new());
+    for entry in &mut data.entries {
+        entry.stale = true;
+    }
+    for issue in ancestor_issues {
+        let projected = crate::snapshot::project_ancestor_issue(&issue, &root);
+        if !data.issues.contains(&projected) {
+            data.issues.push(projected);
+        }
+    }
+    data.issues.push(crate::snapshot::ScanIssue {
+        path: root,
+        kind: std::io::ErrorKind::WouldBlock,
+        message: crate::snapshot::RETAINED_REFRESH_ISSUE.into(),
+    });
+    data
+}
+
 async fn snapshot(
     State(api): State<Api>,
     request: Result<Json<RootRequest>, JsonRejection>,
@@ -1665,12 +1688,19 @@ async fn snapshot(
                 Some(snapshot)
                     if configured
                         && snapshot.root().coverage == crate::snapshot::Coverage::Unobserved
-                        && !snapshot.root().stale
-                        && read
-                            .completed_scan(&indexed)?
-                            .is_none_or(|scan| scan.issues.is_empty()) =>
+                        && !snapshot.root().stale =>
                 {
-                    None
+                    match read.completed_scan(&indexed)? {
+                        None => None,
+                        Some(scan) if scan.issues.is_empty() => {
+                            Some(retained_unobserved_snapshot(snapshot, Vec::new()))
+                        }
+                        Some(scan) => Some(SnapshotData::from_snapshot(
+                            snapshot,
+                            Some(scan),
+                            read.completed_subtree_scans(&indexed)?,
+                        )),
+                    }
                 }
                 Some(snapshot) => Some(SnapshotData::from_snapshot(
                     snapshot,
@@ -1691,13 +1721,35 @@ async fn snapshot(
             )? {
                 Some(entry)
                     if configured
+                        && entry.entry.kind == crate::snapshot::EntryKind::Directory
                         && entry.entry.coverage == crate::snapshot::Coverage::Unobserved
-                        && !entry.entry.stale
-                        && read
-                            .completed_scan(&indexed)?
-                            .is_none_or(|scan| scan.issues.is_empty()) =>
+                        && !entry.entry.stale =>
                 {
-                    None
+                    match read.completed_scan(&indexed)? {
+                        None => None,
+                        Some(scan) if scan.issues.is_empty() => read
+                            .snapshot_subtree(&indexed, entry.entry.id)?
+                            .map(|subtree| retained_unobserved_snapshot(subtree, Vec::new())),
+                        Some(scan) => {
+                            let scope = dunce::simplified(&entry.entry.path);
+                            let ancestors: Vec<_> = scan
+                                .issues
+                                .into_iter()
+                                .filter(|issue| {
+                                    let path = dunce::simplified(&issue.path);
+                                    path != scope && scope.starts_with(path)
+                                })
+                                .collect();
+                            read.snapshot_subtree(&indexed, entry.entry.id)?
+                                .map(|subtree| {
+                                    if ancestors.is_empty() {
+                                        SnapshotData::from_snapshot(subtree, None, Vec::new())
+                                    } else {
+                                        retained_unobserved_snapshot(subtree, ancestors)
+                                    }
+                                })
+                        }
+                    }
                 }
                 Some(entry) if entry.entry.kind == crate::snapshot::EntryKind::Directory => read
                     .snapshot_subtree(&indexed, entry.entry.id)?
@@ -4299,6 +4351,184 @@ mod tests {
     use super::*;
     use std::{path::Path, thread};
     use tokio::sync::{Notify, oneshot};
+
+    #[tokio::test]
+    async fn unobserved_refresh_serves_prior_snapshot_as_explicitly_stale() {
+        use crate::index::{Change, Update};
+        use crate::snapshot::Coverage;
+        use std::ops::ControlFlow;
+        struct OneRoot(PathBuf);
+        impl Refresh for OneRoot {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("child/grand")).unwrap();
+        std::fs::write(root.join("child/file"), b"retained").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let child = root.join("child");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let child_observation = crate::scan::observe_file(&child).unwrap().0;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation: child_observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        assert_eq!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &child)
+                .unwrap()
+                .unwrap()
+                .entry
+                .coverage,
+            Coverage::Unobserved
+        );
+        let api = Api::new(index.clone(), Arc::new(OneRoot(root.clone()))).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let data = client.snapshot(&child).await.unwrap().snapshot.unwrap();
+        assert!(data.completed_scan.is_none());
+        assert!(data.entries.iter().all(|entry| entry.stale));
+        assert!(
+            data.entries
+                .iter()
+                .any(|entry| entry.path == child.join("file"))
+        );
+        assert!(
+            data.issues
+                .iter()
+                .any(|issue| issue.path == child && issue.kind == std::io::ErrorKind::WouldBlock)
+        );
+
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let root_observation = crate::scan::observe_file(&root).unwrap().0;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation: root_observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        let data = client.snapshot(&root).await.unwrap().snapshot.unwrap();
+        assert!(data.completed_scan.is_none());
+        assert!(data.entries.iter().all(|entry| entry.stale));
+        assert!(
+            data.issues
+                .iter()
+                .any(|issue| issue.path == root && issue.kind == std::io::ErrorKind::WouldBlock)
+        );
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let mut replacement = crate::scan::observe_file(&root).unwrap().0;
+        replacement.object.as_mut().unwrap().file ^= 1;
+        let child_observation = crate::scan::observe_file(&child).unwrap().0;
+        let file_observation = crate::scan::observe_file(&child.join("file")).unwrap().0;
+        let grand_observation = crate::scan::observe_file(&child.join("grand")).unwrap().0;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![
+                    Change::Put {
+                        observation: replacement,
+                        coverage: Coverage::Unobserved,
+                    },
+                    Change::Put {
+                        observation: child_observation,
+                        coverage: Coverage::Unobserved,
+                    },
+                    Change::Put {
+                        observation: file_observation,
+                        coverage: Coverage::Complete,
+                    },
+                    Change::Put {
+                        observation: grand_observation,
+                        coverage: Coverage::Unobserved,
+                    },
+                ],
+            )])
+            .unwrap();
+        let mut data = client.snapshot(&child).await.unwrap().snapshot.unwrap();
+        assert!(data.entries.iter().all(|entry| entry.stale));
+        assert!(
+            data.issues
+                .iter()
+                .all(|issue| issue.path.starts_with(&child))
+        );
+        assert!(data.issues.iter().any(|issue| issue.path == child
+            && issue.message == crate::index::ROOT_IDENTITY_UNVERIFIED_ISSUE));
+        data.issues.push(crate::snapshot::ScanIssue {
+            path: root.clone(),
+            kind: std::io::ErrorKind::PermissionDenied,
+            message: "private ancestor detail".into(),
+        });
+        data.issues.push(crate::snapshot::ScanIssue {
+            path: child.join("grand-other"),
+            kind: std::io::ErrorKind::Other,
+            message: "unrelated sibling".into(),
+        });
+        let snapshot = data.into_snapshot().unwrap();
+        let grand = snapshot
+            .entries()
+            .find(|entry| entry.path == child.join("grand"))
+            .unwrap()
+            .id;
+        let grand_snapshot = snapshot.subtree(grand).unwrap();
+        assert!(
+            grand_snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.path == child.join("grand")
+                    && issue.message == crate::index::ROOT_IDENTITY_UNVERIFIED_ISSUE)
+        );
+        assert!(
+            grand_snapshot
+                .issues()
+                .iter()
+                .all(|issue| issue.path.starts_with(child.join("grand")))
+        );
+        assert!(
+            !grand_snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.message == "private ancestor detail"
+                    || issue.message == "unrelated sibling")
+        );
+        api.stop();
+
+        let first = Index::open(temp.path().join("first.sqlite")).unwrap();
+        let observation = crate::scan::observe_file(&root).unwrap().0;
+        first
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                Revision(0),
+                vec![Change::Put {
+                    observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        let api = Api::new(first, Arc::new(OneRoot(root.clone()))).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        assert!(client.snapshot(&root).await.unwrap().snapshot.is_none());
+        api.stop();
+    }
 
     #[tokio::test]
     async fn candidate_session_rejects_replaced_root_until_a_full_scan() {

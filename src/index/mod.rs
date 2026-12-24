@@ -43,8 +43,7 @@ use crate::{
     utils::batcher::{CommitPipeline, DriveResult, PushError},
 };
 
-pub(crate) const ROOT_IDENTITY_UNVERIFIED_ISSUE: &str =
-    "root identity changed; a complete scan is required";
+pub(crate) use crate::snapshot::ROOT_IDENTITY_UNVERIFIED_ISSUE;
 
 /// Global committed watermark. Zero represents the empty index.
 #[derive(
