@@ -886,6 +886,60 @@ mod tests {
             );
         }
         assert_eq!(mft_accounting.root().coverage, Coverage::Partial);
+        let accounting_stage = tempfile::tempdir().unwrap();
+        let staged_accounting =
+            scan_staged_verified(&accounting, 2, accounting_stage.path(), |_| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let mut staged_accounting_fields = std::collections::BTreeMap::new();
+        staged_accounting
+            .stage
+            .visit_nodes(|node| {
+                if node.entry.kind == EntryKind::Directory {
+                    assert_eq!(node.entry.coverage, Coverage::Partial);
+                    assert!(node.retain_missing);
+                }
+                staged_accounting_fields.insert(
+                    node.entry.path,
+                    (
+                        node.entry.kind,
+                        node.entry.object,
+                        node.entry.observed_bytes,
+                    ),
+                );
+                Ok(())
+            })
+            .unwrap();
+        let mft_accounting_fields = mft_accounting
+            .entries()
+            .map(|entry| {
+                (
+                    entry.path.clone(),
+                    (entry.kind, entry.object, entry.observed_bytes),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(staged_accounting_fields, mft_accounting_fields);
+        for (path, expected) in &mft_accounting_fields {
+            let entry = full
+                .snapshot
+                .entries()
+                .find(|entry| entry.path == *path)
+                .unwrap();
+            assert_eq!(
+                (entry.kind, entry.object, entry.observed_bytes),
+                *expected,
+                "{}",
+                path.display()
+            );
+        }
+        assert!(
+            staged_accounting
+                .issues
+                .iter()
+                .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+        );
 
         let first_device = device_for_immediate_child(&first_root).unwrap();
         let second_device = device_for_immediate_child(&second_root).unwrap();
