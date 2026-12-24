@@ -1095,6 +1095,12 @@ fn refresh_local_index(
         .unwrap_or_else(|| Path::new("."));
     let (_lease, database) = WriterLease::acquire_for_index(parent, &database)?;
     let index = Index::open(&database)?;
+    let _requested_internal =
+        zdirstat::daemon::ServiceInternalPaths::register_index_files(&database, parent)?;
+    let _internal = zdirstat::daemon::ServiceInternalPaths::register_index_files(
+        &database,
+        database.parent().ok_or("index has no parent directory")?,
+    )?;
     let unicode = args
         .get_one::<String>("glyphs")
         .is_none_or(|glyphs| glyphs != "ascii");
@@ -2058,6 +2064,76 @@ mod automatic_service_tests {
                 .apparent,
             zdirstat::snapshot::Bytes::Known(11)
         );
+        let mut saw_frame = false;
+        let interrupted = open_local_refreshed_with_preview(
+            &args,
+            &root,
+            &mut |snapshot| {
+                if snapshot.is_some() {
+                    saw_frame = true;
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            },
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        assert!(saw_frame);
+        assert!(interrupted.is_err());
+        let retained = open_local_existing(&args, &root).unwrap();
+        assert_eq!(
+            retained
+                .entries()
+                .find(|entry| entry.path == root.join("file"))
+                .unwrap()
+                .observed_bytes
+                .apparent,
+            zdirstat::snapshot::Bytes::Known(11)
+        );
+    }
+
+    #[test]
+    fn local_refresh_excludes_its_index_and_lock_inside_the_scan_root() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        let database = root.join("chosen.sqlite3");
+        fs::write(root.join("user-file"), b"data").unwrap();
+        let args = crate::command()
+            .try_get_matches_from([
+                std::ffi::OsStr::new("zdirstat"),
+                std::ffi::OsStr::new("--indexed"),
+                std::ffi::OsStr::new("--index-file"),
+                database.as_os_str(),
+                std::ffi::OsStr::new("--scan-method"),
+                std::ffi::OsStr::new("walk"),
+            ])
+            .unwrap();
+        let snapshot = open_local_refreshed_with_preview(
+            &args,
+            &root,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(
+            snapshot
+                .entries()
+                .any(|entry| entry.path == root.join("user-file"))
+        );
+        for name in [
+            "chosen.sqlite3",
+            "chosen.sqlite3-wal",
+            "chosen.sqlite3-shm",
+            "chosen.sqlite3-journal",
+            "writer.lock",
+        ] {
+            assert!(
+                !snapshot
+                    .entries()
+                    .any(|entry| entry.path == root.join(name)),
+                "{name} was indexed"
+            );
+        }
     }
 
     #[test]

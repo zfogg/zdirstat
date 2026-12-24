@@ -98,6 +98,25 @@ pub struct ServiceInternalPaths {
 }
 
 impl ServiceInternalPaths {
+    /// Exclude a foreground writer's exact files without excluding their
+    /// containing directory, which may itself be the requested scan root.
+    pub fn register_index_files(database: &Path, lock_directory: &Path) -> io::Result<Self> {
+        let mut paths = Vec::new();
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut path = database.as_os_str().to_owned();
+            path.push(suffix);
+            paths.push(
+                crate::scan::internal_paths::InternalDirectory::register_file(Path::new(&path))?,
+            );
+        }
+        paths.push(
+            crate::scan::internal_paths::InternalDirectory::register_file(
+                &lock_directory.join("writer.lock"),
+            )?,
+        );
+        Ok(Self { _paths: paths })
+    }
+
     pub fn register(
         data_dir: &Path,
         log_dir: &Path,
