@@ -155,16 +155,13 @@ pub fn run(
             {
                 return Err("refreshing a direct-MFT search is not yet supported; use a walk-indexed scope for search".into());
             }
-            crate::api_cli::open_server_refreshed(
+            crate::api_cli::refresh_server_search(
                 config.as_ref().expect("managed configuration"),
                 args,
                 &requested,
-                None,
-                None,
-                true,
             )?;
         } else {
-            crate::api_cli::open_local_refreshed(args, &requested)?;
+            crate::api_cli::refresh_local_search(args, &requested)?;
         }
     }
     let backend: Box<dyn Backend> = if let Some(database) = database {

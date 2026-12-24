@@ -1061,6 +1061,20 @@ pub(super) fn open_local_refreshed(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<Snapshot, FrameError> {
+    refresh_local_index(args, requested, true)?
+        .ok_or_else(|| "refresh produced no committed snapshot".into())
+}
+
+/// Refresh for a paged search without materializing the whole snapshot.
+pub(super) fn refresh_local_search(args: &ArgMatches, requested: &Path) -> Result<(), FrameError> {
+    refresh_local_index(args, requested, false).map(|_| ())
+}
+
+fn refresh_local_index(
+    args: &ArgMatches,
+    requested: &Path,
+    snapshot: bool,
+) -> Result<Option<Snapshot>, FrameError> {
     let root = crate::local_input::resolve_directory(requested)?;
     let database = local_database(args)?;
     let parent = database
@@ -1081,21 +1095,76 @@ pub(super) fn open_local_refreshed(
         std::ops::ControlFlow::Continue(())
     })?;
     index.commit_revision(&[update])?;
-    let snapshot = index
-        .read()?
-        .snapshot(&root)?
-        .ok_or("refresh produced no committed snapshot")?;
-    require_refreshed_entries(snapshot)
+    let read = index.read()?;
+    let mut after = None;
+    let mut found = false;
+    loop {
+        let page = read.entries_after(&root, after, 512)?;
+        if page.is_empty() {
+            break;
+        }
+        found = true;
+        if page.iter().any(|entry| entry.entry.stale) {
+            return Err(
+                "refresh retained stale entries; a refreshed-only view is unavailable".into(),
+            );
+        }
+        after = page.last().map(|entry| entry.entry.id);
+    }
+    if !found {
+        return Err("refresh produced no committed snapshot".into());
+    }
+    if snapshot {
+        let snapshot = read
+            .snapshot(&root)?
+            .ok_or("refresh produced no committed snapshot")?;
+        return require_refreshed_entries(snapshot).map(Some);
+    }
+    Ok(None)
 }
 
 pub(super) fn open_server_refreshed(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
-    mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
     skip_direct: bool,
 ) -> Result<Snapshot, FrameError> {
+    refresh_server_index(
+        config,
+        args,
+        requested,
+        preview,
+        cancellation,
+        skip_direct,
+        false,
+    )?
+    .ok_or_else(|| "refreshed index requires a paged view".into())
+}
+
+/// Refresh a walk-backed search without requiring a materialized snapshot.
+pub(super) fn refresh_server_search(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<(), FrameError> {
+    refresh_server_index(config, args, requested, None, None, true, true).map(|_| ())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "refresh presentation and cancellation options"
+)]
+fn refresh_server_index(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+    mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
+    skip_direct: bool,
+    allow_paged: bool,
+) -> Result<Option<Snapshot>, FrameError> {
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = fs::canonicalize(&root).unwrap_or(root);
     let client = client(config, args)?;
@@ -1117,7 +1186,7 @@ pub(super) fn open_server_refreshed(
             ))?
         };
         match direct {
-            Ok(snapshot) => return require_refreshed_entries(snapshot),
+            Ok(snapshot) => return require_refreshed_entries(snapshot).map(Some),
             Err(api::Error::DirectSnapshotLimit) => {
                 return Err(Box::new(api::Error::DirectSnapshotLimit));
             }
@@ -1220,6 +1289,7 @@ pub(super) fn open_server_refreshed(
         .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;
     let snapshot = match snapshot {
         api::ForcedRefreshResult::Snapshot { snapshot, .. } => snapshot,
+        api::ForcedRefreshResult::Paged { .. } if allow_paged => return Ok(None),
         api::ForcedRefreshResult::Paged { .. } => {
             return Err("refreshed index requires a paged view".into());
         }
@@ -1235,7 +1305,7 @@ pub(super) fn open_server_refreshed(
             .subtree(entry.id)
             .ok_or("requested directory is not a refreshable subtree")?
     };
-    require_refreshed_entries(snapshot)
+    require_refreshed_entries(snapshot).map(Some)
 }
 
 #[cfg(test)]

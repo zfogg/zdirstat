@@ -5132,6 +5132,7 @@ async fn explicit_server_refresh_waits_for_new_committed_data() {
     fs::write(root.join("file"), b"new content").unwrap();
     let cwd = temp.path().to_owned();
     let target = root.clone();
+    let search_endpoint = endpoint.clone();
     let output = tokio::task::spawn_blocking(move || {
         binary(&cwd)
             .args([
@@ -5154,6 +5155,30 @@ async fn explicit_server_refresh_waits_for_new_committed_data() {
         "{output:?}"
     );
     assert!(client.status().await.unwrap().watermark > first);
+    fs::write(root.join("new-search-entry"), b"search result").unwrap();
+    let cwd = temp.path().to_owned();
+    let target = root.clone();
+    let search = tokio::task::spawn_blocking(move || {
+        binary(&cwd)
+            .args([
+                "--server",
+                &search_endpoint,
+                "--indexed",
+                "--refresh-index",
+                "--view",
+                "list",
+            ])
+            .arg(target)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(search.status.success(), "{search:?}");
+    assert!(
+        String::from_utf8_lossy(&search.stdout).contains("new-search-entry"),
+        "{search:?}"
+    );
 }
 
 #[tokio::test]
