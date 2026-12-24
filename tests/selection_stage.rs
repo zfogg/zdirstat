@@ -8,6 +8,123 @@ use zdirstat::{
 };
 
 #[test]
+fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
+    use std::path::Path;
+    use zdirstat::cleanup::IndexedEvidence;
+
+    fn capture(
+        index: &Index,
+        directory: &Path,
+        root: &Path,
+        marks: &[SelectionMark],
+        changed_identity: Option<&Path>,
+    ) -> IndexedEvidence {
+        let read = index.read().unwrap();
+        let identity = read.by_path(root, root).unwrap().unwrap().entry.object;
+        let mut stage =
+            SelectionStage::new(directory, root.to_path_buf(), identity, read.watermark()).unwrap();
+        stage.append(0, marks).unwrap();
+        let summary = stage.resolve(&read).unwrap();
+        let mut evidence = IndexedEvidence::new(directory, &summary).unwrap();
+        assert!(evidence.has_matching_frozen_inventory(&evidence).is_err());
+        evidence
+            .append_marks(0, &stage.page(&read, 0, 512).unwrap())
+            .unwrap();
+        let mut cursor = None;
+        let mut changed = false;
+        loop {
+            let mut page = stage.inventory(&read, cursor, 64).unwrap();
+            for entry in &mut page.entries {
+                if changed_identity == Some(entry.indexed.entry.path.as_path()) {
+                    entry.indexed.entry.object.as_mut().unwrap().file ^= 1;
+                    changed = true;
+                }
+            }
+            evidence.append_inventory(cursor, &page).unwrap();
+            if page.complete {
+                break;
+            }
+            cursor = page.next;
+        }
+        assert_eq!(changed, changed_identity.is_some());
+        evidence
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap().join("disk");
+    let folder = root.join("folder");
+    let other = root.join("other");
+    fs::create_dir_all(&folder).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::write(folder.join("original.aaa"), b"original").unwrap();
+    for number in 0..513 {
+        fs::write(folder.join(format!("member-{number:03}.aaa")), b"member").unwrap();
+    }
+    fs::write(other.join("selected.bbb"), b"selected").unwrap();
+    let index = Index::open(temp.path().join("frozen-index.sqlite")).unwrap();
+    let refresh = || {
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+    };
+    refresh();
+    let read = index.read().unwrap();
+    let marks: Vec<_> = [folder.clone(), other.join("selected.bbb")]
+        .into_iter()
+        .map(|path| {
+            let entry = read.by_path(&root, &path).unwrap().unwrap().entry;
+            SelectionMark {
+                path,
+                object: entry.object,
+                kind: entry.kind,
+                created: entry.created_at,
+            }
+        })
+        .collect();
+    drop(read);
+    let original = capture(&index, temp.path(), &root, &marks, None);
+
+    fs::write(other.join("late.aaa"), b"late outside").unwrap();
+    refresh();
+    let unrelated = capture(&index, temp.path(), &root, &marks, None);
+    assert!(original.has_matching_frozen_inventory(&unrelated).unwrap());
+    assert!(!unrelated.has_matching_frozen_inventory(&original).unwrap());
+    let different_identity = capture(
+        &index,
+        temp.path(),
+        &root,
+        &marks,
+        Some(&folder.join("original.aaa")),
+    );
+    assert!(
+        !original
+            .has_matching_frozen_inventory(&different_identity)
+            .unwrap()
+    );
+
+    fs::write(folder.join("late.aaa"), b"late inside").unwrap();
+    refresh();
+    let changed_folder = capture(&index, temp.path(), &root, &marks, None);
+    assert!(
+        !original
+            .has_matching_frozen_inventory(&changed_folder)
+            .unwrap()
+    );
+
+    fs::remove_file(folder.join("late.aaa")).unwrap();
+    refresh();
+    let before_replacement = capture(&index, temp.path(), &root, &marks, None);
+    fs::rename(folder.join("original.aaa"), temp.path().join("saved.aaa")).unwrap();
+    fs::write(folder.join("original.aaa"), b"replaced").unwrap();
+    refresh();
+    let replaced = capture(&index, temp.path(), &root, &marks, None);
+    assert!(
+        !before_replacement
+            .has_matching_frozen_inventory(&replaced)
+            .unwrap()
+    );
+}
+
+#[test]
 fn staged_selection_deduplicates_ancestors_and_blocks_changed_identities() {
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path()).unwrap().join("root");
