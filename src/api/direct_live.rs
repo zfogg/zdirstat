@@ -748,6 +748,7 @@ mod tests {
                             file: u128::from(entry.entry.id.0),
                         });
                         entry.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+                        entry.entry.created_at = Some(std::time::SystemTime::UNIX_EPOCH);
                         entry.entry.observed_bytes = ByteSizes {
                             apparent: Bytes::Known(2),
                             allocated: Bytes::Known(4),
@@ -773,6 +774,7 @@ mod tests {
                     let mut linked = entry(2);
                     linked.entry.object = Some(crate::snapshot::ObjectId { volume: 1, file: 2 });
                     linked.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+                    linked.entry.created_at = Some(std::time::SystemTime::UNIX_EPOCH);
                     linked.entry.observed_bytes = ByteSizes {
                         apparent: Bytes::Known(2),
                         allocated: Bytes::Known(4),
