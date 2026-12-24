@@ -9,7 +9,9 @@ use std::{
 use crate::{
     api::{self, direct_snapshot::DirectReadObserver},
     index::IndexedEntry,
-    snapshot::{ByteSizes, Bytes, Counts, EntryId, EntryKind, IndexedAge, ObjectId, Snapshot},
+    snapshot::{
+        ByteSizes, Bytes, Counts, Coverage, EntryId, EntryKind, IndexedAge, ObjectId, Snapshot,
+    },
 };
 
 const MAX_CACHED_DIRECTORIES: usize = 8192;
@@ -57,6 +59,67 @@ struct State {
 }
 
 impl State {
+    fn project_entry(
+        &mut self,
+        item: &crate::snapshot::Entry,
+        stage: Option<&Arc<Mutex<crate::api::direct_traversal_stage::DirectTraversalStage>>>,
+    ) -> Result<(crate::snapshot::Entry, Option<IndexedAge>), api::Error> {
+        let mut entry = item.clone();
+        let mut age = None;
+        if item.kind == EntryKind::Directory {
+            let directory = if self.valid {
+                self.directory(item.id)?
+            } else {
+                None
+            };
+            if let Some(directory) = directory {
+                if directory.parent != item.parent || directory.object != item.object {
+                    return Err(api::Error::DirectResnapshot);
+                }
+                entry.descendants = directory.counts;
+                entry.subtree_bytes = ByteSizes {
+                    apparent: directory.apparent.map_or(Bytes::Unknown, Bytes::Partial),
+                    allocated: directory.allocated.map_or(Bytes::Unknown, Bytes::Partial),
+                };
+                if self.complete && directory.age_usable {
+                    age = Some(IndexedAge {
+                        modified: directory.modified,
+                        created: directory.created,
+                    });
+                }
+            } else {
+                entry.descendants = Counts::default();
+                entry.subtree_bytes = ByteSizes {
+                    apparent: Bytes::Unknown,
+                    allocated: Bytes::Unknown,
+                };
+            }
+        } else if item.kind == EntryKind::File
+            && let (Some(stage), Some(object)) = (stage, item.object)
+            && let Some(group) = stage
+                .lock()
+                .map_err(|_| api::Error::DirectResnapshot)?
+                .hardlink_owner(object)?
+        {
+            let partial = |value| match value {
+                Bytes::Known(n) | Bytes::Partial(n) => Bytes::Partial(n),
+                Bytes::Unknown => Bytes::Unknown,
+            };
+            entry.subtree_bytes = if group.consistent && item.path == group.path {
+                ByteSizes {
+                    apparent: partial(group.bytes.apparent),
+                    allocated: partial(group.bytes.allocated),
+                }
+            } else {
+                ByteSizes {
+                    apparent: Bytes::Unknown,
+                    allocated: Bytes::Unknown,
+                }
+            };
+        }
+        Ok((entry, age))
+    }
+
     fn touch_directory(&mut self, id: EntryId) -> Result<(), api::Error> {
         let next = self
             .access_sequence
@@ -139,6 +202,89 @@ pub(super) struct DirectReadTotals {
 }
 
 impl DirectReadTotals {
+    /// A complete, settled pass can be projected entry by entry only while
+    /// both counters remain unchanged. This is not a live-continuity proof.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "bounded direct-map source integration")
+    )]
+    pub fn settled_generation(&self) -> Result<(u64, u64), api::Error> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| api::Error::DirectResnapshot)?;
+        if !self.settle_hardlinks || !state.valid || !state.complete || state.stage.is_none() {
+            return Err(api::Error::DirectResnapshot);
+        }
+        Ok((state.epoch, state.version))
+    }
+
+    /// Project one observation from that same completed traversal without
+    /// materializing its siblings. Non-root entries must match the recorded
+    /// identity and file-observation digest.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "bounded direct-map source integration")
+    )]
+    pub fn project_settled_entry(
+        &self,
+        indexed: &IndexedEntry,
+        generation: (u64, u64),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<IndexedEntry, api::Error> {
+        if cancelled() {
+            return Err(api::Error::Cancelled);
+        }
+        let item = &indexed.entry;
+        if !item.path.starts_with(&self.path)
+            || (item.id == self.root
+                && (item.path != self.path
+                    || item.parent.is_some()
+                    || item.kind != EntryKind::Directory))
+            || (item.id != self.root && item.path == self.path)
+            || item.stale
+            || item.coverage == Coverage::Complete
+            || indexed.direct_coverage == Coverage::Complete
+            || matches!(item.subtree_bytes.apparent, Bytes::Known(_))
+            || matches!(item.subtree_bytes.allocated, Bytes::Known(_))
+        {
+            return Err(api::Error::DirectResnapshot);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| api::Error::DirectResnapshot)?;
+        if !self.settle_hardlinks
+            || !state.valid
+            || !state.complete
+            || (state.epoch, state.version) != generation
+        {
+            return Err(api::Error::DirectResnapshot);
+        }
+        let stage = state
+            .stage
+            .as_ref()
+            .ok_or(api::Error::DirectResnapshot)?
+            .clone();
+        if item.id != self.root {
+            stage
+                .lock()
+                .map_err(|_| api::Error::DirectResnapshot)?
+                .verify_observed_entry(item)?;
+        }
+        let (entry, age) = state.project_entry(item, Some(&stage))?;
+        if cancelled() {
+            return Err(api::Error::Cancelled);
+        }
+        let mut result = indexed.clone();
+        result.entry = entry;
+        if result.entry.kind == EntryKind::Directory {
+            result.newest_file_mtime = age.and_then(|value| value.modified);
+            result.earliest_file_birth = age.and_then(|value| value.created);
+        }
+        Ok(result)
+    }
+
     pub fn new(handle: &api::DirectDirectoryHandle) -> Self {
         Self {
             instance: handle.instance.clone(),
@@ -211,60 +357,9 @@ impl DirectReadTotals {
             if index % 256 == 0 && cancelled() {
                 return Err(api::Error::Cancelled);
             }
-            let mut entry = item.clone();
-            if item.kind == EntryKind::Directory {
-                let directory = if state.valid {
-                    state.directory(item.id)?
-                } else {
-                    None
-                };
-                if let Some(directory) = directory {
-                    if directory.parent != item.parent || directory.object != item.object {
-                        return Err(api::Error::DirectResnapshot);
-                    }
-                    entry.descendants = directory.counts;
-                    entry.subtree_bytes = ByteSizes {
-                        apparent: directory.apparent.map_or(Bytes::Unknown, Bytes::Partial),
-                        allocated: directory.allocated.map_or(Bytes::Unknown, Bytes::Partial),
-                    };
-                    if state.complete && directory.age_usable {
-                        ages.push((
-                            entry.id,
-                            IndexedAge {
-                                modified: directory.modified,
-                                created: directory.created,
-                            },
-                        ));
-                    }
-                } else {
-                    entry.descendants = Counts::default();
-                    entry.subtree_bytes = ByteSizes {
-                        apparent: Bytes::Unknown,
-                        allocated: Bytes::Unknown,
-                    };
-                }
-            } else if item.kind == EntryKind::File
-                && let (Some(stage), Some(object)) = (&stage, item.object)
-                && let Some(group) = stage
-                    .lock()
-                    .map_err(|_| api::Error::DirectResnapshot)?
-                    .hardlink_owner(object)?
-            {
-                let partial = |value| match value {
-                    Bytes::Known(n) | Bytes::Partial(n) => Bytes::Partial(n),
-                    Bytes::Unknown => Bytes::Unknown,
-                };
-                entry.subtree_bytes = if group.consistent && item.path == group.path {
-                    ByteSizes {
-                        apparent: partial(group.bytes.apparent),
-                        allocated: partial(group.bytes.allocated),
-                    }
-                } else {
-                    ByteSizes {
-                        apparent: Bytes::Unknown,
-                        allocated: Bytes::Unknown,
-                    }
-                };
+            let (entry, age) = state.project_entry(item, stage.as_ref())?;
+            if let Some(age) = age {
+                ages.push((entry.id, age));
             }
             entries.push(entry);
         }
@@ -593,14 +688,43 @@ mod tests {
             .unwrap()
             .append(directory.entry.id, &[file.clone()], 0)
             .unwrap();
-        totals.page(&[directory.clone(), file]).unwrap();
+        totals.page(&[directory.clone(), file.clone()]).unwrap();
         assert!(totals.finish_batch(256).unwrap());
+        let generation = totals.settled_generation().unwrap();
+        let single_directory = totals
+            .project_settled_entry(&directory, generation, &|| false)
+            .unwrap();
+        assert_eq!(
+            single_directory.entry.subtree_bytes.apparent,
+            Bytes::Partial(9)
+        );
+        assert_eq!(single_directory.newest_file_mtime, Some(newest));
+        let single_file = totals
+            .project_settled_entry(&file, generation, &|| false)
+            .unwrap();
+        assert_eq!(single_file.entry.subtree_bytes.apparent, Bytes::Partial(9));
+        let mut changed_file = file.clone();
+        changed_file.entry.observed_bytes.apparent = Bytes::Partial(10);
+        assert!(matches!(
+            totals.project_settled_entry(&changed_file, generation, &|| false),
+            Err(api::Error::DirectResnapshot)
+        ));
+        let mut falsely_complete = file.clone();
+        falsely_complete.direct_coverage = Coverage::Complete;
+        assert!(matches!(
+            totals.project_settled_entry(&falsely_complete, generation, &|| false),
+            Err(api::Error::DirectResnapshot)
+        ));
+        assert!(matches!(
+            totals.project_settled_entry(&file, generation, &|| true),
+            Err(api::Error::Cancelled)
+        ));
         let mut root_entry = item(1, 1, EntryKind::Directory, None, 0).entry;
         root_entry.parent = None;
         root_entry.path = root;
         let page = Snapshot::new(
             EntryId(1),
-            [root_entry, directory.entry],
+            [root_entry, directory.entry.clone()],
             crate::snapshot::SnapshotTimes {
                 started_at: now,
                 finished_at: now,
@@ -633,6 +757,10 @@ mod tests {
         future.entry.modified_at = Some(SystemTime::now() + Duration::from_secs(60));
         future.entry.created_at = Some(now);
         totals.begin(&handle).unwrap();
+        assert!(matches!(
+            totals.project_settled_entry(&directory, generation, &|| false),
+            Err(api::Error::DirectResnapshot)
+        ));
         let stage = Arc::new(Mutex::new(
             crate::api::direct_traversal_stage::DirectTraversalStage::new(
                 handle.id,

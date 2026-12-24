@@ -28,6 +28,24 @@ struct StoredIdentity {
     digest: Option<Vec<u8>>,
 }
 
+fn validate_seen_identity(stored: StoredIdentity, entry: &Entry) -> Result<(), Error> {
+    let expected_parent = entry.parent.ok_or(Error::DirectResnapshot)?.0.to_be_bytes();
+    let expected_name = NativePath::new(Path::new(
+        entry.path.file_name().ok_or(Error::DirectResnapshot)?,
+    ));
+    let expected_digest = (entry.kind == EntryKind::File)
+        .then(|| observation_digest(entry))
+        .transpose()?;
+    if stored.parent != expected_parent
+        || stored.name != expected_name.0
+        || stored.kind != entry_kind(entry.kind)
+        || stored.digest.as_deref() != expected_digest.as_ref().map(|value| value.as_slice())
+    {
+        return Err(Error::DirectResnapshot);
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct LinkMetadata {
     bytes: ByteSizes,
@@ -375,23 +393,30 @@ impl DirectTraversalStage {
             let Some(stored) = row else {
                 return Err(Error::DirectResnapshot);
             };
-            let expected_parent = entry.parent.ok_or(Error::DirectResnapshot)?.0.to_be_bytes();
-            let expected_name = NativePath::new(Path::new(
-                entry.path.file_name().ok_or(Error::DirectResnapshot)?,
-            ));
-            let expected_digest = (entry.kind == EntryKind::File)
-                .then(|| observation_digest(entry))
-                .transpose()?;
-            if stored.parent != expected_parent
-                || stored.name != expected_name.0
-                || stored.kind != entry_kind(entry.kind)
-                || stored.digest.as_deref()
-                    != expected_digest.as_ref().map(|value| value.as_slice())
-            {
-                return Err(Error::DirectResnapshot);
-            }
+            validate_seen_identity(stored, entry)?;
         }
         Ok(())
+    }
+
+    /// Verify a single non-root observation against the settled traversal.
+    pub fn verify_observed_entry(&self, entry: &Entry) -> Result<(), Error> {
+        let id = entry.id.0.to_be_bytes();
+        let stored = self
+            .connection
+            .prepare_cached("SELECT parent, name, kind, digest FROM seen WHERE id = ?1")
+            .map_err(storage)?
+            .query_row(params![id.as_slice()], |row| {
+                Ok(StoredIdentity {
+                    parent: row.get(0)?,
+                    name: row.get(1)?,
+                    kind: row.get(2)?,
+                    digest: row.get(3)?,
+                })
+            })
+            .optional()
+            .map_err(storage)?
+            .ok_or(Error::DirectResnapshot)?;
+        validate_seen_identity(stored, entry)
     }
 
     pub fn directory_total(&self, id: EntryId) -> Result<Option<Vec<u8>>, Error> {
