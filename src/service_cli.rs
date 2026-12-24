@@ -701,9 +701,11 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     };
     #[cfg(windows)]
     let status = {
-        let image = if verb == "install" && scope == "system" {
+        let image = if scope == "system"
+            && matches!(verb, "install" | "stop" | "restart" | "uninstall")
+        {
             Some(open_verified_running_image().map_err(|error| {
-                format!("cannot verify the running executable for system installation: {error}")
+                format!("cannot verify the running executable for system service control: {error}")
             })?)
         } else {
             None
@@ -756,6 +758,14 @@ pub fn run(matches: &ArgMatches) -> RunResult {
                 "-ControlBinary".into(),
                 std::env::current_exe()?.into_os_string(),
             ]);
+            if let Some((_, digest, size)) = &image {
+                arguments.extend([
+                    "-BinaryDigest".into(),
+                    digest.as_str().into(),
+                    "-BinaryBytes".into(),
+                    size.to_string().into(),
+                ]);
+            }
         }
         let result = run_powershell(source, &arguments);
         drop(image);

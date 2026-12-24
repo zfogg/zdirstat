@@ -609,6 +609,66 @@ if (!$failed -or [IO.File]::ReadAllText($snapshot) -ne 'validated') { throw 'Cha
 
 #[cfg(windows)]
 #[test]
+fn windows_system_control_fallback_uses_verified_copy() {
+    let temporary = tempfile::tempdir().unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+foreach ($name in @('Absolute-Path', 'Get-BinaryHash', 'Copy-VerifiedExecutable', 'Get-ControlExecutable')) {
+    $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    if (!$function) { throw "Missing function: $name" }
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$script:checked = @()
+function Assert-AdminOnlyInstallPath([string] $Path, [bool] $File = $false) {
+    $script:checked += $Path
+    if ($Path -eq $script:untrusted) { throw 'untrusted file' }
+}
+$systemProfile = Join-Path $env:ZDIRSTAT_TEST_ROOT 'protected'
+[IO.Directory]::CreateDirectory($systemProfile) | Out-Null
+$fallback = Join-Path $env:ZDIRSTAT_TEST_ROOT 'fallback.exe'
+[IO.File]::WriteAllText($fallback, 'control executable')
+$untrusted = $fallback
+$executable = Join-Path $env:ZDIRSTAT_TEST_ROOT 'missing.exe'
+$scope = 'system'; $action = 'Remove'; $verifiedBinary = $null
+$digest = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $fallback))).Replace('-', '')
+$options = @{ ControlBinary = $fallback; BinaryDigest = $digest; BinaryBytes = (Get-Item $fallback).Length.ToString() }
+$copy = Get-ControlExecutable
+if ($copy -eq $fallback -or [IO.File]::ReadAllText($copy) -ne 'control executable' -or
+    $checked -notcontains $systemProfile -or $checked -notcontains $copy) { throw 'Fallback was not verified in protected storage' }
+if ((Get-ControlExecutable) -ne $copy) { throw 'Fallback copy was not reused' }
+Remove-Item -LiteralPath $copy
+$verifiedBinary = $null
+$options.BinaryDigest = '0' * 64
+$failed = $false
+try { Get-ControlExecutable } catch { $failed = $true }
+if (!$failed -or @(Get-ChildItem -LiteralPath $systemProfile).Count -ne 0) { throw 'Invalid fallback digest was accepted or left a file' }
+$options = @{ ControlBinary = $fallback }
+$failed = $false
+try { Get-ControlExecutable } catch { $failed = $true }
+if (!$failed) { throw 'Untrusted direct fallback was accepted' }
+$scope = 'user'
+if ((Get-ControlExecutable) -ne $fallback) { throw 'User fallback changed' }
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", check])
+        .env("ZDIRSTAT_SERVICE_SCRIPT", script)
+        .env("ZDIRSTAT_TEST_ROOT", temporary.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
 fn windows_executable_install_preserves_colliding_files() {
     let temporary = tempfile::tempdir().unwrap();
     let script =

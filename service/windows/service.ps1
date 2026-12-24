@@ -351,14 +351,29 @@ function Test-TaskRunning {
 }
 
 function Get-ControlExecutable {
-    if (Test-Path -LiteralPath $executable -PathType Leaf) { return $executable }
+    if (Test-Path -LiteralPath $executable -PathType Leaf) {
+        if ($scope -eq 'system') { Assert-AdminOnlyInstallPath $executable $true }
+        return $executable
+    }
+    if ($verifiedBinary) { return $verifiedBinary }
+    $fallback = $null
     if ($options.ContainsKey('ControlBinary')) {
         $fallback = Absolute-Path $options['ControlBinary']
-        if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
-    }
-    if ($action -eq 'Install' -and $options.ContainsKey('Binary')) {
+    } elseif ($action -eq 'Install' -and $options.ContainsKey('Binary')) {
         $fallback = Absolute-Path $options['Binary']
-        if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
+    }
+    if ($fallback -and (Test-Path -LiteralPath $fallback -PathType Leaf)) {
+        if ($scope -ne 'system') { return $fallback }
+        if (!$options.ContainsKey('BinaryDigest')) {
+            Assert-AdminOnlyInstallPath $fallback $true
+            return $fallback
+        }
+        # The caller holds the verified image open while this protected copy is
+        # created. Never run a user-writable fallback from an elevated shell.
+        Assert-AdminOnlyInstallPath $systemProfile
+        $script:verifiedBinary = Copy-VerifiedExecutable $fallback $systemProfile $options['BinaryDigest'] $options['BinaryBytes']
+        Assert-AdminOnlyInstallPath $script:verifiedBinary $true
+        return $script:verifiedBinary
     }
     throw "The installed executable is missing at '$executable'; provide a zdirstat executable to check the writer lease."
 }
@@ -501,7 +516,7 @@ try {
     if ($action -eq 'Install') {
         if ($options.ContainsKey('Scope') -and $scope -ne $options['Install']) { throw '-Scope disagrees with -Install.' }
         $scope = $options['Install']
-    } elseif ($options.ContainsKey('Binary') -or $options.ContainsKey('BinaryDigest') -or $options.ContainsKey('BinaryBytes') -or $options.ContainsKey('Config') -or $options.ContainsKey('ConfigDigest') -or $options.ContainsKey('Stage') -or $options.ContainsKey('InstallDir') -or $options.ContainsKey('ValidateConfig') -or $options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) {
+    } elseif ($options.ContainsKey('Binary') -or $options.ContainsKey('Config') -or $options.ContainsKey('ConfigDigest') -or $options.ContainsKey('Stage') -or $options.ContainsKey('InstallDir') -or $options.ContainsKey('ValidateConfig') -or $options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) {
         throw 'Install options require -Install.'
     }
     if ($scope -notin @('system', 'user')) { throw "Invalid service scope '$scope'." }
@@ -509,8 +524,9 @@ try {
     if ($options.ContainsKey('ValidateConfig') -and !$options.ContainsKey('Config')) { throw 'Config validation requires -Config.' }
     if ($options.ContainsKey('ConfigDigest') -and !$options.ContainsKey('Config')) { throw 'Config digest requires -Config.' }
     if ($options.ContainsKey('BinaryDigest') -ne $options.ContainsKey('BinaryBytes') -or
-        ($options.ContainsKey('BinaryDigest') -and !$options.ContainsKey('Binary'))) {
-        throw 'Binary digest and size require -Binary and must be supplied together.'
+        ($options.ContainsKey('BinaryDigest') -and !(($action -eq 'Install' -and $options.ContainsKey('Binary')) -or
+            ($action -ne 'Install' -and $options.ContainsKey('ControlBinary'))))) {
+        throw 'Binary digest and size must be supplied together with the appropriate executable.'
     }
     $scope = $scope.ToLowerInvariant()
     $stage = $options['Stage']
@@ -644,6 +660,10 @@ try {
                 if ($scope -eq 'system' -and !$stage) { Assert-AdminOnlyInstallPath $verifiedBinary $true }
                 $source = $verifiedBinary
                 $options['Binary'] = $verifiedBinary
+            } elseif ($scope -eq 'system' -and !$stage) {
+                # Direct script invocations must supply an already protected
+                # source; the CLI supplies a digest of its held process image.
+                Assert-AdminOnlyInstallPath $source $true
             }
             if ($options.ContainsKey('ConfigDigest')) {
                 $verifiedConfig = Copy-VerifiedConfig (Absolute-Path $options['Config']) $program $options['ConfigDigest']
