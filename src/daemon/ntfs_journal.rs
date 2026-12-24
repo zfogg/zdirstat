@@ -88,7 +88,11 @@ impl Events {
             | Reason::NAMED_DATA_OVERWRITE
             | Reason::NAMED_DATA_EXTEND
             | Reason::NAMED_DATA_TRUNCATION;
-        reason.intersects(data) && reason.bits() & !(data | Reason::CLOSE).bits() == 0
+        // A newly created outside file with a verified single link cannot
+        // already have another name inside the watched root. Later hard-link
+        // and rename records still take the conservative reconciliation path.
+        let probeable = data | Reason::FILE_CREATE;
+        reason.intersects(probeable) && reason.bits() & !(probeable | Reason::CLOSE).bits() == 0
     }
 
     #[expect(
@@ -730,9 +734,46 @@ mod tests {
         let excluded = |path: &Path| path == internal;
         let mut events = Events::default();
         for reason in [
+            Reason::FILE_CREATE,
+            Reason::FILE_CREATE | Reason::DATA_EXTEND,
+        ] {
+            assert!(
+                events
+                    .translate_scoped(
+                        root,
+                        reason,
+                        1,
+                        0,
+                        Some(outside.clone()),
+                        &excluded,
+                        &|_, _| Some((7, 1)),
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            let event = events
+                .translate_scoped(
+                    root,
+                    reason,
+                    1,
+                    0,
+                    Some(outside.clone()),
+                    &excluded,
+                    &|_, _| Some((7, 2)),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.paths, [root.to_owned(), outside.clone()]);
+            assert_eq!(
+                object_hint(&event),
+                Some((crate::snapshot::ObjectId { volume: 7, file: 1 }, 2))
+            );
+        }
+        for reason in [
             Reason::HARD_LINK_CHANGE,
             Reason::DATA_OVERWRITE,
             Reason::FILE_DELETE,
+            Reason::FILE_CREATE,
         ] {
             let fallback = events
                 .translate_scoped(
@@ -821,20 +862,25 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            events
-                .translate_scoped(
-                    root,
-                    Reason::HARD_LINK_CHANGE | Reason::DATA_OVERWRITE,
-                    1,
-                    0,
-                    Some(outside.clone()),
-                    &excluded,
-                    &|_, _| Some((7, 1))
-                )
-                .unwrap()
-                .is_some()
-        );
+        for reason in [
+            Reason::HARD_LINK_CHANGE | Reason::DATA_OVERWRITE,
+            Reason::HARD_LINK_CHANGE | Reason::FILE_CREATE,
+        ] {
+            assert!(
+                events
+                    .translate_scoped(
+                        root,
+                        reason,
+                        1,
+                        0,
+                        Some(outside.clone()),
+                        &excluded,
+                        &|_, _| Some((7, 1))
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+        }
         let event = events
             .translate_scoped(
                 root,
