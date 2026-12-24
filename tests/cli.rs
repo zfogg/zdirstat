@@ -125,11 +125,14 @@ fn scan_method_accepts_walk_and_mft() {
     fs::write(temp.path().join("one.txt"), b"hello").unwrap();
     for flag in ["--scan-method=walk", "--scan-method=mft"] {
         let result = zdirstat().arg(flag).arg(temp.path()).output().unwrap();
-        assert_success(&result);
+        assert!(result.status.success(), "{result:?}");
+        if flag == "--scan-method=walk" {
+            assert!(result.stderr.is_empty(), "{result:?}");
+        }
         assert!(
             String::from_utf8_lossy(&result.stdout)
                 .lines()
-                .any(|line| line.starts_with("Apparent:") && line.contains("5 B"))
+                .any(|line| line == "Apparent: 5 B" || line == "Apparent: 5+ B")
         );
     }
     let invalid = zdirstat()
@@ -810,6 +813,7 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
             fs::write(&export, b"existing result").unwrap();
         }
         let result = render(root)
+            .env("PROGRAMDATA", dest.path().join("programdata"))
             .arg("--output-file")
             .arg(&export)
             .output()
@@ -829,7 +833,11 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
         }
     }
     for args in [&[][..], &["--tui"]] {
-        let result = render(root).args(args).output().unwrap();
+        let result = render(root)
+            .env("PROGRAMDATA", dest.path().join("programdata"))
+            .args(args)
+            .output()
+            .unwrap();
         assert_eq!(result.status.code(), Some(1), "{result:?}");
         assert!(result.stdout.is_empty());
         let error = String::from_utf8_lossy(&result.stderr);
@@ -848,6 +856,7 @@ fn assert_foreground_denied(root: &Path, denied_path: &Path) {
         }
     }
     let result = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
+        .env("PROGRAMDATA", dest.path().join("programdata"))
         .args(["cleanup", "--candidates"])
         .arg(root)
         .output()
@@ -919,7 +928,12 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
             Err(denied) => {
                 assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
                 if backup_available {
-                    assert_success(&render(temp.path()).output().unwrap());
+                    assert_success(
+                        &render(temp.path())
+                            .env("PROGRAMDATA", temp.path().join("programdata"))
+                            .output()
+                            .unwrap(),
+                    );
                 } else {
                     assert_foreground_denied(temp.path(), &blocked);
                     assert_foreground_denied(&blocked, &blocked);
@@ -948,7 +962,12 @@ fn acl_listing_and_metadata_denials_stop_foreground_outputs() {
             Err(denied) => {
                 assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
                 if backup_available {
-                    assert_success(&render(temp.path()).output().unwrap());
+                    assert_success(
+                        &render(temp.path())
+                            .env("PROGRAMDATA", temp.path().join("programdata"))
+                            .output()
+                            .unwrap(),
+                    );
                 } else {
                     assert_foreground_denied(temp.path(), &no_metadata);
                 }
