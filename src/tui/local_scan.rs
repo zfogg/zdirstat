@@ -758,6 +758,8 @@ pub(super) struct LocalScanView {
     pub active: bool,
     pub following: bool,
     pub problem: Option<String>,
+    pub fallback_reason: Option<&'static str>,
+    pub provider: Option<&'static str>,
 }
 
 fn clear_restarted_partial(
@@ -1253,6 +1255,8 @@ impl LocalScanFeed {
             active: true,
             following: live,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1727,6 +1731,8 @@ impl LocalScanFeed {
             active: true,
             following: live,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1949,6 +1955,8 @@ impl LocalScanFeed {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2155,6 +2163,8 @@ impl LocalScanFeed {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2383,6 +2393,8 @@ impl LocalScanFeed {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2482,6 +2494,8 @@ impl LocalScanFeed {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2534,6 +2548,8 @@ impl LocalScanFeed {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2650,6 +2666,8 @@ impl LocalScanFeed {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2689,6 +2707,7 @@ impl LocalScanFeed {
                             generation: next_generation,
                         } => {
                             generation = *next_generation;
+                            state.provider = None;
                             found = 0;
                             sized = 0;
                             preview = Some(ProgressiveSnapshot::new(PREVIEW_LIMIT));
@@ -2699,6 +2718,24 @@ impl LocalScanFeed {
                                 completed: 0,
                                 total: Some(0),
                             };
+                            None
+                        }
+                        LoadingEvent::FallbackReason {
+                            generation: current,
+                            reason,
+                        } if *current == generation => {
+                            state.fallback_reason = Some(*reason);
+                            None
+                        }
+                        LoadingEvent::ProviderStarting {
+                            generation: current,
+                            name,
+                        }
+                        | LoadingEvent::Provider {
+                            generation: current,
+                            name,
+                        } if *current == generation => {
+                            state.provider = Some(*name);
                             None
                         }
                         LoadingEvent::Started { .. } => {
@@ -2893,6 +2930,8 @@ impl LocalScanFeed {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -2932,6 +2971,7 @@ impl LocalScanFeed {
                         }
                         match &event {
                             ScanEvent::Fallback => {
+                                state.provider = None;
                                 match crate::index::preview::PreviewIndex::new(root.clone()) {
                                     Ok(next) => builder = next,
                                     Err(error) => {
@@ -2942,6 +2982,14 @@ impl LocalScanFeed {
                                 state.snapshot = Some(placeholder.clone());
                                 state.paged_ready = None;
                                 state.problem = None;
+                                updates.send_replace(state.clone());
+                            }
+                            ScanEvent::FallbackReason(reason) => {
+                                state.fallback_reason = Some(*reason);
+                                updates.send_replace(state.clone());
+                            }
+                            ScanEvent::ProviderStarting(provider) | ScanEvent::Provider(provider) => {
+                                state.provider = Some(*provider);
                                 updates.send_replace(state.clone());
                             }
                             ScanEvent::Issue(issue)
@@ -3067,7 +3115,9 @@ impl LocalScanFeed {
                         Ok(mut follower) => {
                             while !cancelled.load(Ordering::Acquire) {
                                 let (latest, closed) = follower.poll();
-                                if let Some(latest) = latest {
+                                if let Some(mut latest) = latest {
+                                    latest.fallback_reason = state.fallback_reason;
+                                    latest.provider = state.provider;
                                     updates.send_replace(latest);
                                 }
                                 if closed {
@@ -3128,6 +3178,8 @@ impl LocalScanFeed {
             active: true,
             following: true,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (updates, view) = watch::channel(initial);
         let stop = Arc::new(AtomicBool::new(false));
@@ -4298,6 +4350,8 @@ mod tests {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         });
         let mut epoch = Some(partial.epoch());
         partial.invalidate();
@@ -4421,6 +4475,8 @@ mod tests {
             active: true,
             following: true,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         });
         let (live_updates, mut live_view) = watch::channel(super::super::live::LiveView::default());
         live_updates.send_modify(|view| view.snapshot_limit = true);
@@ -5819,6 +5875,8 @@ mod tests {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let mut epoch = Some(7);
         let descriptor = crate::api::PreviewDescriptor {
@@ -5906,6 +5964,8 @@ mod tests {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         });
         let selected = Arc::new(Mutex::new(crate::api::PreviewBrowse::default()));
         let feed = LocalScanFeed {
@@ -5968,6 +6028,8 @@ mod tests {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         view.clear_remote_preview(&placeholder);
         assert!(Arc::ptr_eq(view.snapshot.as_ref().unwrap(), &placeholder));
@@ -6004,6 +6066,8 @@ mod tests {
             active: false,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         view.fail_generation(Some(initial.clone()), "scan failed".into());
         assert!(Arc::ptr_eq(view.snapshot.as_ref().unwrap(), &initial));
@@ -6024,6 +6088,8 @@ mod tests {
             active: true,
             following: false,
             problem: None,
+            fallback_reason: None,
+            provider: None,
         };
         let (sender, view) = watch::channel(initial.clone());
         let mut feed = LocalScanFeed {
@@ -6067,6 +6133,36 @@ mod tests {
                 break;
             }
             assert!(Instant::now() < deadline, "local scan did not finish");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mft_fallback_reason_survives_the_local_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one"), b"one").unwrap();
+        let feed = LocalScanFeed::start_ephemeral(dir.path().to_path_buf(), true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let state = feed.view.borrow().clone();
+            if let Some(preview) = state
+                .paged_ready
+                .as_ref()
+                .and_then(|ready| ready.preview.as_ref())
+            {
+                preview.acknowledge();
+            }
+            if !state.active {
+                assert!(state.problem.is_none(), "{:?}", state.problem);
+                assert_eq!(
+                    state.fallback_reason,
+                    Some("root-to-volume identity is unverified")
+                );
+                assert_eq!(state.provider, Some("walk"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "local refresh did not finish");
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -6691,23 +6787,22 @@ mod tests {
         let directory = preview.database.parent().unwrap().to_owned();
         drop(preview);
         drop(feed);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Ok((lease, _)) =
                 crate::api::WriterLease::acquire_for_index(temp.path(), &database)
             {
                 drop(lease);
-                break;
+                if !directory.exists() {
+                    break;
+                }
             }
             assert!(
                 Instant::now() < deadline,
-                "cancelled scan retained its writer lease"
+                "cancelled scan retained its writer lease or preview directory"
             );
             thread::sleep(Duration::from_millis(10));
         }
-        assert!(
-            !directory.exists(),
-            "cancelled preview directory was retained"
-        );
     }
 
     #[test]

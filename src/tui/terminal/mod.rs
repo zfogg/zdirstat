@@ -107,6 +107,8 @@ struct Workspace {
     initial_local_directory: Option<crate::api::LocalDirectory>,
     local_index: Option<crate::api::LocalIndex>,
     local_scan: Option<LocalScanFeed>,
+    local_fallback_reason: Option<&'static str>,
+    local_provider: Option<&'static str>,
     force_follow_root: Option<PathBuf>,
     local_after_scan: bool,
     local_scan_authority: Option<LocalScanAuthority>,
@@ -246,6 +248,42 @@ struct Workspace {
     multi_handoff_blocked: bool,
     #[cfg(test)]
     multi_union_starts: usize,
+}
+
+fn local_status_line(
+    scan: Option<&LocalScanView>,
+    provider: Option<&'static str>,
+    fallback: Option<&'static str>,
+    message: Option<&str>,
+    frame: usize,
+    glyphs: crate::map::Glyphs,
+) -> Option<String> {
+    if let Some(problem) = scan.and_then(|scan| scan.problem.as_ref()) {
+        return Some(format!("Scan: {problem}"));
+    }
+    if let Some(scan) = scan.filter(|scan| scan.active) {
+        let progress =
+            crate::loading::progress_line(scan.progress, frame, glyphs == crate::map::Glyphs::Utf8);
+        return Some(match (scan.provider, scan.fallback_reason) {
+            (Some(provider), Some(reason)) => {
+                format!("{progress} | {provider}; MFT fallback: {reason}")
+            }
+            (Some(provider), None) => format!("{progress} | {provider}"),
+            (None, Some(reason)) => format!("{progress} | MFT fallback: {reason}"),
+            (None, None) => progress,
+        });
+    }
+    if let Some(message) = message {
+        return Some(crate::map::escape_label(message.as_ref(), glyphs));
+    }
+    match (provider, fallback) {
+        (Some(provider), Some(reason)) => {
+            Some(format!("Scanner: {provider}; MFT fallback: {reason}"))
+        }
+        (Some(provider), None) => Some(format!("Scanner: {provider}")),
+        (None, Some(reason)) => Some(format!("NTFS MFT fallback: {reason}")),
+        (None, None) => None,
+    }
 }
 
 /// A previous feed stops off the input thread. Retain its join handle until
@@ -5272,6 +5310,8 @@ where
                         workspace.flags_changed = true;
                         local_snapshot_applied = Some(snapshot.clone());
                     }
+                    workspace.local_fallback_reason = latest.fallback_reason;
+                    workspace.local_provider = latest.provider;
                     if workspace.local_preview.is_none()
                         && workspace.local_scan_authority.is_none()
                         && let Some(authority) = &latest.authority
@@ -7345,26 +7385,13 @@ where
                         } else {
                             app.draw_in(frame, body, aspect).map_err(io::Error::other)?;
                         }
-                        if let Some(scan) = local_scan_state.as_ref().filter(|scan| scan.active || scan.problem.is_some())
+                        if let Some(workspace) = workspace.as_ref()
+                            && let Some(text) = local_status_line(local_scan_state.as_ref(), workspace.local_provider, workspace.local_fallback_reason, workspace.file_message.as_deref(), scan_frame, options.glyphs)
                             && body.height > 0
                         {
                             let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
                             frame.render_widget(ratatui::widgets::Clear, row);
-                            let text = if let Some(problem) = &scan.problem {
-                                format!("Scan: {problem}")
-                            } else {
-                                crate::loading::progress_line_for_width(scan.progress, scan_frame, options.glyphs == crate::map::Glyphs::Utf8, usize::from(row.width))
-                            };
                             frame.render_widget(Paragraph::new(text), row);
-                        }
-                        if let Some(message) = workspace.as_ref().and_then(|workspace| workspace.file_message.as_ref())
-                            && !local_scan_state.as_ref().is_some_and(|scan| scan.active || scan.problem.is_some())
-                            && body.height > 2
-                        {
-                            let row = Rect::new(body.x, body.bottom() - 1, body.width, 1);
-                            frame.render_widget(ratatui::widgets::Clear, row);
-                            let message = crate::map::escape_label(message.as_ref(), options.glyphs);
-                            frame.render_widget(Paragraph::new(message), row);
                         }
                         Ok(())
                     } else if let Some(endpoint) = &endpoint {

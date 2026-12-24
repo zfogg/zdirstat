@@ -42,6 +42,8 @@ impl Cli {
             .env("TEMP", self._temp.path())
             .env("TMP", self._temp.path())
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("APPDATA", self.home.join(".config"))
+            .env("LOCALAPPDATA", self.home.join(".local"))
             .env("PROGRAMDATA", &self.data)
             .env("NO_COLOR", "1")
             .env_remove("ZDIRSTAT_VIM_KEYS");

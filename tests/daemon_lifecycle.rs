@@ -22,6 +22,15 @@ struct Fixture {
 }
 
 impl Fixture {
+    fn command(&self) -> Command {
+        let mut command = Command::new(BINARY);
+        command
+            .env("APPDATA", self.directory.join("appdata"))
+            .env("LOCALAPPDATA", self.directory.join("localappdata"))
+            .env("PROGRAMDATA", self.directory.join("programdata"));
+        command
+    }
+
     fn new() -> Self {
         let temporary = tempfile::tempdir().unwrap();
         let directory = dunce::canonicalize(temporary.path()).unwrap();
@@ -57,7 +66,7 @@ impl Fixture {
     }
 
     fn daemon(&self, data: &Path) -> Command {
-        let mut command = Command::new(BINARY);
+        let mut command = self.command();
         command
             .arg("daemon")
             .arg("--service-scope=user")
@@ -71,7 +80,7 @@ impl Fixture {
     }
 
     fn control(&self, arg: &str) -> Output {
-        let mut command = Command::new(BINARY);
+        let mut command = self.command();
         command
             .arg("daemon")
             .arg(arg)
@@ -94,7 +103,7 @@ impl Fixture {
     }
 
     fn indexed_stdout(&self, endpoint: &str) -> Output {
-        Command::new(BINARY)
+        self.command()
             .args([
                 "--server", endpoint, "--metric", "apparent", "--color", "never",
             ])
@@ -532,7 +541,8 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
     let cached = read_index().snapshot.unwrap().into_snapshot().unwrap();
     assert!(cached.entries().any(|entry| entry.path == first));
 
-    let mut child = Command::new(BINARY)
+    let mut child = fixture
+        .command()
         .current_dir(&fixture.directory)
         .args(["cleanup", "--root"])
         .arg(&fixture.root)

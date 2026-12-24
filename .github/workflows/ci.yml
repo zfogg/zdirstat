@@ -11,6 +11,9 @@ permissions:
 jobs:
   checks:
     runs-on: ${{ matrix.os }}
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
     defaults:
       run:
         shell: bash
@@ -21,13 +24,29 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install nightly --profile minimal --component rustfmt --component clippy --no-self-update
+      - uses: mozilla-actions/sccache-action@v0.0.11
       - run: cargo fmt --all -- --check
       - id: lint
-        run: RUSTC_WRAPPER= cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: RUSTC_WRAPPER= cargo test --locked --workspace -- -Z unstable-options --shuffle --format pretty
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Check Windows NTFS root binding on the disposable runner
+        if: ${{ runner.os == 'Windows' && !cancelled() && steps.lint.outcome == 'success' }}
+        env:
+          ZDIRSTAT_NTFS_TEST_ROOT: ${{ runner.temp }}
+        run: |
+          cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --list | grep -F 'scan::ntfs_provider::tests::live_root_device_proof_matches_pinned_volume: test'
+          cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --nocapture
+      - name: Check Windows root binding against a disposable NTFS clone
+        if: ${{ runner.os == 'Windows' && !cancelled() && steps.lint.outcome == 'success' }}
+        shell: pwsh
+        run: ./scripts/ci-ntfs-clone.ps1
+      # Several integration tests each start their own services and workers.
+      # Bound concurrent tests so hosted runners do not oversubscribe and time out.
+      - if: ${{ !cancelled() && steps.lint.outcome == 'success' }}
+        run: cargo test --locked --workspace -- -Z unstable-options --shuffle --format pretty
+        env:
+          RUST_TEST_THREADS: "4"
       - name: Exercise system service on the disposable runner
         if: ${{ !cancelled() && steps.lint.outcome == 'success' }}
         env:
-          RUSTC_WRAPPER: ""
           ZDIRSTAT_TEST_SYSTEM_SERVICE: "1"
         run: cargo test --locked --test service_scripts extensive::system_service_lifecycle -- --ignored --nocapture

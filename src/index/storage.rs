@@ -433,7 +433,7 @@ pub(super) fn record(
     })
 }
 
-fn descendants_range(scope: &Path) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn descendants_range(scope: &Path) -> (Vec<u8>, Vec<u8>) {
     // Appending a component asks Path to handle volume roots and separators.
     let mut start = NativePath::new(&scope.join("x")).0;
     start.truncate(start.len() - if cfg!(windows) { 2 } else { 1 });
@@ -1542,6 +1542,37 @@ mod tests {
             file: object.file.wrapping_add(1),
         };
         assert!(read.paths_for_object(&root, missing, 2).unwrap().is_empty());
+    }
+
+    #[test]
+    fn descendant_range_preserves_component_boundaries_and_native_names() {
+        #[cfg(windows)]
+        let root = Path::new(r"C:\");
+        #[cfg(unix)]
+        let root = Path::new("/");
+        #[cfg(windows)]
+        let native = {
+            use std::os::windows::ffi::OsStringExt;
+            std::ffi::OsString::from_wide(&[0xd800, b'x' as u16])
+        };
+        #[cfg(unix)]
+        let native = {
+            use std::os::unix::ffi::OsStringExt;
+            std::ffi::OsString::from_vec(vec![0xff, b'x'])
+        };
+        let scope = root.join("branch");
+        let (lower, upper) = descendants_range(&scope);
+        let within = |path: &Path| {
+            let key = NativePath::new(path).0;
+            key.as_slice() >= lower.as_slice() && key.as_slice() < upper.as_slice()
+        };
+        assert!(within(&scope.join(&native)));
+        assert!(within(&scope.join("nested").join("file")));
+        assert!(!within(&scope));
+        assert!(!within(&root.join("branch-extra").join("file")));
+        let (root_lower, root_upper) = descendants_range(root);
+        let child = NativePath::new(&scope).0;
+        assert!(child >= root_lower && child < root_upper);
     }
 
     #[test]

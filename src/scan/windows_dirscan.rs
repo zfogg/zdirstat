@@ -285,6 +285,13 @@ mod tests {
             windows_sys::Win32::Storage::FileSystem::FILE_LIST_DIRECTORY,
         )
         .unwrap();
+        let object = native::observe(&denied).unwrap().0.object.unwrap();
+        match DirectoryReader::open(&denied, object)
+            .and_then(|mut reader| reader.next(&denied).transpose())
+        {
+            Ok(_) => return, // The effective token can bypass this fixture ACL.
+            Err(error) => assert_eq!(error.kind(), io::ErrorKind::PermissionDenied),
+        }
         let tree = scan(root.path(), None, |_| ControlFlow::Continue(())).unwrap();
         let path = absolute_root(&denied).unwrap();
         let entry = tree

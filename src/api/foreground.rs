@@ -203,7 +203,9 @@ impl ForegroundWorker {
         } else {
             RefreshPhase::Failed
         };
-        progress.message = result.as_ref().err().map(ToString::to_string);
+        if let Err(error) = &result {
+            progress.message = Some(error.to_string());
+        }
         OBSERVATIONS.add(
             progress.observed,
             &[KeyValue::new("observation.kind", "observed")],
@@ -232,6 +234,7 @@ impl ForegroundWorker {
         }
         let mut last_report = Instant::now();
         let mut counts = crate::loading::ScanCounts::default();
+        let mut fallback_reason = None;
         let root = progress.root.clone();
         let mut subtree = None;
         if let Some(path) = path {
@@ -259,6 +262,18 @@ impl ForegroundWorker {
             match event {
                 ScanEvent::Observed(_) => progress.observed += 1,
                 ScanEvent::Issue(_) => progress.issues += 1,
+                ScanEvent::FallbackReason(reason) => {
+                    fallback_reason = Some(reason);
+                    progress.message = Some(format!("NTFS MFT fallback: {reason}"));
+                    api.progress(progress.clone());
+                }
+                ScanEvent::ProviderStarting(provider) | ScanEvent::Provider(provider) => {
+                    progress.message = Some(match fallback_reason {
+                        Some(reason) => format!("Scanner: {provider}; NTFS MFT fallback: {reason}"),
+                        None => format!("Scanner: {provider}"),
+                    });
+                    api.progress(progress.clone());
+                }
                 _ => {}
             }
             if last_report.elapsed() >= WAIT {

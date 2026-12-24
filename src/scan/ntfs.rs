@@ -123,9 +123,35 @@ pub(crate) fn inspect_records_visit(
 /// scoped directory discovery to validate only records in the selected subtree.
 pub(crate) struct MftInspector {
     stream: ntfs_mft::MftStream<super::ntfs_bulk::BufferedSeeker<ntfs_mft::MftByteReader>>,
-    raw_reader: Option<super::ntfs_bulk::BufferedSeeker<ntfs_mft::MftByteReader>>,
-    raw_record: Vec<u8>,
     cluster_size: u64,
+}
+
+/// Preserve allocation evidence when a fast batched reader did not retain the
+/// raw runlist. Ordinary records remain on the single-read fast path.
+pub(crate) fn batched_evidence(
+    mft: &RawMft<'_>,
+    entry: &RawMftEntry,
+    metadata: ntfs_mft::MftMetadata,
+    inspector: &mut Option<MftInspector>,
+) -> io::Result<MftEvidence> {
+    if entry.is_sparse || entry.is_compressed {
+        if inspector.is_none() {
+            *inspector = Some(MftInspector::new(mft)?);
+        }
+        let evidence = inspector.as_mut().unwrap().inspect(entry);
+        if evidence.changed_or_unreadable {
+            return Err(io::Error::other(
+                "NTFS sparse or compressed record changed during verification",
+            ));
+        }
+        Ok(evidence)
+    } else {
+        Ok(MftEvidence {
+            metadata: Some(metadata),
+            changed_or_unreadable: false,
+            physical_allocation: None,
+        })
+    }
 }
 
 impl MftInspector {
@@ -144,13 +170,6 @@ impl MftInspector {
         );
         Ok(Self {
             stream: ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?,
-            raw_reader: mft
-                .byte_reader_with_buffer_size(RANDOM_READ_BUFFER)
-                .ok()
-                .map(|reader| {
-                    super::ntfs_bulk::BufferedSeeker::new(RANDOM_READ_BUFFER.get(), reader)
-                }),
-            raw_record: vec![0; mft.file_record_size()],
             cluster_size: mft.cluster_size(),
         })
     }
@@ -179,8 +198,6 @@ impl MftInspector {
         .map_err(io::Error::other)?;
         Ok(Self {
             stream,
-            raw_reader: None,
-            raw_record: vec![0; mft.file_record_size()],
             cluster_size: mft.cluster_size(),
         })
     }
@@ -234,6 +251,9 @@ impl MftInspector {
                     || entry.is_used != current.is_used
                     || entry.is_directory != current.is_directory
                     || entry.is_reparse_point != current.is_reparse_point
+                    || entry.is_sparse != current.is_sparse
+                    || entry.is_compressed != current.is_compressed
+                    || entry.is_resident != current.is_resident
                     || entry.real_size != current.real_size
                     || entry.allocated_size != current.allocated_size
                     || entry.si_modified != current.si_modified
@@ -246,15 +266,9 @@ impl MftInspector {
                         inspected.metadata.unnamed_data,
                         ntfs_mft::MftFieldState::Present { complete: true }
                     ) {
-                    use std::io::{Read, Seek, SeekFrom};
-                    self.raw_reader.as_mut().and_then(|reader| {
-                        let offset = entry
-                            .record_number
-                            .checked_mul(self.raw_record.len() as u64)?;
-                        reader.seek(SeekFrom::Start(offset)).ok()?;
-                        reader.read_exact(&mut self.raw_record).ok()?;
-                        super::ntfs_alloc::physical_allocation(
-                            &self.raw_record,
+                    self.stream.last_base_record_bytes().and_then(|record| {
+                        super::ntfs_alloc::physical_allocation_fixed(
+                            record,
                             entry.sequence_number,
                             entry.real_size,
                             self.cluster_size,

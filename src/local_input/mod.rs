@@ -109,7 +109,9 @@ pub(super) fn open_observed(
         },
         observe,
         true,
-        cfg!(windows),
+        // Candidate grouping and reclaim estimates need complete observations
+        // when they are available; the Windows fast fallback is provisional.
+        false,
         true,
         false,
     )
@@ -200,6 +202,8 @@ pub(super) struct ScanProgress {
     animation: Option<zdirstat::loading::TerminalLoading>,
     counts: zdirstat::loading::ScanCounts,
     used_mft: bool,
+    fallback_reason: Option<&'static str>,
+    provider: Option<&'static str>,
     enabled: bool,
 }
 
@@ -215,13 +219,22 @@ impl ScanProgress {
             animation: Some(animation),
             counts: zdirstat::loading::ScanCounts::default(),
             used_mft: false,
+            fallback_reason: None,
+            provider: None,
             enabled,
         }
     }
 
     pub(super) fn observe(&mut self, event: &ScanEvent<'_>) {
-        if matches!(event, ScanEvent::Provider("ntfs-mft")) {
-            self.used_mft = true;
+        match event {
+            ScanEvent::Provider(provider) => {
+                self.provider = Some(*provider);
+                self.used_mft = *provider == "ntfs-mft";
+            }
+            ScanEvent::ProviderStarting(provider) => self.provider = Some(*provider),
+            ScanEvent::FallbackReason(reason) => self.fallback_reason = Some(reason),
+            ScanEvent::Fallback => self.provider = None,
+            _ => {}
         }
         if let Some(progress) = self.counts.observe(event) {
             self.tracker
@@ -233,6 +246,13 @@ impl ScanProgress {
 impl Drop for ScanProgress {
     fn drop(&mut self) {
         drop(self.animation.take());
+        if let Some(reason) = self.fallback_reason {
+            if let Some(provider) = self.provider {
+                eprintln!("NTFS MFT fallback: {reason}; scanner: {provider}");
+            } else {
+                eprintln!("NTFS MFT fallback: {reason}");
+            }
+        }
         if self.enabled && self.used_mft && io::stderr().is_terminal() {
             eprintln!("Scanned using NTFS MFT");
         }

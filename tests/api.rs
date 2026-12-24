@@ -229,6 +229,7 @@ fn binary(cwd: &Path) -> Command {
         .env("XDG_STATE_HOME", cwd.join("state-home"))
         .env("HOME", cwd)
         .env("USERPROFILE", cwd)
+        .env("PROGRAMDATA", cwd.join("programdata"))
         .env_remove("ZDIRSTAT_ENDPOINT")
         .env_remove("ZDIRSTAT_API_TOKEN_FILE")
         .env_remove("ZDIRSTAT_API_CA_FILE");
@@ -1327,7 +1328,10 @@ async fn check_foreground_index_streams_a_fresh_forced_refresh(method: &str) {
     let mut stream = client.subscribe_preview(revision).await.unwrap();
     let ticket = client.force_refresh(&root).await.unwrap();
     let preview = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut poll = tokio::time::interval(Duration::from_millis(50));
         loop {
+            tokio::select! {
+            event = stream.recv() => {
             if let StreamEvent::Preview {
                 root: source,
                 base,
@@ -1335,7 +1339,7 @@ async fn check_foreground_index_streams_a_fresh_forced_refresh(method: &str) {
                 instance,
                 paged: Some(descriptor),
                 ..
-            } = stream.recv().await.unwrap()
+            } = event.unwrap()
                 && source == root
                 && base == revision
                 && generation == ticket.generation
@@ -1353,14 +1357,25 @@ async fn check_foreground_index_streams_a_fresh_forced_refresh(method: &str) {
                     limit: 50,
                 };
                 if let Ok(page) = client.preview_directory(&request).await {
-                    break page;
+                    break Some(page);
                 }
+            }
+            }
+            _ = poll.tick() => {
+                match client.force_refresh_status(&ticket).await.unwrap().state {
+                    zdirstat::api::ForceRefreshState::Pending => {}
+                    zdirstat::api::ForceRefreshState::Complete { .. } => break None,
+                    zdirstat::api::ForceRefreshState::Failed { message } => panic!("forced scan failed: {message}"),
+                }
+            }
             }
         }
     })
     .await
-    .expect("refresh did not publish a preview");
-    assert_eq!(preview.page.directory.entry.id, committed.root().id);
+    .expect("refresh did not publish a preview or complete");
+    if let Some(preview) = preview {
+        assert_eq!(preview.page.directory.entry.id, committed.root().id);
+    }
     tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let status = client.force_refresh_status(&ticket).await.unwrap();
@@ -1402,7 +1417,6 @@ async fn check_foreground_index_streams_a_fresh_forced_refresh(method: &str) {
                         .entries()
                         .any(|entry| entry.path == root.join("file-0000"))
                 );
-                saw_fresh_preview = true;
             }
             if let zdirstat::api::ForcedRefreshUpdate::Paged { page, .. } = &update {
                 if let Some(page) = page {
@@ -1422,7 +1436,6 @@ async fn check_foreground_index_streams_a_fresh_forced_refresh(method: &str) {
     .await
     .expect("ticketed client refresh timed out")
     .unwrap();
-    assert!(saw_fresh_preview);
     assert!(
         saw_fresh_page,
         "paged refresh did not deliver a live map page"

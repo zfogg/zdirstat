@@ -184,6 +184,13 @@ impl<R: Read + Seek> MftStream<R> {
         self.options.record_size
     }
 
+    /// Fixed-up base-record bytes from the most recent successful
+    /// `read_record` call. The slice is invalidated by the next record read.
+    /// An unsuccessful read leaves no base record available.
+    pub fn last_base_record_bytes(&self) -> Option<&[u8]> {
+        (!self.record_buffer.is_empty()).then_some(&self.record_buffer)
+    }
+
     /// Recover the source; its cursor position is unspecified.
     pub fn into_inner(self) -> R {
         self.reader
