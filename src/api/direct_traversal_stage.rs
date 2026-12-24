@@ -30,6 +30,11 @@ struct StoredIdentity {
     digest: Option<Vec<u8>>,
 }
 
+struct StoredEvidence {
+    links: Option<Vec<u8>>,
+    nonfile_digest: Option<Vec<u8>>,
+}
+
 fn validate_seen_identity(stored: StoredIdentity, entry: &Entry) -> Result<(), Error> {
     let expected_parent = entry.parent.ok_or(Error::DirectResnapshot)?.0.to_be_bytes();
     let expected_name = NativePath::new(Path::new(
@@ -651,22 +656,27 @@ impl DirectTraversalStage {
     pub fn verify_observed_indexed(&self, indexed: &IndexedEntry) -> Result<(), Error> {
         self.verify_observed_entry(&indexed.entry)?;
         let id = indexed.entry.id.0.to_be_bytes();
-        let stored: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = self
+        let stored = self
             .connection
             .query_row(
                 "SELECT links, nonfile_digest FROM seen WHERE id = ?1",
                 params![id.as_slice()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok(StoredEvidence {
+                        links: row.get(0)?,
+                        nonfile_digest: row.get(1)?,
+                    })
+                },
             )
             .optional()
             .map_err(storage)?;
-        let (stored_links, stored_nonfile) = stored.ok_or(Error::DirectResnapshot)?;
+        let stored = stored.ok_or(Error::DirectResnapshot)?;
         let links = indexed.links.map(u64::to_be_bytes);
         let nonfile = (indexed.entry.kind != EntryKind::File)
             .then(|| observation_digest(&indexed.entry))
             .transpose()?;
-        if stored_links.as_deref() != links.as_ref().map(|value| value.as_slice())
-            || stored_nonfile.as_deref() != nonfile.as_ref().map(|value| value.as_slice())
+        if stored.links.as_deref() != links.as_ref().map(|value| value.as_slice())
+            || stored.nonfile_digest.as_deref() != nonfile.as_ref().map(|value| value.as_slice())
         {
             return Err(Error::DirectResnapshot);
         }
