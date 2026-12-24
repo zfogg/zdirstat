@@ -2943,7 +2943,8 @@ mod paged_host_races {
         let authorized = trusted && !replace_root;
         let state_dir = temp.path().join("service state");
         fs::create_dir_all(&state_dir).unwrap();
-        let file = root.join("items").join("terminal-disposable");
+        let child_dir = root.join("items");
+        let file = child_dir.join("terminal-disposable");
         fs::write(&file, b"disposable").unwrap();
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -3060,11 +3061,11 @@ mod paged_host_races {
         events
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
-        wait(&|state| state.active.as_ref() == Some(&state_dir));
+        wait(&|state| state.active.as_ref() == Some(&child_dir));
         events
             .send(key(KeyCode::Enter, KeyModifiers::NONE))
             .unwrap();
-        wait(&|state| state.directory.as_ref() == Some(&state_dir));
+        wait(&|state| state.directory.as_ref() == Some(&child_dir));
         events
             .send(key(KeyCode::Right, KeyModifiers::NONE))
             .unwrap();
@@ -3161,7 +3162,7 @@ mod paged_host_races {
         .expect("post-cleanup commit");
         wait(&|state| {
             state.revision.is_some_and(|revision| revision >= commit)
-                && state.directory.as_ref() == Some(&state_dir)
+                && state.directory.as_ref() == Some(&child_dir)
                 && state.observed_path_present == Some(false)
         });
         events.send(key(KeyCode::Esc, KeyModifiers::NONE)).unwrap();
