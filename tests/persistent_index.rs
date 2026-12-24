@@ -1117,6 +1117,46 @@ fn subtree_refresh_updates_ancestors_and_cross_branch_aliases_without_reobservin
 }
 
 #[test]
+fn subtree_refresh_excludes_siblings_with_the_same_path_prefix() {
+    let f = Fixture::new();
+    let selected = f.root.join("branch");
+    let adjacent = f.root.join("branch-extra");
+    fs::create_dir(&selected).unwrap();
+    fs::create_dir(&adjacent).unwrap();
+    let outside = adjacent.join("outside");
+    fs::write(&outside, b"outside").unwrap();
+    let initial = f
+        .index
+        .scan(&f.root, |_| ControlFlow::Continue(()))
+        .unwrap();
+    f.index.commit(&[initial]).unwrap().unwrap();
+    let read = f.index.read().unwrap();
+    let selected_id = read.by_path(&f.root, &selected).unwrap().unwrap().entry.id;
+    let outside_id = read.by_path(&f.root, &outside).unwrap().unwrap().entry.id;
+    drop(read);
+    let sql = rusqlite::Connection::open(&f.database).unwrap();
+    sql.execute(
+        "UPDATE entries SET data=x'00' WHERE id=?",
+        [outside_id.0 as i64],
+    )
+    .unwrap();
+    fs::write(selected.join("new"), b"inside").unwrap();
+    let scan = f
+        .index
+        .scan_subtree(&f.root, selected_id, |_| ControlFlow::Continue(()))
+        .unwrap();
+    f.index.commit(&[scan]).unwrap().unwrap();
+    assert!(
+        f.index
+            .read()
+            .unwrap()
+            .by_path(&f.root, &selected.join("new"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
 fn subtree_refresh_skips_unrelated_rows_and_merges_disjoint_scans_in_one_revision() {
     let f = Fixture::new();
     for dir in ["left", "right", "untouched"] {
@@ -1199,6 +1239,10 @@ fn subtree_refresh_retains_unavailable_children_and_rejects_changed_enclosing_di
     fs::create_dir_all(&branch).unwrap();
     let child = branch.join("present");
     fs::write(&child, b"data").unwrap();
+    let nested_dir = branch.join("nested");
+    let nested_child = nested_dir.join("deep");
+    fs::create_dir(&nested_dir).unwrap();
+    fs::write(&nested_child, b"nested data").unwrap();
     let initial = f
         .index
         .scan(&f.root, |_| ControlFlow::Continue(()))
@@ -1207,6 +1251,12 @@ fn subtree_refresh_retains_unavailable_children_and_rejects_changed_enclosing_di
     let read = f.index.read().unwrap();
     let branch_id = read.by_path(&f.root, &branch).unwrap().unwrap().entry.id;
     let child_id = read.by_path(&f.root, &child).unwrap().unwrap().entry.id;
+    let nested_child_id = read
+        .by_path(&f.root, &nested_child)
+        .unwrap()
+        .unwrap()
+        .entry
+        .id;
     fs::rename(&branch, outer.join("offline")).unwrap();
     let scan = || {
         f.index
@@ -1217,6 +1267,9 @@ fn subtree_refresh_retains_unavailable_children_and_rejects_changed_enclosing_di
     let retained = read.entry(&f.root, child_id).unwrap().unwrap();
     assert!(retained.entry.stale);
     assert_eq!(retained.entry.coverage, Coverage::Unobserved);
+    let nested_retained = read.entry(&f.root, nested_child_id).unwrap().unwrap();
+    assert!(nested_retained.entry.stale);
+    assert_eq!(nested_retained.entry.coverage, Coverage::Unobserved);
     assert_eq!(
         read.snapshot(&f.root).unwrap().unwrap().issues()[0].kind,
         io::ErrorKind::NotFound
@@ -1225,6 +1278,14 @@ fn subtree_refresh_retains_unavailable_children_and_rejects_changed_enclosing_di
     f.index.commit(&[scan().unwrap()]).unwrap().unwrap();
     let read = f.index.read().unwrap();
     assert!(!read.entry(&f.root, child_id).unwrap().unwrap().entry.stale);
+    assert!(
+        !read
+            .entry(&f.root, nested_child_id)
+            .unwrap()
+            .unwrap()
+            .entry
+            .stale
+    );
     assert!(read.snapshot(&f.root).unwrap().unwrap().issues().is_empty());
     fs::rename(&outer, f.root.join("prior-outer")).unwrap();
     fs::create_dir_all(&branch).unwrap();

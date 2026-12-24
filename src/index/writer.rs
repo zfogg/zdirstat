@@ -188,25 +188,20 @@ fn visit_prior_records(
     scope: &Path,
     mut visit: impl FnMut(Record) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let mut after = 0_i64;
-    loop {
-        let page = PageEntries::builder()
-            .root(&root.0)
-            .after(after)
-            .limit(512)
-            .build()
-            .map(&read.connection, Ok::<_, rusqlite::Error>)?;
-        if page.is_empty() {
-            return Ok(());
-        }
-        for row in page {
-            after = row.id;
-            let item = record(row.id, row.path, row.parent, &row.data)?;
-            if item.path.decode()?.starts_with(scope) {
-                visit(item)?;
-            }
-        }
+    let scope_key = NativePath::new(scope);
+    if let Some(entry) = by_path(&read.connection, root, &scope_key)? {
+        visit(entry)?;
     }
+    let (lower, upper) = descendants_range(scope);
+    VisitScopedEntries::builder()
+        .root(&root.0)
+        .lower(&lower)
+        .upper(&upper)
+        .build()
+        .visit(&read.connection, |row| {
+            visit(record(row.id, row.path, row.parent, &row.data)?)?;
+            Ok::<_, Error>(ControlFlow::Continue(()))
+        })
 }
 
 fn retain_staged_prior(
