@@ -55,6 +55,7 @@ const MAX_UNACKED: usize = 8;
 const MAX_CLIENTS: usize = 32;
 const MAX_FORCED_REFRESHES: usize = 128;
 const MAX_PREVIEW_ROOTS: usize = 256;
+const WALK_FALLBACK_STATUS: &str = "Backend: walk; direct MFT unavailable";
 const MAX_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 const UNACKED_BYTES_THRESHOLD: usize = 512 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -87,6 +88,7 @@ impl WeakApi {
 struct Shared {
     index: Index,
     direct: Mutex<BTreeMap<PathBuf, DirectBackend>>,
+    backend_owners: Mutex<BackendOwners>,
     direct_restarts: Mutex<BTreeMap<String, super::direct_mft::DirectRestartStatus>>,
     refresh: Arc<dyn Refresh>,
     published: watch::Sender<Revision>,
@@ -122,6 +124,40 @@ struct DirectBackend {
     reservation: Arc<Mutex<Option<DirectStreamReservation>>>,
     background: Arc<std::sync::atomic::AtomicBool>,
 }
+
+#[derive(Default)]
+struct BackendOwners {
+    next: u64,
+    roots: BTreeMap<PathBuf, BackendOwner>,
+}
+
+#[derive(Clone, Copy)]
+struct BackendOwner {
+    generation: u64,
+    walk_fallback: bool,
+    managed: bool,
+}
+
+/// Ownership of a managed root's backend-selection attempt.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ManagedBackendToken {
+    root: PathBuf,
+    generation: u64,
+}
+
+/// An obsolete selection cannot publish or admit another backend.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct StaleManagedBackend;
+
+impl std::fmt::Display for StaleManagedBackend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("managed backend ownership changed")
+    }
+}
+
+impl std::error::Error for StaleManagedBackend {}
 
 struct DirectStreamReservation {
     ticket: String,
@@ -251,6 +287,7 @@ impl Api {
             inner: Arc::new(Shared {
                 index,
                 direct: Mutex::new(BTreeMap::new()),
+                backend_owners: Mutex::new(BackendOwners::default()),
                 direct_restarts: Mutex::new(BTreeMap::new()),
                 refresh,
                 published: watch::channel(watermark).0,
@@ -287,6 +324,26 @@ impl Api {
         root: PathBuf,
         sender: super::direct_mft::DirectRequestSender,
     ) -> io::Result<String> {
+        self.attach_direct_owned(root, sender, None)
+    }
+
+    /// Attach only while this managed selection still owns the root.
+    #[doc(hidden)]
+    pub fn attach_managed_direct(
+        &self,
+        root: PathBuf,
+        sender: super::direct_mft::DirectRequestSender,
+        token: &ManagedBackendToken,
+    ) -> io::Result<String> {
+        self.attach_direct_owned(root, sender, Some(token))
+    }
+
+    fn attach_direct_owned(
+        &self,
+        root: PathBuf,
+        sender: super::direct_mft::DirectRequestSender,
+        token: Option<&ManagedBackendToken>,
+    ) -> io::Result<String> {
         if !root.is_absolute()
             || root.as_os_str().len() > super::direct_mft::MAX_DIRECT_ROOT_BYTES
             || root
@@ -299,12 +356,42 @@ impl Api {
             ));
         }
         let instance = direct_instance()?;
+        let key = dunce::simplified(&root).to_owned();
+        let mut owners = self
+            .inner
+            .backend_owners
+            .lock()
+            .map_err(|_| io::Error::other("managed backend ownership unavailable"))?;
+        if let Some(token) = token {
+            if token.root != key
+                || !owners.roots.get(&key).is_some_and(|owner| {
+                    owner.generation == token.generation && !owner.walk_fallback
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "managed backend ownership changed",
+                ));
+            }
+        } else if owners
+            .roots
+            .get(&key)
+            .is_some_and(|owner| owner.walk_fallback)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "walk backend must be retired before direct attachment",
+            ));
+        }
         let mut roots = self
             .inner
             .direct
             .lock()
             .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
-        if roots.contains_key(&root) {
+        if roots
+            .keys()
+            .any(|existing| dunce::simplified(existing) == key)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "direct MFT root already registered",
@@ -313,8 +400,23 @@ impl Api {
         if roots.len() >= super::direct_mft::MAX_DIRECT_ROOTS {
             return Err(io::Error::other("direct MFT root limit reached"));
         }
+        if token.is_none() {
+            let generation = owners
+                .next
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("managed backend generation exhausted"))?;
+            owners.next = generation;
+            owners.roots.insert(
+                key.clone(),
+                BackendOwner {
+                    generation,
+                    walk_fallback: false,
+                    managed: false,
+                },
+            );
+        }
         roots.insert(
-            root,
+            root.clone(),
             DirectBackend {
                 instance: instance.clone(),
                 sender,
@@ -324,6 +426,8 @@ impl Api {
                 background: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         );
+        drop(roots);
+        self.clear_walk_fallback_status(&root);
         Ok(instance)
     }
 
@@ -497,6 +601,12 @@ impl Api {
 
     /// Stop a failed or obsolete worker before registering a fresh generation.
     pub fn detach_direct(&self, root: &std::path::Path) -> io::Result<bool> {
+        let key = dunce::simplified(root).to_owned();
+        let mut owners = self
+            .inner
+            .backend_owners
+            .lock()
+            .map_err(|_| io::Error::other("managed backend ownership unavailable"))?;
         let removed = self
             .inner
             .direct
@@ -504,6 +614,7 @@ impl Api {
             .map_err(|_| io::Error::other("direct MFT registry unavailable"))?
             .remove(root);
         if let Some(backend) = removed {
+            owners.roots.remove(&key);
             backend.sender.shutdown();
             Ok(true)
         } else {
@@ -573,6 +684,12 @@ impl Api {
         root: &std::path::Path,
         expected: &str,
     ) -> io::Result<bool> {
+        let key = dunce::simplified(root).to_owned();
+        let mut owners = self
+            .inner
+            .backend_owners
+            .lock()
+            .map_err(|_| io::Error::other("managed backend ownership unavailable"))?;
         let mut roots = self
             .inner
             .direct
@@ -588,6 +705,9 @@ impl Api {
         };
         drop(roots);
         if let Some(backend) = removed {
+            if owners.roots.get(&key).is_some_and(|owner| !owner.managed) {
+                owners.roots.remove(&key);
+            }
             backend.sender.shutdown();
             Ok(true)
         } else {
@@ -673,8 +793,192 @@ impl Api {
         result
     }
 
+    /// Reserve ownership before scheduling a managed classification task.
+    #[doc(hidden)]
+    pub fn begin_managed_classification(
+        &self,
+        root: &std::path::Path,
+    ) -> io::Result<ManagedBackendToken> {
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid managed root",
+            ));
+        }
+        let key = dunce::simplified(root).to_owned();
+        let mut owners = self
+            .inner
+            .backend_owners
+            .lock()
+            .map_err(|_| io::Error::other("managed backend ownership unavailable"))?;
+        if owners
+            .roots
+            .get(&key)
+            .is_some_and(|owner| owner.walk_fallback)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "walk backend must be retired before reclassification",
+            ));
+        }
+        let direct = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        if direct.keys().any(|path| dunce::simplified(path) == key) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "direct backend is already registered",
+            ));
+        }
+        let generation = owners
+            .next
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("managed backend generation exhausted"))?;
+        owners.next = generation;
+        owners.roots.insert(
+            key.clone(),
+            BackendOwner {
+                generation,
+                walk_fallback: false,
+                managed: true,
+            },
+        );
+        Ok(ManagedBackendToken {
+            root: key,
+            generation,
+        })
+    }
+
+    /// Admit a walk only if the selection still owns this root. The closure
+    /// runs under the ownership lock, serializing admission with attachment.
+    #[doc(hidden)]
+    pub fn admit_managed_walk(
+        &self,
+        token: &ManagedBackendToken,
+        root: &std::path::Path,
+        admit: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        if dunce::simplified(root) != token.root {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "managed backend root changed",
+            ));
+        }
+        let status_root = matching_root(&self.inner.refresh.roots(), root)
+            .map_err(|_| io::Error::other("ambiguous configured root"))?
+            .unwrap_or_else(|| root.to_owned());
+        let mut owners = self
+            .inner
+            .backend_owners
+            .lock()
+            .map_err(|_| io::Error::other("managed backend ownership unavailable"))?;
+        if !owners
+            .roots
+            .get(&token.root)
+            .is_some_and(|owner| owner.generation == token.generation && !owner.walk_fallback)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                StaleManagedBackend,
+            ));
+        }
+        let direct = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        if direct
+            .keys()
+            .any(|path| dunce::simplified(path) == token.root)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                StaleManagedBackend,
+            ));
+        }
+        drop(direct);
+        let admitted = admit()?;
+        owners
+            .roots
+            .get_mut(&token.root)
+            .expect("ownership checked above")
+            .walk_fallback = true;
+        // A newly admitted worker can wake immediately. It cannot publish its
+        // progress until this ownership lock is released, so this queued
+        // update cannot overwrite a later scanning or completion update.
+        if admitted {
+            let progress = Progress {
+                root: status_root.clone(),
+                phase: RefreshPhase::Queued,
+                observed: 0,
+                issues: 0,
+                message: Some(format!("Using filesystem walk. {WALK_FALLBACK_STATUS}")),
+                loading: None,
+            };
+            self.inner.progress.send_modify(|roots| {
+                roots.insert(status_root, Arc::new(progress));
+            });
+        } else {
+            self.inner.progress.send_if_modified(|roots| {
+                let Some(progress) = roots.get_mut(&status_root) else {
+                    return false;
+                };
+                let progress = Arc::make_mut(progress);
+                if progress
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.ends_with(WALK_FALLBACK_STATUS))
+                {
+                    return false;
+                }
+                progress.message = Some(match progress.message.take() {
+                    Some(message) => format!("{message}. {WALK_FALLBACK_STATUS}"),
+                    None => WALK_FALLBACK_STATUS.to_owned(),
+                });
+                true
+            });
+        }
+        Ok(admitted)
+    }
+
+    fn clear_walk_fallback_status(&self, root: &std::path::Path) {
+        self.inner.progress.send_if_modified(|progress| {
+            let Some(value) = progress.get_mut(root) else {
+                return false;
+            };
+            let Some(message) = value.message.as_deref() else {
+                return false;
+            };
+            let cleaned = if message == WALK_FALLBACK_STATUS {
+                None
+            } else if let Some(prefix) = message.strip_suffix(WALK_FALLBACK_STATUS) {
+                prefix.strip_suffix(". ").map(str::to_owned)
+            } else {
+                return false;
+            };
+            Arc::make_mut(value).message = cleaned;
+            true
+        });
+    }
+
     /// Replace provisional progress for a configured root without changing the index.
-    pub fn progress(&self, mut progress: Progress) {
+    pub fn progress(&self, progress: Progress) {
+        self.progress_owned(None, progress);
+    }
+
+    /// Publish only if this managed classification still owns the root.
+    #[doc(hidden)]
+    pub fn managed_progress(&self, token: &ManagedBackendToken, progress: Progress) -> bool {
+        self.progress_owned(Some(token), progress)
+    }
+
+    fn progress_owned(&self, token: Option<&ManagedBackendToken>, mut progress: Progress) -> bool {
         let finished = matches!(
             progress.phase,
             super::RefreshPhase::Complete | super::RefreshPhase::Failed
@@ -682,6 +986,18 @@ impl Api {
         let finished_root = finished.then(|| progress.root.clone());
         if let Ok(Some(configured)) = matching_root(&self.inner.refresh.roots(), &progress.root) {
             progress.root = configured;
+        }
+        let Ok(owners) = self.inner.backend_owners.lock() else {
+            return false;
+        };
+        if let Some(token) = token
+            && (dunce::simplified(&progress.root) != token.root
+                || !owners
+                    .roots
+                    .get(&token.root)
+                    .is_some_and(|owner| owner.generation == token.generation))
+        {
+            return false;
         }
         if let Some(root) = finished_root {
             self.inner.preview.send_if_modified(|current| {
@@ -722,9 +1038,22 @@ impl Api {
                 true
             });
         }
+        // Keep the backend choice locked through publication so a concurrent
+        // backend transition cannot clear the annotation before it is stored.
+        if owners
+            .roots
+            .get(dunce::simplified(&progress.root))
+            .is_some_and(|owner| owner.walk_fallback)
+        {
+            progress.message = Some(match progress.message {
+                Some(message) => format!("{message}. {WALK_FALLBACK_STATUS}"),
+                None => WALK_FALLBACK_STATUS.to_owned(),
+            });
+        }
         self.inner.progress.send_modify(|roots| {
             roots.insert(progress.root.clone(), Arc::new(progress));
         });
+        true
     }
 
     /// Announce an available source only while that exact instance has not
@@ -4609,6 +4938,223 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn managed_walk_fallback_survives_progress_and_clears_for_direct_backend() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let other = temp.path().join("other");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let progress = |root: PathBuf| Progress {
+            root,
+            phase: RefreshPhase::Complete,
+            observed: 1,
+            issues: 0,
+            message: None,
+            loading: None,
+        };
+        let token = api.begin_managed_classification(&root).unwrap();
+        api.admit_managed_walk(&token, &root, || Ok(true)).unwrap();
+        api.progress(progress(root.clone()));
+        api.progress(progress(other.clone()));
+        {
+            let values = api.inner.progress.borrow();
+            assert_eq!(
+                values[&root].message.as_deref(),
+                Some("Backend: walk; direct MFT unavailable")
+            );
+            assert_eq!(values[&other].message, None);
+        }
+        let (sender, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        assert_eq!(
+            api.attach_direct(root.clone(), sender).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn stale_managed_selection_cannot_publish_attach_or_admit_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let old = api.begin_managed_classification(&root).unwrap();
+        let current = api.begin_managed_classification(&root).unwrap();
+        let progress = Progress {
+            root: root.clone(),
+            phase: RefreshPhase::Queued,
+            observed: 0,
+            issues: 0,
+            message: Some("obsolete".into()),
+            loading: None,
+        };
+        assert!(!api.managed_progress(&old, progress));
+        assert!(!api.inner.progress.borrow().contains_key(&root));
+        let called = std::cell::Cell::new(false);
+        assert!(
+            api.admit_managed_walk(&old, &root, || {
+                called.set(true);
+                Ok(true)
+            })
+            .is_err()
+        );
+        assert!(!called.get());
+        let (stale, _stale_requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        assert!(
+            api.attach_managed_direct(root.clone(), stale, &old)
+                .is_err()
+        );
+        let (sender, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let instance = api
+            .attach_managed_direct(root.clone(), sender, &current)
+            .unwrap();
+        assert!(
+            api.admit_managed_walk(&old, &root, || {
+                called.set(true);
+                Ok(true)
+            })
+            .is_err()
+        );
+        assert!(!called.get());
+        assert!(api.detach_direct_instance(&root, &instance).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_attachment_rejects_a_verbatim_alias_of_an_existing_root() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap().join("root");
+        let wide: Vec<_> = root.as_os_str().encode_wide().collect();
+        let unc = wide.starts_with(&[u16::from(b'\\'), u16::from(b'\\')]);
+        let mut alias: Vec<_> = if unc { r"\\?\UNC\" } else { r"\\?\" }
+            .encode_utf16()
+            .collect();
+        alias.extend_from_slice(if unc { &wide[2..] } else { &wide });
+        let alias = PathBuf::from(std::ffi::OsString::from_wide(&alias));
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let (first, _first_requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        api.attach_direct(root, first).unwrap();
+        let (second, _second_requests) =
+            super::super::direct_mft::direct_request_channel(1).unwrap();
+        assert_eq!(
+            api.attach_direct(alias, second).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn walk_completion_cannot_be_overwritten_by_admission_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let token = api.begin_managed_classification(&root).unwrap();
+        let worker_api = api.clone();
+        let worker_root = root.clone();
+        let (started, ready) = std::sync::mpsc::channel();
+        let mut worker = None;
+        api.admit_managed_walk(&token, &root, || {
+            worker = Some(std::thread::spawn(move || {
+                started.send(()).unwrap();
+                worker_api.progress(Progress {
+                    root: worker_root,
+                    phase: RefreshPhase::Complete,
+                    observed: 1,
+                    issues: 0,
+                    message: None,
+                    loading: None,
+                });
+            }));
+            ready.recv().unwrap();
+            Ok(true)
+        })
+        .unwrap();
+        worker.unwrap().join().unwrap();
+        let progress = api.inner.progress.borrow();
+        assert_eq!(progress[&root].phase, RefreshPhase::Complete);
+        assert_eq!(
+            progress[&root].message.as_deref(),
+            Some(WALK_FALLBACK_STATUS)
+        );
+    }
+
+    #[test]
+    fn existing_walk_keeps_its_progress_when_selected_as_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        api.progress(Progress {
+            root: root.clone(),
+            phase: RefreshPhase::Complete,
+            observed: 42,
+            issues: 1,
+            message: Some("prior issue".into()),
+            loading: None,
+        });
+        let token = api.begin_managed_classification(&root).unwrap();
+        assert!(!api.admit_managed_walk(&token, &root, || Ok(false)).unwrap());
+        let progress = api.inner.progress.borrow();
+        assert_eq!(progress[&root].phase, RefreshPhase::Complete);
+        assert_eq!(progress[&root].observed, 42);
+        assert_eq!(progress[&root].issues, 1);
+        assert_eq!(
+            progress[&root].message.as_deref(),
+            Some("prior issue. Backend: walk; direct MFT unavailable")
+        );
+    }
+
+    #[test]
+    fn busy_walk_admission_is_distinct_from_obsolete_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let token = api.begin_managed_classification(&root).unwrap();
+        let error = api
+            .admit_managed_walk(&token, &root, || {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            !error
+                .get_ref()
+                .is_some_and(|source| source.is::<StaleManagedBackend>())
+        );
+        let replacement = api.begin_managed_classification(&root).unwrap();
+        let stale = api
+            .admit_managed_walk(&token, &root, || Ok(true))
+            .unwrap_err();
+        assert!(
+            stale
+                .get_ref()
+                .is_some_and(|source| source.is::<StaleManagedBackend>())
+        );
+        api.admit_managed_walk(&replacement, &root, || Ok(true))
+            .unwrap();
     }
 
     #[test]

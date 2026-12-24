@@ -385,8 +385,9 @@ pub(super) fn server(
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if classify {
                 for (root, legacy) in candidates {
+                    let token = api.begin_managed_classification(&root)?;
                     classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
-                        root, legacy, api.clone(), refresh.clone(), rate, true, false, true, reconcile_interval, stopped.clone(),
+                        root, token, legacy, api.clone(), refresh.clone(), rate, true, false, true, reconcile_interval, stopped.clone(),
                     )));
                 }
             }

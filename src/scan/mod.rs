@@ -88,6 +88,24 @@ static NTFS_FALLBACKS: Count = Count::new("zdirstat.scan.ntfs.fallbacks", "{scan
 static NTFS_DURATION: Distribution = Distribution::seconds("zdirstat.scan.ntfs.duration");
 static NTFS_ENTRIES: Count = Count::new("zdirstat.scan.ntfs.entries", "{entry}");
 static NTFS_ISSUES: Count = Count::new("zdirstat.scan.ntfs.issues", "{issue}");
+static MANAGED_NTFS_FALLBACKS: Count = Count::new("zdirstat.daemon.ntfs.fallbacks", "{selection}");
+
+#[doc(hidden)]
+pub const MANAGED_MFT_FALLBACK_REASON: &str = "direct MFT unavailable";
+
+/// Record a managed direct-MFT selection that chose the walk backend,
+/// including when that backend was already active.
+/// Attribute values are fixed and never contain a path or an OS error string.
+#[doc(hidden)]
+pub fn record_managed_mft_fallback() {
+    MANAGED_NTFS_FALLBACKS.add(
+        1,
+        &[
+            KeyValue::new("backend.selected", "walk"),
+            KeyValue::new("fallback.reason", MANAGED_MFT_FALLBACK_REASON),
+        ],
+    );
+}
 
 fn record_scan_metrics(
     operation: &telemetry::Operation,

@@ -382,8 +382,10 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         let mut classifications = Vec::new();
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         for (root, legacy) in candidates {
+            let token = direct_api.begin_managed_classification(&root)?;
             classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
                 root,
+                token,
                 legacy,
                 direct_api.clone(),
                 handle.clone(),
