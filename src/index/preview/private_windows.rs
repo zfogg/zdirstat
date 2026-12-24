@@ -193,6 +193,12 @@ mod tests {
     #[test]
     fn preview_directory_has_private_inheritable_acl_and_is_removed() {
         let parent = fixture();
+        let probe = parent.path().join("inherited-acl-probe");
+        let inherited = std::fs::create_dir(&probe);
+        eprintln!("nested preview inherited-ACL creation: {inherited:?}");
+        if inherited.is_ok() {
+            std::fs::remove_dir(&probe).unwrap();
+        }
         let private = PrivateDirectory::create(parent.path()).unwrap();
         let path = private.path().to_owned();
         let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
