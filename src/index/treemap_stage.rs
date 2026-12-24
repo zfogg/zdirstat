@@ -55,7 +55,7 @@ pub struct TreemapTotals {
 }
 
 impl TreemapTotals {
-    fn observe(&mut self, weight: Bytes) -> Result<(), Error> {
+    pub(crate) fn observe(&mut self, weight: Bytes) -> Result<(), Error> {
         let amount = match weight {
             Bytes::Known(n) | Bytes::Partial(n) => n,
             Bytes::Unknown => {
