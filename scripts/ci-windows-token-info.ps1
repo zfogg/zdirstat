@@ -19,12 +19,10 @@ public static class ZdirstatTokenInfo {
     private static extern bool GetTokenInformation(IntPtr token, int kind, out uint value, uint size, out uint returned);
     [DllImport("advapi32.dll", SetLastError = true, EntryPoint = "GetTokenInformation")]
     private static extern bool GetLinkedToken(IntPtr token, int kind, out IntPtr value, uint size, out uint returned);
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool LogonUserW(string user, string domain, IntPtr password, int logonType, int provider, out IntPtr token);
 
-    public static string Describe() {
-        IntPtr token;
-        if (!OpenProcessToken(GetCurrentProcess(), 0x0008, out token))
-            throw new Win32Exception(Marshal.GetLastWin32Error());
-        try {
+    private static string DescribeToken(IntPtr token) {
             uint type, returned;
             if (!GetTokenInformation(token, 18, out type, sizeof(uint), out returned))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -39,7 +37,22 @@ public static class ZdirstatTokenInfo {
                     return "elevation type " + type + "; linked-token type query failed: " + Marshal.GetLastWin32Error();
                 return "elevation type " + type + "; linked elevation type " + linkedType;
             } finally { CloseHandle(linked); }
-        } finally { CloseHandle(token); }
+    }
+
+    public static string Describe() {
+        IntPtr token;
+        if (!OpenProcessToken(GetCurrentProcess(), 0x0008, out token))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try { return DescribeToken(token); }
+        finally { CloseHandle(token); }
+    }
+
+    public static string DescribeInteractiveLogon(string user, IntPtr password) {
+        IntPtr token;
+        if (!LogonUserW(user, ".", password, 2, 0, out token))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        try { return DescribeToken(token); }
+        finally { CloseHandle(token); }
     }
 }
 '@
@@ -49,3 +62,104 @@ $policy = Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\Curren
 $enableLua = if ($null -eq $policy.EnableLUA) { 'unset' } else { $policy.EnableLUA }
 $filterAdministrator = if ($null -eq $policy.FilterAdministratorToken) { 'unset' } else { $policy.FilterAdministratorToken }
 Write-Host "Hosted Windows UAC policy: EnableLUA=$enableLua, FilterAdministratorToken=$filterAdministrator"
+
+function Find-FixtureUserByName([string] $name) {
+    try { Get-LocalUser -Name $name -ErrorAction Stop }
+    catch {
+        if ($_.FullyQualifiedErrorId -like 'UserNotFound,*' -and $_.CategoryInfo.Category -eq 'ObjectNotFound') { return $null }
+        throw
+    }
+}
+
+function Find-FixtureUserBySid([Security.Principal.SecurityIdentifier] $identity) {
+    try { Get-LocalUser -SID $identity -ErrorAction Stop }
+    catch {
+        if ($_.FullyQualifiedErrorId -like 'UserNotFound,*' -and $_.CategoryInfo.Category -eq 'ObjectNotFound') { return $null }
+        throw
+    }
+}
+
+function Find-FixtureMembers($group, [Security.Principal.SecurityIdentifier] $identity) {
+    foreach ($member in @(Get-LocalGroupMember -Group $group -ErrorAction Stop)) {
+        if ($null -eq $member.SID) { throw 'Cannot verify administrator group member SID' }
+        if ($member.SID.Value -ceq $identity.Value) { $member }
+    }
+}
+
+# The VM is disposable: termination can bypass finally. Do not run this
+# fixture on a persistent host, and never place the password in arguments,
+# environment variables, transcripts, or output.
+$user = 'zds' + [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(8)).ToLowerInvariant()
+$random = [Security.Cryptography.RandomNumberGenerator]::GetBytes(24)
+$password = [Security.SecureString]::new()
+foreach ($character in 'aA1!'.ToCharArray()) { $password.AppendChar($character) }
+$digits = '0123456789ABCDEF'
+foreach ($value in $random) {
+    $password.AppendChar($digits[[int] ($value -shr 4)])
+    $password.AppendChar($digits[[int] ($value -band 15)])
+}
+[Array]::Clear($random, 0, $random.Length)
+$password.MakeReadOnly()
+$administrators = $null
+$sid = $null
+$creationStarted = $false
+$primaryFailure = $null
+$cleanupFailures = [Collections.Generic.List[Exception]]::new()
+$passwordPointer = [IntPtr]::Zero
+try {
+    $administrators = Get-LocalGroup -SID ([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    if (Find-FixtureUserByName $user) { throw 'Generated fixture account already exists' }
+    $creationStarted = $true
+    $account = New-LocalUser -Name $user -Password $password -AccountNeverExpires
+    $sid = $account.SID
+    if ($null -eq $sid) { throw 'Created fixture account has no SID' }
+    $verified = Find-FixtureUserBySid $sid
+    if ($null -eq $verified) { throw 'Created fixture account is unavailable' }
+    if ($verified.Name -cne $user -or $verified.SID.Value -cne $sid.Value) { throw 'Fixture account identity changed' }
+    Add-LocalGroupMember -Group $administrators -Member $verified -ErrorAction Stop
+    if (@(Find-FixtureMembers $administrators $sid).Count -ne 1) { throw 'Fixture administrator membership was not verified' }
+    $passwordPointer = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($password)
+    Write-Host "Disposable administrator interactive token: $([ZdirstatTokenInfo]::DescribeInteractiveLogon($user, $passwordPointer))"
+} catch {
+    $primaryFailure = $_.Exception
+} finally {
+    if ($passwordPointer -ne [IntPtr]::Zero) {
+        [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($passwordPointer)
+    }
+    $password.Dispose()
+    if ($null -ne $sid) {
+        $identityVerified = $false
+        $current = $null
+        try {
+            $current = Find-FixtureUserBySid $sid
+            if ($null -ne $current -and ($current.Name -cne $user -or $current.SID.Value -cne $sid.Value)) {
+                throw 'Fixture account identity changed before cleanup'
+            }
+            $identityVerified = $true
+        } catch { $cleanupFailures.Add($_.Exception) }
+        if ($identityVerified) {
+            try {
+                $members = @(Find-FixtureMembers $administrators $sid)
+                if ($members.Count -gt 1) { throw 'Fixture administrator membership is ambiguous' }
+                if ($members.Count -eq 1) { Remove-LocalGroupMember -Group $administrators -Member $members[0] -ErrorAction Stop }
+            } catch { $cleanupFailures.Add($_.Exception) }
+            try {
+                if ($null -ne $current) { Remove-LocalUser -SID $sid -ErrorAction Stop }
+            } catch { $cleanupFailures.Add($_.Exception) }
+        }
+        try {
+            if (Find-FixtureUserBySid $sid) { throw 'Fixture account cleanup failed' }
+        } catch { $cleanupFailures.Add($_.Exception) }
+        try {
+            if (@(Find-FixtureMembers $administrators $sid).Count -ne 0) { throw 'Fixture administrator membership cleanup failed' }
+        } catch { $cleanupFailures.Add($_.Exception) }
+    } elseif ($creationStarted) {
+        $cleanupFailures.Add([InvalidOperationException]::new('Fixture creation outcome could not be verified by SID'))
+    }
+}
+if ($null -ne $primaryFailure -or $cleanupFailures.Count -gt 0) {
+    $failures = [Collections.Generic.List[Exception]]::new()
+    if ($null -ne $primaryFailure) { $failures.Add($primaryFailure) }
+    $failures.AddRange($cleanupFailures)
+    throw [AggregateException]::new('Hosted token fixture failed', [Exception[]] $failures.ToArray())
+}
