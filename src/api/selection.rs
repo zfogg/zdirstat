@@ -80,6 +80,9 @@ pub struct SelectionStart {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectionSession {
     pub session: String,
+    /// Service instance that owns this session, when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelectionAppend {

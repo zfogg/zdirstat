@@ -3492,6 +3492,7 @@ mod tests {
                 axum::routing::post(|| async {
                     axum::Json(SelectionSession {
                         session: "fixture".into(),
+                        instance: None,
                     })
                 }),
             )
@@ -3570,6 +3571,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         let session = SelectionSession {
             session: "fixture".into(),
+            instance: None,
         };
         assert_eq!(
             close_session(&client, &session).await.as_deref(),

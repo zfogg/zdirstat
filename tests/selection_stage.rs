@@ -7,6 +7,16 @@ use zdirstat::{
     snapshot::Bytes,
 };
 
+#[test]
+fn legacy_selection_and_replay_responses_decode_without_instance() {
+    let session: zdirstat::api::SelectionSession =
+        serde_json::from_str(r#"{"session":"legacy"}"#).unwrap();
+    assert!(session.instance.is_none());
+    let page: zdirstat::api::SemanticReplayPage =
+        serde_json::from_str(r#"{"revision":1,"ordinal":0,"events":[],"next":null}"#).unwrap();
+    assert!(page.instance.is_none());
+}
+
 fn commit_file_observation(
     index: &Index,
     root: &std::path::Path,
@@ -95,12 +105,14 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
                 ordinal: 0,
                 events,
                 next: Some("next-page".into()),
+                instance: None,
             },
             SemanticReplayPage {
                 revision: commit.revision,
                 ordinal: 1,
                 events: rest,
                 next: None,
+                instance: None,
             },
         ]
     }
@@ -220,6 +232,7 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
         revision: unrelated_commit.revision,
         ordinal: 0,
         next: None,
+        instance: None,
         events: vec![
             SemanticEvent::Root { path: root.clone() },
             SemanticEvent::Entry(EntryDelta::Remove(EntryId(u64::MAX))),
@@ -297,6 +310,7 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
         revision: Revision(unrelated_commit.revision.0 + 1),
         ordinal: 0,
         next: None,
+        instance: None,
         events: vec![
             SemanticEvent::Root { path: root.clone() },
             SemanticEvent::Entry(EntryDelta::Upsert(Box::new(linked))),
@@ -339,6 +353,7 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
         revision: Revision(unrelated_commit.revision.0 + 1),
         ordinal: 0,
         next: None,
+        instance: None,
         events: vec![
             SemanticEvent::Root { path: root.clone() },
             SemanticEvent::Entry(EntryDelta::Upsert(Box::new(unchanged_selected))),
@@ -386,6 +401,7 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
         revision: Revision(unrelated_commit.revision.0 + 1),
         ordinal: 0,
         next: None,
+        instance: None,
         events: vec![
             SemanticEvent::Root { path: root.clone() },
             SemanticEvent::Entry(EntryDelta::Upsert(Box::new(forged))),
@@ -465,11 +481,18 @@ fn frozen_inventory_comparison_is_bounded_and_rejects_selected_changes() {
 async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
     use std::{
         path::{Path, PathBuf},
-        sync::Arc,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
     };
     use zdirstat::{
-        api::{Api, Client, ListenerConfig, Refresh, RefreshReply, SemanticReplayRequest},
-        cleanup::{FrozenRevisionReplay, IndexedEvidence},
+        api::{
+            Api, Client, ListenerConfig, Refresh, RefreshReply, SelectionStart,
+            SemanticReplayRequest,
+        },
+        cleanup::{FrozenReplayStatus, FrozenReplayStream, FrozenRevisionReplay, IndexedEvidence},
     };
 
     struct FixtureRefresh(PathBuf);
@@ -511,6 +534,466 @@ async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
         }
     }
 
+    async fn assert_receipt_fences_fetch(
+        summary: &zdirstat::index::selection::SelectionResult,
+        marks_page: serde_json::Value,
+        inventory_page: serde_json::Value,
+        root: &Path,
+        directory: &Path,
+    ) {
+        use axum::{
+            Json, Router,
+            extract::ws::{Message, WebSocketUpgrade},
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::Semaphore;
+        use zdirstat::api::{SemanticReplayPage, StreamEvent};
+        use zdirstat::index::SemanticEvent;
+
+        let base = summary.watermark;
+        let next = Revision(base.0 + 1);
+        let root = root.to_path_buf();
+        let gate = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicBool::new(false));
+        let disconnect = Arc::new(AtomicBool::new(false));
+        let start_ahead = Arc::new(AtomicBool::new(false));
+        let resnapshot = Arc::new(AtomicBool::new(false));
+        let wrong_page_instance = Arc::new(AtomicBool::new(false));
+        let send_commit = Arc::new(Semaphore::new(0));
+        let fetch_started = Arc::new(Semaphore::new(0));
+        let release_fetch = Arc::new(Semaphore::new(0));
+        let ack_received = Arc::new(Semaphore::new(0));
+        let ws_trigger = Arc::clone(&send_commit);
+        let ws_disconnect = Arc::clone(&disconnect);
+        let ws_start_ahead = Arc::clone(&start_ahead);
+        let ws_resnapshot = Arc::clone(&resnapshot);
+        let ws_ack_received = Arc::clone(&ack_received);
+        let http_gate = Arc::clone(&gate);
+        let http_observed = Arc::clone(&observed);
+        let http_started = Arc::clone(&fetch_started);
+        let http_release = Arc::clone(&release_fetch);
+        let http_wrong_instance = Arc::clone(&wrong_page_instance);
+        let app = Router::new()
+            .route("/v1/selection/page", post(move || { let page = marks_page.clone(); async move { Json(page) } }))
+            .route("/v1/selection/inventory", post(move || { let page = inventory_page.clone(); async move { Json(page) } }))
+            .route(
+                "/v1/stream",
+                get(move |upgrade: WebSocketUpgrade| {
+                    let trigger = Arc::clone(&ws_trigger);
+                    let disconnect = Arc::clone(&ws_disconnect);
+                    let start_ahead = Arc::clone(&ws_start_ahead);
+                    let resnapshot = Arc::clone(&ws_resnapshot);
+                    let ack_received = Arc::clone(&ws_ack_received);
+                    async move {
+                        let mut response = upgrade
+                            .on_upgrade(move |mut socket| async move {
+                                let watermark = if start_ahead.load(Ordering::SeqCst) {
+                                    next
+                                } else {
+                                    base
+                                };
+                                let ready =
+                                    serde_json::to_string(&StreamEvent::Ready { watermark })
+                                        .unwrap();
+                                if socket.send(Message::Text(ready.into())).await.is_err() {
+                                    return;
+                                }
+                                tokio::select! {
+                                    permit = trigger.acquire() => if let Ok(permit) = permit { permit.forget(); } else { return; },
+                                    _ = socket.recv() => return,
+                                }
+                                if disconnect.load(Ordering::SeqCst) {
+                                    let _ = socket.send(Message::Close(None)).await;
+                                    return;
+                                }
+                                if resnapshot.load(Ordering::SeqCst) {
+                                    let event = serde_json::to_string(&StreamEvent::Resnapshot {
+                                        watermark: next,
+                                        reason: zdirstat::api::Gap::Missing,
+                                    })
+                                    .unwrap();
+                                    let _ = socket.send(Message::Text(event.into())).await;
+                                    return;
+                                }
+                                let commit = serde_json::to_string(&StreamEvent::CommitPaged {
+                                    revision: next,
+                                })
+                                .unwrap();
+                                if socket.send(Message::Text(commit.into())).await.is_err() {
+                                    return;
+                                }
+                                if let Some(Ok(Message::Text(text))) = socket.recv().await {
+                                    let value: serde_json::Value =
+                                        serde_json::from_str(&text).unwrap();
+                                    if value.get("ack").and_then(|value| value.as_u64())
+                                        == Some(next.0)
+                                    {
+                                        ack_received.add_permits(1);
+                                    }
+                                }
+                            })
+                            .into_response();
+                        response.headers_mut().insert(
+                            "x-zdirstat-instance",
+                            axum::http::HeaderValue::from_static(
+                                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                            ),
+                        );
+                        response
+                    }
+                }),
+            )
+            .route(
+                "/v2/semantic-replay",
+                post(move || {
+                    let gate = Arc::clone(&http_gate);
+                    let observed = Arc::clone(&http_observed);
+                    let started = Arc::clone(&http_started);
+                    let release = Arc::clone(&http_release);
+                    let wrong_instance = Arc::clone(&http_wrong_instance);
+                    let root = root.clone();
+                    async move {
+                        observed.store(gate.load(Ordering::SeqCst), Ordering::SeqCst);
+                        started.add_permits(1);
+                        release.acquire().await.unwrap().forget();
+                        Json(SemanticReplayPage {
+                            revision: next,
+                            ordinal: 0,
+                            next: None,
+                            instance: Some(if wrong_instance.load(Ordering::SeqCst) { "b".repeat(32) } else { "a".repeat(32) }),
+                            events: vec![
+                                SemanticEvent::Root { path: root },
+                                SemanticEvent::Reference {
+                                    time: std::time::SystemTime::now(),
+                                },
+                                SemanticEvent::RootEnd,
+                                SemanticEvent::End,
+                            ],
+                        })
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::new(&format!("http://{address}"), None, None).unwrap();
+        let session = zdirstat::api::SelectionSession {
+            session: "b".repeat(32),
+            instance: Some("a".repeat(32)),
+        };
+        let bound_evidence = IndexedEvidence::from_session(directory, &client, &session, summary)
+            .await
+            .unwrap();
+        let evidence = &bound_evidence;
+        let wrong_session = zdirstat::api::SelectionSession {
+            session: "b".repeat(32),
+            instance: Some("b".repeat(32)),
+        };
+        let wrong_evidence =
+            IndexedEvidence::from_session(directory, &client, &wrong_session, summary)
+                .await
+                .unwrap();
+        let proof = FrozenRevisionReplay::new(directory, &wrong_evidence, &|| false).unwrap();
+        let callback_gate = Arc::clone(&gate);
+        let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let result = FrozenReplayStream::connect(
+            proof,
+            Arc::new(move || callback_gate.store(true, Ordering::SeqCst)),
+            &mut cancelled,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("stream service instance changed"))
+        );
+        assert!(gate.load(Ordering::SeqCst));
+        let missing_instance = zdirstat::api::SelectionSession {
+            session: "b".repeat(32),
+            instance: None,
+        };
+        let missing_evidence =
+            IndexedEvidence::from_session(directory, &client, &missing_instance, summary)
+                .await
+                .unwrap();
+        let proof = FrozenRevisionReplay::new(directory, &missing_evidence, &|| false).unwrap();
+        let callback_gate = Arc::clone(&gate);
+        let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let result = FrozenReplayStream::connect(
+            proof,
+            Arc::new(move || callback_gate.store(true, Ordering::SeqCst)),
+            &mut cancelled,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("instance is unavailable"))
+        );
+        assert!(gate.load(Ordering::SeqCst));
+        let proof = FrozenRevisionReplay::new(directory, evidence, &|| false).unwrap();
+        let callback_gate = Arc::clone(&gate);
+        let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let mut stream = FrozenReplayStream::connect(
+            proof,
+            Arc::new(move || {
+                callback_gate.store(true, Ordering::SeqCst);
+            }),
+            &mut cancelled,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            stream.next(&mut cancelled).await.unwrap(),
+            FrozenReplayStatus::Ready {
+                reached_initial_target: true,
+                ..
+            }
+        ));
+        gate.store(false, Ordering::SeqCst);
+        let pending = tokio::spawn(async move {
+            let result = stream.next(&mut cancelled).await;
+            (result, stream)
+        });
+        send_commit.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), fetch_started.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        assert!(
+            observed.load(Ordering::SeqCst),
+            "semantic fetch started before the receipt closed the gate"
+        );
+        assert!(gate.load(Ordering::SeqCst));
+        assert_eq!(
+            ack_received.available_permits(),
+            0,
+            "revision acknowledged before replay completed"
+        );
+        release_fetch.add_permits(1);
+        let (result, stream) = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(result.unwrap(), FrozenReplayStatus::Advanced { revision, .. } if revision == next)
+        );
+        tokio::time::timeout(Duration::from_secs(10), ack_received.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        gate.store(false, Ordering::SeqCst);
+        drop(stream);
+        assert!(
+            gate.load(Ordering::SeqCst),
+            "dropping the stream must close the gate"
+        );
+
+        let proof = FrozenRevisionReplay::new(directory, evidence, &|| false).unwrap();
+        let callback_gate = Arc::clone(&gate);
+        let (cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let mut stream = FrozenReplayStream::connect(
+            proof,
+            Arc::new(move || callback_gate.store(true, Ordering::SeqCst)),
+            &mut cancelled,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            stream.next(&mut cancelled).await.unwrap(),
+            FrozenReplayStatus::Ready {
+                reached_initial_target: true,
+                ..
+            }
+        ));
+        gate.store(false, Ordering::SeqCst);
+        let pending = tokio::spawn(async move {
+            let result = stream.next(&mut cancelled).await;
+            (result, stream)
+        });
+        send_commit.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), fetch_started.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        assert!(gate.load(Ordering::SeqCst));
+        cancel.send(true).unwrap();
+        let (result, stream) = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert!(gate.load(Ordering::SeqCst));
+        release_fetch.add_permits(1);
+        drop(stream);
+
+        disconnect.store(true, Ordering::SeqCst);
+        let proof = FrozenRevisionReplay::new(directory, evidence, &|| false).unwrap();
+        let callback_gate = Arc::clone(&gate);
+        let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let mut stream = FrozenReplayStream::connect(
+            proof,
+            Arc::new(move || callback_gate.store(true, Ordering::SeqCst)),
+            &mut cancelled,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            stream.next(&mut cancelled).await.unwrap(),
+            FrozenReplayStatus::Ready {
+                reached_initial_target: true,
+                ..
+            }
+        ));
+        gate.store(false, Ordering::SeqCst);
+        let pending = tokio::spawn(async move {
+            let result = stream.next(&mut cancelled).await;
+            (result, stream)
+        });
+        send_commit.add_permits(1);
+        let (result, stream) = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err());
+        assert!(
+            gate.load(Ordering::SeqCst),
+            "disconnect must close the gate"
+        );
+        drop(stream);
+
+        disconnect.store(false, Ordering::SeqCst);
+        start_ahead.store(true, Ordering::SeqCst);
+        let proof = FrozenRevisionReplay::new(directory, evidence, &|| false).unwrap();
+        let callback_gate = Arc::clone(&gate);
+        let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let mut stream = FrozenReplayStream::connect(
+            proof,
+            Arc::new(move || callback_gate.store(true, Ordering::SeqCst)),
+            &mut cancelled,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(stream.next(&mut cancelled).await.unwrap(), FrozenReplayStatus::Ready { revision, initial_target: target, reached_initial_target: false } if revision == base && target == next)
+        );
+        assert!(gate.load(Ordering::SeqCst));
+        let pending = tokio::spawn(async move {
+            let result = stream.next(&mut cancelled).await;
+            (result, stream)
+        });
+        send_commit.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), fetch_started.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        assert!(gate.load(Ordering::SeqCst));
+        release_fetch.add_permits(1);
+        let (result, stream) = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(result.unwrap(), FrozenReplayStatus::Advanced { revision, reached_initial_target: true, .. } if revision == next)
+        );
+        tokio::time::timeout(Duration::from_secs(10), ack_received.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        drop(stream);
+
+        start_ahead.store(false, Ordering::SeqCst);
+        resnapshot.store(true, Ordering::SeqCst);
+        let proof = FrozenRevisionReplay::new(directory, evidence, &|| false).unwrap();
+        let callback_gate = Arc::clone(&gate);
+        let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let mut stream = FrozenReplayStream::connect(
+            proof,
+            Arc::new(move || callback_gate.store(true, Ordering::SeqCst)),
+            &mut cancelled,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            stream.next(&mut cancelled).await.unwrap(),
+            FrozenReplayStatus::Ready {
+                reached_initial_target: true,
+                ..
+            }
+        ));
+        gate.store(false, Ordering::SeqCst);
+        let pending = tokio::spawn(async move {
+            let result = stream.next(&mut cancelled).await;
+            (result, stream)
+        });
+        send_commit.add_permits(1);
+        let (result, stream) = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_err());
+        assert!(
+            gate.load(Ordering::SeqCst),
+            "history gap must close the gate"
+        );
+        drop(stream);
+
+        resnapshot.store(false, Ordering::SeqCst);
+        wrong_page_instance.store(true, Ordering::SeqCst);
+        while let Ok(permit) = ack_received.try_acquire() {
+            permit.forget();
+        }
+        let proof = FrozenRevisionReplay::new(directory, evidence, &|| false).unwrap();
+        let callback_gate = Arc::clone(&gate);
+        let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
+        let mut stream = FrozenReplayStream::connect(
+            proof,
+            Arc::new(move || callback_gate.store(true, Ordering::SeqCst)),
+            &mut cancelled,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            stream.next(&mut cancelled).await.unwrap(),
+            FrozenReplayStatus::Ready {
+                reached_initial_target: true,
+                ..
+            }
+        ));
+        gate.store(false, Ordering::SeqCst);
+        let pending = tokio::spawn(async move {
+            let result = stream.next(&mut cancelled).await;
+            (result, stream)
+        });
+        send_commit.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(10), fetch_started.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        assert!(gate.load(Ordering::SeqCst));
+        release_fetch.add_permits(1);
+        let (result, stream) = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "semantic replay service instance changed"
+        );
+        assert_eq!(
+            ack_received.available_permits(),
+            0,
+            "foreign revision must not be acknowledged"
+        );
+        assert!(gate.load(Ordering::SeqCst));
+        drop(stream);
+        server.abort();
+    }
+
     let temp = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(temp.path())
         .unwrap()
@@ -548,21 +1031,39 @@ async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
     stage.append(0, &marks).unwrap();
     let summary = stage.resolve(&read).unwrap();
     let mut evidence = IndexedEvidence::new(temp.path(), &summary).unwrap();
-    evidence
-        .append_marks(0, &stage.page(&read, 0, 512).unwrap())
-        .unwrap();
-    let mut cursor = None;
-    loop {
-        let page = stage.inventory(&read, cursor, 2).unwrap();
-        evidence.append_inventory(cursor, &page).unwrap();
-        if page.complete {
-            break;
-        }
-        cursor = page.next;
-    }
+    let mark_page = stage.page(&read, 0, 512).unwrap();
+    let inventory_page = stage.inventory(&read, None, 512).unwrap();
+    assert!(inventory_page.complete);
+    evidence.append_marks(0, &mark_page).unwrap();
+    evidence.append_inventory(None, &inventory_page).unwrap();
     drop(read);
+    assert_receipt_fences_fetch(
+        &summary,
+        serde_json::to_value(&mark_page).unwrap(),
+        serde_json::to_value(&inventory_page).unwrap(),
+        &root,
+        temp.path(),
+    )
+    .await;
     let mut proof = FrozenRevisionReplay::new(temp.path(), &evidence, &|| false).unwrap();
+    let unbound = FrozenRevisionReplay::new(temp.path(), &evidence, &|| false).unwrap();
+    let unbound_gate = Arc::new(AtomicUsize::new(0));
+    let unbound_count = Arc::clone(&unbound_gate);
+    let (_unbound_cancel, mut unbound_cancelled) = tokio::sync::watch::channel(false);
+    let unbound_result = FrozenReplayStream::connect(
+        unbound,
+        Arc::new(move || {
+            unbound_count.fetch_add(1, Ordering::SeqCst);
+        }),
+        &mut unbound_cancelled,
+    )
+    .await;
+    assert!(
+        matches!(unbound_result, Err(error) if error.to_string().contains("source session is unavailable"))
+    );
+    assert_eq!(unbound_gate.load(Ordering::SeqCst), 1);
     let api = Api::new(index.clone(), Arc::new(FixtureRefresh(root.clone()))).unwrap();
+    let publisher = api.clone();
     let bound = ListenerConfig {
         port: 0,
         ..Default::default()
@@ -572,20 +1073,112 @@ async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
     .unwrap();
     let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
     let server = tokio::spawn(bound.serve(std::future::pending()));
+    let session = client
+        .selection_start(&SelectionStart {
+            root: root.clone(),
+            root_identity,
+            watermark: summary.watermark,
+        })
+        .await
+        .unwrap();
+    assert!(session.instance.is_some());
+    client
+        .selection_append(&zdirstat::api::SelectionAppend {
+            session: session.session.clone(),
+            offset: 0,
+            marks: marks.clone(),
+        })
+        .await
+        .unwrap();
+    let server_summary = client.selection_finish(&session).await.unwrap();
+    let bound_evidence =
+        IndexedEvidence::from_session(temp.path(), &client, &session, &server_summary)
+            .await
+            .unwrap();
+    let live_proof = FrozenRevisionReplay::new(temp.path(), &bound_evidence, &|| false).unwrap();
+    let abandoned = FrozenRevisionReplay::new(temp.path(), &bound_evidence, &|| false).unwrap();
+    let abandoned_gate = Arc::new(AtomicUsize::new(0));
+    let abandoned_count = Arc::clone(&abandoned_gate);
+    let (cancel_sender, mut cancelled_before_start) = tokio::sync::watch::channel(false);
+    drop(cancel_sender);
+    let result = FrozenReplayStream::connect(
+        abandoned,
+        Arc::new(move || {
+            abandoned_count.fetch_add(1, Ordering::SeqCst);
+        }),
+        &mut cancelled_before_start,
+    )
+    .await;
+    assert!(matches!(result, Err(error) if error.kind() == std::io::ErrorKind::Interrupted));
+    assert_eq!(abandoned_gate.load(Ordering::SeqCst), 1);
+    let closed = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&closed);
+    let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
+    let mut stream = FrozenReplayStream::connect(
+        live_proof,
+        Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }),
+        &mut cancelled,
+    )
+    .await
+    .unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(10), stream.next(&mut cancelled))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ready,
+        FrozenReplayStatus::Ready {
+            reached_initial_target: true,
+            ..
+        }
+    ));
+    assert_eq!(closed.load(Ordering::SeqCst), 1);
 
     fs::write(other.join("late.aaa"), b"late outside").unwrap();
     let unrelated = commit_file_observation(&index, &root, &other.join("late.aaa"));
+    publisher.publish(std::slice::from_ref(&unrelated)).unwrap();
     replay(&client, &mut proof, unrelated.revision)
         .await
         .unwrap();
     assert_eq!(proof.revision(), Some(unrelated.revision));
+    let advanced = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.next(&mut cancelled).await? {
+                FrozenReplayStatus::Activity => continue,
+                status => break Ok::<_, std::io::Error>(status),
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(advanced, FrozenReplayStatus::Advanced { revision, reached_initial_target: true, .. } if revision == unrelated.revision)
+    );
+    assert!(closed.load(Ordering::SeqCst) >= 2);
 
     fs::write(folder.join("late.aaa"), b"late inside").unwrap();
     let inside = commit_file_observation(&index, &root, &folder.join("late.aaa"));
+    publisher.publish(std::slice::from_ref(&inside)).unwrap();
     assert!(replay(&client, &mut proof, inside.revision).await.is_err());
     assert!(proof.revision().is_none());
+    let rejected = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match stream.next(&mut cancelled).await {
+                Ok(FrozenReplayStatus::Activity) => continue,
+                result => break result,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(rejected.is_err());
+    assert!(closed.load(Ordering::SeqCst) >= 3);
     assert!(folder.join("original.aaa").is_file());
     assert!(folder.join("late.aaa").is_file());
+    assert!(client.selection_close(&session).await.unwrap());
     server.abort();
 }
 

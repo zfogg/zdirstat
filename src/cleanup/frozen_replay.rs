@@ -15,7 +15,7 @@ use super::indexed_evidence::{
     IndexedEvidence, database, decode, encode, error, key, same_frozen_ancestor,
 };
 use crate::{
-    api::SemanticReplayPage,
+    api::{Client, SelectionSession, SemanticReplayPage},
     index::{EntryDelta, IndexedEntry, Revision, SemanticEvent, native_path_key},
     snapshot::{Coverage, EntryKind},
 };
@@ -31,6 +31,7 @@ pub struct FrozenRevisionReplay {
     connection: Connection,
     _file: tempfile::TempPath,
     root: PathBuf,
+    source: Option<(Client, SelectionSession)>,
     revision: Revision,
     ordinal: u64,
     cursor: Option<String>,
@@ -113,6 +114,7 @@ impl FrozenRevisionReplay {
             connection,
             _file: file,
             root: root.path.clone(),
+            source: evidence.frozen_source().cloned(),
             revision: evidence.watermark(),
             ordinal: 0,
             cursor: None,
@@ -130,6 +132,10 @@ impl FrozenRevisionReplay {
     /// any failed/cancelled replay; a caller must keep its live gate closed.
     pub fn revision(&self) -> Option<Revision> {
         (!self.invalid && self.ordinal == 0 && self.cursor.is_none()).then_some(self.revision)
+    }
+
+    pub(super) fn source_binding(&self) -> Option<(Client, SelectionSession)> {
+        self.source.clone()
     }
 
     /// Permanently discard the proof after a gap, disconnect, or other loss

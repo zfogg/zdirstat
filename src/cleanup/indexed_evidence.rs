@@ -1419,6 +1419,10 @@ impl IndexedEvidence {
         self.expected_marks
     }
 
+    pub(super) fn frozen_source(&self) -> Option<&(Client, SelectionSession)> {
+        self.source.as_ref()
+    }
+
     fn append_source_measurements(
         &mut self,
         expected: &InventoryPage,

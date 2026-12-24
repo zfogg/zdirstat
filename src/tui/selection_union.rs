@@ -723,6 +723,7 @@ mod tests {
         );
         let session = crate::api::SelectionSession {
             session: "fixture".into(),
+            instance: None,
         };
         let error = close_session(&client, &session, std::time::Duration::from_millis(300))
             .await
@@ -752,6 +753,7 @@ mod tests {
                         release.notified().await;
                         axum::Json(crate::api::SelectionSession {
                             session: "created".into(),
+                            instance: None,
                         })
                     }
                 }),
