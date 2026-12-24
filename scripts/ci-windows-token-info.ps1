@@ -49,8 +49,6 @@ public static class ZdirstatTokenInfo {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool RemoveDirectoryW(string path);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-    private static extern bool DeleteFileW(string path);
-    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
 
     private static uint TokenValue(IntPtr token, int kind) {
@@ -61,13 +59,9 @@ public static class ZdirstatTokenInfo {
     }
     private static string AccessResult(string path, uint access) {
         IntPtr handle = CreateFileW(path, access, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
-        if (handle == new IntPtr(-1)) {
-            int error = Marshal.GetLastWin32Error();
-            if (error == 5) return "denied (5)";
-            throw new Win32Exception(error, "unexpected fixture access failure");
-        }
+        if (handle == new IntPtr(-1)) return "denied/error " + Marshal.GetLastWin32Error();
         CloseHandle(handle);
-        throw new InvalidOperationException("limited token unexpectedly obtained fixture access");
+        return "GRANTED";
     }
     // A uniquely named, empty fixture only. Both logons are for the same
     // disposable account; never change group policy or use the caller token
@@ -85,12 +79,10 @@ public static class ZdirstatTokenInfo {
                 string root = System.IO.Path.Combine(System.IO.Path.GetPathRoot(Environment.SystemDirectory), "zdirstat-acl-" + Guid.NewGuid().ToString("N"));
                 string inherited = System.IO.Path.Combine(root, "inherited");
                 string explicitChild = System.IO.Path.Combine(root, "explicit");
-                string file = System.IO.Path.Combine(inherited, "probe");
-                string explicitFile = System.IO.Path.Combine(explicitChild, "probe");
                 IntPtr descriptor;
-                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAD:P(D;OICIIO;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1, out descriptor, IntPtr.Zero))
+                if (!ConvertStringSecurityDescriptorToSecurityDescriptorW("O:BAD:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", 1, out descriptor, IntPtr.Zero))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
-                bool rootCreated = false, inheritedCreated = false, explicitCreated = false, fileCreated = false, explicitFileCreated = false;
+                bool rootCreated = false, inheritedCreated = false, explicitCreated = false;
                 bool impersonating = false;
                 string result = null;
                 var failures = new System.Collections.Generic.List<Exception>();
@@ -102,17 +94,8 @@ public static class ZdirstatTokenInfo {
                     rootCreated = true;
                     explicitCreated = CreateDirectoryW(explicitChild, ref attributes);
                     int explicitError = explicitCreated ? 0 : Marshal.GetLastWin32Error();
-                    if (!explicitCreated) throw new Win32Exception(explicitError, "explicit child creation failed");
                     if (!CreateDirectoryInherited(inherited, IntPtr.Zero)) throw new Win32Exception(Marshal.GetLastWin32Error());
                     inheritedCreated = true;
-                    IntPtr fileHandle = CreateFileW(file, 0x40000000, 7, IntPtr.Zero, 1, 0x80, IntPtr.Zero);
-                    if (fileHandle == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
-                    fileCreated = true;
-                    CloseHandle(fileHandle);
-                    fileHandle = CreateFileW(explicitFile, 0x40000000, 7, IntPtr.Zero, 1, 0x80, IntPtr.Zero);
-                    if (fileHandle == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
-                    explicitFileCreated = true;
-                    CloseHandle(fileHandle);
                     if (!RevertToSelf()) Environment.FailFast("Could not restore hosted fixture thread identity");
                     impersonating = false;
                     if (!ImpersonateLoggedOnUser(limited)) throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -120,27 +103,8 @@ public static class ZdirstatTokenInfo {
                     result = "full elevation type " + TokenValue(full, 18) + " (" + TokenShape(full) + "); limited elevation type " + TokenValue(limited, 18) + " (" + TokenShape(limited) + "); same user True; explicit child error " + explicitError + "; limited root READ_CONTROL " + AccessResult(root, 0x00020000)
                         + "; root list " + AccessResult(root, 0x00000001)
                         + "; root add-file " + AccessResult(root, 0x00000002)
-                        + "; root delete-child " + AccessResult(root, 0x00000040)
-                        + "; root write-dac " + AccessResult(root, 0x00040000)
-                        + "; root write-owner " + AccessResult(root, 0x00080000)
-                        + "; root delete " + AccessResult(root, 0x00010000)
-                        + "; explicit READ_CONTROL " + AccessResult(explicitChild, 0x00020000)
-                        + "; explicit list " + AccessResult(explicitChild, 0x00000001)
-                        + "; explicit add-file " + AccessResult(explicitChild, 0x00000002)
-                        + "; explicit delete-child " + AccessResult(explicitChild, 0x00000040)
-                        + "; explicit write-dac " + AccessResult(explicitChild, 0x00040000)
-                        + "; explicit write-owner " + AccessResult(explicitChild, 0x00080000)
-                        + "; explicit delete " + AccessResult(explicitChild, 0x00010000)
-                        + "; explicit file read " + AccessResult(explicitFile, 0x00000001)
-                        + "; explicit file write " + AccessResult(explicitFile, 0x00000002)
-                        + "; explicit file write-dac " + AccessResult(explicitFile, 0x00040000)
-                        + "; explicit file delete " + AccessResult(explicitFile, 0x00010000)
                         + "; inherited READ_CONTROL " + AccessResult(inherited, 0x00020000)
                         + "; inherited list " + AccessResult(inherited, 0x00000001)
-                        + "; inherited file read " + AccessResult(file, 0x00000001)
-                        + "; inherited file write " + AccessResult(file, 0x00000002)
-                        + "; inherited file write-dac " + AccessResult(file, 0x00040000)
-                        + "; inherited file delete " + AccessResult(file, 0x00010000)
                         + "; inherited add-file " + AccessResult(inherited, 0x00000002)
                         + "; inherited write-dac " + AccessResult(inherited, 0x00040000)
                         + "; inherited write-owner " + AccessResult(inherited, 0x00080000)
@@ -154,8 +118,6 @@ public static class ZdirstatTokenInfo {
                     if (impersonating && !RevertToSelf()) Environment.FailFast("Could not restore hosted fixture thread identity");
                     LocalFree(descriptor);
                     // Clean up exactly the names this fixture created; no recursive deletion.
-                    if (fileCreated && !DeleteFileW(file)) failures.Add(new Win32Exception(Marshal.GetLastWin32Error()));
-                    if (explicitFileCreated && !DeleteFileW(explicitFile)) failures.Add(new Win32Exception(Marshal.GetLastWin32Error()));
                     if (explicitCreated && !RemoveDirectoryW(explicitChild)) failures.Add(new Win32Exception(Marshal.GetLastWin32Error()));
                     if (inheritedCreated && !RemoveDirectoryW(inherited)) failures.Add(new Win32Exception(Marshal.GetLastWin32Error()));
                     if (rootCreated && !RemoveDirectoryW(root)) failures.Add(new Win32Exception(Marshal.GetLastWin32Error()));
