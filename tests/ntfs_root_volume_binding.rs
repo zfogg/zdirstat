@@ -1,7 +1,7 @@
 //! Focused opt-in test of the production Windows root/volume binding proof.
 //!
-//! Mount two disposable clones of the same NTFS filesystem, each with a
-//! `fixture` directory, and set ZDIRSTAT_NTFS_CLONE_A/B to those directories.
+//! Run only through `scripts/ci-ntfs-clone.ps1` on a disposable hosted Windows
+//! runner. It supplies two verified cloned NTFS fixture directories.
 
 #[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
 #[test]
@@ -10,6 +10,12 @@ fn cloned_ntfs_root_binding_rejects_cross_volume() {
     use std::path::PathBuf;
     use zdirstat::scan::{probe_windows_retained_root_path, probe_windows_root_volume_binding};
 
+    assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+    assert_eq!(
+        std::env::var("RUNNER_ENVIRONMENT").as_deref(),
+        Ok("github-hosted")
+    );
+    assert_eq!(std::env::var("RUNNER_OS").as_deref(), Ok("Windows"));
     let first = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_CLONE_A").unwrap());
     let second = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_CLONE_B").unwrap());
     assert_ne!(first, second);
@@ -146,7 +152,13 @@ mod alias {
 
     impl Drop for Alias {
         fn drop(&mut self) {
-            let _ = self.clear();
+            if let Err(error) = self.clear() {
+                eprintln!("failed to remove disposable NTFS fixture alias: {error}");
+                assert!(
+                    std::thread::panicking(),
+                    "could not remove NTFS fixture alias: {error}"
+                );
+            }
         }
     }
 }
