@@ -51,11 +51,10 @@ fn windows_device_path(file: &std::fs::File) -> io::Result<Vec<u16>> {
 }
 
 #[cfg(windows)]
-fn verify_windows_root_volume(
+fn open_windows_file_by_id(
     volume: &impl std::os::windows::io::AsHandle,
-    root: &std::fs::File,
-    expected: ObjectId,
-) -> io::Result<()> {
+    reference: u64,
+) -> io::Result<std::fs::File> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
@@ -65,11 +64,12 @@ fn verify_windows_root_volume(
             OpenFileById,
         },
     };
-    let id = u64::try_from(expected.file).map_err(io::Error::other)?;
     let descriptor = FILE_ID_DESCRIPTOR {
         dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
         Type: FileIdType,
-        Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: id as i64 },
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            FileId: reference as i64,
+        },
     };
     let hint = volume.as_handle();
     // SAFETY: hint and descriptor remain live for the call; a successful
@@ -88,13 +88,78 @@ fn verify_windows_root_volume(
         return Err(io::Error::last_os_error());
     }
     // SAFETY: OpenFileById returned a uniquely owned, valid handle.
-    let opened = unsafe { std::fs::File::from_raw_handle(raw) };
+    Ok(unsafe { std::fs::File::from_raw_handle(raw) })
+}
+
+#[cfg(windows)]
+fn verify_windows_root_volume(
+    volume: &impl std::os::windows::io::AsHandle,
+    root: &std::fs::File,
+    expected: ObjectId,
+) -> io::Result<()> {
+    let id = u64::try_from(expected.file).map_err(io::Error::other)?;
+    let opened = open_windows_file_by_id(volume, id)?;
     if native::file_identity(root)? != Some(expected)
         || native::file_identity(&opened)? != Some(expected)
         || !opened.metadata()?.is_dir()
         || windows_device_path(root)? != windows_device_path(&opened)?
     {
         return Err(io::Error::other("NTFS root and volume identities disagree"));
+    }
+    Ok(())
+}
+
+/// Recheck a selected record using the filesystem's handle-based metadata.
+/// Callers must first prove that the record belongs to the requested scope and
+/// that the volume handle is bound to the selected root. This detects stale
+/// raw metadata but does not establish journal continuity.
+#[cfg(windows)]
+#[allow(
+    dead_code,
+    reason = "selected-record validation is wired after scope discovery"
+)]
+fn verify_windows_file_freshness(
+    volume: &impl std::os::windows::io::AsHandle,
+    observation: &Observation,
+) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+
+    let expected = observation
+        .object
+        .ok_or_else(|| io::Error::other("NTFS file identity is unavailable"))?;
+    let reference = u64::try_from(expected.file).map_err(io::Error::other)?;
+    let file = open_windows_file_by_id(volume, reference)?;
+    let metadata = file.metadata()?;
+    let matches_size = match observation.bytes.apparent {
+        Bytes::Known(size) => metadata.len() == size,
+        _ => false,
+    };
+    let matches_links = observation.links.is_some()
+        && observation.links == metadata.number_of_links().map(u64::from);
+    let matches_modified =
+        observation.modified_at.is_some() && observation.modified_at == metadata.modified().ok();
+    let matches_created = observation
+        .created_at
+        .is_none_or(|created| metadata.created().ok() == Some(created));
+    let matches_allocation = match observation.bytes.allocated {
+        Bytes::Known(expected) => native::mft_file_allocation(&file, &metadata)? == expected,
+        Bytes::Partial(minimum) => native::mft_file_allocation(&file, &metadata)? >= minimum,
+        Bytes::Unknown => true,
+    };
+    if observation.kind != EntryKind::File
+        || !metadata.is_file()
+        || metadata.file_attributes() & 0x400 != 0
+        || native::file_identity(&file)? != Some(expected)
+        || !matches_size
+        || !matches_links
+        || !matches_modified
+        || !matches_created
+        || !matches_allocation
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NTFS live metadata differs from the raw record",
+        ));
     }
     Ok(())
 }
@@ -1005,6 +1070,38 @@ impl<T: io::Read + io::Seek + Send> ScopedReader for T {}
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handle_freshness_rejects_stale_hard_link_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let alias = temp.path().join("alias");
+        std::fs::write(&first, b"old").unwrap();
+        std::fs::hard_link(&first, &alias).unwrap();
+        let volume_hint = native::open_mft_root(temp.path()).unwrap();
+        let (old, issues) = native::observe(&first).unwrap();
+        assert!(issues.is_empty());
+        assert_eq!(old.links, Some(2));
+        verify_windows_file_freshness(&volume_hint, &old).unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&alias)
+            .unwrap();
+        file.set_len(4097).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(std::fs::metadata(&first).unwrap().len(), 4097);
+        assert_eq!(
+            verify_windows_file_freshness(&volume_hint, &old)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let (fresh, issues) = native::observe(&first).unwrap();
+        assert!(issues.is_empty());
+        verify_windows_file_freshness(&volume_hint, &fresh).unwrap();
+    }
 
     fn query_dos_device(name: &[u16]) -> io::Result<Option<Vec<u16>>> {
         use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;

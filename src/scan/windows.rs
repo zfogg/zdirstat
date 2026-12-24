@@ -466,6 +466,23 @@ pub(crate) fn file_identity(file: &fs::File) -> io::Result<Option<ObjectId>> {
     }))
 }
 
+/// Read a file's allocation from its already-open handle, including physical
+/// sparse and compressed allocation, without resolving its name again.
+pub(in crate::scan) fn mft_file_allocation(
+    file: &fs::File,
+    metadata: &fs::Metadata,
+) -> io::Result<u64> {
+    let size = if metadata.file_attributes() & FILE_ATTRIBUTE_SPARSE_OR_COMPRESSED != 0 {
+        // SAFETY: The information class matches FileCompressionInfo.
+        unsafe { query::<FileCompressionInfo>(file, FILE_COMPRESSION_INFO) }?.compressed_file_size
+    } else {
+        // SAFETY: The information class matches FileStandardInfo.
+        unsafe { query::<FileStandardInfo>(file, FILE_STANDARD_INFO) }?.allocation_size
+    };
+    u64::try_from(size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative file allocation"))
+}
+
 /// Open the requested directory without following a final reparse point.
 pub(in crate::scan) fn open_mft_root(path: &Path) -> io::Result<fs::File> {
     fs::OpenOptions::new()
