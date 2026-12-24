@@ -99,7 +99,7 @@ impl Base {
         if entry.has_unnamed_data {
             flags |= HAS_DATA;
         }
-        if kind == EntryKind::File && (entry.is_sparse || entry.is_compressed) {
+        if !entry.is_directory {
             flags |= NEEDS_NATIVE_CHECK;
         }
         if evidence.metadata.is_some_and(|metadata| {
@@ -680,12 +680,12 @@ mod tests {
 
     #[test]
     fn compact_records_retain_native_check_requirement_for_selected_paths() {
-        let normal = base(25, APPARENT_KNOWN);
-        let mut special = base(26, APPARENT_KNOWN | NEEDS_NATIVE_CHECK);
-        assert!(!normal.needs_native_check());
-        assert!(special.needs_native_check());
-        special.extension_seen();
-        assert!(special.needs_native_check());
+        let directory = base(25, APPARENT_KNOWN | DIRECTORY);
+        let mut file = base(26, APPARENT_KNOWN | NEEDS_NATIVE_CHECK);
+        assert!(!directory.needs_native_check());
+        assert!(file.needs_native_check());
+        file.extension_seen();
+        assert!(file.needs_native_check());
     }
 
     #[test]

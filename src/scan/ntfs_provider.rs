@@ -2799,8 +2799,7 @@ fn stage_scoped(
                             if previous.reference != entry.file_reference.get()
                                 || previous.directory != entry.is_directory
                                 || previous.reparse != entry.is_reparse_point
-                                || previous.needs_native_check
-                                    != (entry.is_sparse || entry.is_compressed)
+                                || previous.needs_native_check == entry.is_directory
                                 || old.kind != value.kind
                                 || old.object != value.object
                                 || old.links != value.links
@@ -2818,7 +2817,7 @@ fn stage_scoped(
                                 entry.file_reference.get(),
                                 entry.is_directory,
                                 entry.is_reparse_point,
-                                entry.is_sparse || entry.is_compressed,
+                                !entry.is_directory,
                                 &value,
                             )?;
                             stage_expected_names(staged, &entry)?;
@@ -2971,7 +2970,7 @@ fn scan_staged_verified(
                     entry.file_reference.get(),
                     entry.is_directory,
                     entry.is_reparse_point,
-                    entry.is_sparse || entry.is_compressed,
+                    !entry.is_directory,
                     &value,
                 )?;
                 if entry.record_number >= 24 {
@@ -3063,7 +3062,7 @@ fn scan_staged_verified(
                                 entry.file_reference.get(),
                                 entry.is_used && entry.is_directory,
                                 entry.is_reparse_point,
-                                entry.is_sparse || entry.is_compressed,
+                                !entry.is_directory,
                                 &value,
                             )?;
                             if entry.is_used
