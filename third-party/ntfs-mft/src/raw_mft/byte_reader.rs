@@ -23,6 +23,14 @@ pub struct MftByteReader {
     _volume: Volume,
 }
 
+impl MftByteReader {
+    /// Discard this reader's cached device bytes without changing its cursor.
+    /// This does not flush the filesystem or make a live volume a snapshot.
+    pub fn invalidate_cache(&mut self) {
+        self.inner.reader.invalidate_cache();
+    }
+}
+
 /// A positional reader for the same opened NTFS volume as a [`RawMft`].
 ///
 /// The reader owns a duplicate handle, maintains its own logical cursor and

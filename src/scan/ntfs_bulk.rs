@@ -25,6 +25,38 @@ impl<R: Read> BufferedSeeker<R> {
     }
 }
 
+impl<R: Read + Seek> BufferedSeeker<R> {
+    #[expect(
+        clippy::seek_from_current,
+        reason = "seeking discards BufReader's cache"
+    )]
+    fn discard_buffer(&mut self) -> io::Result<()> {
+        self.0.seek(SeekFrom::Current(0))?;
+        Ok(())
+    }
+}
+
+pub(super) trait VerificationCache {
+    fn invalidate_verification_cache(&mut self) -> io::Result<()>;
+}
+
+impl VerificationCache for ntfs_mft::MftByteReader {
+    fn invalidate_verification_cache(&mut self) -> io::Result<()> {
+        self.invalidate_cache();
+        Ok(())
+    }
+}
+
+impl<R: Read + Seek + VerificationCache> BufferedSeeker<R> {
+    /// Drop both read-ahead buffers before a fresh metadata verification.
+    pub(super) fn invalidate_cache(&mut self) -> io::Result<()> {
+        // Seeking through BufReader discards its buffer and restores the
+        // underlying reader's logical cursor before its own cache is cleared.
+        self.discard_buffer()?;
+        self.0.get_mut().invalidate_verification_cache()
+    }
+}
+
 impl<R: Read> Read for BufferedSeeker<R> {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
         self.0.read(output)
@@ -311,6 +343,118 @@ mod buffered_tests {
             self.seeks.set(self.seeks.get() + 1);
             self.bytes.seek(position)
         }
+    }
+
+    struct Cached(BufReader<Cursor<Vec<u8>>>);
+    impl Read for Cached {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            self.0.read(output)
+        }
+    }
+    impl Seek for Cached {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            if let SeekFrom::Start(target) = position {
+                let current = self.0.stream_position()?;
+                let delta = i64::try_from(i128::from(target) - i128::from(current))
+                    .map_err(io::Error::other)?;
+                self.0.seek_relative(delta)?;
+                Ok(target)
+            } else {
+                self.0.seek(position)
+            }
+        }
+    }
+    impl VerificationCache for Cached {
+        #[expect(
+            clippy::seek_from_current,
+            reason = "seeking discards BufReader's cache"
+        )]
+        fn invalidate_verification_cache(&mut self) -> io::Result<()> {
+            self.0.seek(SeekFrom::Current(0))?;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn discarding_read_ahead_observes_mutated_source() {
+        let source = Counted {
+            bytes: Cursor::new(vec![1; 64]),
+            seeks: Rc::new(Cell::new(0)),
+        };
+        let mut reader = BufferedSeeker::new(16, source);
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        reader.0.get_mut().bytes.get_mut()[0] = 2;
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [1], "the old read-ahead should reproduce the risk");
+        reader.discard_buffer().unwrap();
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [2]);
+    }
+
+    #[test]
+    fn verification_invalidates_both_read_ahead_layers() {
+        let source = Cached(BufReader::with_capacity(32, Cursor::new(vec![1; 64])));
+        let mut reader = BufferedSeeker::new(16, source);
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        reader.0.get_mut().0.get_mut().get_mut()[0] = 2;
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [1]);
+        reader.invalidate_cache().unwrap();
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [2]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with an NTFS image"]
+    fn record_verification_rereads_changed_in_memory_record() {
+        let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+        let volume = ntfs_mft::Volume::from_fixture_image(std::path::Path::new(&image)).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let size = mft.file_record_size();
+        let mut bytes = vec![0; 6 * size];
+        let mut source = mft.byte_reader().unwrap();
+        source.seek(SeekFrom::Start(5 * size as u64)).unwrap();
+        source.read_exact(&mut bytes[5 * size..]).unwrap();
+        let record = &bytes[5 * size..];
+        let mut attribute = u16::from_le_bytes(record[20..22].try_into().unwrap()) as usize;
+        loop {
+            let kind = u32::from_le_bytes(record[attribute..attribute + 4].try_into().unwrap());
+            let length =
+                u32::from_le_bytes(record[attribute + 4..attribute + 8].try_into().unwrap())
+                    as usize;
+            assert!(length >= 24 && attribute + length <= size);
+            if kind == 0x10 {
+                break;
+            }
+            attribute += length;
+        }
+        assert_eq!(record[attribute + 8], 0);
+        let value =
+            u16::from_le_bytes(record[attribute + 20..attribute + 22].try_into().unwrap()) as usize;
+        let modified_byte = attribute + value + 8;
+        assert!(modified_byte < size && modified_byte % 512 < 510);
+        let cached = Cached(BufReader::with_capacity(16 * 1024, Cursor::new(bytes)));
+        let reader = BufferedSeeker::new(16 * 1024, cached);
+        let mut stream =
+            MftStream::from_reader(reader, MftStreamOptions::new(size).unwrap()).unwrap();
+        let old = stream.read_record(5).unwrap().entry;
+        stream.reader_mut().0.get_mut().0.get_mut().get_mut()[5 * size + modified_byte] ^= 1;
+        assert_eq!(
+            stream.read_record(5).unwrap().entry.si_modified,
+            old.si_modified
+        );
+        stream.reader_mut().invalidate_cache().unwrap();
+        assert_ne!(
+            stream.read_record(5).unwrap().entry.si_modified,
+            old.si_modified
+        );
     }
 
     #[test]

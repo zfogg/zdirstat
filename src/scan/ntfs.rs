@@ -246,6 +246,7 @@ impl MftInspector {
         mft: &RawMft<'_>,
         reference: u64,
     ) -> io::Result<RawMftEntry> {
+        self.stream.reader_mut().invalidate_cache()?;
         let number = reference & 0x0000_ffff_ffff_ffff;
         if number >= mft.record_count() {
             return Err(io::Error::new(
@@ -281,6 +282,13 @@ impl MftInspector {
     }
 
     pub(crate) fn inspect(&mut self, entry: &RawMftEntry) -> MftEvidence {
+        if self.stream.reader_mut().invalidate_cache().is_err() {
+            return MftEvidence {
+                metadata: None,
+                changed_or_unreadable: true,
+                physical_allocation: None,
+            };
+        }
         match self.stream.read_record(entry.record_number) {
             Ok(inspected) => {
                 let current = &inspected.entry;

@@ -12,5 +12,8 @@ It also exposes an owned positional volume reader for same-volume directory
 index traversal, without asserting that the reader is transferable across threads.
 This keeps independent readers bound to the originally opened volume instead of
 resolving a potentially changed drive letter or mount path again.
+The patch also exposes cache invalidation and controlled mutable reader access
+for record verification. These discard only process-local cached bytes; they
+do not flush filesystem metadata or provide a consistent live snapshot.
 The vendored Rust source is excluded from repository-wide dprint formatting;
 format edited files with `rustfmt --edition 2024 --config skip_children=true`.
