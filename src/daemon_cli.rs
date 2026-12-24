@@ -896,12 +896,19 @@ fn fallback_to_walk(
         }
         #[cfg(windows)]
         if let Some(selection) = selection {
-            selection.verify_current().map_err(|error| {
-                std::io::Error::new(
-                    error.kind(),
-                    format!("Selected root changed before walk fallback: {error}"),
-                )
-            })?;
+            let selection = selection.clone();
+            return walk.add_guarded_root(
+                root.to_owned(),
+                on_demand,
+                std::sync::Arc::new(move || {
+                    selection.verify_current().map_err(|error| {
+                        std::io::Error::new(
+                            error.kind(),
+                            format!("Selected root changed during walk fallback: {error}"),
+                        )
+                    })
+                }),
+            );
         }
         if on_demand {
             walk.add_root_on_demand(root.to_owned())

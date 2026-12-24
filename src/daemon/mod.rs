@@ -248,8 +248,20 @@ pub enum Preview {
     },
 }
 
+/// Revalidate an admitted scan root against its retained identity.
+pub trait ScanRootGuard: Send + Sync {
+    fn verify(&self) -> io::Result<()>;
+}
+
+impl<F: Fn() -> io::Result<()> + Send + Sync> ScanRootGuard for F {
+    fn verify(&self) -> io::Result<()> {
+        self()
+    }
+}
+
 struct RootState {
     configured: bool,
+    guard: Option<Arc<dyn ScanRootGuard>>,
     seed_chain: Vec<(Revision, Revision)>,
     pending: BTreeSet<PathBuf>,
     initial_file_hints: BTreeMap<PathBuf, u64>,
@@ -426,6 +438,23 @@ struct Retirements {
 }
 
 impl Shared {
+    fn verify_root(&self, path: &Path) -> io::Result<()> {
+        let guards: Vec<_> = self
+            .roots
+            .lock()
+            .map_err(|_| io::Error::other("refresh roots lock unavailable"))?
+            .iter()
+            .filter(|(root, state)| {
+                state.configured && dunce::simplified(path).starts_with(dunce::simplified(root))
+            })
+            .filter_map(|(_, state)| state.guard.clone())
+            .collect();
+        for guard in guards {
+            guard.verify()?;
+        }
+        Ok(())
+    }
+
     fn wake(&self) {
         if let Some(worker) = &*self.worker.lock().unwrap() {
             worker.unpark();
@@ -508,6 +537,7 @@ impl RefreshHandle {
             .map(|root| {
                 let state = RootState {
                     configured: true,
+                    guard: None,
                     seed_chain: Vec::new(),
                     pending: BTreeSet::new(),
                     initial_file_hints: BTreeMap::new(),
@@ -666,15 +696,30 @@ impl RefreshHandle {
     /// Add a newly classified walk root to the running writer. Existing roots
     /// are unchanged and a new root starts with a full reconciliation.
     pub fn add_root(&self, root: PathBuf) -> io::Result<bool> {
-        self.add_root_with_mode(root, false)
+        self.add_root_with_mode(root, false, None)
     }
 
     /// Admit a foreground root without scheduling its first walk until asked.
     pub fn add_root_on_demand(&self, root: PathBuf) -> io::Result<bool> {
-        self.add_root_with_mode(root, true)
+        self.add_root_with_mode(root, true, None)
     }
 
-    fn add_root_with_mode(&self, root: PathBuf, on_demand: bool) -> io::Result<bool> {
+    /// Admit a root only while its retained identity remains valid.
+    pub fn add_guarded_root(
+        &self,
+        root: PathBuf,
+        on_demand: bool,
+        guard: Arc<dyn ScanRootGuard>,
+    ) -> io::Result<bool> {
+        self.add_root_with_mode(root, on_demand, Some(guard))
+    }
+
+    fn add_root_with_mode(
+        &self,
+        root: PathBuf,
+        on_demand: bool,
+        guard: Option<Arc<dyn ScanRootGuard>>,
+    ) -> io::Result<bool> {
         if !root.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -731,13 +776,26 @@ impl RefreshHandle {
                 "root retirement is in progress",
             ));
         }
-        if roots.contains_key(&root) {
+        if let Some(guard) = &guard {
+            guard.verify()?;
+        }
+        if let Some(state) = roots.get_mut(&root) {
+            if guard.is_some() && state.active {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "cannot guard a root while its scan is active",
+                ));
+            }
+            if state.guard.is_none() {
+                state.guard = guard;
+            }
             return Ok(false);
         }
         roots.insert(
             root,
             RootState {
                 configured: true,
+                guard,
                 seed_chain: Vec::new(),
                 pending: BTreeSet::new(),
                 initial_file_hints: BTreeMap::new(),
@@ -857,6 +915,7 @@ impl RefreshHandle {
                 root.to_path_buf(),
                 RootState {
                     configured: false,
+                    guard: None,
                     seed_chain: Vec::new(),
                     pending: BTreeSet::new(),
                     initial_file_hints: BTreeMap::new(),
@@ -1869,8 +1928,10 @@ fn work(
         loop {
             while let Ok(request) = initial_commits.try_recv() {
                 let status = last_progress.lock().unwrap().get(&request.root).cloned();
-                let result = index
-                    .read()
+                let result = shared
+                    .verify_root(&request.root)
+                    .map_err(Error::from)
+                    .and_then(|_| index.read())
                     .and_then(|read| read.root_revision(&request.root))
                     .map(|revision| request.update.into_update(request.root, revision))
                     .map_err(|error| error.to_string())
@@ -2291,6 +2352,7 @@ fn finish_scan(
         && shared.stopping();
     let transient_lock = update.as_ref().err().is_some_and(transient_index_lock);
     let result = update.map_err(service::RunError::from).and_then(|update| {
+        shared.verify_root(&status.root)?;
         status.committing = true;
         progress(status.clone());
         submit_reporting(writer, update, shared, publish, progress, &status)
@@ -2759,6 +2821,7 @@ fn refresh(
     ),
 ) -> Result<Update, Error> {
     let (inspect, ntfs_mft, preview_enabled, forced_generation, preview_limit) = options;
+    shared.verify_root(&status.root)?;
     let read = index.read()?;
     let previous = read.by_path(&status.root, &status.root)?;
     let first_scan = previous.is_none();
@@ -2823,6 +2886,7 @@ fn refresh(
     drop(read);
     status.path = scanned_path;
     let mut last_report = Instant::now();
+    let mut last_guard_check = Instant::now();
     let mut scan_counts = crate::loading::ScanCounts::default();
     let mut issue_examples = initial::IssueExamples::default();
     let root = status.root.clone();
@@ -2906,6 +2970,13 @@ fn refresh(
     let update = index.prepare_scan_mode_with_seed_rebase(&root, subtree, 1, ntfs_mft, |start, latest| shared.permits_seed_rebase(&root, start, latest), |event| {
         if shared.stopping() {
             return ControlFlow::Break(());
+        }
+        if last_guard_check.elapsed() >= Duration::from_millis(500) {
+            if shared.verify_root(&root).is_err() {
+                changed = true;
+                return ControlFlow::Break(());
+            }
+            last_guard_check = Instant::now();
         }
         if let Some(loading) = scan_counts.observe(&event) {
             status.loading = Some(loading);
@@ -3054,7 +3125,10 @@ fn refresh(
     if !preview_failed || paged_published {
         preview(Preview::Clear { generation });
     }
-    if changed || (!shared.stopping() && inspect(&root).ok() != Some(current)) {
+    if changed
+        || (!shared.stopping()
+            && (inspect(&root).ok() != Some(current) || shared.verify_root(&root).is_err()))
+    {
         return Err(io::Error::other(
             "configured root changed during refresh; retaining the committed snapshot",
         )
@@ -3305,6 +3379,177 @@ fn submit_reporting(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guarded_root_rejects_admission_and_checks_descendant_scopes() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let valid = Arc::new(AtomicBool::new(false));
+        let guard: Arc<dyn ScanRootGuard> = {
+            let valid = valid.clone();
+            Arc::new(move || {
+                if valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("selected root changed"))
+                }
+            })
+        };
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        assert!(
+            handle
+                .add_guarded_root(root.clone(), false, guard.clone())
+                .is_err()
+        );
+        assert!(handle.roots().is_empty());
+        valid.store(true, Ordering::Release);
+        assert!(handle.add_guarded_root(root.clone(), false, guard).unwrap());
+        assert!(handle.0.verify_root(&root.join("child")).is_ok());
+        valid.store(false, Ordering::Release);
+        assert!(handle.0.verify_root(&root).is_err());
+        assert!(handle.0.verify_root(&root.join("child")).is_err());
+        assert!(
+            handle
+                .0
+                .verify_root(&temp.path().with_extension("other"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn guard_failure_during_refresh_clears_preview_without_committing() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        for number in 0..8 {
+            std::fs::write(root.join(format!("file-{number}")), b"data").unwrap();
+        }
+        let valid = Arc::new(AtomicBool::new(true));
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        let guard: Arc<dyn ScanRootGuard> = {
+            let valid = valid.clone();
+            Arc::new(move || {
+                if valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("selected root changed"))
+                }
+            })
+        };
+        handle.add_guarded_root(root, false, guard).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let watermark = index.read().unwrap().watermark();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            catch_up: false,
+            loading: None,
+            fallback_reason: None,
+            provider: None,
+        };
+        let events = Mutex::new(Vec::new());
+        let preview = |event: Preview| {
+            if matches!(event, Preview::Paged(_)) {
+                valid.store(false, Ordering::Release);
+            }
+            events.lock().unwrap().push(event);
+        };
+        let result = refresh(
+            &index,
+            &Pacer::new(NonZeroU32::new(100_000).unwrap()),
+            &handle.0,
+            &mut status,
+            &mut BTreeSet::new(),
+            &|_| {},
+            &preview,
+            false,
+            (inspect_root, false, true, Some(42), PREVIEW_ENTRY_LIMIT),
+        );
+        assert!(result.is_err());
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Preview::Paged(_)))
+        );
+        assert!(matches!(events.last(), Some(Preview::Clear { .. })));
+        assert_eq!(index.read().unwrap().watermark(), watermark);
+    }
+
+    #[test]
+    fn changed_guard_before_submission_keeps_previous_revision() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        let guard: Arc<dyn ScanRootGuard> = {
+            let valid = valid.clone();
+            Arc::new(move || {
+                if valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("selected root changed"))
+                }
+            })
+        };
+        handle.add_guarded_root(root, false, guard).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let watermark = index.read().unwrap().watermark();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        valid.store(false, Ordering::Release);
+        let publication = Publication::Revisions(Box::new(|_| Ok(())));
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
+        let status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 1,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            catch_up: false,
+            loading: None,
+            fallback_reason: None,
+            provider: None,
+        };
+        let reports = Mutex::new(Vec::new());
+        finish_scan(
+            ScanOutcome {
+                status,
+                retries: BTreeSet::new(),
+                update: Ok(update),
+            },
+            &index,
+            &Settings::default(),
+            &handle.0,
+            &mut writer,
+            &publication,
+            &|status| reports.lock().unwrap().push(status),
+        );
+        assert_eq!(index.read().unwrap().watermark(), watermark);
+        assert!(reports.lock().unwrap().iter().any(|status| {
+            status
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("selected root changed"))
+        }));
+    }
+
     #[test]
     fn transient_scan_lock_retries_with_a_terminal_preview_and_stops_on_shutdown() {
         use super::*;

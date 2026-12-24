@@ -339,6 +339,7 @@ fn commit_update(
     update: CommitUpdate,
     shared: &Shared,
 ) -> Result<(), Error> {
+    shared.verify_root(root)?;
     let (reply, receiver) = mpsc::sync_channel(1);
     let mut request = CommitRequest {
         root: root.to_owned(),
@@ -681,6 +682,7 @@ fn run_with_observer(
 ) -> Result<bool, Error> {
     let (index, root, root_object) = scan;
     let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
+    shared.verify_root(root)?;
     let checkpoint = index.initial_scan(root, root_object)?;
     let completed = checkpoint.is_complete()?;
     if completed {
@@ -770,7 +772,12 @@ fn run_with_observer(
     let mut changed_directories = BTreeSet::new();
     let mut retry_changed = VecDeque::<PathBuf>::new();
     let mut examples = IssueExamples::default();
+    let mut last_guard_check = Instant::now();
     loop {
+        if last_guard_check.elapsed() >= Duration::from_millis(500) {
+            shared.verify_root(root)?;
+            last_guard_check = Instant::now();
+        }
         if !completed_changes.is_empty() && last_flush.elapsed() >= FLUSH_INTERVAL {
             commit(sender, root, &mut completed_changes, shared)?;
             checkpoint.finish_directories(&completed_paths)?;
