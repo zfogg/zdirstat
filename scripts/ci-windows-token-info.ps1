@@ -72,7 +72,12 @@ public static class ZdirstatTokenInfo {
             uint type, returned;
             if (!GetTokenInformation(token, 18, out type, sizeof(uint), out returned))
                 throw new Win32Exception(Marshal.GetLastWin32Error());
-            if (type == 1) return "default token; no linked token";
+            if (type == 1) {
+                uint elevated;
+                if (!GetTokenInformation(token, 20, out elevated, sizeof(uint), out returned))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                return "default token (" + TokenShape(token) + "); elevated " + (elevated != 0) + "; no linked token";
+            }
             if (type != 2 && type != 3) return "unknown elevation type: " + type;
             IntPtr linked;
             if (!GetLinkedToken(token, 19, out linked, (uint)IntPtr.Size, out returned))
