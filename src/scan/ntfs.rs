@@ -489,6 +489,16 @@ pub(super) fn verify_fresh_bulk_records(
             (!metadata_preserved(metadata, current.metadata)).then_some("metadata completeness")
         });
         if let Some(difference) = difference {
+            if difference == "link names" {
+                return Err(io::Error::other(format!(
+                    "NTFS record {} changed during fresh verification (link names: {} before, {} after; name evidence: {:?} before, {:?} after)",
+                    entry.record_number,
+                    names(entry).len(),
+                    names(&current.entry).len(),
+                    metadata.file_names,
+                    current.metadata.file_names,
+                )));
+            }
             return Err(io::Error::other(format!(
                 "NTFS record {} changed during fresh verification ({difference})",
                 entry.record_number
