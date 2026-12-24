@@ -216,16 +216,19 @@ fn resolves_working_directory_home_and_native_positional_paths() {
             child.as_path(),
         ),
     ];
+    let fixture_home = fs::canonicalize(temp.path()).unwrap();
     for (args, expected) in cases {
         let output = zdirstat()
             .current_dir(temp.path())
             .env(home_variable, temp.path())
+            .env("HOME", temp.path())
             .args(&args)
             .output()
             .unwrap();
         assert_success(&output);
         let output = String::from_utf8(output.stdout).unwrap();
         let expected = fs::canonicalize(expected).unwrap();
+        let expected = Path::new("~").join(expected.strip_prefix(&fixture_home).unwrap());
         assert_eq!(
             output.lines().next(),
             Some(format!("Root: {}", display_path(&expected, Glyphs::Utf8)).as_str()),
@@ -237,11 +240,13 @@ fn resolves_working_directory_home_and_native_positional_paths() {
         let output = zdirstat()
             .current_dir(temp.path())
             .env(home_variable, temp.path())
+            .env("HOME", temp.path())
             .arg(r"~\path with spaces")
             .output()
             .unwrap();
         assert_success(&output);
         let expected = fs::canonicalize(child).unwrap();
+        let expected = Path::new("~").join(expected.strip_prefix(&fixture_home).unwrap());
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
             stdout.lines().next(),
