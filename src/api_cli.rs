@@ -1153,10 +1153,6 @@ pub(super) fn refresh_server_search(
     refresh_server_index(config, args, requested, None, None, true, true).map(|(_, root)| root)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "refresh presentation and cancellation options"
-)]
 fn refresh_server_index(
     config: &Config,
     args: &ArgMatches,
