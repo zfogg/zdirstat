@@ -155,18 +155,26 @@ pub(super) fn pin(parent: &Path) -> io::Result<Vec<File>> {
             .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_TRAVERSE)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)?;
-        let meta = file.metadata()?;
+            .open(path)
+            .map_err(|error| parent_error(path, error))?;
+        let meta = file.metadata().map_err(|error| parent_error(path, error))?;
         if !meta.is_dir() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "preview parent contains a reparse point",
+                format!("preview parent {} contains a reparse point", path.display()),
             ));
         }
-        check_acl(&file, &identity)?;
+        check_acl(&file, &identity).map_err(|error| parent_error(path, error))?;
         handles.push(file);
     }
     Ok(handles)
+}
+
+fn parent_error(path: &Path, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("preview parent {}: {error}", path.display()),
+    )
 }
 
 fn check_acl(file: &File, identity: &Identity) -> io::Result<()> {
@@ -258,6 +266,18 @@ fn check_acl(file: &File, identity: &Identity) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_error_identifies_the_failing_component_and_preserves_kind() {
+        let path = Path::new(r"C:\preview-parent");
+        let error = parent_error(
+            path,
+            io::Error::new(io::ErrorKind::PermissionDenied, "untrusted owner"),
+        );
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(error.to_string().contains("untrusted owner"));
+    }
 
     #[test]
     fn elevated_policy_does_not_trust_the_ordinary_user_sid() {
