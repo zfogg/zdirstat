@@ -1000,10 +1000,38 @@ mod extensive {
         fn run(&self, verb: &str) -> String {
             let output = self.invoke(verb);
             let stdout = String::from_utf8_lossy(&output.stdout);
+            #[cfg(target_os = "linux")]
+            let diagnostics = if !output.status.success() {
+                let unit = format!("{}.service", self.name);
+                let collect = |program: &str, args: &[&str]| {
+                    Command::new("sudo")
+                        .arg("-n")
+                        .arg(program)
+                        .args(args)
+                        .output()
+                        .map(|result| {
+                            format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&result.stdout),
+                                String::from_utf8_lossy(&result.stderr)
+                            )
+                        })
+                        .unwrap_or_else(|error| error.to_string())
+                };
+                format!(
+                    "\nSystemd status:\n{}\nRecent journal:\n{}",
+                    collect("systemctl", &["--no-pager", "--full", "status", &unit]),
+                    collect("journalctl", &["--no-pager", "-n", "80", "-u", &unit]),
+                )
+            } else {
+                String::new()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let diagnostics = "";
             assert!(
                 output.status.success(),
-                "{verb} failed:\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
+                "{verb} failed:\n{stdout}\n{}{diagnostics}",
+                String::from_utf8_lossy(&output.stderr),
             );
             stdout.into_owned()
         }
