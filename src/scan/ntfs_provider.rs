@@ -1370,7 +1370,6 @@ mod tests {
                 .iter()
                 .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
         );
-
         let volume_root = first_path.parent().unwrap();
         let mut verification_progress = Vec::new();
         let full = scan_with_selection(volume_root, None, 8, |event| {
@@ -1429,6 +1428,40 @@ mod tests {
         )
         .unwrap();
         let linked_reference = u64::try_from(linked[0].object.unwrap().file).unwrap();
+        for change_metadata in [false, true] {
+            let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+            let observed = hits.clone();
+            let result = super::ntfs::with_test_fresh_enrichment(
+                move |entry| {
+                    if entry.file_reference.get() == linked_reference {
+                        observed.set(observed.get() + 1);
+                        if change_metadata {
+                            entry.real_size ^= 1;
+                        } else {
+                            entry.links = Box::default();
+                            entry.file_name = ntfs_mft::NtfsName::from("");
+                        }
+                    }
+                },
+                || {
+                    scan_staged_verified(&first_path, 2, staging.path(), |_| {
+                        ControlFlow::Continue(())
+                    })
+                },
+            );
+            let error = result
+                .err()
+                .expect("staged verification accepted changed enrichment");
+            assert!(hits.get() > 0, "staged enrichment hook was not reached");
+            assert!(
+                error.to_string().contains(if change_metadata {
+                    "base record changed during link verification"
+                } else {
+                    "link names"
+                }),
+                "unexpected staged verification error: {error}"
+            );
+        }
         assert!(
             parallel.has_extension_record(linked_reference),
             "fixture did not create an MFT extension record"
@@ -1438,6 +1471,44 @@ mod tests {
         parallel
             .verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Continue(()))
             .unwrap();
+        for change_metadata in [false, true] {
+            let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+            let observed = hits.clone();
+            let result = super::ntfs::with_test_fresh_enrichment(
+                move |entry| {
+                    if entry.file_reference.get() == linked_reference {
+                        observed.set(observed.get() + 1);
+                        if change_metadata {
+                            entry.real_size ^= 1;
+                        } else {
+                            entry.links = Box::default();
+                            entry.file_name = ntfs_mft::NtfsName::from("");
+                        }
+                    }
+                },
+                || parallel.verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Continue(())),
+            );
+            let error = result.expect_err("compact verification accepted changed enrichment");
+            assert!(hits.get() > 0, "compact enrichment hook was not reached");
+            assert!(
+                error.to_string().contains(if change_metadata {
+                    "base record changed during link verification"
+                } else {
+                    "link names changed during fresh verification"
+                }),
+                "unexpected compact verification error: {error}"
+            );
+        }
+        let old_link = many_links.join("link-00.txt");
+        let renamed_link = many_links.join("renamed-link.txt");
+        std::fs::rename(&old_link, &renamed_link).unwrap();
+        let renamed =
+            parallel.verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Continue(()));
+        std::fs::rename(&renamed_link, &old_link).unwrap();
+        assert!(
+            renamed.is_err(),
+            "compact verification accepted a renamed link"
+        );
         assert_eq!(
             parallel
                 .verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Break(()))

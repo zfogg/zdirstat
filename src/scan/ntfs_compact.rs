@@ -575,9 +575,38 @@ impl Records {
             actual.sort_unstable();
             actual.dedup();
             if expected != actual {
-                return Err(io::Error::other(
-                    "NTFS link names changed during fresh verification",
-                ));
+                if progress(position as u64, total).is_break() {
+                    return Err(cancelled());
+                }
+                let enriched = super::ntfs::fresh_enriched_record(&fresh, entry)?;
+                if progress(position as u64, total).is_break() {
+                    return Err(cancelled());
+                }
+                let mut enriched_names = Vec::new();
+                enriched_names
+                    .try_reserve(enriched.links.len().saturating_add(1))
+                    .map_err(io::Error::other)?;
+                for link in &enriched.links {
+                    if link.namespace != ntfs_mft::FileNameNamespace::Dos {
+                        enriched_names
+                            .push((link.parent_reference.get(), link.file_name.as_utf16()));
+                    }
+                }
+                if enriched.namespace != ntfs_mft::FileNameNamespace::Dos
+                    && !enriched.file_name.is_empty()
+                {
+                    enriched_names.push((
+                        enriched.parent_reference.get(),
+                        enriched.file_name.as_utf16(),
+                    ));
+                }
+                enriched_names.sort_unstable();
+                enriched_names.dedup();
+                if expected != enriched_names {
+                    return Err(io::Error::other(
+                        "NTFS link names changed during fresh verification",
+                    ));
+                }
             }
             position += 1;
         }

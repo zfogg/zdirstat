@@ -395,6 +395,14 @@ fn same_record(entry: &RawMftEntry, current: &RawMftEntry) -> bool {
 }
 
 fn record_difference(entry: &RawMftEntry, current: &RawMftEntry) -> Option<&'static str> {
+    record_difference_except_names(entry, current)
+        .or_else(|| (!same_names(entry, current)).then_some("link names"))
+}
+
+fn record_difference_except_names(
+    entry: &RawMftEntry,
+    current: &RawMftEntry,
+) -> Option<&'static str> {
     if entry.file_reference != current.file_reference || entry.is_used != current.is_used {
         Some("identity")
     } else if entry.is_directory != current.is_directory
@@ -417,11 +425,64 @@ fn record_difference(entry: &RawMftEntry, current: &RawMftEntry) -> Option<&'sta
         Some("timestamps")
     } else if entry.hard_link_count != current.hard_link_count {
         Some("link count")
-    } else if !same_names(entry, current) {
-        Some("link names")
     } else {
         None
     }
+}
+
+#[cfg(all(test, windows))]
+type FreshEnrichmentHook = Box<dyn FnMut(&mut RawMftEntry)>;
+#[cfg(all(test, windows))]
+thread_local! {
+    static FRESH_ENRICHMENT_HOOK: std::cell::RefCell<Option<FreshEnrichmentHook>> = std::cell::RefCell::new(None);
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn with_test_fresh_enrichment<T>(
+    hook: impl FnMut(&mut RawMftEntry) + 'static,
+    run: impl FnOnce() -> T,
+) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FRESH_ENRICHMENT_HOOK.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    FRESH_ENRICHMENT_HOOK.with(|slot| {
+        assert!(slot.borrow().is_none());
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    let _reset = Reset;
+    run()
+}
+
+/// Re-read one base record through the pinned volume's attribute-list reader.
+/// Its nonresident-list enrichment can recover names that `MftStream` cannot
+/// read. It does not establish completeness or live journal continuity.
+#[cfg(windows)]
+pub(super) fn fresh_enriched_record(
+    mft: &RawMft<'_>,
+    stream_entry: &RawMftEntry,
+) -> io::Result<RawMftEntry> {
+    #[allow(unused_mut, reason = "test hook simulates incomplete enrichment")]
+    let mut enriched = mft
+        .read_record(stream_entry.record_number)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::other("NTFS enriched base record is unavailable"))?;
+    #[cfg(test)]
+    FRESH_ENRICHMENT_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().as_mut() {
+            hook(&mut enriched);
+        }
+    });
+    if enriched.base_reference().is_some()
+        || record_difference_except_names(stream_entry, &enriched).is_some()
+    {
+        return Err(io::Error::other(
+            "NTFS base record changed during link verification",
+        ));
+    }
+    Ok(enriched)
 }
 
 /// Recheck an already collected bulk generation through one newly opened
@@ -490,6 +551,22 @@ pub(super) fn verify_fresh_bulk_records(
         });
         if let Some(difference) = difference {
             if difference == "link names" {
+                if progress().is_break() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "filesystem scan cancelled",
+                    ));
+                }
+                let enriched = fresh_enriched_record(&fresh, &current.entry)?;
+                if progress().is_break() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "filesystem scan cancelled",
+                    ));
+                }
+                if same_names(entry, &enriched) && metadata_preserved(metadata, current.metadata) {
+                    continue;
+                }
                 return Err(io::Error::other(format!(
                     "NTFS record {} changed during fresh verification (link names: {} before, {} after; name evidence: {:?} before, {:?} after)",
                     entry.record_number,
