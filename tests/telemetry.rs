@@ -909,6 +909,8 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
             .spawn()
             .unwrap(),
     );
+    // Scanning can be advertised before the cancellable scan operation starts.
+    // Wait for observed work so shutdown exercises a real in-flight operation.
     wait_for(|| {
         let response = localhost_request(port, "GET", "/v1/status", "", None).ok()?;
         let (_, json) = response.split_once("\r\n\r\n")?;
@@ -916,7 +918,10 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
         value["progress"]
             .as_array()?
             .iter()
-            .any(|progress| progress["phase"] == "scanning")
+            .any(|progress| {
+                progress["phase"] == "scanning"
+                    && progress["observed"].as_u64().is_some_and(|count| count > 0)
+            })
             .then_some(())
     });
     let unmatched = localhost_request(
@@ -1394,9 +1399,14 @@ async fn candidate_sessions_export_correlated_bounded_redacted_telemetry() {
     );
     let client = Client::new(&format!("http://127.0.0.1:{port}"), None, None).unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
+    // A nonzero watermark can be an incremental root-only commit, which does
+    // not yet carry the completed scan evidence required by candidate queries.
     let watermark = loop {
         if let Ok(status) = client.status().await
             && status.watermark.0 > 0
+            && status.progress.iter().any(|progress| {
+                progress.root == root && progress.phase == zdirstat::api::RefreshPhase::Complete
+            })
         {
             break status.watermark;
         }
