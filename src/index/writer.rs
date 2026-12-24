@@ -237,27 +237,24 @@ fn visit_prior_records(
     check_cancelled: &impl Fn() -> Result<(), Error>,
     mut visit: impl FnMut(Record) -> Result<(), Error>,
 ) -> Result<(), Error> {
-    let mut after = 0_i64;
-    loop {
-        check_cancelled()?;
-        let page = PageEntries::builder()
-            .root(&root.0)
-            .after(after)
-            .limit(512)
-            .build()
-            .map(&read.connection, Ok::<_, rusqlite::Error>)?;
-        if page.is_empty() {
-            return Ok(());
-        }
-        for row in page {
-            check_cancelled()?;
-            after = row.id;
-            let item = record(row.id, row.path, row.parent, &row.data)?;
-            if item.path.decode()?.starts_with(scope) {
-                visit(item)?;
-            }
-        }
+    check_cancelled()?;
+    let scope_key = NativePath::new(scope);
+    if let Some(entry) = by_path(&read.connection, root, &scope_key)? {
+        visit(entry)?;
     }
+    check_cancelled()?;
+    let (lower, upper) = descendants_range(scope);
+    VisitScopedEntries::builder()
+        .root(&root.0)
+        .lower(&lower)
+        .upper(&upper)
+        .build()
+        .visit(&read.connection, |row| {
+            check_cancelled()?;
+            visit(record(row.id, row.path, row.parent, &row.data)?)?;
+            Ok::<_, Error>(ControlFlow::Continue(()))
+        })?;
+    check_cancelled()
 }
 
 fn retain_staged_prior(
@@ -1619,4 +1616,35 @@ fn fold(
         rollup.contribution = rollup.contribution.map(incomplete);
     }
     Ok(rollup)
+}
+
+#[cfg(test)]
+mod scoped_cancel_tests {
+    use super::*;
+    use std::ops::ControlFlow;
+
+    #[test]
+    fn cancellation_after_visiting_scope_stops_even_without_descendants() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[update]).unwrap();
+        let read = index.read().unwrap();
+        let cancelled = AtomicBool::new(false);
+        let result = visit_prior_records(
+            &read,
+            &NativePath::new(&root),
+            &root,
+            &|| check_cancelled(Some(&cancelled)),
+            |_| {
+                cancelled.store(true, Ordering::Release);
+                Ok(())
+            },
+        );
+        assert!(
+            matches!(result, Err(Error::Scan(error)) if error.kind() == std::io::ErrorKind::Interrupted)
+        );
+    }
 }

@@ -480,6 +480,19 @@ impl DirectSupervisor {
         Self::start_inner(api, root, None, factory)
     }
 
+    #[cfg(test)]
+    pub(super) fn start_with_interval<F>(
+        api: Api,
+        root: PathBuf,
+        factory: F,
+        interval: Duration,
+    ) -> Self
+    where
+        F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,
+    {
+        Self::start_inner_with_interval(api, root, None, factory, interval)
+    }
+
     fn start_inner<F>(api: Api, root: PathBuf, registration: Option<String>, factory: F) -> Self
     where
         F: Fn() -> io::Result<DirectWorker> + Send + Sync + 'static,

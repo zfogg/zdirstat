@@ -466,6 +466,48 @@ pub(crate) fn file_identity(file: &fs::File) -> io::Result<Option<ObjectId>> {
     }))
 }
 
+/// Open the requested directory without following a final reparse point.
+pub(in crate::scan) fn open_mft_root(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Capture root metadata and identity from the retained directory handle.
+pub(in crate::scan) fn observe_mft_root(
+    path: &Path,
+    file: &fs::File,
+) -> io::Result<(Observation, Vec<io::Error>)> {
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other("NTFS root is not a normal directory"));
+    }
+    let object =
+        file_identity(file)?.ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+    // SAFETY: FILE_STANDARD_INFO writes exactly a FileStandardInfo.
+    let standard = unsafe { query::<FileStandardInfo>(file, FILE_STANDARD_INFO) }?;
+    let allocated = u64::try_from(standard.allocation_size)
+        .map(Bytes::Known)
+        .unwrap_or(Bytes::Unknown);
+    Ok((
+        Observation {
+            path: path.to_owned(),
+            kind: EntryKind::Directory,
+            object: Some(object),
+            links: Some(standard.number_of_links.into()),
+            bytes: ByteSizes {
+                apparent: Bytes::Known(metadata.len()),
+                allocated,
+            },
+            observed_at: SystemTime::now(),
+            modified_at: metadata.modified().ok(),
+            created_at: metadata.created().ok(),
+        },
+        Vec::new(),
+    ))
+}
+
 /// Capture an existing impersonation token instead of silently switching
 /// worker threads back to the process identity.
 pub(crate) fn worker_token() -> io::Result<Option<std::sync::Arc<OwnedHandle>>> {

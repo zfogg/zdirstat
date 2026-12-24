@@ -190,7 +190,9 @@ impl IncrementalSnapshotSource for ProgressiveSnapshot {
             | ScanEvent::FileFound
             | ScanEvent::DiscoveryFinished
             | ScanEvent::TraversalFinished
+            | ScanEvent::ProviderStarting(_)
             | ScanEvent::Provider(_)
+            | ScanEvent::FallbackReason(_)
             | ScanEvent::Fallback => {}
             ScanEvent::Observed(observation) => self.add(observation)?,
             ScanEvent::Issue(issue) => {

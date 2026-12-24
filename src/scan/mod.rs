@@ -170,6 +170,8 @@ impl Observation {
 #[derive(Debug, Clone, Copy)]
 pub enum ScanEvent<'a> {
     Started(&'a Path),
+    /// The selected provider is starting; it can still fall back before observations.
+    ProviderStarting(&'static str),
     /// A provider successfully completed its scan.
     Provider(&'static str),
     /// Raw MFT record slots processed; these are not file counts.
@@ -186,6 +188,8 @@ pub enum ScanEvent<'a> {
     DiscoveryFinished,
     /// The MFT attempt was abandoned before observations; discard its start and progress events.
     Fallback,
+    /// A bounded, path-free explanation for the abandoned MFT attempt.
+    FallbackReason(&'static str),
     /// All discovery and metadata jobs completed; snapshot accounting follows.
     TraversalFinished,
     Observed(&'a Observation),
@@ -205,6 +209,59 @@ pub(crate) struct ScanTree {
         reason = "retained for index consumers that need direct scan metadata"
     )]
     pub observations: HashMap<EntryId, (Coverage, Option<u64>)>,
+}
+
+fn publish_provider<T>(
+    value: T,
+    provider: &'static str,
+    on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<T> {
+    if on_event(ScanEvent::Provider(provider)).is_break() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    Ok(value)
+}
+
+fn start_provider(
+    provider: &'static str,
+    on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<()> {
+    if on_event(ScanEvent::ProviderStarting(provider)).is_break() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    Ok(())
+}
+
+fn report_mft_fallback(
+    error: &io::Error,
+    on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+) -> io::Result<()> {
+    let reason = if error.kind() == io::ErrorKind::Unsupported
+        && error.to_string() == "NTFS root-to-volume identity cannot be verified"
+    {
+        "root-to-volume identity is unverified"
+    } else {
+        match error.kind() {
+            io::ErrorKind::PermissionDenied => "raw volume access was denied",
+            io::ErrorKind::Unsupported => "volume or capability is unsupported",
+            _ => "MFT access or validation failed",
+        }
+    };
+    if on_event(ScanEvent::Fallback).is_break()
+        || on_event(ScanEvent::FallbackReason(reason)).is_break()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
+    Ok(())
 }
 
 /// Native traversal retained on disk for index reconciliation. Unlike a
@@ -250,7 +307,107 @@ impl NativeSnapshotProvider {
         staging_directory: &Path,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<StagedScan> {
+        if !prefer_mft || !ancestors.is_empty() || !telemetry::enabled() {
+            return self.scan_index_staged_impl(
+                root,
+                ancestors,
+                worker_limit,
+                prefer_mft,
+                staging_directory,
+                on_event,
+            );
+        }
+        let started = Instant::now();
+        let mut provider = "unknown";
+        let mut fallback = false;
+        let mut reason = "unknown";
+        let mut cancelled = false;
+        let mut counts = [0u64; 4];
+        let mut issues = 0u64;
+        let result = self.scan_index_staged_impl(
+            root,
+            ancestors,
+            worker_limit,
+            prefer_mft,
+            staging_directory,
+            |event| {
+                match event {
+                    ScanEvent::ProviderStarting(name) | ScanEvent::Provider(name) => {
+                        provider = name
+                    }
+                    ScanEvent::Fallback => fallback = true,
+                    ScanEvent::FallbackReason(value) => reason = value,
+                    ScanEvent::Observed(observation) => {
+                        let index = match observation.kind {
+                            EntryKind::File => 0,
+                            EntryKind::Directory => 1,
+                            EntryKind::Symlink => 2,
+                            EntryKind::Other => 3,
+                        };
+                        counts[index] += 1;
+                    }
+                    ScanEvent::Issue(_) => issues += 1,
+                    _ => {}
+                }
+                let flow = on_event(event);
+                cancelled |= flow.is_break();
+                flow
+            },
+        );
+        let outcome = if cancelled
+            || result
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+        {
+            "cancelled"
+        } else if result.is_ok() {
+            "success"
+        } else {
+            "error"
+        };
+        let attributes = [
+            KeyValue::new("scan.provider", provider),
+            KeyValue::new("scan.outcome", outcome),
+        ];
+        NTFS_ATTEMPTS.add(1, &attributes);
+        NTFS_DURATION.record(started.elapsed().as_secs_f64(), &attributes);
+        if fallback {
+            NTFS_FALLBACKS.add(
+                1,
+                &[
+                    KeyValue::new("scan.provider", provider),
+                    KeyValue::new("scan.outcome", outcome),
+                    KeyValue::new("scan.fallback_reason", reason),
+                ],
+            );
+        }
+        for (kind, count) in ["file", "directory", "symlink", "other"]
+            .into_iter()
+            .zip(counts)
+        {
+            NTFS_ENTRIES.add(
+                count,
+                &[
+                    KeyValue::new("scan.provider", provider),
+                    KeyValue::new("entry.kind", kind),
+                ],
+            );
+        }
+        NTFS_ISSUES.add(issues, &attributes);
+        result
+    }
+
+    fn scan_index_staged_impl(
+        &self,
+        root: &Path,
+        ancestors: &[Entry],
+        worker_limit: usize,
+        prefer_mft: bool,
+        staging_directory: &Path,
+        mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<StagedScan> {
         if prefer_mft && ancestors.is_empty() {
+            start_provider("ntfs-mft", &mut on_event)?;
             let mut emitted = false;
             let result =
                 ntfs_provider::scan_staged(root, worker_limit, staging_directory, |event| {
@@ -268,17 +425,20 @@ impl NativeSnapshotProvider {
                     return Ok(scan);
                 }
                 Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => {
-                    if on_event(ScanEvent::Fallback).is_break() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "filesystem scan cancelled",
-                        ));
-                    }
+                    report_mft_fallback(&error, &mut on_event)?;
                 }
                 Err(error) => return Err(error),
             }
         }
-        self.scan_walk_staged(root, ancestors, worker_limit, staging_directory, on_event)
+        start_provider("walk", &mut on_event)?;
+        let scan = self.scan_walk_staged(
+            root,
+            ancestors,
+            worker_limit,
+            staging_directory,
+            &mut on_event,
+        )?;
+        publish_provider(scan, "walk", &mut on_event)
     }
 
     pub(crate) fn scan_walk_staged(
@@ -449,14 +609,15 @@ impl NativeSnapshotProvider {
         let started = Instant::now();
         let mut provider = "unknown";
         let mut fallback = false;
+        let mut fallback_reason = "unknown";
         let mut cancelled = false;
         let mut counts = [0u64; 4];
         let mut issues = 0u64;
         let result = self.scan_with_ntfs_impl(root, previous, |event| {
             match event {
-                ScanEvent::Provider("ntfs-mft") => provider = "ntfs-mft",
-                ScanEvent::Provider("windows-directory") => provider = "windows-directory",
+                ScanEvent::ProviderStarting(name) | ScanEvent::Provider(name) => provider = name,
                 ScanEvent::Fallback => fallback = true,
+                ScanEvent::FallbackReason(reason) => fallback_reason = reason,
                 ScanEvent::Observed(observation) => {
                     let index = match observation.kind {
                         EntryKind::File => 0,
@@ -494,7 +655,14 @@ impl NativeSnapshotProvider {
         NTFS_ATTEMPTS.add(1, &attributes);
         NTFS_DURATION.record(started.elapsed().as_secs_f64(), &attributes);
         if fallback {
-            NTFS_FALLBACKS.add(1, &attributes);
+            NTFS_FALLBACKS.add(
+                1,
+                &[
+                    KeyValue::new("scan.provider", provider),
+                    KeyValue::new("scan.outcome", outcome),
+                    KeyValue::new("scan.fallback_reason", fallback_reason),
+                ],
+            );
         }
         for (kind, count) in ["file", "directory", "symlink", "other"]
             .into_iter()
@@ -525,6 +693,7 @@ impl NativeSnapshotProvider {
         previous: Option<&Snapshot>,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<Snapshot> {
+        start_provider("ntfs-mft", &mut on_event)?;
         let mut emitted = false;
         let result = ntfs_provider::scan(root, previous, MAX_WORKERS, |event| {
             emitted |= !matches!(
@@ -538,14 +707,10 @@ impl NativeSnapshotProvider {
         });
         match result {
             Err(error) if !emitted && error.kind() != io::ErrorKind::Interrupted => {
-                if on_event(ScanEvent::Fallback).is_break() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Interrupted,
-                        "filesystem scan cancelled",
-                    ));
-                }
+                report_mft_fallback(&error, &mut on_event)?;
                 #[cfg(windows)]
                 {
+                    start_provider("windows-directory", &mut on_event)?;
                     let mut published = false;
                     let mut callback = |event: ScanEvent<'_>| {
                         published |= !matches!(
@@ -567,26 +732,41 @@ impl NativeSnapshotProvider {
                     };
                     match fast {
                         Ok(tree) => {
-                            if on_event(ScanEvent::Provider("windows-directory")).is_break() {
+                            return publish_provider(
+                                tree.snapshot,
+                                "windows-directory",
+                                &mut on_event,
+                            );
+                        }
+                        Err(error) if published || error.kind() == io::ErrorKind::Interrupted => {
+                            return Err(error);
+                        }
+                        Err(_) => {
+                            if on_event(ScanEvent::Fallback).is_break() {
                                 return Err(io::Error::new(
                                     io::ErrorKind::Interrupted,
                                     "filesystem scan cancelled",
                                 ));
                             }
-                            return Ok(tree.snapshot);
                         }
-                        Err(error) if published || error.kind() == io::ErrorKind::Interrupted => {
-                            return Err(error);
-                        }
-                        Err(_) => {}
                     }
                 }
-                self.scan(root, previous, on_event)
+                start_provider("walk", &mut on_event)?;
+                let mut cancelled = false;
+                let snapshot = self.scan(root, previous, |event| {
+                    let result = on_event(event);
+                    cancelled |= result.is_break();
+                    result
+                })?;
+                if cancelled {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "filesystem scan cancelled",
+                    ));
+                }
+                publish_provider(snapshot, "walk", &mut on_event)
             }
-            Ok(tree) => {
-                let _ = on_event(ScanEvent::Provider("ntfs-mft"));
-                Ok(tree.snapshot)
-            }
+            Ok(tree) => publish_provider(tree.snapshot, "ntfs-mft", &mut on_event),
             Err(error) => Err(error),
         }
     }
@@ -1487,6 +1667,117 @@ fn account(nodes: &mut [Node]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_provider_notification_discards_the_result() {
+        let mut cancel = |event: ScanEvent<'_>| match event {
+            ScanEvent::Provider("ntfs-mft") => ControlFlow::Break(()),
+            _ => ControlFlow::Continue(()),
+        };
+        assert_eq!(
+            publish_provider((), "ntfs-mft", &mut cancel)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+        let mut continue_scan = |_: ScanEvent<'_>| ControlFlow::Continue(());
+        assert_eq!(
+            publish_provider(7, "ntfs-mft", &mut continue_scan).unwrap(),
+            7
+        );
+    }
+
+    #[test]
+    fn fallback_reason_is_bounded_and_cancellable() {
+        let error = io::Error::new(io::ErrorKind::PermissionDenied, "private path");
+        let mut reason = None;
+        report_mft_fallback(&error, &mut |event| {
+            if let ScanEvent::FallbackReason(value) = event {
+                reason = Some(value);
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(reason, Some("raw volume access was denied"));
+        let stopped = report_mft_fallback(&error, &mut |event| {
+            if matches!(event, ScanEvent::FallbackReason(_)) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert_eq!(stopped.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn cancelling_provider_start_stops_before_observations() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let mut observations = 0;
+        let error = NativeSnapshotProvider
+            .scan_index_staged(root.path(), &[], 1, true, stage.path(), |event| {
+                if matches!(event, ScanEvent::Observed(_)) {
+                    observations += 1;
+                }
+                if matches!(event, ScanEvent::ProviderStarting("ntfs-mft")) {
+                    ControlFlow::Break(())
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(observations, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_first_fallback_walk_observation_stops_all_callbacks() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"data").unwrap();
+        let mut fallback = false;
+        let mut stopped = false;
+        let mut after_stop = 0;
+        let result = NativeSnapshotProvider.scan_with_ntfs(root.path(), None, |event| {
+            if stopped {
+                after_stop += 1;
+                return ControlFlow::Continue(());
+            }
+            fallback |= matches!(event, ScanEvent::Fallback);
+            if matches!(event, ScanEvent::Observed(_)) {
+                stopped = true;
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        assert!(fallback && stopped);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(after_stop, 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_walk_provider_is_announced_before_observations() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("file"), b"data").unwrap();
+        let mut started = false;
+        let mut completed = false;
+        NativeSnapshotProvider
+            .scan_index_staged(root.path(), &[], 1, true, stage.path(), |event| {
+                match event {
+                    ScanEvent::ProviderStarting("walk") => started = true,
+                    ScanEvent::Observed(_) => assert!(started),
+                    ScanEvent::Provider("walk") => completed = true,
+                    _ => {}
+                }
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        assert!(started && completed);
+    }
 
     fn observation(path: PathBuf, kind: EntryKind, object: Option<ObjectId>) -> Observation {
         Observation {

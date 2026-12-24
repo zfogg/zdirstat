@@ -1,8 +1,8 @@
-//! Windows logical MFT reader backed by the volume's physical retrieval runs.
+//! Windows MFT reader using retrieval runs as physical ordering hints.
 #![cfg(windows)]
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::{self, Read, Seek, SeekFrom},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     ptr,
@@ -13,8 +13,6 @@ use windows_sys::Win32::{
     System::{IO::DeviceIoControl, Ioctl::FSCTL_GET_RETRIEVAL_POINTERS},
 };
 
-use super::ntfs_volume::{self, AlignedReader};
-
 struct Run {
     start: u64,
     end: u64,
@@ -22,10 +20,9 @@ struct Run {
 }
 
 pub(super) struct MftExtentReader {
-    volume: AlignedReader<File>,
+    logical: ntfs_mft::MftByteReader,
     runs: Vec<Run>,
     length: u64,
-    position: u64,
 }
 
 impl MftExtentReader {
@@ -57,7 +54,14 @@ impl MftExtentReader {
         if identity.volume != serial || identity.file as u64 & 0x0000_ffff_ffff_ffff != 0 {
             return Err(io::Error::other("MFT retrieval pointer source changed"));
         }
-        let logical_length = mft.byte_reader().map_err(io::Error::other)?.len();
+        if mft.volume_serial() != serial {
+            return Err(io::Error::other("MFT source volume changed"));
+        }
+        // Retrieval pointers are an ordering hint only. All bytes must come
+        // from the pinned MFT source, even if the drive letter is remapped to
+        // a different volume with the same serial while this file is opened.
+        let logical = mft.byte_reader().map_err(io::Error::other)?;
+        let logical_length = logical.len();
         let mut output = vec![0u64; 8192];
         let input = 0i64;
         let mut returned = 0u32;
@@ -97,19 +101,10 @@ impl MftExtentReader {
         let bytes =
             unsafe { std::slice::from_raw_parts(output.as_ptr().cast::<u8>(), returned as usize) };
         let runs = parse_runs(bytes, mft.cluster_size(), logical_length)?;
-        let mut raw_volume = ntfs_volume::open(volume)?;
-        let mut boot = [0u8; 512];
-        raw_volume.read_exact(&mut boot)?;
-        if &boot[3..11] != b"NTFS    "
-            || u64::from_le_bytes(boot[72..80].try_into().unwrap()) != serial
-        {
-            return Err(io::Error::other("MFT raw volume changed"));
-        }
         Ok(Self {
-            volume: raw_volume,
+            logical,
             runs,
             length: logical_length,
-            position: 0,
         })
     }
 }
@@ -123,8 +118,9 @@ fn ordered_record_ranges(
     let mut ranges: Vec<_> = runs
         .iter()
         .map(|run| {
-            let start = run.start.div_ceil(size);
-            let end = run.end.min(length).div_ceil(size);
+            let count = length / size;
+            let start = run.start.div_ceil(size).min(count);
+            let end = run.end.div_ceil(size).min(count);
             (run.physical, start..end)
         })
         .filter(|(_, range)| range.start < range.end)
@@ -186,49 +182,19 @@ fn parse_runs(bytes: &[u8], cluster: u64, length: u64) -> io::Result<Vec<Run>> {
 
 impl Read for MftExtentReader {
     fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
-        if output.is_empty() || self.position >= self.length {
-            return Ok(0);
-        }
-        let index = self.runs.partition_point(|run| run.end <= self.position);
-        let run = self
-            .runs
-            .get(index)
-            .ok_or_else(|| io::Error::other("missing MFT retrieval run"))?;
-        let offset = run
-            .physical
-            .checked_add(self.position - run.start)
-            .ok_or_else(|| io::Error::other("MFT offset overflow"))?;
-        let count = (self.length - self.position)
-            .min(run.end - self.position)
-            .min(output.len() as u64) as usize;
-        self.volume.seek(SeekFrom::Start(offset))?;
-        let read = self.volume.read(&mut output[..count])?;
-        if read == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "short MFT volume read",
-            ));
-        }
-        self.position += read as u64;
-        Ok(read)
+        self.logical.read(output)
     }
 }
 
 impl Seek for MftExtentReader {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let position = match from {
-            SeekFrom::Start(value) => Some(value),
-            SeekFrom::Current(value) => self.position.checked_add_signed(value),
-            SeekFrom::End(value) => self.length.checked_add_signed(value),
-        }
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid MFT seek"))?;
-        self.position = position;
-        Ok(position)
+        self.logical.seek(from)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::ntfs_volume;
     use super::*;
 
     #[test]
@@ -252,6 +218,10 @@ mod tests {
             ordered_record_ranges(&runs, 9 * 4096, 1024),
             vec![0..16, 16..36]
         );
+        assert_eq!(
+            ordered_record_ranges(&runs, 9 * 4096 - 1, 1024),
+            vec![0..16, 16..35]
+        );
         bytes[24..32].copy_from_slice(&30i64.to_le_bytes());
         let reordered = parse_runs(&bytes, 4096, 9 * 4096).unwrap();
         assert_eq!(
@@ -262,6 +232,51 @@ mod tests {
         assert!(parse_runs(&bytes, 4096, 10 * 4096).is_err());
         bytes[40..48].copy_from_slice(&(-1i64).to_le_bytes());
         assert!(parse_runs(&bytes, 4096, 4096).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with allocated MFT records"]
+    fn wrong_ordering_hints_cannot_redirect_pinned_mft_reads() {
+        let image = std::path::PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
+        let volume = ntfs_mft::Volume::from_fixture_image(&image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let logical = mft.byte_reader().unwrap();
+        let length = logical.len();
+        let size = mft.file_record_size() as u64;
+        let midpoint = (length / size / 2) * size;
+        assert!(midpoint >= size && midpoint + size <= length);
+        // These deliberately false physical positions reverse the ordering
+        // and point outside the image. They must never determine read bytes.
+        let mut hinted = MftExtentReader {
+            logical,
+            runs: vec![
+                Run {
+                    start: 0,
+                    end: midpoint,
+                    physical: u64::MAX - length,
+                },
+                Run {
+                    start: midpoint,
+                    end: length,
+                    physical: 0,
+                },
+            ],
+            length,
+        };
+        assert_eq!(
+            hinted.record_ranges(size as usize)[0].start,
+            midpoint / size
+        );
+        let mut expected = mft.byte_reader().unwrap();
+        for offset in [0, midpoint - size, midpoint, length - size] {
+            hinted.seek(SeekFrom::Start(offset)).unwrap();
+            expected.seek(SeekFrom::Start(offset)).unwrap();
+            let mut actual = vec![0; size as usize];
+            let mut reference = vec![0; size as usize];
+            hinted.read_exact(&mut actual).unwrap();
+            expected.read_exact(&mut reference).unwrap();
+            assert_eq!(actual, reference, "mismatch at logical offset {offset}");
+        }
     }
 
     #[test]

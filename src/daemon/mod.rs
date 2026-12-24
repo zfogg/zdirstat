@@ -196,6 +196,8 @@ pub struct Progress {
     /// A resumed initial walk is revisiting previously scanned directories.
     pub catch_up: bool,
     pub loading: Option<crate::loading::LoadingProgress>,
+    pub fallback_reason: Option<&'static str>,
+    pub provider: Option<&'static str>,
 }
 
 /// A temporary scan view. It is never an index revision or cleanup authority.
@@ -2403,6 +2405,8 @@ fn take_job(
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         },
         state.request_parent.take().unwrap_or_default(),
         generation,
@@ -2612,6 +2616,7 @@ fn refresh(
             }
         }
         if matches!(event, ScanEvent::Fallback) {
+            status.provider = None;
             preview(Preview::Clear { generation });
             paged_builder = new_paged();
             builder = new_builder(paged_builder.is_some());
@@ -2619,6 +2624,14 @@ fn refresh(
             paged_root_observed = false;
             next_paged = Instant::now();
             preview_failed = preview_enabled && subtree.is_none() && builder.is_none();
+        }
+        if let ScanEvent::FallbackReason(reason) = event {
+            status.fallback_reason = Some(reason);
+            report(status.clone());
+        }
+        if let ScanEvent::ProviderStarting(provider) | ScanEvent::Provider(provider) = event {
+            status.provider = Some(provider);
+            report(status.clone());
         }
         if let Some(current) = &mut builder {
             if let Err(error) = current.accept(event) {
@@ -2968,6 +2981,61 @@ fn submit_reporting(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn mft_fallback_is_reported_in_daemon_progress() {
+        use super::*;
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("child"), b"data").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            catch_up: false,
+            loading: None,
+            fallback_reason: None,
+            provider: None,
+        };
+        let mut retries = BTreeSet::new();
+        let reports = std::sync::Mutex::new(Vec::new());
+        let update = refresh(
+            &index,
+            &Pacer::new(Settings::default().observations_per_second),
+            &handle.0,
+            &mut status,
+            &mut retries,
+            &|value| reports.lock().unwrap().push(value),
+            &|_| {},
+            false,
+            (inspect_root, true, false, None, PREVIEW_ENTRY_LIMIT),
+        )
+        .unwrap();
+        assert_eq!(
+            status.fallback_reason,
+            Some("root-to-volume identity is unverified")
+        );
+        assert_eq!(status.provider, Some("walk"));
+        assert!(
+            reports
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|value| value.fallback_reason == status.fallback_reason)
+        );
+        index.commit_revision(&[update]).unwrap();
+    }
+
     #[test]
     fn locked_commit_reports_retry_and_recovers_after_lock_release() {
         use super::*;
@@ -3002,6 +3070,8 @@ mod tests {
                 issue_examples: None,
                 catch_up: false,
                 loading: None,
+                fallback_reason: None,
+                provider: None,
             };
             submit_reporting(
                 &mut writer,
@@ -3163,6 +3233,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         let reports = Mutex::new(Vec::new());
         let update = refresh(
@@ -3536,6 +3608,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         let error = refresh(
             &index,
@@ -3586,6 +3660,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         handle
             .0
@@ -4938,6 +5014,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         let mut retries = BTreeSet::new();
         let events = std::sync::Mutex::new(Vec::new());
@@ -4994,6 +5072,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         let events = Mutex::new(Vec::new());
         let preview = |event: Preview| {
@@ -5067,6 +5147,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         let events = Mutex::new(Vec::new());
         let preview = |event: Preview| match event {
@@ -5144,6 +5226,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         let mut retries = BTreeSet::new();
         let events = std::sync::Mutex::new(Vec::new());
@@ -5299,6 +5383,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         let pacer = Pacer::new(NonZeroU32::new(100_000).unwrap());
         let update = refresh_file_change(&read, &mut status, &pacer, &handle.0)
@@ -5603,6 +5689,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         let pacer = Pacer::new(NonZeroU32::new(100_000).unwrap());
         let update = refresh_file_change(&index.read().unwrap(), &mut status, &pacer, &handle.0)
@@ -5668,6 +5756,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         let mut retries = BTreeSet::new();
         let refresh_offline = refresh(

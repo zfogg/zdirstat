@@ -66,6 +66,15 @@ pub struct Volume {
     source: VolumeSource,
 }
 
+#[cfg(windows)]
+impl std::os::windows::io::AsHandle for Volume {
+    fn as_handle(&self) -> std::os::windows::io::BorrowedHandle<'_> {
+        // SAFETY: Volume owns this live handle until it is dropped, and the
+        // returned borrow cannot outlive the Volume.
+        unsafe { std::os::windows::io::BorrowedHandle::borrow_raw(self.handle.0) }
+    }
+}
+
 impl Volume {
     /// Open a disposable image for integration tests without raw-volume access.
     #[cfg(all(windows, feature = "fixture-image"))]

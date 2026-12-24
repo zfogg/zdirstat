@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     fmt,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -35,24 +36,50 @@ pub fn abbreviate_home_path(path: &Path, home: Option<&Path>) -> PathBuf {
     if let Some(home) = home {
         let home = simplify_windows_verbatim_path(home);
         let home = home.as_ref();
-        if let Ok(relative) = path.strip_prefix(home) {
+        if let Some(relative) = relative_to_home(path, home) {
             return Path::new("~").join(relative);
         }
-        #[cfg(windows)]
+        if let Some(canonical) = canonical_display_home(home)
+            && let Some(relative) = relative_to_home(path, canonical)
         {
-            let mut parts = path.components();
-            let matches = home.components().all(|expected| {
-                parts.next().is_some_and(|actual| {
-                    actual.as_os_str().to_string_lossy().to_lowercase()
-                        == expected.as_os_str().to_string_lossy().to_lowercase()
-                })
-            });
-            if matches {
-                return Path::new("~").join(parts.as_path());
-            }
+            return Path::new("~").join(relative);
         }
     }
     path.to_path_buf()
+}
+
+fn relative_to_home<'a>(path: &'a Path, home: &Path) -> Option<&'a Path> {
+    if let Ok(relative) = path.strip_prefix(home) {
+        return Some(relative);
+    }
+    #[cfg(windows)]
+    {
+        let mut parts = path.components();
+        if home.components().all(|expected| {
+            parts.next().is_some_and(|actual| {
+                actual.as_os_str().to_string_lossy().to_lowercase()
+                    == expected.as_os_str().to_string_lossy().to_lowercase()
+            })
+        }) {
+            return Some(parts.as_path());
+        }
+    }
+    None
+}
+
+// Filesystem scans commonly return canonical paths even when HOME names a
+// symlink. Resolve the process home once, rather than on each rendered path.
+fn canonical_display_home(home: &Path) -> Option<&'static Path> {
+    static HOME_ALIAS: OnceLock<Option<(PathBuf, PathBuf)>> = OnceLock::new();
+    let (configured, canonical) = HOME_ALIAS
+        .get_or_init(|| {
+            let configured = display_home()?;
+            let canonical = std::fs::canonicalize(&configured).ok()?;
+            let canonical = simplify_windows_verbatim_path(&canonical).into_owned();
+            Some((configured, canonical))
+        })
+        .as_ref()?;
+    (simplify_windows_verbatim_path(configured).as_ref() == home).then_some(canonical.as_path())
 }
 
 /// Resolve the user's home directory for presentation.
@@ -331,6 +358,15 @@ mod tests {
         assert_eq!(
             simplify_windows_verbatim_path(Path::new(r"\\?\UNC\server\share\file")).as_ref(),
             Path::new(r"\\server\share\file")
+        );
+        let canonical_home =
+            simplify_windows_verbatim_path(Path::new(r"\\?\UNC\server\share\home")).into_owned();
+        let canonical_child =
+            simplify_windows_verbatim_path(Path::new(r"\\?\UNC\server\share\home\child"))
+                .into_owned();
+        assert_eq!(
+            relative_to_home(&canonical_child, &canonical_home),
+            Some(Path::new("child"))
         );
     }
 

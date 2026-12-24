@@ -223,6 +223,18 @@ impl From<crate::daemon::Progress> for Progress {
             }
             (error, examples) => error.or(examples),
         };
+        let scanner = match (progress.provider, progress.fallback_reason) {
+            (Some(provider), Some(reason)) => {
+                Some(format!("Scanner: {provider}; NTFS MFT fallback: {reason}"))
+            }
+            (Some(provider), None) => Some(format!("Scanner: {provider}")),
+            (None, Some(reason)) => Some(format!("NTFS MFT fallback: {reason}")),
+            (None, None) => None,
+        };
+        if let Some(scanner) = scanner {
+            message =
+                Some(message.map_or(scanner.clone(), |message| format!("{message}. {scanner}")));
+        }
         let mut loading = progress.loading;
         if progress.committing
             && let Some(activity) =
@@ -752,6 +764,8 @@ mod commit_activity_tests {
             error: None,
             issue_examples: Some("Scan issues: unavailable".into()),
             catch_up: false,
+            fallback_reason: Some("unverified root"),
+            provider: Some("walk"),
             loading: Some(crate::loading::LoadingProgress {
                 kind: crate::loading::LoadingKind::SavingIndex,
                 completed: 5,
@@ -761,6 +775,13 @@ mod commit_activity_tests {
         let progress = super::Progress::from(progress);
         assert_eq!(progress.phase, super::RefreshPhase::Committing);
         assert_eq!(progress.observed, 42);
+        assert!(
+            progress
+                .message
+                .as_deref()
+                .unwrap()
+                .contains("Scanner: walk; NTFS MFT fallback: unverified root")
+        );
         assert!(progress.loading.is_none());
         assert!(
             progress

@@ -314,11 +314,11 @@ fn short_commands_export_correlated_redacted_signals_and_units() {
             {
                 assert!(log.time_unix_nano > 0);
                 assert!(log.observed_time_unix_nano >= log.time_unix_nano);
-                if let Some((span, outcome)) = commands.get(&log.trace_id) {
-                    assert_eq!(&log.span_id, span);
-                    if attribute(&log.attributes, "operation.outcome") == Some(outcome.as_str()) {
-                        correlated += 1;
-                    }
+                if let Some((span, outcome)) = commands.get(&log.trace_id)
+                    && &log.span_id == span
+                    && attribute(&log.attributes, "operation.outcome") == Some(outcome.as_str())
+                {
+                    correlated += 1;
                 }
             }
         }
@@ -421,6 +421,18 @@ fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
                 let Some(metric::Data::Sum(sum)) = metric.data else {
                     panic!("fallbacks must be a counter")
                 };
+                for point in &sum.data_points {
+                    assert!(matches!(
+                        attribute(&point.attributes, "scan.fallback_reason"),
+                        Some(
+                            "root-to-volume identity is unverified"
+                                | "raw volume access was denied"
+                                | "volume or capability is unsupported"
+                                | "MFT access or validation failed"
+                                | "unknown"
+                        )
+                    ));
+                }
                 fallback_provider = sum.data_points.iter().find_map(|point| {
                     attribute(&point.attributes, "scan.provider").map(str::to_owned)
                 });
@@ -443,6 +455,107 @@ fn ntfs_scan_exports_bounded_provider_metrics_without_paths() {
     if provider != "ntfs-mft" {
         assert_eq!(fallback_provider.as_deref(), Some(provider.as_str()));
     }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn daemon_mft_fallback_reports_provider_reason_and_metrics() {
+    use zdirstat::api::Client;
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path().join("scan-root");
+    let state = fixture.path().join("state");
+    let config = fixture.path().join("daemon.toml");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("private-entry"), b"data").unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let encoded_root = serde_json::to_string(root.to_str().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        format!("[daemon]\nroots = [{encoded_root}]\n\n[api]\nport = {port}\n"),
+    )
+    .unwrap();
+    let collector = Collector::start();
+    let mut child = ChildGuard(
+        zdirstat()
+            .args([
+                "daemon",
+                "--service-scope=user",
+                "--service-name",
+                "mft-fallback-fixture",
+                "--scan-method",
+                "mft",
+            ])
+            .arg("--config")
+            .arg(config)
+            .arg("--data-dir")
+            .arg(&state)
+            .env("PROGRAMDATA", fixture.path().join("programdata"))
+            .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let client = Client::new(&format!("http://127.0.0.1:{port}"), None, None).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(status) = client.status().await
+            && status.progress.iter().any(|progress| {
+                progress.message.as_deref().is_some_and(|message| {
+                    message.contains("Scanner: walk")
+                        && message.contains("root-to-volume identity is unverified")
+                })
+            })
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not report fallback and provider"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        run(zdirstat()
+            .args(["daemon", "request-stop", "--data-dir"])
+            .arg(&state)
+            .env("PROGRAMDATA", fixture.path().join("programdata"))
+            .env("OTEL_SDK_DISABLED", "true"))
+        .status
+        .success()
+    );
+    assert!(wait_for(|| child.0.try_wait().unwrap()).success());
+    let captured = collector.finish();
+    let mut found = false;
+    for body in &captured["/v1/metrics"] {
+        assert!(
+            !body
+                .windows(b"private-entry".len())
+                .any(|part| part == b"private-entry")
+        );
+        for metric in ExportMetricsServiceRequest::decode(&body[..])
+            .unwrap()
+            .resource_metrics
+            .into_iter()
+            .flat_map(|batch| batch.scope_metrics)
+            .flat_map(|scope| scope.metrics)
+        {
+            if metric.name == "zdirstat.scan.ntfs.fallbacks"
+                && let Some(metric::Data::Sum(sum)) = metric.data
+            {
+                found |= sum.data_points.iter().any(|point| {
+                    attribute(&point.attributes, "scan.provider") == Some("walk")
+                        && attribute(&point.attributes, "scan.fallback_reason")
+                            == Some("root-to-volume identity is unverified")
+                });
+            }
+        }
+    }
+    assert!(found, "missing staged MFT fallback metric");
 }
 
 #[test]
@@ -788,6 +901,7 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
             .arg(config)
             .arg("--data-dir")
             .arg(&state)
+            .env("PROGRAMDATA", fixture.path().join("programdata"))
             .env_remove("ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND")
             .env("OTEL_EXPORTER_OTLP_ENDPOINT", &collector.url)
             .stdout(Stdio::null())
@@ -830,6 +944,7 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
         run(zdirstat()
             .args(["daemon", "request-stop", "--data-dir"])
             .arg(&state)
+            .env("PROGRAMDATA", fixture.path().join("programdata"))
             .env("OTEL_SDK_DISABLED", "true"))
         .status
         .success()

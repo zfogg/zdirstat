@@ -1748,7 +1748,7 @@ async fn stage(
     )
     .await
     .map_err(|_| "selection start timed out; remote stage ownership is unknown".to_owned())?
-    .map_err(|e| format!("selection start failed; remote stage ownership is unknown: {e}"))?;
+    .map_err(|error| crate::tui::selection_union::selection_start_failure(&error, false))?;
     let staged: Result<SelectionResult, String> = async {
         let mut offset = 0;
         while offset < count {
@@ -2885,6 +2885,8 @@ mod tests {
         .unwrap();
         let mut widget = match next(&worker).await {
             MixedWorkerReply::Ready(widget) => widget,
+            MixedWorkerReply::Failed { error, .. } => panic!("expected review: {error}"),
+            MixedWorkerReply::Closed { error } => panic!("review closed before ready: {error:?}"),
             _ => panic!("expected review"),
         };
         worker.submit(widget.initial_request()).unwrap();

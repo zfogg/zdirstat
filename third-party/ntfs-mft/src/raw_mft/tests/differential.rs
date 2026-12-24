@@ -16,6 +16,47 @@ use std::{
 
 const RECORD_SIZE: usize = 1024;
 
+#[test]
+fn last_base_bytes_belong_to_the_successful_read() -> MftResult<()> {
+    struct MutableReader(std::sync::Arc<std::sync::Mutex<Cursor<Vec<u8>>>>);
+    impl Read for MutableReader {
+        fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().read(output)
+        }
+    }
+    impl Seek for MutableReader {
+        fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+            self.0.lock().unwrap().seek(position)
+        }
+    }
+    let first = record(0, &[resident(0x80, 1, "", b"first")]);
+    let second = record(0, &[resident(0x80, 1, "", b"other")]);
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(Cursor::new(first)));
+    let mut stream = MftStream::from_reader(MutableReader(shared.clone()), stream_options()?)?;
+    assert!(stream.last_base_record_bytes().is_none());
+    stream.read_record(0)?;
+    *shared.lock().unwrap().get_mut() = second;
+    assert!(
+        stream
+            .last_base_record_bytes()
+            .unwrap()
+            .windows(5)
+            .any(|v| v == b"first")
+    );
+    stream.read_record(0)?;
+    assert!(
+        stream
+            .last_base_record_bytes()
+            .unwrap()
+            .windows(5)
+            .any(|v| v == b"other")
+    );
+    shared.lock().unwrap().get_mut().fill(0);
+    assert!(stream.read_record(0).is_err());
+    assert!(stream.last_base_record_bytes().is_none());
+    Ok(())
+}
+
 fn resident(kind: u32, id: u16, name: &str, value: &[u8]) -> Vec<u8> {
     let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let value_offset = (24 + name.len()).div_ceil(8) * 8;

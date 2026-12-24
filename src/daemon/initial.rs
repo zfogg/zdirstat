@@ -1224,6 +1224,8 @@ mod tests {
             issue_examples: None,
             catch_up: false,
             loading: None,
+            fallback_reason: None,
+            provider: None,
         };
         let mut examples = IssueExamples::default();
         examples.observe(
@@ -1309,6 +1311,8 @@ mod tests {
                 issue_examples: None,
                 catch_up: false,
                 loading: None,
+                fallback_reason: None,
+                provider: None,
             };
             let publish = |event: Preview| {
                 if let Preview::Paged(page) = event {
@@ -1601,6 +1605,8 @@ mod tests {
                 issue_examples: None,
                 catch_up: false,
                 loading: None,
+                fallback_reason: None,
+                provider: None,
             };
             let run_once = |status: &mut Progress| {
                 run_with_observer(
