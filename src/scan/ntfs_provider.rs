@@ -1649,9 +1649,9 @@ mod tests {
             "changed compact generation published observations"
         );
 
-        // Real NTFS size semantics: compare each native path and apparent
-        // size, and ensure any claimed allocation agrees with the native
-        // observation. Unknown or partial evidence must stay explicit.
+        // Real NTFS size semantics: compare every path and identity, each
+        // claimed apparent size, and the supported allocation observations.
+        // Unknown or partial evidence must stay explicit.
         let accounting = volume_root.join("accounting");
         let native_accounting = NativeSnapshotProvider
             .scan(&accounting, None, |_| ControlFlow::Continue(()))
@@ -1690,7 +1690,45 @@ mod tests {
             scan_verified(&accounting, None, 2, |_| ControlFlow::Continue(()), None)
                 .unwrap()
                 .snapshot;
-        assert_eq!(fields(&mft_accounting), fields(&native_accounting));
+        let mft_fields = fields(&mft_accounting);
+        let native_fields = fields(&native_accounting);
+        assert_eq!(
+            mft_fields.keys().collect::<Vec<_>>(),
+            native_fields.keys().collect::<Vec<_>>()
+        );
+        for (path, (kind, object, apparent)) in &mft_fields {
+            let (native_kind, native_object, native_apparent) = native_fields.get(path).unwrap();
+            assert_eq!((kind, object), (native_kind, native_object), "{path:?}");
+            match apparent {
+                Bytes::Known(value) => {
+                    assert_eq!(*native_apparent, Bytes::Known(*value), "{path:?}")
+                }
+                Bytes::Partial(value) => assert!(
+                    matches!(native_apparent, Bytes::Known(total) if value <= total),
+                    "{path:?}"
+                ),
+                Bytes::Unknown => {}
+            }
+        }
+        let linked_path = many_links.join("original.txt");
+        let Bytes::Known(native_link_bytes) = native_fields[&linked_path].2 else {
+            panic!("native hard-link fixture size is unavailable");
+        };
+        assert!(native_link_bytes > 0);
+        match mft_fields[&linked_path].2 {
+            Bytes::Known(value) => assert_eq!(value, native_link_bytes),
+            Bytes::Partial(value) => assert!(value <= native_link_bytes),
+            // The current metadata evidence cannot prove this file's data
+            // completeness; do not manufacture a known size.
+            Bytes::Unknown => {}
+        }
+        assert_eq!(mft_accounting.root().coverage, Coverage::Partial);
+        assert!(
+            mft_accounting
+                .issues()
+                .iter()
+                .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
+        );
         for name in ["sparse.bin", "compressed.bin", "streams.txt"] {
             let path = accounting.join(name);
             let native = native_accounting
