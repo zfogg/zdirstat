@@ -35,6 +35,11 @@ CREATE TABLE IF NOT EXISTS initial_scan_seen (
 );
 ";
 
+#[cfg(test)]
+thread_local! {
+    static AFTER_CHECKPOINT_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
+
 /// A persistent queue for one root, stored beside its committed index.
 pub struct InitialScan {
     connection: Mutex<Connection>,
@@ -97,7 +102,10 @@ impl Index {
         let identity = bincode::serialize(&object)?;
         let mut connection = storage::connect(&self.database, true, false)?;
         connection.execute_batch(SCHEMA)?;
-        let tx = connection.transaction()?;
+        // Reserve the writer before reading the checkpoint. A deferred
+        // read-to-write upgrade can fail immediately with BUSY_SNAPSHOT when
+        // another root commits between the lookup and the update.
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT object FROM initial_scan_roots WHERE root=?1",
@@ -105,6 +113,12 @@ impl Index {
                 |row| row.get(0),
             )
             .optional()?;
+        #[cfg(test)]
+        AFTER_CHECKPOINT_LOOKUP.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         if previous
             .as_ref()
             .is_some_and(|prior| *prior != identity || object.is_none())
@@ -190,7 +204,7 @@ impl InitialScan {
     pub fn begin_reconciliation(&self) -> Result<(), Error> {
         let root = NativePath::new(&self.root);
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let active: Option<i64> = tx
             .query_row(
                 "SELECT reconcile_active FROM initial_scan_roots WHERE root=?1 AND complete=1",
@@ -407,7 +421,7 @@ impl InitialScan {
         let root = NativePath::new(&self.root);
         let directory = NativePath::new(&directory);
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM initial_scan_directories WHERE root=?1 AND path=?2 AND finished=0)", params![&root.0, &directory.0], |row| row.get(0))?;
         if !pending {
             return Err(Error::Invalid("initial scan directory is not pending"));
@@ -428,7 +442,7 @@ impl InitialScan {
     pub fn begin_catch_up(&self) -> Result<bool, Error> {
         let root = NativePath::new(&self.root);
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let needs_pass: bool = tx.query_row(
             "SELECT verify_after_pending=1 AND NOT EXISTS (SELECT 1 FROM initial_scan_directories WHERE root=?1 AND finished=0) FROM initial_scan_roots WHERE root=?1",
             [&root.0], |row| row.get(0),
@@ -465,6 +479,58 @@ impl InitialScan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checkpoint_lookup_reserves_writer_against_a_competing_root() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let database = temp.path().join("index.sqlite3");
+        let index = Index::open(&database).unwrap();
+        let connection = Connection::open(&database).unwrap();
+        connection.execute_batch("CREATE TABLE checkpoint_race_probe(value INTEGER); INSERT INTO checkpoint_race_probe VALUES(0);").unwrap();
+        drop(connection);
+        let observed = Arc::new(AtomicBool::new(false));
+        let ran = observed.clone();
+        let competing_database = database.clone();
+        AFTER_CHECKPOINT_LOOKUP.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let connection = Connection::open(competing_database).unwrap();
+                connection.busy_timeout(Duration::ZERO).unwrap();
+                let error = connection.execute("UPDATE checkpoint_race_probe SET value=1", []).unwrap_err();
+                assert!(matches!(error, rusqlite::Error::SqliteFailure(code, _) if code.code == rusqlite::ErrorCode::DatabaseBusy));
+                ran.store(true, Ordering::Release);
+            }));
+        });
+        let first_object = crate::scan::observe_file(&first).unwrap().0.object;
+        let first_scan = index.initial_scan(&first, first_object).unwrap();
+        assert!(
+            observed.load(Ordering::Acquire),
+            "checkpoint hook was not reached"
+        );
+        let connection = Connection::open(&database).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT value FROM checkpoint_race_probe", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        connection
+            .execute("UPDATE checkpoint_race_probe SET value=2", [])
+            .unwrap();
+        let second_object = crate::scan::observe_file(&second).unwrap().0.object;
+        let second_scan = index.initial_scan(&second, second_object).unwrap();
+        assert!(!first_scan.is_complete().unwrap());
+        assert!(!second_scan.is_complete().unwrap());
+    }
 
     fn object(file: u128) -> Option<ObjectId> {
         Some(ObjectId { volume: 7, file })
