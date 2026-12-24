@@ -669,6 +669,34 @@ impl PreviewDirectory {
 pub const ROOT_PAGE_LIMIT_MESSAGE: &str =
     "Scan preview shows only the first page of this directory";
 
+/// Disk-backed, non-authoritative root pages for a foreground scan.
+#[doc(hidden)]
+pub struct ScanPreview {
+    root: PathBuf,
+    inner: PreviewIndex,
+}
+
+impl ScanPreview {
+    pub fn new(root: PathBuf) -> io::Result<Self> {
+        let inner = PreviewIndex::new(root.clone())?;
+        Ok(Self { root, inner })
+    }
+
+    /// Returns true when a provider fallback discards the previous preview.
+    pub fn accept(&mut self, event: ScanEvent<'_>) -> io::Result<bool> {
+        if matches!(event, ScanEvent::Fallback) {
+            self.inner = PreviewIndex::new(self.root.clone())?;
+            return Ok(true);
+        }
+        self.inner.accept(event)?;
+        Ok(false)
+    }
+
+    pub fn snapshot(&mut self) -> io::Result<Option<crate::snapshot::Snapshot>> {
+        self.inner.root_snapshot(1)
+    }
+}
+
 impl PreviewIndex {
     /// Parent selected for a new private foreground preview.
     pub(crate) fn default_staging_parent() -> io::Result<PathBuf> {
@@ -1251,6 +1279,33 @@ mod tests {
             modified_at: None,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn foreground_scan_preview_discards_the_previous_provider_on_fallback() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let mut preview = ScanPreview::new(root.clone()).unwrap();
+        let directory = observed(root.clone(), EntryKind::Directory);
+        let old = observed(root.join("old"), EntryKind::File);
+        assert!(!preview.accept(ScanEvent::Observed(&directory)).unwrap());
+        assert!(!preview.accept(ScanEvent::Observed(&old)).unwrap());
+        assert!(
+            preview
+                .snapshot()
+                .unwrap()
+                .unwrap()
+                .entries()
+                .any(|entry| entry.path == old.path)
+        );
+        assert!(preview.accept(ScanEvent::Fallback).unwrap());
+        assert!(preview.snapshot().unwrap().is_none());
+        let new = observed(root.join("new"), EntryKind::File);
+        preview.accept(ScanEvent::Observed(&directory)).unwrap();
+        preview.accept(ScanEvent::Observed(&new)).unwrap();
+        let snapshot = preview.snapshot().unwrap().unwrap();
+        assert!(snapshot.entries().any(|entry| entry.path == new.path));
+        assert!(!snapshot.entries().any(|entry| entry.path == old.path));
     }
 
     #[test]

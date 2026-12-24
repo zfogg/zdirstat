@@ -80,6 +80,9 @@ Provisional totals omit unknown identities and objects beyond the 250,000-object
 or 64 MiB path budgets; affected frames are labeled partial. If more than 64
 unavailable paths or 1 MiB of their paths need to be tracked, the provisional
 map clears while the scan and progress display continue.
+Interactive local index refreshes also show disk-backed provisional root pages
+from the new scan, clearing them when the scanner falls back to another
+provider. Large completed local indexes use a paged renderer for the final map.
 For an interactive local scan or indexed read, Ctrl+C restores the terminal and
 cooperatively cancels the work, allowing private preview state to close before
 exit. Cancellation can wait for a filesystem operation already in progress.

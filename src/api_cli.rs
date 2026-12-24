@@ -1061,19 +1061,31 @@ pub(super) fn open_local_refreshed(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<Snapshot, FrameError> {
-    refresh_local_index(args, requested, true)?
+    refresh_local_index(args, requested, true, None, None)?
+        .ok_or_else(|| "refresh produced no committed snapshot".into())
+}
+
+pub(super) fn open_local_refreshed_with_preview(
+    args: &ArgMatches,
+    requested: &Path,
+    preview: &mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>,
+    cancellation: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Snapshot, FrameError> {
+    refresh_local_index(args, requested, true, Some(preview), Some(cancellation))?
         .ok_or_else(|| "refresh produced no committed snapshot".into())
 }
 
 /// Refresh for a paged search without materializing the whole snapshot.
 pub(super) fn refresh_local_search(args: &ArgMatches, requested: &Path) -> Result<(), FrameError> {
-    refresh_local_index(args, requested, false).map(|_| ())
+    refresh_local_index(args, requested, false, None, None).map(|_| ())
 }
 
 fn refresh_local_index(
     args: &ArgMatches,
     requested: &Path,
     snapshot: bool,
+    mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Option<Snapshot>, FrameError> {
     let root = crate::local_input::resolve_directory(requested)?;
     let database = local_database(args)?;
@@ -1090,10 +1102,57 @@ fn refresh_local_index(
     let ntfs_mft = args
         .get_one::<String>("scan-method")
         .is_some_and(|value| value == "mft");
+    let mut preview_index = if preview.is_some() {
+        Some(zdirstat::index::preview::ScanPreview::new(root.clone())?)
+    } else {
+        None
+    };
+    let mut preview_error = None;
+    let mut next_preview = std::time::Instant::now();
     let update = index.scan_with_method(&root, ntfs_mft, |event| {
+        if cancellation.as_ref().is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            return std::ops::ControlFlow::Break(());
+        }
         progress.observe(&event);
+        let root_observed = matches!(&event, zdirstat::scan::ScanEvent::Observed(observation) if observation.path == root);
+        if let (Some(index), Some(publish)) = (preview_index.as_mut(), preview.as_deref_mut()) {
+            match index.accept(event) {
+                Ok(true) => {
+                    if publish(None).is_break() { return std::ops::ControlFlow::Break(()); }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    preview_error = Some(error);
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+            let now = std::time::Instant::now();
+            if root_observed || now >= next_preview {
+                match index.snapshot() {
+                    Ok(Some(snapshot)) => {
+                        if publish(Some(snapshot)).is_break() { return std::ops::ControlFlow::Break(()); }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        preview_error = Some(error);
+                        return std::ops::ControlFlow::Break(());
+                    }
+                }
+                next_preview = now + std::time::Duration::from_millis(500);
+            }
+        }
         std::ops::ControlFlow::Continue(())
-    })?;
+    });
+    if let Some(error) = preview_error {
+        return Err(error.into());
+    }
+    if cancellation
+        .as_ref()
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+    }
+    let update = update?;
     index.commit_revision(&[update])?;
     let read = index.read()?;
     let mut after = None;
@@ -1904,6 +1963,8 @@ mod automatic_service_tests {
                 std::ffi::OsStr::new("--indexed"),
                 std::ffi::OsStr::new("--index-file"),
                 database.as_os_str(),
+                std::ffi::OsStr::new("--scan-method"),
+                std::ffi::OsStr::new("walk"),
             ])
             .unwrap();
         let existing = open_local_existing(&args, &root).unwrap();
@@ -1945,13 +2006,56 @@ mod automatic_service_tests {
             original.subtree_bytes.apparent,
             zdirstat::snapshot::Bytes::Known(3)
         );
-        let refreshed = open_local_refreshed(&args, &root).unwrap();
+        let mut refresh_frames = 0;
+        let refreshed = open_local_refreshed_with_preview(
+            &args,
+            &root,
+            &mut |snapshot| {
+                if let Some(snapshot) = snapshot {
+                    refresh_frames += 1;
+                    if let Some(file) = snapshot
+                        .entries()
+                        .find(|entry| entry.path == root.join("file"))
+                    {
+                        assert_eq!(
+                            file.observed_bytes.apparent,
+                            zdirstat::snapshot::Bytes::Known(11)
+                        );
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(refresh_frames > 0);
         let latest = refreshed
             .entries()
             .find(|entry| entry.path == root.join("file"))
             .unwrap();
         assert_eq!(
             latest.subtree_bytes.apparent,
+            zdirstat::snapshot::Bytes::Known(11)
+        );
+        fs::write(root.join("file"), b"changed again").unwrap();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(
+            open_local_refreshed_with_preview(
+                &args,
+                &root,
+                &mut |_| std::ops::ControlFlow::Continue(()),
+                stopped,
+            )
+            .is_err()
+        );
+        let retained = open_local_existing(&args, &root).unwrap();
+        assert_eq!(
+            retained
+                .entries()
+                .find(|entry| entry.path == root.join("file"))
+                .unwrap()
+                .observed_bytes
+                .apparent,
             zdirstat::snapshot::Bytes::Known(11)
         );
     }

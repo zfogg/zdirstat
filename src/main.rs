@@ -1545,6 +1545,7 @@ fn dispatch(
             ScanMode::ServerLive
                 | ScanMode::ServerExisting
                 | ScanMode::LocalExisting
+                | ScanMode::LocalRefresh
                 | ScanMode::ServerRefresh
                 | ScanMode::LocalScan
         )
@@ -1677,12 +1678,14 @@ fn dispatch(
         ScanMode::ServerLive
         | ScanMode::ServerExisting
         | ScanMode::LocalExisting
+        | ScanMode::LocalRefresh
         | ScanMode::ServerRefresh
         | ScanMode::LocalScan => {
             let cooperative_cancel = show_cli_preview
                 && (matches!(
                     mode,
                     ScanMode::LocalExisting
+                        | ScanMode::LocalRefresh
                         | ScanMode::ServerExisting
                         | ScanMode::ServerRefresh
                         | ScanMode::ServerLive
@@ -1695,7 +1698,10 @@ fn dispatch(
                         age_source,
                         glyphs,
                         appearance,
-                        if matches!(mode, ScanMode::LocalScan | ScanMode::ServerRefresh) {
+                        if matches!(
+                            mode,
+                            ScanMode::LocalScan | ScanMode::LocalRefresh | ScanMode::ServerRefresh
+                        ) {
                             zdirstat::loading::LoadingKind::Files
                         } else {
                             zdirstat::loading::LoadingKind::RemoteIndex
@@ -1742,6 +1748,13 @@ fn dispatch(
                             Some(&mut publish),
                             Some(cancellation.clone()),
                         )
+                    } else if mode == ScanMode::LocalRefresh {
+                        api_cli::open_local_refreshed_with_preview(
+                            options,
+                            root,
+                            &mut publish,
+                            cancellation.clone(),
+                        )
                     } else {
                         local_input::open_with_preview(
                             root,
@@ -1784,6 +1797,8 @@ fn dispatch(
                     )
                 } else if mode == ScanMode::LocalExisting {
                     api_cli::open_local_existing_with_preview(options, root, None, None)
+                } else if mode == ScanMode::LocalRefresh {
+                    api_cli::open_local_refreshed(options, root)
                 } else {
                     local_input::open_with_options(
                         root,
@@ -1796,9 +1811,6 @@ fn dispatch(
                 }
             };
             result.map(|snapshot| (snapshot, None))
-        }
-        ScanMode::LocalRefresh => {
-            api_cli::open_local_refreshed(options, root).map(|snapshot| (snapshot, None))
         }
     };
     if ((show_cli_preview
@@ -1847,14 +1859,27 @@ fn dispatch(
             Err(error) => finish(Err(error), appearance),
         };
     }
-    if show_cli_preview
-        && mode == ScanMode::LocalExisting
+    if ((show_cli_preview && mode == ScanMode::LocalExisting) || mode == ScanMode::LocalRefresh)
         && snapshot
             .as_ref()
             .err()
             .is_some_and(|error| local_index_snapshot_limit(error.as_ref()))
-        && matches!(output, Some(Output::Stdout))
+        && output.is_some()
     {
+        if mode == ScanMode::LocalRefresh {
+            return finish(
+                render_local_index_streamed(
+                    options,
+                    root,
+                    output.take().expect("output selected"),
+                    metric,
+                    age_source,
+                    glyphs,
+                    appearance,
+                ),
+                appearance,
+            );
+        }
         match api_cli::use_local_mft(options, root) {
             Ok(false) => {
                 return finish(
