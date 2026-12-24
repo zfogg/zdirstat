@@ -444,9 +444,7 @@ impl Shared {
             .lock()
             .map_err(|_| io::Error::other("refresh roots lock unavailable"))?
             .iter()
-            .filter(|(root, state)| {
-                state.configured && dunce::simplified(path).starts_with(dunce::simplified(root))
-            })
+            .filter(|(root, _)| dunce::simplified(path).starts_with(dunce::simplified(root)))
             .filter_map(|(_, state)| state.guard.clone())
             .collect();
         for guard in guards {
@@ -3405,6 +3403,16 @@ mod tests {
         valid.store(true, Ordering::Release);
         assert!(handle.add_guarded_root(root.clone(), false, guard).unwrap());
         assert!(handle.0.verify_root(&root.join("child")).is_ok());
+        // A path may already exist as a transient subtree when it is guarded.
+        // Its guard must apply even before it is promoted to a configured root.
+        handle
+            .0
+            .roots
+            .lock()
+            .unwrap()
+            .get_mut(&root)
+            .unwrap()
+            .configured = false;
         valid.store(false, Ordering::Release);
         assert!(handle.0.verify_root(&root).is_err());
         assert!(handle.0.verify_root(&root.join("child")).is_err());
