@@ -92,6 +92,14 @@ try {
         $sparseStream.WriteByte(42)
     } finally { $sparseStream.Dispose() }
     $null = New-Item -ItemType HardLink -Path (Join-Path $accounting 'sparse-alias.bin') -Target $sparse -ErrorAction Stop
+    # Distinct sparse records exercise cancellation between costly allocation
+    # verification reads, rather than only the ordinary record-progress poll.
+    for ($i = 0; $i -lt 17; $i++) {
+        $pollFile = Join-Path $accounting ('sparse-poll-{0:D2}.bin' -f $i)
+        [IO.File]::WriteAllBytes($pollFile, [byte[]]::new(0))
+        & fsutil.exe sparse setflag $pollFile
+        if ($LASTEXITCODE -ne 0) { throw 'Could not mark a cancellation fixture sparse.' }
+    }
     $compressed = Join-Path $accounting 'compressed.bin'
     [IO.File]::WriteAllBytes($compressed, [byte[]]::new(128KB))
     & compact.exe /c /i $compressed

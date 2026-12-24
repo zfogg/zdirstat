@@ -1422,6 +1422,62 @@ mod tests {
                 .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
         );
 
+        // Request cancellation after a real expensive verification has begun.
+        // Each collector must notice it at its next expensive-record poll,
+        // even when the normal 4096-record progress interval is not reached.
+        for collector in 0..3 {
+            let inspected = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let stopped_at = std::cell::Cell::new(None);
+            let hook_inspected = inspected.clone();
+            let raw = first_volume.raw_mft().unwrap();
+            let serial = raw.volume_serial();
+            let pinned = first_volume.pinned_source().unwrap();
+            let open = || pinned.open().map_err(io::Error::other);
+            let result = super::ntfs::with_test_batch_inspection(
+                move |_| {
+                    hook_inspected.set(hook_inspected.get() + 1);
+                    Ok(())
+                },
+                || {
+                    let mut progress = |processed, _| {
+                        if inspected.get() > 0 {
+                            stopped_at.set(Some(processed));
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    };
+                    match collector {
+                        0 => crate::scan::ntfs_bulk::collect(
+                            &first_volume,
+                            &raw,
+                            serial,
+                            &mut progress,
+                        )
+                        .map(|_| ()),
+                        1 => crate::scan::ntfs_compact::collect(
+                            &first_volume,
+                            &raw,
+                            serial,
+                            &mut progress,
+                        )
+                        .map(|_| ()),
+                        _ => crate::scan::ntfs_compact::collect_parallel(
+                            &raw,
+                            serial,
+                            2,
+                            &open,
+                            &mut progress,
+                        )
+                        .map(|_| ()),
+                    }
+                },
+            );
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            assert_eq!(inspected.get(), 16, "collector {collector}");
+            assert_ne!(stopped_at.get().unwrap() % 4096, 0, "collector {collector}");
+        }
+
         // Inject a mismatched record into the actual collectors before their
         // verification read. Both hard-link paths share the affected record.
         let sparse_path = accounting.join("sparse.bin");
