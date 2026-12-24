@@ -646,7 +646,9 @@ fn run_with_observer(
         return Ok(false);
     }
     let (publish_preview, preview_enabled) = preview;
-    let generation = super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let generation = shared.active_preview_generation(root).unwrap_or_else(|| {
+        super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    });
     let fresh = index.read()?.by_path(root, root)?.is_none();
     let builder = if preview_enabled {
         let result = if fresh {
@@ -1254,6 +1256,14 @@ mod tests {
         std::fs::write(root.join("removed"), b"old").unwrap();
         let handle = super::super::RefreshHandle::new(vec![root]).unwrap();
         let root = handle.roots()[0].clone();
+        let generation =
+            super::super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut roots = handle.0.roots.lock().unwrap();
+            let state = roots.get_mut(&root).unwrap();
+            state.active = true;
+            state.active_generation = Some(generation);
+        }
         let file = root.join("removed");
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -1280,6 +1290,7 @@ mod tests {
         let pacer = Pacer::new(settings.observations_per_second);
         let (sender, receiver) = mpsc::sync_channel::<CommitRequest>(2);
         let saw_before_commit = std::cell::Cell::new(false);
+        let saw_reserved_generation = std::cell::Cell::new(false);
         std::thread::scope(|scope| {
             let writer_index = &index;
             scope.spawn(move || {
@@ -1316,6 +1327,7 @@ mod tests {
             };
             let publish = |event: Preview| {
                 if let Preview::Paged(page) = event {
+                    saw_reserved_generation.set(page.generation == generation);
                     let page = page.directory(None, None, None, 10).unwrap().unwrap();
                     let absent_from_preview =
                         page.children.iter().all(|entry| entry.entry.path != file);
@@ -1344,6 +1356,10 @@ mod tests {
         assert!(
             saw_before_commit.get(),
             "removal was not previewed before its commit"
+        );
+        assert!(
+            saw_reserved_generation.get(),
+            "initial preview ignored its scheduled generation"
         );
         assert!(
             index

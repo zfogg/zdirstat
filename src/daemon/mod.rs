@@ -240,6 +240,7 @@ struct RootState {
     ready_at: Instant,
     reconcile_at: Instant,
     active: bool,
+    active_generation: Option<u64>,
     last_completed: Option<SystemTime>,
     queued_reconcile: Option<ReconcileRequest>,
     active_reconcile: Option<ReconcileCompletion>,
@@ -403,6 +404,15 @@ struct Retirements {
 }
 
 impl Shared {
+    fn active_preview_generation(&self, root: &Path) -> Option<u64> {
+        self.roots
+            .lock()
+            .unwrap()
+            .get(root)
+            .filter(|state| state.active)
+            .and_then(|state| state.active_generation)
+    }
+
     fn wake(&self) {
         if let Some(worker) = &*self.worker.lock().unwrap() {
             worker.unpark();
@@ -479,6 +489,7 @@ impl RefreshHandle {
                         now
                     },
                     active: false,
+                    active_generation: None,
                     last_completed: None,
                     queued_reconcile: None,
                     active_reconcile: None,
@@ -698,6 +709,7 @@ impl RefreshHandle {
                     now
                 },
                 active: false,
+                active_generation: None,
                 last_completed: None,
                 queued_reconcile: None,
                 active_reconcile: None,
@@ -830,8 +842,7 @@ impl RefreshHandle {
         if state.queued_reconcile.is_some() {
             return Err(());
         }
-        // Reserve under the same lock used to mark a scan active. This keeps
-        // generation order aligned with scan ownership for each root.
+        // Reserve while holding the root-state lock that admits this request.
         let generation =
             reserve_generation.then(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
         state.queued_reconcile = Some(ReconcileRequest {
@@ -2077,6 +2088,7 @@ fn finish_scan(
         let mut states = shared.roots.lock().unwrap();
         let state = states.get_mut(&status.root).unwrap();
         state.active = false;
+        state.active_generation = None;
         state.last_completed = status.last_completed;
         if settings.resumable_initial_walk
             && !settings.ntfs_mft
@@ -2386,7 +2398,7 @@ fn take_job(
             .map(|(path, ready_at)| (path.clone(), *ready_at, "retry"))?,
     };
     state.retries.retain(|branch, _| !branch.starts_with(&path));
-    let generation =
+    state.active_generation =
         Some(generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed)));
     state.active = true;
     let labels = [
@@ -2509,8 +2521,10 @@ fn refresh(
     let mut issue_examples = initial::IssueExamples::default();
     let root = status.root.clone();
     let mut changed = false;
-    let generation =
-        forced_generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
+    let generation = shared
+        .active_preview_generation(&root)
+        .or(forced_generation)
+        .unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
     let new_paged = || {
         if preview_enabled && subtree.is_none() {
             match crate::index::preview::PreviewIndex::new_in(
@@ -5284,6 +5298,12 @@ mod tests {
         index.commit(&[initial]).unwrap().unwrap();
         let before = index.read().unwrap().watermark();
         std::fs::write(root.join("new"), b"new data").unwrap();
+        let (_, _, forced) =
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
+        assert!(forced.is_none());
+        let generation = handle.0.active_preview_generation(&root).unwrap();
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        assert!(handle.force_refresh(&root, completion).unwrap() > generation);
         let mut status = Progress {
             root: root.clone(),
             path: root.clone(),
@@ -5321,7 +5341,7 @@ mod tests {
                 },
                 false,
                 true,
-                Some(45),
+                None,
                 PREVIEW_ENTRY_LIMIT,
             ),
         );
@@ -5329,13 +5349,13 @@ mod tests {
         assert_eq!(inspections.load(Ordering::Relaxed), 2);
         let events = events.lock().unwrap();
         assert!(
-            events
-                .iter()
-                .any(|event| matches!(event, Preview::Paged(page) if page.generation == 45))
+            events.iter().any(
+                |event| matches!(event, Preview::Paged(page) if page.generation == generation)
+            )
         );
         assert!(matches!(
             events.last(),
-            Some(Preview::Clear { generation: 45 })
+            Some(Preview::Clear { generation: actual }) if *actual == generation
         ));
         let read = index.read().unwrap();
         assert_eq!(read.watermark(), before);
@@ -5585,15 +5605,17 @@ mod tests {
     }
 
     #[test]
-    fn automatic_job_reserves_generation_before_queued_forced_refresh() {
+    fn automatic_job_remains_distinct_from_queued_forced_refresh() {
         let temp = tempfile::tempdir().unwrap();
         let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
         let root = handle.roots().remove(0);
         let (_, _, automatic) =
             take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
+        let automatic_generation = handle.0.active_preview_generation(&root).unwrap();
         let (completion, _receiver) = tokio::sync::oneshot::channel();
         let forced = handle.force_refresh(&root, completion).unwrap();
-        assert!(automatic.unwrap() < forced);
+        assert_eq!(automatic, None, "automatic jobs must remain resumable");
+        assert!(automatic_generation < forced);
         assert!(take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).is_none());
         handle
             .0
@@ -5603,9 +5625,11 @@ mod tests {
             .get_mut(&root)
             .unwrap()
             .active = false;
+        assert!(handle.0.active_preview_generation(&root).is_none());
         let (_, _, selected) =
             take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
         assert_eq!(selected, Some(forced));
+        assert_eq!(handle.0.active_preview_generation(&root), Some(forced));
     }
 
     #[test]
