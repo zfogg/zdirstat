@@ -52,6 +52,18 @@ fn other(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }
 
+/// A watermark conflict is returned before the server creates a selection
+/// stage. Transport failures and timeouts cannot establish that outcome.
+pub(super) fn selection_start_failure(error: &crate::api::Error, cancelled: bool) -> String {
+    if error.watermark_changed() {
+        format!("selection start rejected: {error}")
+    } else if cancelled {
+        format!("selection start cancelled; remote session ownership is unknown: {error}")
+    } else {
+        format!("selection start failed; remote session ownership is unknown: {error}")
+    }
+}
+
 async fn request<T, E: std::fmt::Display>(
     cancel: &mut tokio::sync::watch::Receiver<bool>,
     operation: impl std::future::Future<Output = Result<T, E>>,
@@ -84,8 +96,13 @@ async fn start_session(
         biased;
         _ = cancel.changed() => true,
         result = tokio::time::timeout_at(deadline, &mut operation) => return match result {
+            Ok(Ok(session)) if *cancel.borrow() => {
+                close_session(client, &session, timeout).await?;
+                Err(io::ErrorKind::Interrupted.into())
+            },
             Ok(Ok(session)) => Ok(session),
-            Ok(Err(error)) => Err(other(format!("selection start failed; remote session ownership is unknown: {error}"))),
+            Ok(Err(error)) if error.watermark_changed() && *cancel.borrow() => Err(io::ErrorKind::Interrupted.into()),
+            Ok(Err(error)) => Err(other(selection_start_failure(&error, false))),
             Err(_) => Err(other("selection start timed out; remote session ownership is unknown")),
         },
     };
@@ -95,9 +112,8 @@ async fn start_session(
             close_session(client, &session, timeout).await?;
             Err(io::ErrorKind::Interrupted.into())
         }
-        Ok(Err(error)) => Err(other(format!(
-            "selection start cancelled; remote session ownership is unknown: {error}"
-        ))),
+        Ok(Err(error)) if error.watermark_changed() => Err(io::ErrorKind::Interrupted.into()),
+        Ok(Err(error)) => Err(other(selection_start_failure(&error, true))),
         Err(_) => Err(other(
             "selection start cancelled; remote session ownership is unknown",
         )),
@@ -511,6 +527,94 @@ mod tests {
         fn request(&self, _: &Path) -> RefreshReply {
             RefreshReply::Fresh
         }
+    }
+
+    #[tokio::test]
+    async fn stale_selection_start_reports_rejection_without_unknown_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Index::open(dir.path().join("index.sqlite")).unwrap();
+        let stages = || {
+            let mut names = fs::read_dir(index.staging_directory())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with("zdirstat-selection-"))
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        };
+        let before = stages();
+        let api = Api::new(index.clone(), Arc::new(Fresh(vec![dir.path().to_owned()]))).unwrap();
+        let client = Client::in_process(api);
+        let (_stop, mut cancel) = tokio::sync::watch::channel(false);
+        let request = SelectionStart {
+            root: dir.path().to_owned(),
+            root_identity: None,
+            watermark: crate::index::Revision(index.read().unwrap().watermark().0 + 1),
+        };
+        let error = start_session(&client, &request, &mut cancel, SESSION_TIMEOUT)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("selection start rejected"), "{error}");
+        assert!(error.contains("watermark changed"), "{error}");
+        assert!(!error.contains("ownership is unknown"), "{error}");
+        assert_eq!(stages(), before);
+
+        let transport = crate::api::Error::Transport(io::Error::other("connection lost"));
+        assert!(selection_start_failure(&transport, false).contains("ownership is unknown"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_start_with_stale_watermark_reports_interrupted() {
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let handler_arrived = arrived.clone();
+        let handler_release = release.clone();
+        let routes = axum::Router::new().route(
+            "/v1/selection/start",
+            axum::routing::post(move || {
+                let arrived = handler_arrived.clone();
+                let release = handler_release.clone();
+                async move {
+                    arrived.notify_one();
+                    release.notified().await;
+                    (
+                        axum::http::StatusCode::CONFLICT,
+                        axum::Json(serde_json::json!({
+                            "code": "watermark_changed",
+                            "message": "index watermark changed; restart the query"
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let (stop, mut cancel) = tokio::sync::watch::channel(false);
+        let request = SelectionStart {
+            root: PathBuf::from("root"),
+            root_identity: None,
+            watermark: crate::index::Revision(1),
+        };
+        let task = tokio::spawn(async move {
+            start_session(&client, &request, &mut cancel, SESSION_TIMEOUT).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+            .await
+            .unwrap();
+        stop.send_replace(true);
+        release.notify_one();
+        let error = task.await.unwrap().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        server.abort();
     }
     #[test]
     fn charged_alias_merge_preserves_unknown_and_detects_disagreement() {
