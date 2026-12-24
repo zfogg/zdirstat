@@ -47,6 +47,8 @@ jobs:
           cargo test --locked --lib existing_walk_keeps_its_progress_when_selected_as_fallback
           cargo test --locked --lib busy_walk_admission_is_distinct_from_obsolete_selection
           cargo test --locked --lib direct_attachment_rejects_a_verbatim_alias_of_an_existing_root
+          cargo test --locked --lib poll_coalesces_only_plain_root_reconciliations_and_flushes_each_batch
+          cargo test --locked --lib poll_root_hint_queues_a_followup_while_a_scan_is_active
           cargo test --locked --test telemetry daemon_mft_fallback_reports_provider_reason_and_metrics
       # Several integration tests each start their own services and workers.
       # Bound concurrent tests so hosted runners do not oversubscribe and time out.
