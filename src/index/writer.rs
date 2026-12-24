@@ -34,7 +34,7 @@ pub(super) enum Changes {
     Incremental(Vec<Change>),
     Seed(Box<Seed>),
     Refresh(Box<Refresh>),
-    CompletedScan(Scan),
+    CompletedScan(Box<Scan>),
 }
 
 /// A bounded-memory, parent-first copy of a committed requested subtree.
@@ -857,7 +857,7 @@ fn prepare_update<'a>(
                 .scan(Some(&encode_payload("scan report", scan)?))
                 .build()
                 .execute(tx)?;
-            writer.scan = Some(scan.clone());
+            writer.scan = Some((**scan).clone());
         }
         Changes::Seed(seed) => {
             let mut input = BufReader::new(seed.entries.reopen()?);

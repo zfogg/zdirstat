@@ -211,7 +211,7 @@ impl Update {
         Self {
             root,
             expected,
-            changes: writer::Changes::CompletedScan(storage::Scan::new(times, &[])),
+            changes: writer::Changes::CompletedScan(Box::new(storage::Scan::new(times, &[]))),
         }
     }
 
