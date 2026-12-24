@@ -391,22 +391,37 @@ impl MftInspector {
 }
 
 fn same_record(entry: &RawMftEntry, current: &RawMftEntry) -> bool {
-    entry.file_reference == current.file_reference
-        && entry.is_used == current.is_used
-        && entry.is_directory == current.is_directory
-        && entry.is_reparse_point == current.is_reparse_point
-        && entry.reparse_tag == current.reparse_tag
-        && entry.is_sparse == current.is_sparse
-        && entry.is_compressed == current.is_compressed
-        && entry.is_resident == current.is_resident
-        && entry.has_unnamed_data == current.has_unnamed_data
-        && entry.real_size == current.real_size
-        && entry.allocated_size == current.allocated_size
-        && entry.si_modified == current.si_modified
-        && entry.si_created == current.si_created
-        && entry.si_mft_modified == current.si_mft_modified
-        && entry.hard_link_count == current.hard_link_count
-        && same_names(entry, current)
+    record_difference(entry, current).is_none()
+}
+
+fn record_difference(entry: &RawMftEntry, current: &RawMftEntry) -> Option<&'static str> {
+    if entry.file_reference != current.file_reference || entry.is_used != current.is_used {
+        Some("identity")
+    } else if entry.is_directory != current.is_directory
+        || entry.is_reparse_point != current.is_reparse_point
+        || entry.reparse_tag != current.reparse_tag
+    {
+        Some("type")
+    } else if entry.is_sparse != current.is_sparse
+        || entry.is_compressed != current.is_compressed
+        || entry.is_resident != current.is_resident
+        || entry.has_unnamed_data != current.has_unnamed_data
+        || entry.real_size != current.real_size
+        || entry.allocated_size != current.allocated_size
+    {
+        Some("data")
+    } else if entry.si_modified != current.si_modified
+        || entry.si_created != current.si_created
+        || entry.si_mft_modified != current.si_mft_modified
+    {
+        Some("timestamps")
+    } else if entry.hard_link_count != current.hard_link_count {
+        Some("link count")
+    } else if !same_names(entry, current) {
+        Some("link names")
+    } else {
+        None
+    }
 }
 
 /// Recheck an already collected bulk generation through one newly opened
@@ -470,10 +485,14 @@ pub(super) fn verify_fresh_bulk_records(
                 "NTFS record metadata unavailable during verification",
             ));
         };
-        if !same_record(entry, &current.entry) || !metadata_preserved(metadata, current.metadata) {
-            return Err(io::Error::other(
-                "NTFS record changed during fresh verification",
-            ));
+        let difference = record_difference(entry, &current.entry).or_else(|| {
+            (!metadata_preserved(metadata, current.metadata)).then_some("metadata completeness")
+        });
+        if let Some(difference) = difference {
+            return Err(io::Error::other(format!(
+                "NTFS record {} changed during fresh verification ({difference})",
+                entry.record_number
+            )));
         }
     }
     if progress().is_break() {
@@ -886,6 +905,25 @@ pub(super) fn reserve_record_batch(
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod scoped_record_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with a valid NTFS filesystem"]
+    fn record_difference_identifies_changed_evidence() {
+        let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
+        let volume = ntfs_mft::Volume::from_device_path(image).unwrap();
+        let mft = volume.raw_mft().unwrap();
+        let original = mft.read_record(5).unwrap().unwrap();
+        assert_eq!(record_difference(&original, &original), None);
+        let mut changed = original.clone();
+        changed.real_size ^= 1;
+        assert_eq!(record_difference(&original, &changed), Some("data"));
+        let mut changed = original.clone();
+        changed.hard_link_count ^= 1;
+        assert_eq!(record_difference(&original, &changed), Some("link count"));
+        let mut changed = original.clone();
+        changed.file_name = ntfs_mft::NtfsName::from("changed-name");
+        assert_eq!(record_difference(&original, &changed), Some("link names"));
+    }
 
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
