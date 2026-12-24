@@ -2177,6 +2177,14 @@ fn sample_state(shared: &Shared, now: Instant) {
     }
 }
 
+fn transient_index_lock(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Database(rusqlite::Error::SqliteFailure(code, _))
+            if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
 fn finish_scan(
     outcome: ScanOutcome,
     index: &Index,
@@ -2193,6 +2201,7 @@ fn finish_scan(
     } = outcome;
     let cancelled = matches!(&update, Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
         && shared.stopping();
+    let transient_lock = update.as_ref().err().is_some_and(transient_index_lock);
     let result = update.map_err(service::RunError::from).and_then(|update| {
         status.committing = true;
         progress(status.clone());
@@ -2227,7 +2236,11 @@ fn finish_scan(
         {
             state.finish_managed(status.path == status.root, now);
         }
-        let base_retry = settings.reconcile_interval.min(Duration::from_secs(30));
+        let base_retry = settings.reconcile_interval.min(if transient_lock {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(30)
+        });
         let initial_failure = settings.resumable_initial_walk
             && !settings.ntfs_mft
             && state.managed_initial_pending
@@ -3204,6 +3217,75 @@ fn submit_reporting(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transient_sqlite_lock_retries_promptly_without_accelerating_other_failures() {
+        use super::*;
+        for (code, expected) in [
+            (Some(rusqlite::ffi::SQLITE_BUSY), Duration::from_secs(2)),
+            (Some(rusqlite::ffi::SQLITE_LOCKED), Duration::from_secs(2)),
+            (
+                Some(rusqlite::ffi::SQLITE_BUSY | (2 << 8)),
+                Duration::from_secs(2),
+            ),
+            (None, Duration::from_secs(30)),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            let handle = RefreshHandle::new(vec![root]).unwrap();
+            let root = handle.roots()[0].clone();
+            let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+            let publication = Publication::Revisions(Box::new(|_| Ok(())));
+            let mut writer = RuntimeWriter::new(index.clone(), &publication);
+            let settings = Settings {
+                resumable_initial_walk: false,
+                reconcile_interval: Duration::from_secs(300),
+                ..Settings::default()
+            };
+            let status = Progress {
+                root: root.clone(),
+                path: root.clone(),
+                active: true,
+                committing: false,
+                observed: 0,
+                issues: 0,
+                last_completed: None,
+                error: None,
+                issue_examples: None,
+                catch_up: false,
+                loading: None,
+                fallback_reason: None,
+                provider: None,
+            };
+            let error = if let Some(code) = code {
+                Error::Database(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(code),
+                    None,
+                ))
+            } else {
+                Error::Invalid("nontransient fixture")
+            };
+            let before = Instant::now();
+            finish_scan(
+                ScanOutcome {
+                    status,
+                    retries: BTreeSet::new(),
+                    update: Err(error),
+                },
+                &index,
+                &settings,
+                &handle.0,
+                &mut writer,
+                &publication,
+                &|_| {},
+            );
+            let after = Instant::now();
+            let states = handle.0.roots.lock().unwrap();
+            let retry = *states.get(&root).unwrap().retries.get(&root).unwrap();
+            assert!(retry >= before + expected && retry <= after + expected);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn mft_fallback_is_reported_in_daemon_progress() {
