@@ -61,6 +61,107 @@ fn powershell_path() -> std::io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
+fn is_current_process_image(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        System::{
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            Threading::GetCurrentProcess,
+        },
+    };
+
+    type Query = unsafe extern "system" fn(HANDLE, i32, *mut c_void, u32, *mut u32) -> i32;
+    let library: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: ntdll is loaded in every Windows process; the name is terminated.
+    let module = unsafe { GetModuleHandleW(library.as_ptr()) };
+    if module.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the exported name is terminated and the module handle is valid.
+    let address = unsafe { GetProcAddress(module, c"NtQueryInformationProcess".as_ptr().cast()) }
+        .ok_or_else(std::io::Error::last_os_error)?;
+    // ProcessImageFileMapping (44) reads a HANDLE and compares it with the
+    // process image's file object. This native information class is not a
+    // documented Win32 compatibility contract; unsupported systems fail closed.
+    // SAFETY: NtQueryInformationProcess has the signature declared above.
+    let query: Query = unsafe { std::mem::transmute(address) };
+    let mut handle = file.as_raw_handle() as HANDLE;
+    // SAFETY: the buffer points to one live HANDLE for the duration of the call.
+    let status = unsafe {
+        query(
+            GetCurrentProcess(),
+            44,
+            (&mut handle as *mut HANDLE).cast(),
+            std::mem::size_of::<HANDLE>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    match status as u32 {
+        0 => Ok(true),
+        0xc0000001 => Ok(false), // STATUS_UNSUCCESSFUL: a different file.
+        value => Err(std::io::Error::other(format!(
+            "Windows could not verify the running image (NTSTATUS 0x{value:08x})"
+        ))),
+    }
+}
+
+#[cfg(windows)]
+fn open_verified_running_image() -> std::io::Result<(std::fs::File, String, u64)> {
+    use sha2::{Digest, Sha256};
+    use std::{io::Read, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::{
+        Foundation::GENERIC_READ,
+        Storage::FileSystem::{FILE_EXECUTE, FILE_SHARE_READ, SYNCHRONIZE},
+    };
+
+    // Do not share writes or deletes while hashing and copying. A later path
+    // lookup is still untrusted; the receiving copy must verify this digest.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .access_mode(GENERIC_READ | FILE_EXECUTE | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ)
+        .open(std::env::current_exe()?)?;
+    if !is_current_process_image(&file)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the executable path no longer refers to the running process image",
+        ));
+    }
+    let size = file.metadata()?.len();
+    if size == 0 || size > 1_073_741_824 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "running executable has an unsupported size",
+        ));
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    let mut observed = 0u64;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        observed = observed
+            .checked_add(count as u64)
+            .ok_or_else(|| std::io::Error::other("running executable size overflow"))?;
+        if observed > size {
+            return Err(std::io::Error::other(
+                "running executable changed while reading",
+            ));
+        }
+        hash.update(&buffer[..count]);
+    }
+    if observed != size {
+        return Err(std::io::Error::other(
+            "running executable changed while reading",
+        ));
+    }
+    Ok((file, hex::encode(hash.finalize()), size))
+}
+
+#[cfg(windows)]
 fn run_powershell(
     source: &str,
     arguments: &[std::ffi::OsString],
@@ -600,6 +701,13 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     };
     #[cfg(windows)]
     let status = {
+        let image = if verb == "install" && scope == "system" {
+            Some(open_verified_running_image().map_err(|error| {
+                format!("cannot verify the running executable for system installation: {error}")
+            })?)
+        } else {
+            None
+        };
         let mut arguments: Vec<std::ffi::OsString> = vec!["-Name".into(), name.into()];
         if verb == "install" {
             arguments.extend([
@@ -613,6 +721,14 @@ pub fn run(matches: &ArgMatches) -> RunResult {
                 config_digest.as_deref().unwrap().into(),
                 "-ValidateConfig".into(),
             ]);
+            if let Some((_, digest, size)) = &image {
+                arguments.extend([
+                    "-BinaryDigest".into(),
+                    digest.as_str().into(),
+                    "-BinaryBytes".into(),
+                    size.to_string().into(),
+                ]);
+            }
             if options.get_one::<PathBuf>("root").is_some() {
                 arguments.push("-CheckRoot".into());
             }
@@ -641,7 +757,9 @@ pub fn run(matches: &ArgMatches) -> RunResult {
                 std::env::current_exe()?.into_os_string(),
             ]);
         }
-        run_powershell(source, &arguments)?
+        let result = run_powershell(source, &arguments);
+        drop(image);
+        result?
     };
     #[cfg(not(windows))]
     let mut child = {
@@ -715,6 +833,28 @@ mod scope_tests {
 
     #[cfg(windows)]
     #[test]
+    fn verified_image_handle_matches_this_process_and_rejects_another_image() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::GENERIC_READ,
+            Storage::FileSystem::{FILE_EXECUTE, FILE_SHARE_READ, SYNCHRONIZE},
+        };
+
+        let (file, digest, size) = super::open_verified_running_image().unwrap();
+        assert!(super::is_current_process_image(&file).unwrap());
+        assert_eq!(digest.len(), 64);
+        assert_eq!(size, file.metadata().unwrap().len());
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(GENERIC_READ | FILE_EXECUTE | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ)
+            .open(super::powershell_path().unwrap())
+            .unwrap();
+        assert!(!super::is_current_process_image(&other).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn powershell_pipe_preserves_native_arguments_and_runs_embedded_installer() {
         use sha2::{Digest, Sha256};
         use std::os::windows::ffi::OsStringExt;
@@ -739,7 +879,9 @@ mod scope_tests {
         let candidate = fixture.join("candidate.toml");
         let contents = b"[daemon]\nroots = []\n";
         let digest = hex::encode(Sha256::digest(contents));
-        std::fs::write(&binary, b"fixture binary").unwrap();
+        let binary_contents = b"fixture binary";
+        let binary_digest = hex::encode(Sha256::digest(binary_contents));
+        std::fs::write(&binary, binary_contents).unwrap();
         std::fs::write(&candidate, contents).unwrap();
         let arguments = vec![
             "-Install".into(),
@@ -748,6 +890,10 @@ mod scope_tests {
             "probe".into(),
             "-Binary".into(),
             binary.as_os_str().to_owned(),
+            "-BinaryDigest".into(),
+            binary_digest.clone().into(),
+            "-BinaryBytes".into(),
+            binary_contents.len().to_string().into(),
             "-Config".into(),
             candidate.as_os_str().to_owned(),
             "-ConfigDigest".into(),
@@ -785,6 +931,10 @@ mod scope_tests {
             "probe".into(),
             "-Binary".into(),
             binary.as_os_str().to_owned(),
+            "-BinaryDigest".into(),
+            binary_digest.into(),
+            "-BinaryBytes".into(),
+            binary_contents.len().to_string().into(),
             "-Config".into(),
             candidate.as_os_str().to_owned(),
             "-ConfigDigest".into(),
@@ -813,6 +963,37 @@ mod scope_tests {
         assert_eq!(
             std::fs::read_dir(system_stage.join("bin")).unwrap().count(),
             1
+        );
+        assert_eq!(
+            std::fs::read(system_stage.join("bin/zdirstat.exe")).unwrap(),
+            binary_contents
+        );
+
+        let bad_binary_stage = fixture.join("bad-binary-stage");
+        let bad_binary_arguments = vec![
+            "-Install".into(),
+            "system".into(),
+            "-Name".into(),
+            "probe".into(),
+            "-Binary".into(),
+            binary.as_os_str().to_owned(),
+            "-BinaryDigest".into(),
+            "0".repeat(64).into(),
+            "-BinaryBytes".into(),
+            binary_contents.len().to_string().into(),
+            "-Stage".into(),
+            bad_binary_stage.as_os_str().to_owned(),
+        ];
+        assert!(
+            !super::run_powershell(source, &bad_binary_arguments)
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            std::fs::read_dir(bad_binary_stage.join("bin"))
+                .unwrap()
+                .count(),
+            0
         );
 
         std::fs::write(&candidate, b"[daemon]\nroots = ['/changed']\n").unwrap();
