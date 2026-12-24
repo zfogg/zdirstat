@@ -19,8 +19,43 @@ public static class ZdirstatTokenInfo {
     private static extern bool GetTokenInformation(IntPtr token, int kind, out uint value, uint size, out uint returned);
     [DllImport("advapi32.dll", SetLastError = true, EntryPoint = "GetTokenInformation")]
     private static extern bool GetLinkedToken(IntPtr token, int kind, out IntPtr value, uint size, out uint returned);
+    [DllImport("advapi32.dll", SetLastError = true, EntryPoint = "GetTokenInformation")]
+    private static extern bool GetTokenBuffer(IntPtr token, int kind, IntPtr value, uint size, out uint returned);
+    [DllImport("advapi32.dll")]
+    private static extern bool IsValidSid(IntPtr sid);
+    [DllImport("advapi32.dll")]
+    private static extern bool EqualSid(IntPtr left, IntPtr right);
     [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern bool LogonUserW(string user, string domain, IntPtr password, int logonType, int provider, out IntPtr token);
+
+    private static IntPtr UserInformation(IntPtr token) {
+        uint size;
+        bool query = GetTokenBuffer(token, 1, IntPtr.Zero, 0, out size);
+        int error = Marshal.GetLastWin32Error();
+        if (query || error != 122 || size < (uint)IntPtr.Size || size > 1024 * 1024)
+            throw new Win32Exception(error);
+        IntPtr buffer = Marshal.AllocHGlobal((int)size);
+        if (!GetTokenBuffer(token, 1, buffer, size, out size)) {
+            error = Marshal.GetLastWin32Error();
+            Marshal.FreeHGlobal(buffer);
+            throw new Win32Exception(error);
+        }
+        return buffer;
+    }
+
+    private static bool SameUser(IntPtr token, IntPtr linked) {
+        IntPtr first = UserInformation(token);
+        try {
+            IntPtr second = UserInformation(linked);
+            try {
+                IntPtr left = Marshal.ReadIntPtr(first);
+                IntPtr right = Marshal.ReadIntPtr(second);
+                if (!IsValidSid(left) || !IsValidSid(right))
+                    throw new InvalidOperationException("invalid token-user SID");
+                return EqualSid(left, right);
+            } finally { Marshal.FreeHGlobal(second); }
+        } finally { Marshal.FreeHGlobal(first); }
+    }
 
     private static string DescribeToken(IntPtr token) {
             uint type, returned;
@@ -35,7 +70,7 @@ public static class ZdirstatTokenInfo {
                 uint linkedType;
                 if (!GetTokenInformation(linked, 18, out linkedType, sizeof(uint), out returned))
                     return "elevation type " + type + "; linked-token type query failed: " + Marshal.GetLastWin32Error();
-                return "elevation type " + type + "; linked elevation type " + linkedType;
+                return "elevation type " + type + "; linked elevation type " + linkedType + "; same user " + SameUser(token, linked);
             } finally { CloseHandle(linked); }
     }
 
