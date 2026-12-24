@@ -1873,6 +1873,80 @@ mod tests {
         assert_eq!(index.read().unwrap().watermark(), before);
         assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
     }
+
+    #[test]
+    fn root_revalidation_failure_clears_preview_and_preserves_committed_index() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("previous"), b"data").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+        let initial = index
+            .prepare_scan_mode(&root, None, 1, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[initial]).unwrap().unwrap();
+        let before = index.read().unwrap().watermark();
+        std::fs::write(root.join("new"), b"new data").unwrap();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            fallback_reason: None,
+            provider: None,
+        };
+        let mut retries = BTreeSet::new();
+        let events = std::sync::Mutex::new(Vec::new());
+        let inspections = std::sync::atomic::AtomicUsize::new(0);
+        let result = refresh(
+            &index,
+            &Pacer::new(Settings::default().observations_per_second),
+            &handle.0,
+            &mut status,
+            &mut retries,
+            &|_| {},
+            &|event| events.lock().unwrap().push(event),
+            (
+                |path| {
+                    if inspections.fetch_add(1, Ordering::Relaxed) == 0 {
+                        inspect_root(path)
+                    } else {
+                        Err(io::Error::other("injected root change after scan"))
+                    }
+                },
+                false,
+                true,
+                Some(45),
+            ),
+        );
+        assert!(result.is_err());
+        assert_eq!(inspections.load(Ordering::Relaxed), 2);
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Preview::Snapshot { generation: 45, .. }))
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Preview::Clear { generation: 45 })
+        ));
+        let read = index.read().unwrap();
+        assert_eq!(read.watermark(), before);
+        assert!(
+            read.by_path(&root, &root.join("previous"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(read.by_path(&root, &root.join("new")).unwrap().is_none());
+    }
+
     #[test]
     fn unfenced_ntfs_issue_does_not_schedule_repeated_scans() {
         let mut issue = crate::snapshot::ScanIssue {
