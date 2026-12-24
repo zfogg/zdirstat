@@ -1372,7 +1372,7 @@ fn control(matches: &ArgMatches, verb: &str) -> RunResult {
         "--data-dir",
     )?;
     if verb == "stopped" {
-        WriterLease::acquire(&data)?;
+        WriterLease::ensure_stopped(&data)?;
         return Ok(());
     }
     if verb == "request-stop" {
