@@ -669,7 +669,7 @@ fn run_with_observer(
     let (index, root, root_object) = scan;
     let checkpoint = index.initial_scan(root, root_object)?;
     let completed = checkpoint.is_complete()?;
-    if completed || root_object.is_none() || index.read()?.completed_scan(root)?.is_some() {
+    if completed || root_object.is_none() {
         return Ok(false);
     }
     let operation = telemetry::operation("scan");
@@ -1403,14 +1403,13 @@ mod tests {
                     }
                 }
             };
-            run_pending(
+            run_with_observer(
                 (&index, &root, root_object),
                 (&handle.0, &pacer, &pacer, &sender, &settings),
                 &mut status,
                 &|_| {},
                 (&publish, true),
                 &observer,
-                index.initial_scan(&root, root_object).unwrap(),
             )
             .unwrap();
             drop(sender);
@@ -1679,14 +1678,13 @@ mod tests {
                 provider: None,
             };
             let run_once = |status: &mut Progress| {
-                run_pending(
+                run_with_observer(
                     (&index, &root, root_object),
                     (&handle.0, &pacer, &pacer, &sender, &settings),
                     status,
                     &|_| {},
                     (&|_| {}, false),
                     &observer,
-                    index.initial_scan(&root, root_object).unwrap(),
                 )
             };
             assert!(run_once(&mut status).is_err());
