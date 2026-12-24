@@ -194,6 +194,73 @@ mod tests {
         PrivateDirectory::create(&base).unwrap()
     }
 
+    // Only exercise candidate descriptors inside the disposable hosted runner's
+    // already protected test parent. These are diagnostics, not production ACLs.
+    fn diagnose_nested_creation(parent: &Path) {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            || std::env::var("RUNNER_OS").as_deref() != Ok("Windows")
+        {
+            return;
+        }
+        for (label, sddl) in [
+            (
+                "administrator owner without owner-rights deny",
+                "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0",
+            ),
+            (
+                "administrator owner with inherit-only owner-rights deny",
+                "O:BAD:P(D;OICIIO;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0",
+            ),
+            (
+                "default owner with owner-rights deny",
+                "D:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0",
+            ),
+        ] {
+            let sddl: Vec<u16> = sddl.encode_utf16().collect();
+            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let converted = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    ptr::null_mut(),
+                )
+            };
+            if converted == 0 {
+                eprintln!(
+                    "nested preview ACL diagnostic {label}: descriptor conversion failed: {}",
+                    io::Error::last_os_error()
+                );
+                continue;
+            }
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            };
+            let path = parent.join(format!("diagnostic-{}", label.len()));
+            let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let created = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } != 0;
+            let error = (!created).then(io::Error::last_os_error);
+            unsafe {
+                LocalFree(descriptor.cast());
+            }
+            if created {
+                match std::fs::remove_dir(&path) {
+                    Ok(()) => {
+                        eprintln!("nested preview ACL diagnostic {label}: created and removed")
+                    }
+                    Err(error) => {
+                        eprintln!("nested preview ACL diagnostic {label}: cleanup failed: {error}")
+                    }
+                }
+            } else {
+                eprintln!("nested preview ACL diagnostic {label}: {}", error.unwrap());
+            }
+        }
+    }
+
     #[test]
     fn preview_directory_has_private_inheritable_acl_and_is_removed() {
         let parent = fixture();
@@ -204,7 +271,10 @@ mod tests {
         std::fs::create_dir(&control).expect("ordinary child creation in protected parent");
         std::fs::remove_dir(&control).unwrap();
         drop(guard);
-        let private = PrivateDirectory::create(parent.path()).unwrap();
+        let private = PrivateDirectory::create(parent.path()).unwrap_or_else(|error| {
+            diagnose_nested_creation(parent.path());
+            panic!("nested private preview creation failed: {error}")
+        });
         let path = private.path().to_owned();
         let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
