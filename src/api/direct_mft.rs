@@ -8278,24 +8278,33 @@ mod tests {
     #[test]
     fn observed_worker_advertises_weak_evidence_and_fails_missing_root() {
         let temp = tempfile::tempdir().unwrap();
-        let (sender, worker) = spawn_observed_scoped_mft(
+        let result = spawn_observed_scoped_mft(
             temp.path().join("missing"),
             64,
             1,
             100,
             std::time::Duration::from_millis(10),
-        )
-        .unwrap();
-        assert_eq!(
-            sender.startup_status().continuity,
-            DirectContinuity::Observed
         );
-        assert!(worker.join().unwrap().is_err());
-        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Failed);
-        assert_eq!(
-            sender.startup_status().continuity,
-            DirectContinuity::Observed
-        );
+        // Windows captures the root identity before admitting a worker. Other
+        // platforms can discover the missing root in the worker itself.
+        #[cfg(windows)]
+        {
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound));
+        }
+        #[cfg(not(windows))]
+        {
+            let (sender, worker) = result.unwrap();
+            assert_eq!(
+                sender.startup_status().continuity,
+                DirectContinuity::Observed
+            );
+            assert!(worker.join().unwrap().is_err());
+            assert_eq!(sender.startup_status().phase, DirectStartupPhase::Failed);
+            assert_eq!(
+                sender.startup_status().continuity,
+                DirectContinuity::Observed
+            );
+        }
     }
 
     #[test]
