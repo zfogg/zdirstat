@@ -6,6 +6,17 @@ use ntfs_mft::{MftError, MftFieldState, RawMftEntry, Volume};
 use super::{ntfs, *};
 
 #[cfg(windows)]
+fn require_windows_root_volume_binding() -> io::Result<()> {
+    // The native root and raw volume currently open independently. Serial and
+    // record IDs can be identical on cloned volumes, so they cannot prove
+    // that a drive remap did not substitute a different source.
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "NTFS root-to-volume identity cannot be verified",
+    ))
+}
+
+#[cfg(windows)]
 fn volume_for(root: &Path) -> Result<Volume, MftError> {
     use std::{
         ffi::OsString,
@@ -396,6 +407,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unproven_windows_root_volume_binding_fails_closed() {
+        assert_eq!(
+            require_windows_root_volume_binding().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
+    #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with an NTFS image"]
     fn scoped_index_reader_stays_pinned_after_source_path_replacement() {
         let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
@@ -642,6 +661,8 @@ pub(super) fn scan(
     worker_limit: usize,
     mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<ScanTree> {
+    #[cfg(windows)]
+    require_windows_root_volume_binding()?;
     let started = SystemTime::now();
     let root = absolute_root(root)?;
     if previous.is_some_and(|snapshot| snapshot.root().path != root) {
@@ -1330,6 +1351,8 @@ pub(super) fn scan_staged(
     staging_directory: &Path,
     mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<StagedScan> {
+    #[cfg(windows)]
+    require_windows_root_volume_binding()?;
     use crate::index::mft_staging::MftStage;
     use std::cell::Cell;
 

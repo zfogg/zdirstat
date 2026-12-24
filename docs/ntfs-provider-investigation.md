@@ -22,6 +22,10 @@ WinDirStat's source is
 GPL-3.0-or-later; no WinDirStat source is incorporated. A live MFT pass is not
 a snapshot: unverified continuity and incomplete metadata remain partial.
 
+The Windows raw-MFT provider currently falls back before scanning: the native
+root handle is not yet bound to the pinned raw volume strongly enough to rule
+out a drive remap to a cloned NTFS volume. Ordinary scans remain available.
+
 Issue [#68](https://github.com/zfogg/zdirstat/issues/68) proposes a fast
 whole-volume scanner. This document records the investigation and remaining
 integration constraints alongside the experimental provider.
