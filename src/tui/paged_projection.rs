@@ -74,6 +74,7 @@ pub struct PagedProjection {
     page_ids: BTreeSet<EntryId>,
     page_dirty: bool,
     metadata_dirty: bool,
+    limits: RevisionLimits,
 }
 
 impl PagedProjection {
@@ -118,6 +119,7 @@ impl PagedProjection {
             page_ids,
             page_dirty: false,
             metadata_dirty: false,
+            limits: RevisionLimits::default(),
         })
     }
 
@@ -299,6 +301,7 @@ impl PagedProjection {
         let tracked = self.tracked.clone();
         let dirty = self.page_dirty;
         let metadata_dirty = self.metadata_dirty;
+        let limits = self.limits;
         Ok(ProjectionTransaction {
             owner: self,
             revision,
@@ -309,9 +312,14 @@ impl PagedProjection {
             seen_roots: HashSet::new(),
             root_key_bytes: 0,
             seen_ids: HashSet::new(),
-            limits: RevisionLimits::default(),
+            limits,
             poisoned: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_delta_limit(&mut self, limit: usize) {
+        self.limits.deltas_per_root = limit;
     }
 }
 

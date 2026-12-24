@@ -2753,6 +2753,89 @@ pub(super) fn projection(
 mod semantic_fragment_tests {
     use super::{IssueFragment, valid_fragment_length};
 
+    #[tokio::test]
+    async fn oversized_revision_fences_identities_before_resnapshot() {
+        use super::*;
+        use std::{ops::ControlFlow, time::SystemTime};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let revision = index.commit_revision(&[update]).unwrap().unwrap();
+        let read = index.read().unwrap();
+        let directory = read.by_path(&root, &root).unwrap().unwrap();
+        let file = read.by_path(&root, &root.join("file")).unwrap().unwrap();
+        let id = file.entry.id;
+        let mut reducer = super::super::paged_projection::PagedProjection::new(
+            root.clone(),
+            revision,
+            directory.entry.id,
+            vec![file],
+            vec![directory],
+        )
+        .unwrap();
+        reducer.set_test_delta_limit(1);
+        let commit = crate::index::Commit {
+            revision: Revision(revision.0 + 1),
+            roots: vec![crate::index::RootDelta {
+                root,
+                entries: vec![
+                    crate::index::EntryDelta::Remove(id),
+                    crate::index::EntryDelta::Remove(EntryId(u64::MAX)),
+                ],
+                reference_at: SystemTime::UNIX_EPOCH,
+                completed_scan: None,
+                subtree_scans: Vec::new(),
+            }],
+        };
+        assert!(stage_commit(&mut reducer, &commit).is_err());
+        assert_eq!(reducer.revision(), revision);
+        assert!(reducer.verified_entry(id).is_some());
+
+        let mut view = PagedView {
+            connected: true,
+            ..PagedView::default()
+        };
+        let (updates, mut received) = watch::channel(view.clone());
+        let (acknowledge, mut acknowledgements) = watch::channel(None);
+        let gate = super::super::paged_proof::PagedProofGate::default();
+        let barrier = unresolved_barrier(
+            &mut view,
+            &mut reducer,
+            revision,
+            &updates,
+            &gate,
+            &mut acknowledgements,
+        );
+        let terminal = async {
+            received.changed().await.unwrap();
+            let pending = received.borrow_and_update().clone();
+            assert!(!pending.connected);
+            assert_eq!(pending.transition_revision, Some(revision));
+            assert!(
+                pending
+                    .identity_changes
+                    .iter()
+                    .any(|change| change.id == id && change.unresolved)
+            );
+            acknowledge
+                .send(Some((revision, pending.transition_epoch)))
+                .unwrap();
+        };
+        let (completed, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(barrier, terminal)
+        })
+        .await
+        .unwrap();
+        assert!(completed);
+        assert_eq!(reducer.revision(), revision);
+        assert!(reducer.verified_entry(id).is_none());
+        assert!(view.identity_changes.is_empty());
+    }
+
     #[test]
     fn slow_preview_page_survives_newer_frames_but_not_a_new_epoch() {
         use super::{preview_result_eligible, same_preview_epoch};
