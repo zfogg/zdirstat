@@ -22,7 +22,8 @@ pub(crate) fn error(error: &index::Error) -> (&'static str, Outcome) {
         index::Error::Scan(error) if error.kind() == std::io::ErrorKind::Interrupted => {
             ("cancelled", Outcome::Cancelled)
         }
-        index::Error::Invalid("candidate scan evidence unavailable") => {
+        index::Error::Invalid("candidate scan evidence unavailable")
+        | index::Error::Invalid("candidate root identity requires a complete scan") => {
             ("unavailable", Outcome::Error)
         }
         index::Error::Invalid(_) => ("invalid", Outcome::Error),

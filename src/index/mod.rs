@@ -43,6 +43,9 @@ use crate::{
     utils::batcher::{CommitPipeline, DriveResult, PushError},
 };
 
+pub(crate) const ROOT_IDENTITY_UNVERIFIED_ISSUE: &str =
+    "root identity changed; a complete scan is required";
+
 /// Global committed watermark. Zero represents the empty index.
 #[derive(
     Debug,
@@ -997,6 +1000,194 @@ mod staged_scan_tests {
     }
     use super::*;
     use std::{fs, ops::ControlFlow};
+
+    #[test]
+    fn root_replacement_invalidates_old_scan_evidence_in_database_and_replay() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("old.txt"), b"old").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let read = index.read().unwrap();
+        let revision = read.root_revision(&root).unwrap();
+        assert!(
+            read.completed_scan(&root)
+                .unwrap()
+                .unwrap()
+                .issues
+                .is_empty()
+        );
+        let original_object = read.by_path(&root, &root).unwrap().unwrap().entry.object;
+        drop(read);
+        let mut replacement = crate::scan::observe_file(&root).unwrap().0;
+        let mut object = replacement.object.unwrap();
+        object.file ^= 1;
+        replacement.object = Some(object);
+        let replacement = Change::Put {
+            observation: replacement,
+            coverage: Coverage::Unobserved,
+        };
+        let connection = rusqlite::Connection::open(&index.database).unwrap();
+        connection.execute_batch("CREATE TRIGGER fail_root_replacement BEFORE DELETE ON entries BEGIN SELECT RAISE(ABORT, 'injected replacement failure'); END;").unwrap();
+        assert!(
+            index
+                .commit_revision(&[Update::changes(
+                    root.clone(),
+                    revision,
+                    vec![replacement.clone()]
+                )])
+                .is_err()
+        );
+        connection
+            .execute_batch("DROP TRIGGER fail_root_replacement")
+            .unwrap();
+        let read = index.read().unwrap();
+        assert_eq!(read.root_revision(&root).unwrap(), revision);
+        assert_eq!(
+            read.by_path(&root, &root).unwrap().unwrap().entry.object,
+            original_object
+        );
+        assert!(
+            read.completed_scan(&root)
+                .unwrap()
+                .unwrap()
+                .issues
+                .is_empty()
+        );
+        drop(read);
+        let commit = index
+            .commit(&[
+                Update::changes(root.clone(), revision, Vec::new()),
+                Update::changes(root.clone(), revision, vec![replacement]),
+            ])
+            .unwrap()
+            .unwrap();
+        let report = commit.roots[0].completed_scan.as_ref().unwrap();
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|issue| issue.path == root && issue.message.contains("root identity changed"))
+        );
+        let read = index.read().unwrap();
+        assert_eq!(read.completed_scan(&root).unwrap().unwrap(), *report);
+        assert_eq!(
+            read.commits_after(revision, 10).unwrap(),
+            vec![commit.clone()]
+        );
+        assert!(
+            read.by_path(&root, &root.join("old.txt"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            crate::candidates::effective_index_issue_paths(&read, &root, &|| false),
+            Err(Error::Invalid(
+                "candidate root identity requires a complete scan"
+            ))
+        ));
+        drop(read);
+        let refresh = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[refresh]).unwrap();
+        let read = index.read().unwrap();
+        assert!(
+            read.completed_scan(&root)
+                .unwrap()
+                .unwrap()
+                .issues
+                .is_empty()
+        );
+        assert!(
+            crate::candidates::effective_index_issue_paths(&read, &root, &|| false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn removing_and_recreating_root_never_reuses_old_scan_evidence() {
+        for separate in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            fs::create_dir(&root).unwrap();
+            let root = dunce::canonicalize(root).unwrap();
+            let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+            let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+            index.commit_revision(&[scan]).unwrap();
+            let initial = index.read().unwrap().root_revision(&root).unwrap();
+            let at = SystemTime::now() + std::time::Duration::from_secs(1);
+            let mut observation = crate::scan::observe_file(&root).unwrap().0;
+            observation.observed_at = at + std::time::Duration::from_nanos(1);
+            let remove = Change::Remove {
+                path: root.clone(),
+                at,
+            };
+            let put = Change::Put {
+                observation,
+                coverage: Coverage::Unobserved,
+            };
+            let revision = if separate {
+                index
+                    .commit_revision(&[Update::changes(
+                        root.clone(),
+                        initial,
+                        vec![remove.clone()],
+                    )])
+                    .unwrap()
+                    .unwrap();
+                let read = index.read().unwrap();
+                assert!(
+                    read.completed_scan(&root)
+                        .unwrap()
+                        .unwrap()
+                        .issues
+                        .iter()
+                        .any(|issue| issue.path == root)
+                );
+                read.root_revision(&root).unwrap()
+            } else {
+                initial
+            };
+            let changes = if separate {
+                vec![put]
+            } else {
+                vec![remove, put]
+            };
+            index
+                .commit_revision(&[Update::changes(root.clone(), revision, changes)])
+                .unwrap()
+                .unwrap();
+            let read = index.read().unwrap();
+            assert!(
+                read.completed_scan(&root)
+                    .unwrap()
+                    .unwrap()
+                    .issues
+                    .iter()
+                    .any(|issue| issue.path == root)
+            );
+            assert!(matches!(
+                crate::candidates::effective_index_issue_paths(&read, &root, &|| false),
+                Err(Error::Invalid(
+                    "candidate root identity requires a complete scan"
+                ))
+            ));
+            for commit in read.commits_after(initial, 10).unwrap() {
+                assert!(
+                    commit.roots[0]
+                        .completed_scan
+                        .as_ref()
+                        .unwrap()
+                        .issues
+                        .iter()
+                        .any(|issue| issue.path == root)
+                );
+            }
+        }
+    }
 
     #[test]
     #[ignore = "extensive"]

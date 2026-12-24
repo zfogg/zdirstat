@@ -1781,7 +1781,8 @@ async fn candidate_session_start(
                 Ok(None) => Err(Failure::MissingRoot),
                 Err(
                     index::Error::LimitExceeded { .. }
-                    | index::Error::Invalid("candidate scan evidence unavailable"),
+                    | index::Error::Invalid("candidate scan evidence unavailable")
+                    | index::Error::Invalid("candidate root identity requires a complete scan"),
                 ) => Err(Failure::CandidateEvidenceUnavailable),
                 Err(error) => Err(error.into()),
             }
@@ -4298,6 +4299,48 @@ mod tests {
     use super::*;
     use std::{path::Path, thread};
     use tokio::sync::{Notify, oneshot};
+
+    #[tokio::test]
+    async fn candidate_session_rejects_replaced_root_until_a_full_scan() {
+        use crate::index::{Change, Update};
+        use crate::snapshot::Coverage;
+        use std::ops::ControlFlow;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let mut observation = crate::scan::observe_file(&root).unwrap().0;
+        observation.object.as_mut().unwrap().file ^= 1;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        let watermark = index.read().unwrap().watermark();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let error = client
+            .candidate_session_start(&crate::api::CandidateSessionStart {
+                root,
+                watermark,
+                rules: crate::api::CandidateRules::default(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::api::Error::Response { status: 422, ref code, .. } if code == "candidate_evidence_unavailable")
+        );
+        api.stop();
+    }
 
     #[cfg(windows)]
     #[tokio::test]

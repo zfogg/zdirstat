@@ -931,6 +931,9 @@ impl<'a> Writer<'a> {
         self.refresh_paths.extend(next.refresh_paths);
         self.incremental |= next.incremental;
         self.initial_finished |= next.initial_finished;
+        if next.scan.is_some() {
+            self.scan = next.scan;
+        }
     }
 
     fn check_path(root: &Path, path: &Path) -> Result<PathBuf, Error> {
@@ -1095,8 +1098,37 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn invalidate_root_scan(&mut self, at: Stamp) -> Result<(), Error> {
+        // Replace the previous object's report in the same revision, so
+        // candidates and replay clients receive explicit incomplete evidence.
+        let time = at.decode()?;
+        let scan = Scan::new(
+            crate::snapshot::SnapshotTimes {
+                started_at: time,
+                finished_at: time,
+                reference_at: time,
+            },
+            &[crate::snapshot::ScanIssue {
+                path: self.root.decode()?,
+                kind: std::io::ErrorKind::Other,
+                message: ROOT_IDENTITY_UNVERIFIED_ISSUE.into(),
+            }],
+        );
+        DeleteRootSubtreeScans::builder()
+            .root(&self.root.0)
+            .build()
+            .execute(self.db)?;
+        UpdateRootScan::builder()
+            .path(&self.root.0)
+            .scan(Some(&encode_payload("scan report", &scan)?))
+            .build()
+            .execute(self.db)?;
+        self.scan = Some(scan);
+        Ok(())
+    }
+
     fn note_replacement(
-        &self,
+        &mut self,
         path: &NativePath,
         previous: Option<&Record>,
         metadata: &Metadata,
@@ -1114,6 +1146,13 @@ impl<'a> Writer<'a> {
         let recreated = old.is_none()
             && metadata.kind == EntryKind::Directory
             && self.incarnation(path)?.is_some();
+        if *path == self.root
+            && (recreated
+                || old
+                    .is_some_and(|old| old.kind != metadata.kind || old.object != metadata.object))
+        {
+            self.invalidate_root_scan(at)?;
+        }
         if replacement || recreated {
             self.record_incarnation(path, at)?;
         }
@@ -1198,6 +1237,9 @@ impl<'a> Writer<'a> {
         self.stamp(&key, at)?;
         self.record_incarnation(&key, at)?;
         if let Some(record) = self.get(path)? {
+            if key == self.root {
+                self.invalidate_root_scan(at)?;
+            }
             self.visit_subtree(record.id, |writer, descendant| {
                 writer.stamp(&descendant.path, at)?;
                 writer.delete(descendant)?;
