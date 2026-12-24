@@ -725,8 +725,10 @@ pub(super) fn open_existing(
     args: &ArgMatches,
     requested: &Path,
     mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Snapshot, FrameError> {
-    let (tracker, _animation) = loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
+    let (tracker, _animation) =
+        loading_with_cancellation(args, zdirstat::loading::LoadingKind::RemoteIndex, cancelled);
     let client = client(config, args)?;
     let path = crate::local_input::expand_home(requested)?;
     let root = std::path::absolute(path)?;
@@ -742,20 +744,22 @@ pub(super) fn open_existing(
         tracker.update(zdirstat::loading::LoadingKind::RemoteMftDirectory, 0, None);
         if let Some(publish) = preview.as_deref_mut() {
             return runtime()?
-                .block_on(api::direct_snapshot::load_existing_with_preview(
-                    &client,
-                    &direct_root,
+                .block_on(api::source::cancel_remote(
                     tracker.as_ref(),
-                    publish,
-                ))
+                    api::direct_snapshot::load_existing_with_preview(
+                        &client,
+                        &direct_root,
+                        tracker.as_ref(),
+                        publish,
+                    ),
+                ))?
                 .map_err(|error| connect_error(&client, error).into());
         }
         return runtime()?
-            .block_on(api::direct_snapshot::load_existing(
-                &client,
-                &direct_root,
+            .block_on(api::source::cancel_remote(
                 tracker.as_ref(),
-            ))
+                api::direct_snapshot::load_existing(&client, &direct_root, tracker.as_ref()),
+            ))?
             .map_err(|error| connect_error(&client, error).into());
     }
     if let Some(preview) = preview.as_deref_mut() {
@@ -774,7 +778,11 @@ pub(super) fn open_existing(
             Ok(snapshot) => return Ok(snapshot),
             // A server may not support the paged protocol. Before displaying
             // any preview, retain the existing snapshot compatibility path.
-            Err(_) if !published => {}
+            Err(error)
+                if !published
+                    && !error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) => {}
             Err(error) => return Err(error),
         }
     }
@@ -789,7 +797,10 @@ pub(super) fn open_existing(
     // An exact indexed root can be read directly, including from older
     // servers that do not expose a status or directory-discovery endpoint.
     // Subdirectories and oversized roots continue through scoped lookup.
-    match runtime.block_on(client.snapshot_with_progress(&root, &download)) {
+    match runtime.block_on(api::source::cancel_remote(
+        tracker.as_ref(),
+        client.snapshot_with_progress(&root, &download),
+    ))? {
         Ok(response) if response.snapshot.is_some() => {
             let snapshot = response.snapshot.unwrap().into_snapshot()?;
             if dunce::simplified(&snapshot.root().path) != dunce::simplified(&root)
@@ -817,9 +828,13 @@ pub(super) fn open_existing(
         }) => {}
         Err(error) => return Err(error.into()),
     }
-    let resolve =
-        || runtime.block_on(client.existing_index_directory(&root, &canonical, true, true));
-    let mut initial = match resolve() {
+    let resolve = || {
+        runtime.block_on(api::source::cancel_remote(
+            tracker.as_ref(),
+            client.existing_index_directory(&root, &canonical, true, true),
+        ))
+    };
+    let mut initial = match resolve()? {
         Ok(initial) => initial,
         // Legacy servers without directory paging can still serve a root snapshot.
         Err(api::Error::Response { status: 404, .. }) => None,
@@ -840,7 +855,14 @@ pub(super) fn open_existing(
             });
             match result {
                 Ok(snapshot) => return Ok(snapshot),
-                Err(_) if !published => break,
+                Err(error)
+                    if !published
+                        && !error
+                            .downcast_ref::<io::Error>()
+                            .is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) =>
+                {
+                    break;
+                }
                 Err(error)
                     if error
                         .downcast_ref::<api::Error>()
@@ -854,7 +876,7 @@ pub(super) fn open_existing(
                         )
                         .into());
                     }
-                    initial = resolve()?;
+                    initial = resolve()??;
                     if attempt == 2 {
                         // Keep the existing bounded snapshot fallback for a
                         // busy service after discarding every stale preview.
@@ -888,12 +910,15 @@ pub(super) fn open_existing(
             0,
             Some(selected.directory.descendants.files),
         );
-        let response = runtime.block_on(client.scoped_snapshot_at_with_progress(
-            &selected.source.path,
-            &selected.directory.path,
-            Some(selected.revision),
-            &download,
-        ));
+        let response = runtime.block_on(api::source::cancel_remote(
+            tracker.as_ref(),
+            client.scoped_snapshot_at_with_progress(
+                &selected.source.path,
+                &selected.directory.path,
+                Some(selected.revision),
+                &download,
+            ),
+        ))?;
         match response {
             Ok(response) if response.watermark != selected.revision => {}
             Ok(response) => return finish_scoped_snapshot(response, selected, &tracker),
@@ -905,12 +930,15 @@ pub(super) fn open_existing(
             // Keep existing reads available on a busy service. The count
             // from the older revision is no longer reliable.
             tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
-            match runtime.block_on(client.scoped_snapshot_at_with_progress(
-                &selected.source.path,
-                &selected.directory.path,
-                None,
-                &download,
-            )) {
+            match runtime.block_on(api::source::cancel_remote(
+                tracker.as_ref(),
+                client.scoped_snapshot_at_with_progress(
+                    &selected.source.path,
+                    &selected.directory.path,
+                    None,
+                    &download,
+                ),
+            ))? {
                 Ok(response) => return finish_scoped_snapshot(response, selected, &tracker),
                 Err(api::Error::Response { status: 404, .. }) => break,
                 Err(error) => {
@@ -918,7 +946,7 @@ pub(super) fn open_existing(
                 }
             }
         }
-        initial = resolve()?;
+        initial = resolve()??;
     }
     tracker.update(zdirstat::loading::LoadingKind::RemoteIndex, 0, None);
     let (source_root, source_canonical) = initial.as_ref().map_or_else(
@@ -1058,31 +1086,27 @@ pub(super) fn open_server_refreshed(
     args: &ArgMatches,
     requested: &Path,
     mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<Snapshot, FrameError> {
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = fs::canonicalize(&root).unwrap_or(root);
     let client = client(config, args)?;
-    let tracker = Arc::new(zdirstat::loading::LoadingTracker::new(
+    let (tracker, _animation) = loading_with_cancellation(
+        args,
         zdirstat::loading::LoadingKind::RemoteIndex,
-    ));
-    let unicode = args
-        .get_one::<String>("glyphs")
-        .is_none_or(|glyphs| glyphs != "ascii");
-    let _animation = zdirstat::loading::TerminalLoading::start(tracker.clone(), true, unicode);
+        cancellation,
+    );
     if direct_service_supports(&client, &canonical) {
         let direct = if let Some(publish) = preview.as_deref_mut() {
-            runtime()?.block_on(api::load_fresh_direct_with_preview(
-                &client,
-                &canonical,
+            runtime()?.block_on(api::source::cancel_remote(
                 tracker.as_ref(),
-                publish,
-            ))
+                api::load_fresh_direct_with_preview(&client, &canonical, tracker.as_ref(), publish),
+            ))?
         } else {
-            runtime()?.block_on(api::load_fresh_direct(
-                &client,
-                &canonical,
+            runtime()?.block_on(api::source::cancel_remote(
                 tracker.as_ref(),
-            ))
+                api::load_fresh_direct(&client, &canonical, tracker.as_ref()),
+            ))?
         };
         match direct {
             Ok(snapshot) => return require_refreshed_entries(snapshot),
@@ -1094,7 +1118,10 @@ pub(super) fn open_server_refreshed(
                 // A failed direct candidate may have been replaced by a walk
                 // worker. Only a configured walk root authorizes a retry.
                 if runtime()?
-                    .block_on(client.configured_refresh_scope(&canonical))?
+                    .block_on(api::source::cancel_remote(
+                        tracker.as_ref(),
+                        client.configured_refresh_scope(&canonical),
+                    ))??
                     .is_none()
                 {
                     return Err(format!("direct MFT refresh {}: {error}", client.endpoint()).into());
@@ -1107,13 +1134,16 @@ pub(super) fn open_server_refreshed(
         }
     }
     let (refresh_root, scope) = runtime()?
-        .block_on(client.configured_refresh_scope(&canonical))?
+        .block_on(api::source::cancel_remote(
+            tracker.as_ref(),
+            client.configured_refresh_scope(&canonical),
+        ))??
         .ok_or("requested directory is outside the service's configured refresh roots")?;
     let cancelled = tokio::sync::Notify::new();
     let directory = Arc::new(std::sync::Mutex::new(api::PreviewBrowse::default()));
     let mut preview_epoch = None;
     let snapshot = runtime()?
-        .block_on(async { tokio::select! {
+        .block_on(api::source::cancel_remote(tracker.as_ref(), async { tokio::select! {
         result = api::stream_forced_refresh_browsing(
             &client,
             &refresh_root,
@@ -1175,7 +1205,7 @@ pub(super) fn open_server_refreshed(
             },
         ) => result,
         _ = cancelled.notified() => Err("refresh preview cancelled".into()),
-        }})
+        }}))?
         .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;
     let snapshot = match snapshot {
         api::ForcedRefreshResult::Snapshot { snapshot, .. } => snapshot,

@@ -84,6 +84,9 @@ For an interactive local scan or indexed read, Ctrl+C restores the terminal and
 cooperatively cancels the work, allowing private preview state to close before
 exit. Cancellation can wait for a filesystem operation already in progress.
 Forced process termination can still leave temporary files behind.
+Interactive remote indexed reads also close pending client requests on Ctrl+C.
+If a forced refresh was already admitted, the service may continue that scan
+after the client exits.
 Interactive server `--refresh-index` reads show only the new scan's provisional
 results, including bounded directory-page previews for large scans. A refresh
 whose final result exceeds the CLI snapshot limit still needs the TUI's paged

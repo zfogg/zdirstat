@@ -1118,9 +1118,11 @@ fn dispatch(
         | ScanMode::ServerRefresh
         | ScanMode::LocalScan => {
             let cooperative_cancel = show_cli_preview
-                && (mode == ScanMode::LocalExisting
-                    || (mode == ScanMode::LocalScan
-                        && local_input::expand_home(root).is_ok_and(|path| path.is_dir())));
+                && (matches!(
+                    mode,
+                    ScanMode::LocalExisting | ScanMode::ServerExisting | ScanMode::ServerRefresh
+                ) || (mode == ScanMode::LocalScan
+                    && local_input::expand_home(root).is_ok_and(|path| path.is_dir())));
             let preview = show_cli_preview
                 .then(|| {
                     cli_preview::CliPreview::new(
@@ -1157,6 +1159,7 @@ fn dispatch(
                             options,
                             root,
                             Some(&mut publish),
+                            Some(cancellation.clone()),
                         )
                     } else if mode == ScanMode::ServerExisting {
                         api_cli::open_existing(
@@ -1164,6 +1167,7 @@ fn dispatch(
                             options,
                             root,
                             Some(&mut publish),
+                            Some(cancellation.clone()),
                         )
                     } else if mode == ScanMode::LocalExisting {
                         api_cli::open_local_existing_with_preview(
@@ -1201,12 +1205,14 @@ fn dispatch(
                         options,
                         root,
                         None,
+                        None,
                     )
                 } else if mode == ScanMode::ServerExisting {
                     api_cli::open_existing(
                         config.as_ref().expect("indexed config"),
                         options,
                         root,
+                        None,
                         None,
                     )
                 } else if mode == ScanMode::LocalExisting {

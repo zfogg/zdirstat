@@ -28,6 +28,32 @@ fn retry_canonical_root(error: &Error) -> bool {
         if *status == 404 || code == "invalid_request")
 }
 
+/// Drop an in-flight request when its consumer no longer needs the result.
+pub async fn cancel_remote<T>(
+    progress: &dyn LoadingReporter,
+    future: impl Future<Output = T>,
+) -> io::Result<T> {
+    tokio::pin!(future);
+    loop {
+        if progress.is_cancelled() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "remote index loading cancelled",
+            ));
+        }
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {},
+            result = &mut future => {
+                if progress.is_cancelled() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "remote index loading cancelled"));
+                }
+                return Ok(result);
+            },
+        }
+    }
+}
+
 impl SnapshotSource for RemoteIndexSource {
     fn load(
         &mut self,
@@ -73,23 +99,32 @@ impl RemoteIndexSource {
                 watermark: None,
             };
             let mut selected = self.requested.clone();
-            let mut first_page = runtime.block_on(self.client.directory(&first(&selected)));
+            let mut first_page = runtime.block_on(cancel_remote(
+                progress,
+                self.client.directory(&first(&selected)),
+            ))?;
             if first_page.as_ref().is_err_and(retry_canonical_root)
                 && self.canonical != self.requested
             {
                 selected = self.canonical.clone();
-                first_page = runtime.block_on(self.client.directory(&first(&selected)));
+                first_page = runtime.block_on(cancel_remote(
+                    progress,
+                    self.client.directory(&first(&selected)),
+                ))?;
             }
             match first_page {
-                Ok(page) => Some(runtime.block_on(stream_remote_index(
-                    &self.client,
-                    &selected,
-                    &selected,
-                    None,
-                    page,
+                Ok(page) => Some(runtime.block_on(cancel_remote(
                     progress,
-                    publish,
-                ))?),
+                    stream_remote_index(
+                        &self.client,
+                        &selected,
+                        &selected,
+                        None,
+                        page,
+                        progress,
+                        publish,
+                    ),
+                ))??),
                 // Older servers may not implement directory paging. Preserve the
                 // existing bounded snapshot download for that compatibility path.
                 Err(Error::Response { status: 404, .. }) => None,
@@ -98,7 +133,7 @@ impl RemoteIndexSource {
         } else {
             None
         };
-        let response = runtime.block_on(async {
+        let response = runtime.block_on(cancel_remote(progress, async {
             match self
                 .client
                 .snapshot_with_progress(&self.requested, &download)
@@ -111,7 +146,7 @@ impl RemoteIndexSource {
                 }
                 result => result,
             }
-        })?;
+        }))??;
         if expected.is_some_and(|revision| revision != response.watermark) {
             return Err(io::Error::other("remote index changed while loading; retry").into());
         }
@@ -169,19 +204,23 @@ impl RemoteIndexSource {
             limit: super::MAX_QUERY_PAGE,
             watermark: Some(selected.revision),
         };
-        let first = runtime.block_on(self.client.directory(&request))?;
+        let first =
+            runtime.block_on(cancel_remote(progress, self.client.directory(&request)))??;
         if first.watermark != selected.revision {
             return Err(io::Error::other("remote index changed while loading; retry").into());
         }
-        let revision = runtime.block_on(stream_remote_index(
-            &self.client,
-            root,
-            scope,
-            Some(selected.directory.id),
-            first,
+        let revision = runtime.block_on(cancel_remote(
             progress,
-            publish,
-        ))?;
+            stream_remote_index(
+                &self.client,
+                root,
+                scope,
+                Some(selected.directory.id),
+                first,
+                progress,
+                publish,
+            ),
+        ))??;
         let download = |completed, total| {
             progress.set_progress(LoadingProgress {
                 kind: LoadingKind::RemoteIndexBytes,
@@ -189,12 +228,11 @@ impl RemoteIndexSource {
                 total,
             });
         };
-        let response = runtime.block_on(self.client.scoped_snapshot_at_with_progress(
-            root,
-            scope,
-            Some(revision),
-            &download,
-        ))?;
+        let response = runtime.block_on(cancel_remote(
+            progress,
+            self.client
+                .scoped_snapshot_at_with_progress(root, scope, Some(revision), &download),
+        ))??;
         if response.watermark != revision {
             return Err(io::Error::other("remote index changed while loading; retry").into());
         }
@@ -2134,5 +2172,66 @@ mod direct_page_tests {
         );
         assert!(api.detach_direct(&root).unwrap());
         worker.join().unwrap().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn cancellation_drops_an_inflight_request() {
+        struct OnDrop(Arc<AtomicBool>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let tracker = crate::loading::LoadingTracker::with_cancellation(
+            LoadingKind::RemoteIndex,
+            cancelled.clone(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let guard = OnDrop(dropped.clone());
+            let request = async move {
+                let _guard = guard;
+                std::future::pending::<()>().await
+            };
+            let signal = async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                cancelled.store(true, Ordering::Release);
+            };
+            let (result, ()) = tokio::join!(cancel_remote(&tracker, request), signal);
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        });
+        assert!(dropped.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn cancellation_wins_when_request_completes_at_the_same_time() {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let tracker = crate::loading::LoadingTracker::with_cancellation(
+            LoadingKind::RemoteIndex,
+            cancelled.clone(),
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = runtime.block_on(cancel_remote(&tracker, async {
+            cancelled.store(true, Ordering::Release);
+            1
+        }));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
     }
 }

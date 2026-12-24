@@ -80,6 +80,7 @@ def main():
         proxy = None
         terminal = None
         change_on_snapshot = threading.Event()
+        snapshot_pending = threading.Event()
         try:
             lines = queue.Queue()
 
@@ -133,6 +134,7 @@ def main():
                 def forward(self):
                     body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
                     if self.path in ("/v1/snapshot", "/v1/scoped-snapshot"):
+                        snapshot_pending.set()
                         time.sleep(1)
                         if change_on_snapshot.is_set() and self.path == (
                             "/v1/scoped-snapshot" if scoped else "/v1/snapshot"
@@ -199,6 +201,7 @@ def main():
             ]
             environment = {**os.environ, "TERM": "xterm-256color"}
             for interrupt in (False, True):
+                snapshot_pending.clear()
                 terminal = spawn_terminal(command, environment)
                 events = queue.Queue()
                 threading.Thread(
@@ -208,6 +211,10 @@ def main():
                 if "\x1b[?1049h" not in output:
                     raise RuntimeError(f"preview did not open: {output!r}")
                 if interrupt:
+                    if not snapshot_pending.wait(timeout=10):
+                        raise RuntimeError(
+                            "no snapshot request was pending at interruption"
+                        )
                     if os.name == "nt":
                         terminal.sendintr()
                     else:
