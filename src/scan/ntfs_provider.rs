@@ -501,6 +501,7 @@ impl PinnedScopedIndex {
 #[allow(dead_code)]
 pub(crate) struct PinnedScopedIndex {
     root: PathBuf,
+    retained_root: std::fs::File,
     object: ObjectId,
     reference: u64,
     record_capacity: u64,
@@ -541,7 +542,8 @@ impl PinnedScopedIndex {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         let root = dunce::canonicalize(root)?;
-        let (observation, _) = native::observe(&root)?;
+        let retained_root = native::open_mft_root(&root)?;
+        let (observation, _) = native::observe_mft_root(&root, &retained_root)?;
         if observation.kind != EntryKind::Directory {
             return Err(io::Error::other("NTFS scan root is not a directory"));
         }
@@ -549,6 +551,8 @@ impl PinnedScopedIndex {
             .object
             .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
         let volume = volume_for(&root).map_err(io::Error::other)?;
+        verify_windows_root_volume(&volume, &retained_root, object)?;
+        verify_windows_root_path(&retained_root, &root, object)?;
         let pinned = volume.pinned_source().map_err(io::Error::other)?;
         let raw = volume.raw_mft().map_err(io::Error::other)?;
         let record = (object.file as u64) & 0x0000_ffff_ffff_ffff;
@@ -560,6 +564,7 @@ impl PinnedScopedIndex {
             .get();
         let source = Self {
             root,
+            retained_root,
             object,
             reference,
             record_capacity: raw.record_count(),
@@ -585,6 +590,8 @@ impl PinnedScopedIndex {
 
     pub(crate) fn open_verified_volume(&self) -> io::Result<Volume> {
         let volume = self.pinned.open().map_err(io::Error::other)?;
+        verify_windows_root_volume(&volume, &self.retained_root, self.object)?;
+        verify_windows_root_path(&self.retained_root, &self.root, self.object)?;
         let raw = volume.raw_mft().map_err(io::Error::other)?;
         self.verify_pinned_root(&raw)?;
         drop(raw);
@@ -593,6 +600,7 @@ impl PinnedScopedIndex {
 
     /// `raw` must be created from this source's pinned volume.
     pub(crate) fn verify_pinned_root(&self, raw: &ntfs_mft::RawMft<'_>) -> io::Result<()> {
+        verify_windows_root_path(&self.retained_root, &self.root, self.object)?;
         let record = (self.object.file as u64) & 0x0000_ffff_ffff_ffff;
         let entry = raw
             .read_record(record)
@@ -1601,6 +1609,9 @@ mod tests {
             alias.push(first_device.clone()).unwrap();
             assert_eq!(query_dos_device(&name).unwrap(), Some(first_device.clone()));
             verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
+            let mut scoped = PinnedScopedIndex::open(&first_path).unwrap();
+            scoped.root = alias_path.clone();
+            scoped.open_verified_volume().unwrap();
             alias.remove_last().unwrap();
             assert!(query_dos_device(&name).unwrap().is_none());
             alias.push(second_device.clone()).unwrap();
@@ -1614,6 +1625,7 @@ mod tests {
                 Some(first_object)
             );
             assert!(alias_path.join("second-only.txt").exists());
+            assert!(scoped.open_verified_volume().is_err());
             assert_eq!(
                 verify_windows_root_path(&first_root, &alias_path, first_object)
                     .unwrap_err()
