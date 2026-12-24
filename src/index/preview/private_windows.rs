@@ -174,12 +174,13 @@ mod tests {
         FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, WRITE_DAC,
     };
 
-    fn fixture() -> tempfile::TempDir {
+    fn fixture() -> PrivateDirectory {
         let base = default_parent().unwrap();
-        tempfile::Builder::new()
-            .prefix("zdirstat-acl-test-")
-            .tempdir_in(base)
-            .unwrap()
+        // A TempDir created by an elevated runner is owned by its ordinary
+        // user SID. That SID must not be trusted for privileged previews.
+        // Create the fixture with the same protected owner and ACL as the
+        // production preview parent instead.
+        PrivateDirectory::create(&base).unwrap()
     }
 
     #[test]
