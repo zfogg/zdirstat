@@ -238,6 +238,45 @@ mod tests {
                 validation.as_ref().map(|_| ())
             );
             drop(validation);
+            let name: Vec<u16> = probe.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            // SAFETY: name is terminated and descriptor is a writable out pointer.
+            let status = unsafe {
+                GetNamedSecurityInfoW(
+                    name.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut descriptor,
+                )
+            };
+            assert_eq!(status, 0);
+            let mut text = ptr::null_mut();
+            let mut length = 0u32;
+            // SAFETY: descriptor is live and the output pointers are writable.
+            let converted = unsafe {
+                ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                    descriptor,
+                    SDDL_REVISION_1,
+                    DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
+                    &mut text,
+                    &mut length,
+                )
+            };
+            assert_ne!(converted, 0);
+            // SAFETY: Windows returned a string containing length UTF-16 units.
+            let inherited_sddl = String::from_utf16_lossy(unsafe {
+                std::slice::from_raw_parts(text, length as usize)
+            });
+            eprintln!("nested preview inherited security: {inherited_sddl}");
+            // SAFETY: both allocations were returned by Windows security APIs.
+            unsafe {
+                LocalFree(text.cast());
+                LocalFree(descriptor.cast());
+            }
             std::fs::remove_dir(&probe).unwrap();
         }
         if crate::util::elevation::is_elevated().unwrap() {
