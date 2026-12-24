@@ -20,10 +20,10 @@ use crate::{
 use super::direct_totals::DirectReadTotals;
 
 fn index_error(error: api::Error) -> index::Error {
-    let kind = if matches!(error, api::Error::Cancelled) {
-        io::ErrorKind::Interrupted
-    } else {
-        io::ErrorKind::Other
+    let kind = match &error {
+        api::Error::Cancelled => io::ErrorKind::Interrupted,
+        api::Error::Transport(error) => error.kind(),
+        _ => io::ErrorKind::Other,
     };
     index::Error::Scan(io::Error::new(kind, error))
 }
@@ -183,37 +183,43 @@ impl<R: DirectoryReplay> MapDirectorySource for DirectMapSource<'_, R> {
     }
 }
 
-/// Limits and geometry for a local direct-MFT map.
+/// Limits and geometry for a direct-MFT map.
 pub struct DirectMapOptions {
     pub metric: ByteMetric,
     pub bounds: LayoutRect,
     pub limits: StagedTreeLimits,
 }
 
-struct LocalProgress<'a>(&'a dyn LoadingReporter);
-impl LoadingReporter for LocalProgress<'_> {
+struct MapProgress<'a> {
+    reporter: &'a dyn LoadingReporter,
+    local: bool,
+}
+impl LoadingReporter for MapProgress<'_> {
     fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
+        self.reporter.is_cancelled()
     }
     fn set_progress(&self, mut progress: LoadingProgress) {
-        progress.kind = match progress.kind {
-            LoadingKind::RemoteMftRoot => LoadingKind::LocalMftRoot,
-            LoadingKind::RemoteMftDirectory => LoadingKind::LocalMftDirectory,
-            other => other,
-        };
-        self.0.set_progress(progress);
+        if self.local {
+            progress.kind = match progress.kind {
+                LoadingKind::RemoteMftRoot => LoadingKind::LocalMftRoot,
+                LoadingKind::RemoteMftDirectory => LoadingKind::LocalMftDirectory,
+                other => other,
+            };
+        }
+        self.reporter.set_progress(progress);
     }
     fn set_total(&self, total: u64) {
-        self.0.set_total(total);
+        self.reporter.set_total(total);
     }
     fn advance(&self, count: u64) {
-        self.0.advance(count);
+        self.reporter.advance(count);
     }
     // Traversal finishing does not mean layout has finished.
     fn finish(&self) {}
 }
 
-/// Build a provisional map directly from local MFT pages without a full snapshot.
+/// Build a provisional map from direct MFT pages without a full snapshot.
+/// Remote clients use an anonymous, 256 MiB bounded SQLite staging database.
 /// This must run outside a Tokio runtime and does not assert live-volume continuity.
 pub fn layout_direct_existing(
     client: &api::Client,
@@ -225,10 +231,11 @@ pub fn layout_direct_existing(
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err("direct map must run outside an async runtime".into());
     }
-    if client.direct_stage_directory().is_none() {
-        return Err("local MFT staging directory is unavailable".into());
-    }
-    let reporter = LocalProgress(progress);
+    let local = client.direct_stage_directory().is_some();
+    let reporter = MapProgress {
+        reporter: progress,
+        local,
+    };
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -237,9 +244,20 @@ pub fn layout_direct_existing(
         &reporter,
     ))?;
     let totals = DirectReadTotals::with_hardlink_settlement(&handle);
-    runtime.block_on(api::direct_snapshot::visit_existing_observed(
-        client, requested, &reporter, &totals,
-    ))?;
+    runtime
+        .block_on(api::direct_snapshot::visit_existing_observed(
+            client, requested, &reporter, &totals,
+        ))
+        .map_err(|error| match error {
+            api::Error::Transport(ref source)
+                if !local && source.kind() == io::ErrorKind::StorageFull =>
+            {
+                api::Error::Protocol(
+                    "remote direct MFT staging exceeded its 256 MiB database limit".into(),
+                )
+            }
+            other => other,
+        })?;
     let generation = totals.settled_generation()?;
     let unknown = ByteSizes {
         apparent: Bytes::Unknown,
@@ -269,21 +287,32 @@ pub fn layout_direct_existing(
     let cancel = || progress.is_cancelled();
     let root = totals.project_settled_entry(&raw_root, generation, &cancel)?;
     let source = DirectMapSource::new(&totals, handle.clone(), client, &runtime)?;
-    let layout = treemap.layout_source_tree(
-        SourceDirectory {
-            directory: root,
-            reference_at: SystemTime::now(),
-            source: &source,
-            max_children: options.limits.max_children,
-        },
-        LayoutRequest {
-            root: handle.id,
-            metric: options.metric,
-            bounds: options.bounds,
-        },
-        options.limits.max_retained,
-        &cancel,
-    )?;
+    let layout = treemap
+        .layout_source_tree(
+            SourceDirectory {
+                directory: root,
+                reference_at: SystemTime::now(),
+                source: &source,
+                max_children: options.limits.max_children,
+            },
+            LayoutRequest {
+                root: handle.id,
+                metric: options.metric,
+                bounds: options.bounds,
+            },
+            options.limits.max_retained,
+            &cancel,
+        )
+        .map_err(|error| match error {
+            index::Error::Scan(ref source)
+                if !local && source.kind() == io::ErrorKind::StorageFull =>
+            {
+                index::Error::Invalid(
+                    "remote direct MFT staging exceeded its 256 MiB database limit",
+                )
+            }
+            other => other,
+        })?;
     runtime.block_on(cancellable(
         &cancel,
         client.verify_direct_mft_root(&handle.root, &handle.instance),
@@ -634,6 +663,65 @@ mod tests {
         );
         assert_eq!(layout.unknown_count, None);
         assert!(pages.load(Ordering::Acquire) >= 3);
+        let remote_client = api::Client::in_process(api.clone());
+        let remote_tracker = crate::loading::LoadingTracker::new(LoadingKind::RemoteMftRoot);
+        let remote = layout_direct_existing(
+            &remote_client,
+            &root,
+            &Treemap::with_minimum_footprint(1, 1),
+            make_options(),
+            &remote_tracker,
+        )
+        .unwrap();
+        assert_eq!(
+            remote.entries[&EntryId(2)].entry.subtree_bytes.apparent,
+            Bytes::Partial(10)
+        );
+        let (address_tx, address_rx) = std::sync::mpsc::sync_channel(1);
+        let (stop, shutdown) = tokio::sync::oneshot::channel();
+        let server_api = api.clone();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let listener = api::ListenerConfig {
+                    port: 0,
+                    ..Default::default()
+                }
+                .bind(server_api)
+                .await
+                .unwrap();
+                let address = *listener
+                    .addresses()
+                    .iter()
+                    .find(|address| address.is_ipv4())
+                    .unwrap();
+                address_tx.send(address).unwrap();
+                listener
+                    .serve(async {
+                        let _ = shutdown.await;
+                    })
+                    .await
+                    .unwrap();
+            });
+        });
+        let address = address_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let network_client = api::Client::new(&format!("http://{address}"), None, None).unwrap();
+        let network_tracker = crate::loading::LoadingTracker::new(LoadingKind::RemoteMftRoot);
+        let network = layout_direct_existing(
+            &network_client,
+            &root,
+            &Treemap::with_minimum_footprint(1, 1),
+            make_options(),
+            &network_tracker,
+        )
+        .unwrap();
+        assert_eq!(
+            network.entries[&EntryId(2)].entry.subtree_bytes.apparent,
+            Bytes::Partial(10)
+        );
         valid.store(false, Ordering::Release);
         assert!(
             layout_direct_existing(
@@ -646,6 +734,8 @@ mod tests {
             .is_err()
         );
         api.detach_direct(&root).unwrap();
+        let _ = stop.send(());
+        server.join().unwrap();
         worker.join().unwrap().unwrap();
     }
 

@@ -22,6 +22,9 @@ use futures_util::{Stream, StreamExt};
 
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_PATH_BYTES: usize = 256 * 1024 * 1024;
+// Remote clients cannot safely place their staging files under a root scanned
+// by a separate service. Bound the anonymous SQLite database instead.
+const MAX_REMOTE_STAGE_BYTES: u64 = 256 * 1024 * 1024;
 const SNAPSHOT_ATTEMPTS: usize = 3;
 const SNAPSHOT_RETRY_DELAY: Duration = Duration::from_millis(100);
 
@@ -435,16 +438,19 @@ async fn visit_existing_attempt(
     )
     .await?;
     observer.begin(&handle)?;
-    let directory = client
-        .direct_stage_directory()
-        .ok_or_else(|| Error::Protocol("local MFT staging directory is unavailable".into()))?;
-    let stage = Arc::new(Mutex::new(
-        super::direct_traversal_stage::DirectTraversalStage::new(
+    let stage = match client.direct_stage_directory() {
+        Some(directory) => super::direct_traversal_stage::DirectTraversalStage::new(
             handle.id,
             &handle.path,
             directory,
         )?,
-    ));
+        None => super::direct_traversal_stage::DirectTraversalStage::new_memory(
+            handle.id,
+            &handle.path,
+            MAX_REMOTE_STAGE_BYTES,
+        )?,
+    };
+    let stage = Arc::new(Mutex::new(stage));
     observer.attach_stage(stage.clone())?;
     let mut position = 1usize;
     loop {

@@ -586,6 +586,45 @@ fn render_local_mft_streamed(
     let root = std::path::absolute(local_input::expand_home(requested)?)?;
     let mut direct = zdirstat::api::LocalDirectMft::open(&root)
         .map_err(|error| format!("cannot open local MFT for {root:?}: {error}"))?;
+    let result = build_direct_map(
+        &direct.client(),
+        direct.root(),
+        &output,
+        metric,
+        age_source,
+        progress.as_ref(),
+    );
+    let (projection, metrics, clip) = result.map_err(|error| {
+        let reason = direct.failure().unwrap_or_else(|| error.to_string());
+        format!("cannot read local MFT for {root:?}: {reason}. If raw volume access requires elevated privileges, use --server HOST --indexed with an elevated service")
+    })?;
+    drop(animation);
+    diagnostic(
+        appearance,
+        StyleRole::Warning,
+        &format!("scan of {root:?} has partial coverage"),
+    );
+    render_paged_map(
+        projection, output, metric, glyphs, appearance, metrics, clip,
+    )
+}
+
+struct DirectRender<'a> {
+    output: Output<'a>,
+    metric: ByteMetric,
+    age_source: AgeSource,
+    glyphs: Glyphs,
+    appearance: Appearance,
+}
+
+fn build_direct_map(
+    client: &zdirstat::api::Client,
+    root: &Path,
+    output: &Output<'_>,
+    metric: ByteMetric,
+    age_source: AgeSource,
+    progress: &dyn zdirstat::loading::LoadingReporter,
+) -> Result<(zdirstat::map::PagedTreeLayout, TerminalMetrics, CellRect), FrameError> {
     let (size, pixels) = if matches!(output, Output::Stdout) && io::stdout().is_terminal() {
         terminal_viewport()
     } else {
@@ -598,16 +637,16 @@ fn render_local_mft_streamed(
         right: size.0,
         bottom: size.1,
     };
-    let (treemap, bounds) = match &output {
+    let (treemap, bounds) = match output {
         Output::Png(_, options) => (
             Treemap::with_minimum_footprint(48, 30),
             options.map_bounds(),
         ),
         _ => (metrics.treemap(), metrics.bounds(size.0, size.1)),
     };
-    let result = tui::layout_direct_existing(
-        &direct.client(),
-        direct.root(),
+    let projection = tui::layout_direct_existing(
+        client,
+        root,
         &treemap.with_age_source(age_source),
         tui::DirectMapOptions {
             metric,
@@ -617,12 +656,28 @@ fn render_local_mft_streamed(
                 max_retained: 100_000,
             },
         },
-        progress.as_ref(),
-    );
-    let projection = result.map_err(|error| {
-        let reason = direct.failure().unwrap_or_else(|| error.to_string());
-        format!("cannot read local MFT for {root:?}: {reason}. If raw volume access requires elevated privileges, use --server HOST --indexed with an elevated service")
-    })?;
+        progress,
+    )?;
+    Ok((projection, metrics, clip))
+}
+
+fn render_remote_mft_streamed(
+    options: &ArgMatches,
+    root: &Path,
+    client: &zdirstat::api::Client,
+    render: DirectRender<'_>,
+) -> Result<(), FrameError> {
+    let DirectRender {
+        output,
+        metric,
+        age_source,
+        glyphs,
+        appearance,
+    } = render;
+    let (progress, animation) =
+        api_cli::loading(options, zdirstat::loading::LoadingKind::RemoteMftRoot);
+    let (projection, metrics, clip) =
+        build_direct_map(client, root, &output, metric, age_source, progress.as_ref())?;
     drop(animation);
     diagnostic(
         appearance,
@@ -1348,6 +1403,44 @@ fn dispatch(
     } else {
         appearance
     };
+    if mode == ScanMode::ServerExisting && !show_cli_preview && output.is_some() {
+        let direct = (|| -> Result<Option<(zdirstat::api::Client, PathBuf)>, FrameError> {
+            let client = api_cli::client(config.as_ref().expect("indexed config"), options)?;
+            let requested = std::path::absolute(local_input::expand_home(root)?)?;
+            let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+            let selected = if api_cli::direct_service_supports(&client, &requested) {
+                Some(requested)
+            } else if canonical != requested
+                && api_cli::direct_service_supports(&client, &canonical)
+            {
+                Some(canonical)
+            } else {
+                None
+            };
+            Ok(selected.map(|root| (client, root)))
+        })();
+        match direct {
+            Ok(Some((client, root))) => {
+                return finish(
+                    render_remote_mft_streamed(
+                        options,
+                        &root,
+                        &client,
+                        DirectRender {
+                            output: output.take().expect("text output selected"),
+                            metric,
+                            age_source,
+                            glyphs,
+                            appearance,
+                        },
+                    ),
+                    appearance,
+                );
+            }
+            Ok(None) => {}
+            Err(error) => return finish(Err(error), appearance),
+        }
+    }
     if mode == ScanMode::LocalExisting
         && !show_cli_preview
         && matches!(

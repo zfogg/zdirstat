@@ -86,8 +86,8 @@ pub(crate) struct LinkOwner {
 pub(crate) struct DirectTraversalStage {
     // The connection must close before the temporary file is removed on Windows.
     connection: Connection,
-    _file: tempfile::TempPath,
-    directory: PathBuf,
+    _file: Option<tempfile::TempPath>,
+    directory: Option<PathBuf>,
     since_space_check: usize,
     next_pass: i64,
     active_passes: usize,
@@ -163,10 +163,7 @@ impl DirectoryPass {
         }
         let mut stage = self.stage.lock().map_err(|_| Error::DirectResnapshot)?;
         stage.verify_observed_entry(entry)?;
-        if stage.since_space_check >= SPACE_CHECK_INTERVAL {
-            check_space(&stage.directory)?;
-            stage.since_space_check = 0;
-        }
+        stage.check_space_if_needed()?;
         let id = entry.id.0.to_be_bytes();
         match stage.connection.execute(
             "INSERT INTO directory_pass(pass, id) VALUES (?1, ?2)",
@@ -376,6 +373,48 @@ impl DirectTraversalStage {
             .map_err(storage)?
             .into_temp_path();
         let connection = Connection::open(&file).map_err(storage)?;
+        Self::initialize(
+            root,
+            path,
+            connection,
+            Some(file),
+            Some(directory.to_owned()),
+        )
+    }
+
+    /// Remote reads must not create client-side files visible to an indexer on
+    /// the same host. Bound SQLite's main database and keep temporary SQL
+    /// structures in memory; page and network batches have separate limits.
+    pub fn new_memory(root: EntryId, path: &Path, max_bytes: u64) -> Result<Self, Error> {
+        const PAGE_BYTES: u64 = 4096;
+        let pages = max_bytes
+            .checked_div(PAGE_BYTES)
+            .filter(|pages| *pages >= 32)
+            .ok_or_else(|| {
+                Error::Protocol("direct MFT memory staging limit is too small".into())
+            })?;
+        let pages = i64::try_from(pages)
+            .map_err(|_| Error::Protocol("direct MFT memory staging limit is too large".into()))?;
+        let connection = Connection::open_in_memory().map_err(storage)?;
+        connection
+            .pragma_update(None, "page_size", 4096_i64)
+            .map_err(storage)?;
+        connection
+            .pragma_update(None, "temp_store", "MEMORY")
+            .map_err(storage)?;
+        connection
+            .pragma_update(None, "max_page_count", pages)
+            .map_err(storage)?;
+        Self::initialize(root, path, connection, None, None)
+    }
+
+    fn initialize(
+        root: EntryId,
+        path: &Path,
+        connection: Connection,
+        file: Option<tempfile::TempPath>,
+        directory: Option<PathBuf>,
+    ) -> Result<Self, Error> {
         connection.execute_batch(
             "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
              CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, object BLOB, links BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
@@ -389,7 +428,7 @@ impl DirectTraversalStage {
         let mut stage = Self {
             connection,
             _file: file,
-            directory: directory.to_owned(),
+            directory,
             since_space_check: 0,
             next_pass: 0,
             active_passes: 0,
@@ -414,6 +453,16 @@ impl DirectTraversalStage {
         Ok(stage)
     }
 
+    fn check_space_if_needed(&mut self) -> Result<(), Error> {
+        if self.since_space_check >= SPACE_CHECK_INTERVAL {
+            if let Some(directory) = &self.directory {
+                check_space(directory)?;
+            }
+            self.since_space_check = 0;
+        }
+        Ok(())
+    }
+
     /// Atomically validate a bounded page and enqueue its child directories.
     pub fn append(
         &mut self,
@@ -426,10 +475,7 @@ impl DirectTraversalStage {
                 "direct MFT traversal page limit exceeded".into(),
             ));
         }
-        if self.since_space_check >= SPACE_CHECK_INTERVAL {
-            check_space(&self.directory)?;
-            self.since_space_check = 0;
-        }
+        self.check_space_if_needed()?;
         let transaction = self.connection.transaction().map_err(storage)?;
         {
             let mut insert_seen = transaction
@@ -623,10 +669,7 @@ impl DirectTraversalStage {
     }
 
     pub fn store_directory_total(&mut self, id: EntryId, value: &[u8]) -> Result<(), Error> {
-        if self.since_space_check >= 256 {
-            check_space(&self.directory)?;
-            self.since_space_check = 0;
-        }
+        self.check_space_if_needed()?;
         self.connection.prepare_cached("INSERT INTO directory_totals(id, value) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET value=excluded.value")
             .map_err(storage)?.execute(params![id.0.to_be_bytes().as_slice(), value]).map_err(storage)?;
         self.since_space_check = self.since_space_check.saturating_add(1);
@@ -952,6 +995,44 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_stage_is_file_free_and_bounded() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut stage =
+            DirectTraversalStage::new_memory(EntryId(1), temp.path(), 128 * 1024).unwrap();
+        assert!(stage._file.is_none());
+        assert!(stage.directory.is_none());
+        let filename: String = stage
+            .connection
+            .query_row(
+                "SELECT file FROM pragma_database_list WHERE name = 'main'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(filename.is_empty());
+        let max: i64 = stage
+            .connection
+            .query_row("PRAGMA max_page_count", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(max, 32);
+        let error = (2..10_000)
+            .find_map(|id| {
+                let file = entry(
+                    id,
+                    1,
+                    temp.path().join(format!("file-{id}")),
+                    EntryKind::File,
+                );
+                stage.append(EntryId(1), &[file], 0).err()
+            })
+            .expect("anonymous staging must enforce its page limit");
+        assert!(
+            matches!(error, Error::Transport(error) if error.kind() == io::ErrorKind::StorageFull)
+        );
+        assert!(std::fs::read_dir(temp.path()).unwrap().next().is_none());
+    }
+
+    #[test]
     fn rejects_zero_link_count_and_late_contradictory_count() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -1089,7 +1170,7 @@ mod tests {
         assert!(DirectTraversalStage::new(EntryId(1), root, root).is_err());
         let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
         let mut stage = DirectTraversalStage::new(EntryId(1), root, protected.path()).unwrap();
-        let stage_path = stage._file.to_path_buf();
+        let stage_path = stage._file.as_ref().unwrap().to_path_buf();
         assert!(crate::scan::internal_paths::contains(&stage_path));
         assert_eq!(
             stage.next().unwrap(),

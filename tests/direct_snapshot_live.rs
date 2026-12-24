@@ -201,6 +201,119 @@ struct WaitForUpdate {
     allow_update: Arc<AtomicBool>,
     published: Arc<AtomicBool>,
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_server_indexed_renders_direct_pages_without_refresh() {
+    struct CountingRefresh(Arc<AtomicUsize>);
+    impl Refresh for CountingRefresh {
+        fn roots(&self) -> Vec<PathBuf> {
+            Vec::new()
+        }
+        fn request(&self, _: &Path) -> RefreshReply {
+            self.0.fetch_add(1, Ordering::AcqRel);
+            RefreshReply::Fresh
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    std::fs::create_dir(&root).unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(index, Arc::new(CountingRefresh(refresh_calls.clone()))).unwrap();
+    let root_reads = Arc::new(AtomicUsize::new(0));
+    let scan_calls = Arc::new(AtomicUsize::new(0));
+    let source = Source {
+        root: root.clone(),
+        allow_update: Arc::new(AtomicBool::new(false)),
+        sent: false,
+        duplicate_once: false,
+        duplicate_path_pages: false,
+        nested_same_name: true,
+        hardlinks: false,
+        conflicting_hardlinks: false,
+        root_reads: root_reads.clone(),
+        scan_calls: scan_calls.clone(),
+    };
+    let (sender, worker) = direct_mft::spawn_direct_worker(8, move |requests| {
+        direct_mft::serve_direct_requests(&mut { source }, requests);
+        Ok(())
+    })
+    .unwrap();
+    api.attach_direct(root.clone(), sender).unwrap();
+    let listener = ListenerConfig {
+        port: 0,
+        ..Default::default()
+    }
+    .bind(api.clone())
+    .await
+    .unwrap();
+    let address = *listener
+        .addresses()
+        .iter()
+        .find(|address| address.is_ipv4())
+        .unwrap();
+    let (stop, shutdown) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(listener.serve(async {
+        let _ = shutdown.await;
+    }));
+    let text_path = temp.path().join("map.txt");
+    let png_path = temp.path().join("map.png");
+    for destination in [None, Some(text_path.clone()), Some(png_path.clone())] {
+        let root = root.clone();
+        let endpoint = format!("http://{address}");
+        let output_path = destination.clone();
+        let output = tokio::task::spawn_blocking(move || {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_zdirstat"));
+            command
+                .args([
+                    "--server",
+                    &endpoint,
+                    "--indexed",
+                    "--metric",
+                    "apparent",
+                    "--glyphs",
+                    "ascii",
+                ])
+                .arg(root)
+                .stdin(std::process::Stdio::null());
+            if let Some(path) = output_path {
+                command.arg("--output-file").arg(path);
+            }
+            command.output().unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if destination.is_none() {
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.contains("file"), "{text}");
+            assert!(text.contains("Coverage: partial"), "{text}");
+            assert!(
+                text.contains("Unknown apparent bytes: count unavailable"),
+                "{text}"
+            );
+        }
+    }
+    let text = std::fs::read_to_string(text_path).unwrap();
+    assert!(text.contains("file"), "{text}");
+    assert!(
+        std::fs::read(png_path)
+            .unwrap()
+            .starts_with(b"\x89PNG\r\n\x1a\n")
+    );
+    assert!(root_reads.load(Ordering::Acquire) >= 9);
+    assert_eq!(scan_calls.load(Ordering::Acquire), 0);
+    assert_eq!(refresh_calls.load(Ordering::Acquire), 0);
+    api.detach_direct(&root).unwrap();
+    let _ = stop.send(());
+    server.await.unwrap().unwrap();
+    worker.join().unwrap().unwrap();
+}
 impl LoadingReporter for WaitForUpdate {
     fn advance(&self, _: u64) {
         self.allow_update.store(true, Ordering::Release);
