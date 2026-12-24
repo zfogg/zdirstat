@@ -322,6 +322,12 @@ prepare_lease_control() {
         if [ "$state_owner" != 0 ]; then
             command -v sudo >/dev/null 2>&1 || die 'sudo is required to check the writer lease as the service state owner.'
             lease_user=#$state_owner
+            lock_path=$data/writer.lock
+            if [ -e "$lock_path" ] &&
+                { ! sudo -n -u "$lease_user" -- test -r "$lock_path" ||
+                  ! sudo -n -u "$lease_user" -- test -w "$lock_path"; }; then
+                die "The service state owner (UID $state_owner) cannot access $lock_path. Inspect its ownership and permissions before retrying; the existing lock was retained."
+            fi
         fi
     fi
 }
@@ -376,6 +382,9 @@ start() {
 
 stop() {
     select_control
+    # Do not stop a running service if its state owner cannot perform the
+    # subsequent writer-lease check (for example, a legacy root-owned lock).
+    prepare_lease_control
     if [ "$backend" = systemd ]; then
         systemctl_for_scope stop "$unit"
     else

@@ -35,6 +35,71 @@ prepare_lease_control
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn inaccessible_legacy_lock_is_reported_without_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock = temp.path().join("writer.lock");
+    fs::write(&lock, b"existing lock").unwrap();
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("prepare_lease_control() {").unwrap();
+    let end = script[start..].find("wait_stopped() {").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+die() {{ echo "$*" >&2; exit 1; }}
+stat() {{ printf '12345\n'; }}
+sudo() {{ return 1; }}
+{}
+scope=system; backend=systemd; data=$ZDIRSTAT_TEST_STATE
+prepare_lease_control
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh")
+        .args(["-c", &check])
+        .env("ZDIRSTAT_TEST_STATE", temp.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot access"));
+    assert_eq!(fs::read(lock).unwrap(), b"existing lock");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_lease_preflight_does_not_stop_system_service() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("stopped");
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("\nstop() {").unwrap();
+    let end = script[start..].find("\ncase \"$action\" in").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+select_control() {{ :; }}
+prepare_lease_control() {{ exit 1; }}
+systemctl_for_scope() {{ touch "$ZDIRSTAT_STOP_MARKER"; }}
+wait_stopped() {{ :; }}
+{}
+backend=systemd; unit=fixture.service
+if (stop); then exit 1; fi
+[ ! -e "$ZDIRSTAT_STOP_MARKER" ]
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh")
+        .args(["-c", &check])
+        .env("ZDIRSTAT_STOP_MARKER", marker)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 fn script() -> Command {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     if cfg!(windows) {
