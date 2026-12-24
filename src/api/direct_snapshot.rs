@@ -24,7 +24,7 @@ const MAX_ENTRIES: usize = 1_000_000;
 const MAX_PATH_BYTES: usize = 256 * 1024 * 1024;
 // Remote clients cannot safely place their staging files under a root scanned
 // by a separate service. Bound the anonymous SQLite database instead.
-const MAX_REMOTE_STAGE_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_REMOTE_STAGE_BYTES: u64 = 256 * 1024 * 1024;
 const SNAPSHOT_ATTEMPTS: usize = 3;
 const SNAPSHOT_RETRY_DELAY: Duration = Duration::from_millis(100);
 

@@ -251,6 +251,7 @@ fn appearance(args: &[OsString]) -> Appearance {
     appearance
 }
 
+#[derive(Clone, Copy)]
 enum Output<'a> {
     Stdout,
     Text(&'a Path),
@@ -643,6 +644,32 @@ fn build_direct_map(
     age_source: AgeSource,
     progress: &dyn zdirstat::loading::LoadingReporter,
 ) -> Result<(zdirstat::map::PagedTreeLayout, TerminalMetrics, CellRect), FrameError> {
+    let (treemap, bounds, metrics, clip) = direct_geometry(output);
+    let projection = tui::layout_direct_existing(
+        client,
+        root,
+        &treemap.with_age_source(age_source),
+        tui::DirectMapOptions {
+            metric,
+            bounds,
+            limits: StagedTreeLimits {
+                max_children: u32::MAX,
+                max_retained: 100_000,
+            },
+        },
+        progress,
+    )?;
+    Ok((projection, metrics, clip))
+}
+
+fn direct_geometry(
+    output: &Output<'_>,
+) -> (
+    Treemap,
+    zdirstat::map::LayoutRect,
+    TerminalMetrics,
+    CellRect,
+) {
     let (size, pixels) = if matches!(output, Output::Stdout) && io::stdout().is_terminal() {
         terminal_viewport()
     } else {
@@ -662,7 +689,26 @@ fn build_direct_map(
         ),
         _ => (metrics.treemap(), metrics.bounds(size.0, size.1)),
     };
-    let projection = tui::layout_direct_existing(
+    (treemap, bounds, metrics, clip)
+}
+
+fn render_remote_fresh_mft(
+    options: &ArgMatches,
+    root: &Path,
+    client: &zdirstat::api::Client,
+    render: DirectRender<'_>,
+) -> Result<(), FrameError> {
+    let DirectRender {
+        output,
+        metric,
+        age_source,
+        glyphs,
+        appearance,
+    } = render;
+    let (progress, animation) =
+        api_cli::loading(options, zdirstat::loading::LoadingKind::RemoteMftRoot);
+    let (treemap, bounds, metrics, clip) = direct_geometry(&output);
+    let projection = tui::layout_direct_fresh(
         client,
         root,
         &treemap.with_age_source(age_source),
@@ -674,9 +720,17 @@ fn build_direct_map(
                 max_retained: 100_000,
             },
         },
-        progress,
+        progress.as_ref(),
     )?;
-    Ok((projection, metrics, clip))
+    drop(animation);
+    diagnostic(
+        appearance,
+        StyleRole::Warning,
+        &format!("scan of {root:?} has partial coverage"),
+    );
+    render_paged_map(
+        projection, output, metric, glyphs, appearance, metrics, clip,
+    )
 }
 
 fn render_remote_mft_streamed(
@@ -800,6 +854,24 @@ fn direct_snapshot_limit(error: &(dyn std::error::Error + 'static)) -> bool {
         if matches!(
             cause.downcast_ref::<zdirstat::api::Error>(),
             Some(zdirstat::api::Error::DirectSnapshotLimit)
+        ) {
+            return true;
+        }
+        current = cause.source();
+    }
+    false
+}
+
+fn direct_refresh_can_fallback(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(cause) = current {
+        if matches!(
+            cause.downcast_ref::<zdirstat::api::Error>(),
+            Some(
+                zdirstat::api::Error::DirectUnavailable
+                    | zdirstat::api::Error::DirectRestartFailed(_)
+                    | zdirstat::api::Error::DirectResnapshot
+            )
         ) {
             return true;
         }
@@ -1435,6 +1507,38 @@ fn dispatch(
     } else {
         appearance
     };
+    let mut skip_direct_refresh = false;
+    if mode == ScanMode::ServerRefresh && !show_cli_preview && output.is_some() {
+        match select_direct_server(config.as_ref().expect("indexed config"), options, root) {
+            Ok(Some((client, scope))) => {
+                let result = render_remote_fresh_mft(
+                    options,
+                    &scope,
+                    &client,
+                    DirectRender {
+                        output: output.expect("text output selected"),
+                        metric,
+                        age_source,
+                        glyphs,
+                        appearance,
+                    },
+                );
+                match result {
+                    Ok(()) => return ExitCode::SUCCESS,
+                    Err(error) if direct_refresh_can_fallback(error.as_ref()) => {
+                        match api_cli::configured_walk_supports(&client, &scope) {
+                            Ok(true) => skip_direct_refresh = true,
+                            Ok(false) => return finish(Err(error), appearance),
+                            Err(error) => return finish(Err(error), appearance),
+                        }
+                    }
+                    Err(error) => return finish(Err(error), appearance),
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return finish(Err(error), appearance),
+        }
+    }
     if mode == ScanMode::ServerExisting && !show_cli_preview && output.is_some() {
         let direct = select_direct_server(config.as_ref().expect("indexed config"), options, root);
         match direct {
@@ -1549,6 +1653,7 @@ fn dispatch(
                             root,
                             Some(&mut publish),
                             Some(cancellation.clone()),
+                            skip_direct_refresh,
                         )
                     } else if mode == ScanMode::ServerExisting {
                         api_cli::open_existing(
@@ -1595,6 +1700,7 @@ fn dispatch(
                         root,
                         None,
                         None,
+                        skip_direct_refresh,
                     )
                 } else if mode == ScanMode::ServerExisting {
                     api_cli::open_existing(
@@ -1807,6 +1913,26 @@ mod automatic_index_tests {
         assert!(!direct_snapshot_limit(&io::Error::other(
             "direct MFT snapshot exceeds its memory limits"
         )));
+    }
+
+    #[test]
+    fn fresh_direct_walk_fallback_only_accepts_source_failures() {
+        assert!(direct_refresh_can_fallback(
+            &zdirstat::api::Error::DirectUnavailable
+        ));
+        assert!(direct_refresh_can_fallback(
+            &zdirstat::api::Error::DirectResnapshot
+        ));
+        assert!(direct_refresh_can_fallback(
+            &zdirstat::api::Error::DirectRestartFailed("failed".into())
+        ));
+        assert!(!direct_refresh_can_fallback(
+            &zdirstat::api::Error::Cancelled
+        ));
+        assert!(!direct_refresh_can_fallback(
+            &zdirstat::api::Error::DirectSnapshotLimit
+        ));
+        assert!(!direct_refresh_can_fallback(&io::Error::other("unrelated")));
     }
 
     #[test]

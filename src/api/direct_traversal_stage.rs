@@ -314,7 +314,11 @@ fn record_hardlink(
 }
 
 impl DirectTraversalStage {
-    fn verify_directory_path(&self, mut id: EntryId, mut path: &Path) -> Result<(), Error> {
+    pub(crate) fn verify_directory_path(
+        &self,
+        mut id: EntryId,
+        mut path: &Path,
+    ) -> Result<(), Error> {
         let mut query = self
             .connection
             .prepare_cached("SELECT parent, name, kind FROM seen WHERE id = ?1")
@@ -417,7 +421,7 @@ impl DirectTraversalStage {
     ) -> Result<Self, Error> {
         connection.execute_batch(
             "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-2048;\
-             CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, object BLOB, links BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
+             CREATE TABLE seen (id BLOB PRIMARY KEY, parent BLOB NOT NULL, name BLOB NOT NULL, kind INTEGER NOT NULL, digest BLOB, object BLOB, links BLOB, nonfile_digest BLOB, UNIQUE(parent, name)) WITHOUT ROWID;\
              CREATE TABLE directory_pass (pass INTEGER NOT NULL, id BLOB NOT NULL, PRIMARY KEY(pass, id)) WITHOUT ROWID;\
              CREATE TABLE objects (identity BLOB PRIMARY KEY, singleton INTEGER NOT NULL, links BLOB, observed INTEGER NOT NULL) WITHOUT ROWID;\
              CREATE TABLE hardlinks (identity BLOB PRIMARY KEY, owner BLOB NOT NULL, parent BLOB NOT NULL, metadata BLOB NOT NULL, consistent INTEGER NOT NULL, settled INTEGER NOT NULL) WITHOUT ROWID;\
@@ -480,7 +484,7 @@ impl DirectTraversalStage {
         {
             let mut insert_seen = transaction
                 .prepare_cached(
-                    "INSERT INTO seen(id, parent, name, kind, digest, object, links) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    "INSERT INTO seen(id, parent, name, kind, digest, object, links, nonfile_digest) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 )
                 .map_err(storage)?;
             let mut insert_object = transaction.prepare_cached(
@@ -501,6 +505,9 @@ impl DirectTraversalStage {
                 let digest = (entry.kind == EntryKind::File)
                     .then(|| observation_digest(entry))
                     .transpose()?;
+                let nonfile_digest = (entry.kind != EntryKind::File)
+                    .then(|| observation_digest(entry))
+                    .transpose()?;
                 let object = (entry.kind == EntryKind::File)
                     .then_some(entry.object)
                     .flatten()
@@ -513,7 +520,8 @@ impl DirectTraversalStage {
                     entry_kind(entry.kind),
                     digest.as_ref().map(|value| value.as_slice()),
                     object.as_ref().map(|value| value.as_slice()),
-                    links.as_ref().map(|value| value.as_slice())
+                    links.as_ref().map(|value| value.as_slice()),
+                    nonfile_digest.as_ref().map(|value| value.as_slice())
                 ]) {
                     Ok(_) => {}
                     Err(rusqlite::Error::SqliteFailure(error, _))
@@ -643,17 +651,23 @@ impl DirectTraversalStage {
     pub fn verify_observed_indexed(&self, indexed: &IndexedEntry) -> Result<(), Error> {
         self.verify_observed_entry(&indexed.entry)?;
         let id = indexed.entry.id.0.to_be_bytes();
-        let stored: Option<Option<Vec<u8>>> = self
+        let stored: Option<(Option<Vec<u8>>, Option<Vec<u8>>)> = self
             .connection
             .query_row(
-                "SELECT links FROM seen WHERE id = ?1",
+                "SELECT links, nonfile_digest FROM seen WHERE id = ?1",
                 params![id.as_slice()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(storage)?;
+        let (stored_links, stored_nonfile) = stored.ok_or(Error::DirectResnapshot)?;
         let links = indexed.links.map(u64::to_be_bytes);
-        if stored.flatten().as_deref() != links.as_ref().map(|value| value.as_slice()) {
+        let nonfile = (indexed.entry.kind != EntryKind::File)
+            .then(|| observation_digest(&indexed.entry))
+            .transpose()?;
+        if stored_links.as_deref() != links.as_ref().map(|value| value.as_slice())
+            || stored_nonfile.as_deref() != nonfile.as_ref().map(|value| value.as_slice())
+        {
             return Err(Error::DirectResnapshot);
         }
         Ok(())

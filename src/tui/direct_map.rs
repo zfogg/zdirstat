@@ -2,14 +2,22 @@
 use std::{
     future::Future,
     io,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime},
 };
 
 use crate::{
-    api::{self, direct_traversal_stage::DirectoryPass},
+    api::{
+        self,
+        direct_snapshot::DirectReadObserver,
+        direct_traversal_stage::{DirectTraversalStage, DirectoryPass},
+    },
     index::{self, IndexedEntry},
-    loading::{LoadingKind, LoadingProgress, LoadingReporter},
+    loading::{LoadingKind, LoadingProgress, LoadingProgressReporter, LoadingReporter},
     map::{
         LayoutRect, LayoutRequest, MapDirectorySource, PagedTreeLayout, SourceDirectory,
         StagedTreeLimits, Treemap,
@@ -228,6 +236,22 @@ pub fn layout_direct_existing(
     options: DirectMapOptions,
     progress: &dyn LoadingReporter,
 ) -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
+    layout_direct_generation(client, requested, treemap, options, progress, None)
+}
+
+struct ExpectedGeneration {
+    root: PathBuf,
+    instance: String,
+}
+
+fn layout_direct_generation(
+    client: &api::Client,
+    requested: &Path,
+    treemap: &Treemap,
+    options: DirectMapOptions,
+    progress: &dyn LoadingReporter,
+    expected: Option<&ExpectedGeneration>,
+) -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err("direct map must run outside an async runtime".into());
     }
@@ -243,6 +267,11 @@ pub fn layout_direct_existing(
         || client.resolve_direct_mft_directory(requested, 1_000_000),
         &reporter,
     ))?;
+    if expected.is_some_and(|expected| {
+        expected.root != handle.root || expected.instance != handle.instance
+    }) {
+        return Err(Box::new(api::Error::DirectResnapshot));
+    }
     let totals = DirectReadTotals::with_hardlink_settlement(&handle);
     runtime
         .block_on(api::direct_snapshot::visit_existing_observed(
@@ -259,31 +288,7 @@ pub fn layout_direct_existing(
             other => other,
         })?;
     let generation = totals.settled_generation()?;
-    let unknown = ByteSizes {
-        apparent: Bytes::Unknown,
-        allocated: Bytes::Unknown,
-    };
-    let raw_root = IndexedEntry {
-        entry: Entry {
-            id: handle.id,
-            parent: None,
-            path: handle.path.clone(),
-            kind: EntryKind::Directory,
-            object: None,
-            observed_bytes: unknown,
-            subtree_bytes: unknown,
-            descendants: Counts::default(),
-            observed_at: None,
-            modified_at: None,
-            created_at: None,
-            coverage: Coverage::Partial,
-            stale: false,
-        },
-        links: None,
-        direct_coverage: Coverage::Partial,
-        newest_file_mtime: None,
-        earliest_file_birth: None,
-    };
+    let raw_root = provisional_root(&handle);
     let cancel = || progress.is_cancelled();
     let root = totals.project_settled_entry(&raw_root, generation, &cancel)?;
     let source = DirectMapSource::new(&totals, handle.clone(), client, &runtime)?;
@@ -318,6 +323,375 @@ pub fn layout_direct_existing(
         client.verify_direct_mft_root(&handle.root, &handle.instance),
     ))?;
     totals.stage_for_generation(&handle, generation)?;
+    progress.finish();
+    Ok(layout)
+}
+
+fn provisional_root(handle: &api::DirectDirectoryHandle) -> IndexedEntry {
+    let unknown = ByteSizes {
+        apparent: Bytes::Unknown,
+        allocated: Bytes::Unknown,
+    };
+    IndexedEntry {
+        entry: Entry {
+            id: handle.id,
+            parent: None,
+            path: handle.path.clone(),
+            kind: EntryKind::Directory,
+            object: None,
+            observed_bytes: unknown,
+            subtree_bytes: unknown,
+            descendants: Counts::default(),
+            observed_at: None,
+            modified_at: None,
+            created_at: None,
+            coverage: Coverage::Partial,
+            stale: false,
+        },
+        links: None,
+        direct_coverage: Coverage::Partial,
+        newest_file_mtime: None,
+        earliest_file_birth: None,
+    }
+}
+
+struct FenceProgress<'a> {
+    reporter: &'a dyn LoadingProgressReporter,
+    invalid: &'a AtomicBool,
+}
+impl LoadingReporter for FenceProgress<'_> {
+    fn is_cancelled(&self) -> bool {
+        self.reporter.is_cancelled() || self.invalid.load(Ordering::Acquire)
+    }
+    fn set_progress(&self, progress: LoadingProgress) {
+        self.reporter.set_progress(progress);
+    }
+    fn set_total(&self, total: u64) {
+        self.reporter.set_total(total);
+    }
+    fn advance(&self, count: u64) {
+        self.reporter.advance(count);
+    }
+    fn finish(&self) {}
+}
+
+fn fresh_stage_error(error: api::Error) -> api::Error {
+    match error {
+        api::Error::Transport(ref source) if source.kind() == io::ErrorKind::StorageFull => {
+            api::Error::Protocol(
+                "fresh direct MFT staging exceeded its 256 MiB database limit".into(),
+            )
+        }
+        other => other,
+    }
+}
+
+struct FreshStream {
+    stage: Arc<Mutex<DirectTraversalStage>>,
+    totals: DirectReadTotals,
+    scope: PathBuf,
+    files: u64,
+    position: usize,
+}
+
+impl FreshStream {
+    fn new(handle: &api::DirectDirectoryHandle, scope: PathBuf) -> Result<Self, api::Error> {
+        let stage = Arc::new(Mutex::new(
+            DirectTraversalStage::new_memory(
+                handle.id,
+                &handle.path,
+                api::direct_snapshot::MAX_REMOTE_STAGE_BYTES,
+            )
+            .map_err(fresh_stage_error)?,
+        ));
+        let totals = DirectReadTotals::with_hardlink_settlement(handle);
+        totals.begin(handle)?;
+        totals.attach_stage(stage.clone())?;
+        Ok(Self {
+            stage,
+            totals,
+            scope,
+            files: 0,
+            position: 1,
+        })
+    }
+
+    fn ingest(
+        &mut self,
+        entries: &[IndexedEntry],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<(), api::Error> {
+        let mut start = 0;
+        while start < entries.len() {
+            if cancelled() {
+                return Err(api::Error::Cancelled);
+            }
+            let parent = entries[start]
+                .entry
+                .parent
+                .ok_or(api::Error::DirectResnapshot)?;
+            let parent_path = entries[start]
+                .entry
+                .path
+                .parent()
+                .ok_or(api::Error::DirectResnapshot)?;
+            let mut end = start + 1;
+            while end < entries.len()
+                && end - start < api::MAX_QUERY_PAGE as usize
+                && entries[end].entry.parent == Some(parent)
+            {
+                if entries[end].entry.path.parent() != Some(parent_path) {
+                    return Err(api::Error::DirectResnapshot);
+                }
+                end += 1;
+            }
+            {
+                let mut stage = self
+                    .stage
+                    .lock()
+                    .map_err(|_| api::Error::DirectResnapshot)?;
+                stage.verify_directory_path(parent, parent_path)?;
+                stage
+                    .append(parent, &entries[start..end], self.position)
+                    .map_err(fresh_stage_error)?;
+            }
+            self.totals
+                .page(&entries[start..end])
+                .map_err(fresh_stage_error)?;
+            for indexed in &entries[start..end] {
+                if indexed.entry.kind == EntryKind::File
+                    && indexed.entry.path.starts_with(&self.scope)
+                {
+                    self.files = self
+                        .files
+                        .checked_add(1)
+                        .ok_or(api::Error::DirectResnapshot)?;
+                }
+            }
+            self.position = self
+                .position
+                .checked_add(end - start)
+                .ok_or(api::Error::DirectResnapshot)?;
+            start = end;
+        }
+        Ok(())
+    }
+}
+
+struct FreshSelection {
+    service: api::DirectDirectoryHandle,
+    scope: PathBuf,
+    handle: Option<api::DirectDirectoryHandle>,
+    stream: Option<FreshStream>,
+}
+
+impl FreshSelection {
+    fn new(service: api::DirectDirectoryHandle, scope: PathBuf) -> Result<Self, api::Error> {
+        if service.id.0 != 1 || service.path != service.root || !scope.starts_with(&service.root) {
+            return Err(api::Error::DirectResnapshot);
+        }
+        let handle = (scope == service.root).then(|| service.clone());
+        let stream = handle
+            .as_ref()
+            .map(|handle| FreshStream::new(handle, scope.clone()))
+            .transpose()?;
+        Ok(Self {
+            service,
+            scope,
+            handle,
+            stream,
+        })
+    }
+
+    fn ingest(
+        &mut self,
+        entries: &[IndexedEntry],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<u64, api::Error> {
+        let mut scoped = Vec::new();
+        for indexed in entries {
+            if indexed.entry.path == self.scope {
+                if self.handle.is_some() || indexed.entry.kind != EntryKind::Directory {
+                    return Err(api::Error::DirectResnapshot);
+                }
+                let selected = api::DirectDirectoryHandle {
+                    root: self.service.root.clone(),
+                    path: self.scope.clone(),
+                    id: indexed.entry.id,
+                    instance: self.service.instance.clone(),
+                    continuity: self.service.continuity,
+                };
+                self.stream = Some(FreshStream::new(&selected, self.scope.clone())?);
+                self.handle = Some(selected);
+            } else if indexed.entry.path.starts_with(&self.scope) {
+                if self.stream.is_none() {
+                    return Err(api::Error::DirectResnapshot);
+                }
+                scoped.push(indexed.clone());
+            }
+        }
+        if let Some(stream) = &mut self.stream {
+            stream.ingest(&scoped, cancelled)?;
+        }
+        Ok(self.stream.as_ref().map_or(0, |stream| stream.files))
+    }
+
+    fn finish(self) -> Result<(api::DirectDirectoryHandle, FreshStream), api::Error> {
+        Ok((
+            self.handle.ok_or(api::Error::DirectUnavailable)?,
+            self.stream.ok_or(api::Error::DirectUnavailable)?,
+        ))
+    }
+}
+
+/// Restart a direct source and render only its newly admitted generation.
+/// This does not publish preview frames; callers that need an animated map
+/// during discovery should use a streaming preview instead.
+pub fn layout_direct_fresh(
+    client: &api::Client,
+    requested: &Path,
+    treemap: &Treemap,
+    options: DirectMapOptions,
+    progress: &dyn LoadingProgressReporter,
+) -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
+    use api::{direct_live::DirectLiveEvent, direct_mft::DirectContinuity};
+    if tokio::runtime::Handle::try_current().is_ok() {
+        return Err("direct map must run outside an async runtime".into());
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()?;
+    let user_cancelled = || progress.is_cancelled();
+    let (root, scope, mut stream) = runtime.block_on(cancellable(
+        &user_cancelled,
+        client.start_fresh_direct_mft(requested, progress, user_cancelled),
+    ))?;
+    if stream.continuity() == DirectContinuity::Unknown {
+        return Err(Box::new(api::Error::DirectUnavailable));
+    }
+    let service_handle = api::DirectDirectoryHandle {
+        root: root.clone(),
+        path: root.clone(),
+        id: crate::snapshot::EntryId(1),
+        instance: stream.instance().to_owned(),
+        continuity: stream.continuity(),
+    };
+    let mut selection = FreshSelection::new(service_handle, scope.clone())?;
+    loop {
+        match runtime.block_on(cancellable(&user_cancelled, stream.recv()))? {
+            DirectLiveEvent::Batch { entries, .. } => {
+                let files = selection.ingest(&entries, &user_cancelled)?;
+                progress.report(LoadingProgress {
+                    kind: LoadingKind::Files,
+                    completed: files,
+                    total: None,
+                });
+            }
+            DirectLiveEvent::Finished { .. } => break,
+            DirectLiveEvent::Invalidated { .. } => {
+                return Err(Box::new(api::Error::DirectResnapshot));
+            }
+        }
+    }
+    let (handle, fresh) = selection.finish()?;
+    let resolved = runtime
+        .block_on(cancellable(
+            &user_cancelled,
+            client.resolve_direct_mft_directory(&scope, 1_000_000),
+        ))?
+        .ok_or(api::Error::DirectResnapshot)?;
+    if resolved.root != handle.root
+        || resolved.path != handle.path
+        || resolved.id != handle.id
+        || resolved.instance != handle.instance
+        || resolved.continuity != handle.continuity
+    {
+        return Err(Box::new(api::Error::DirectResnapshot));
+    }
+    progress.report(LoadingProgress {
+        kind: LoadingKind::Files,
+        completed: fresh.files,
+        total: Some(fresh.files),
+    });
+    runtime.block_on(cancellable(
+        &user_cancelled,
+        client.verify_direct_mft_root(&handle.root, &handle.instance),
+    ))?;
+
+    let invalid = Arc::new(AtomicBool::new(false));
+    let invalidate = invalid.clone();
+    let (stop, mut shutdown) = tokio::sync::oneshot::channel();
+    let monitor = runtime.spawn(async move {
+        tokio::select! {
+            biased;
+            event = stream.recv() => {
+                if !matches!(event, Err(api::Error::Disconnected)) {
+                    invalidate.store(true, Ordering::Release);
+                }
+            }
+            _ = &mut shutdown => {}
+        }
+    });
+    let fenced = FenceProgress {
+        reporter: progress,
+        invalid: &invalid,
+    };
+    let result = (|| -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
+        while !fresh.totals.finish_batch(256).map_err(fresh_stage_error)? {
+            if fenced.is_cancelled() {
+                return Err(Box::new(api::Error::Cancelled));
+            }
+            std::thread::yield_now();
+        }
+        let generation = fresh.totals.settled_generation()?;
+        let raw_root = provisional_root(&handle);
+        let cancel = || fenced.is_cancelled();
+        let root = fresh
+            .totals
+            .project_settled_entry(&raw_root, generation, &cancel)?;
+        let source = DirectMapSource::new(&fresh.totals, handle.clone(), client, &runtime)?;
+        let layout = treemap
+            .layout_source_tree(
+                SourceDirectory {
+                    directory: root.clone(),
+                    reference_at: SystemTime::now(),
+                    source: &source,
+                    max_children: options.limits.max_children,
+                },
+                LayoutRequest {
+                    root: root.entry.id,
+                    metric: options.metric,
+                    bounds: options.bounds,
+                },
+                options.limits.max_retained,
+                &cancel,
+            )
+            .map_err(|error| match error {
+                index::Error::Scan(ref source) if source.kind() == io::ErrorKind::StorageFull => {
+                    index::Error::Invalid(
+                        "fresh direct MFT staging exceeded its 256 MiB database limit",
+                    )
+                }
+                other => other,
+            })?;
+        runtime.block_on(cancellable(
+            &cancel,
+            client.verify_direct_mft_root(&handle.root, &handle.instance),
+        ))?;
+        fresh.totals.stage_for_generation(&handle, generation)?;
+        Ok(layout)
+    })();
+    runtime.block_on(async {
+        tokio::task::yield_now().await;
+    });
+    let _ = stop.send(());
+    let joined = runtime.block_on(monitor);
+    if invalid.load(Ordering::Acquire) {
+        return Err(Box::new(api::Error::DirectResnapshot));
+    }
+    joined.map_err(|error| api::Error::Protocol(format!("direct MFT monitor failed: {error}")))?;
+    let layout = result?;
     progress.finish();
     Ok(layout)
 }
@@ -363,6 +737,386 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn fresh_stream_rejects_old_or_unseen_page_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let handle = api::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root.clone(),
+            id: EntryId(1),
+            instance: "0123456789abcdef0123456789abcdef".into(),
+            continuity: DirectContinuity::Observed,
+        };
+        let make = |id, name: &str| {
+            ObservedLink {
+                id,
+                parent_id: 1,
+                link: LinkIdentity {
+                    parent: 1,
+                    reference: id,
+                    name: name.into(),
+                },
+                observation: crate::scan::Observation {
+                    path: root.join(name),
+                    kind: EntryKind::File,
+                    object: None,
+                    links: Some(1),
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(3),
+                        allocated: Bytes::Known(4),
+                    },
+                    observed_at: SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                },
+            }
+            .into_provisional_indexed()
+        };
+        let fresh_entry = make(2, "fresh");
+        let mut fresh = FreshStream::new(&handle, root.clone()).unwrap();
+        fresh
+            .ingest(std::slice::from_ref(&fresh_entry), &|| false)
+            .unwrap();
+        assert_eq!(fresh.files, 1);
+        assert!(fresh.totals.finish_batch(256).unwrap());
+        let generation = fresh.totals.settled_generation().unwrap();
+        let root_entry = fresh
+            .totals
+            .project_settled_entry(&provisional_root(&handle), generation, &|| false)
+            .unwrap();
+        let source = DirectMapSource {
+            totals: &fresh.totals,
+            handle: handle.clone(),
+            generation,
+            replay: FakeReplay {
+                items: vec![fresh_entry.clone()],
+                calls: Cell::new(0),
+                omit_second: false,
+            },
+        };
+        let mut names = Vec::new();
+        source
+            .visit_children(&root_entry, &|| false, &mut |row| {
+                names.push(row.entry.path);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(names, vec![root.join("fresh")]);
+        for stale in [make(2, "old"), make(3, "unseen")] {
+            let source = DirectMapSource {
+                totals: &fresh.totals,
+                handle: handle.clone(),
+                generation,
+                replay: FakeReplay {
+                    items: vec![stale],
+                    calls: Cell::new(0),
+                    omit_second: false,
+                },
+            };
+            assert!(
+                source
+                    .visit_children(&root_entry, &|| false, &mut |_| Ok(()))
+                    .is_err()
+            );
+        }
+        assert!(matches!(
+            fresh.ingest(&[fresh_entry], &|| false),
+            Err(api::Error::DirectResnapshot)
+        ));
+    }
+
+    #[test]
+    fn fresh_selection_stages_only_the_requested_scope() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().to_owned();
+        let scope = root.join("selected");
+        let service = api::DirectDirectoryHandle {
+            root: root.clone(),
+            path: root.clone(),
+            id: EntryId(1),
+            instance: "0123456789abcdef0123456789abcdef".into(),
+            continuity: DirectContinuity::Observed,
+        };
+        let make = |id, parent, path: PathBuf, kind, links| {
+            ObservedLink {
+                id,
+                parent_id: parent,
+                link: LinkIdentity {
+                    parent,
+                    reference: id,
+                    name: path.file_name().unwrap().to_owned(),
+                },
+                observation: crate::scan::Observation {
+                    path,
+                    kind,
+                    object: Some(crate::snapshot::ObjectId {
+                        volume: 1,
+                        file: if kind == EntryKind::File {
+                            42
+                        } else {
+                            id.into()
+                        },
+                    }),
+                    links,
+                    bytes: ByteSizes {
+                        apparent: Bytes::Known(7),
+                        allocated: Bytes::Known(8),
+                    },
+                    observed_at: SystemTime::UNIX_EPOCH,
+                    modified_at: None,
+                    created_at: None,
+                },
+            }
+            .into_provisional_indexed()
+        };
+        let outside = make(3, 1, root.join("outside"), EntryKind::File, Some(2));
+        let directory = make(2, 1, scope.clone(), EntryKind::Directory, Some(1));
+        let inside = make(4, 2, scope.join("inside"), EntryKind::File, Some(2));
+        let mut missing_parent = FreshSelection::new(service.clone(), scope.clone()).unwrap();
+        assert!(matches!(
+            missing_parent.ingest(std::slice::from_ref(&inside), &|| false),
+            Err(api::Error::DirectResnapshot)
+        ));
+        let mut selection = FreshSelection::new(service, scope.clone()).unwrap();
+        assert_eq!(
+            selection
+                .ingest(&[outside.clone(), directory, inside], &|| false)
+                .unwrap(),
+            1
+        );
+        let (handle, fresh) = selection.finish().unwrap();
+        assert_eq!(handle.id, EntryId(2));
+        assert!(fresh.totals.finish_batch(256).unwrap());
+        let generation = fresh.totals.settled_generation().unwrap();
+        let root = fresh
+            .totals
+            .project_settled_entry(&provisional_root(&handle), generation, &|| false)
+            .unwrap();
+        assert_eq!(root.entry.descendants.files, 1);
+        assert_eq!(root.entry.subtree_bytes.apparent, Bytes::Partial(7));
+        assert!(matches!(
+            fresh
+                .stage
+                .lock()
+                .unwrap()
+                .verify_observed_indexed(&outside),
+            Err(api::Error::DirectResnapshot)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fresh_direct_map_uses_stream_evidence_and_rejects_stale_pages() {
+        use api::{
+            direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
+            direct_supervisor::{DirectSupervisor, DirectSupervisorStatus},
+        };
+        use std::{ops::ControlFlow, sync::atomic::AtomicUsize};
+        struct NoRefresh;
+        impl api::Refresh for NoRefresh {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> api::RefreshReply {
+                panic!("unexpected walk refresh")
+            }
+        }
+        struct Query {
+            root: PathBuf,
+            generation: usize,
+            sent: bool,
+            stale_page: Arc<AtomicBool>,
+        }
+        impl Query {
+            fn item(&self, name: &str) -> IndexedEntry {
+                ObservedLink {
+                    id: 2,
+                    parent_id: 1,
+                    link: LinkIdentity {
+                        parent: 1,
+                        reference: 2,
+                        name: name.into(),
+                    },
+                    observation: crate::scan::Observation {
+                        path: self.root.join(name),
+                        kind: EntryKind::File,
+                        object: Some(crate::snapshot::ObjectId {
+                            volume: 1,
+                            file: 42,
+                        }),
+                        links: Some(1),
+                        bytes: ByteSizes {
+                            apparent: Bytes::Known(3),
+                            allocated: Bytes::Known(4),
+                        },
+                        observed_at: SystemTime::UNIX_EPOCH,
+                        modified_at: None,
+                        created_at: None,
+                    },
+                }
+                .into_provisional_indexed()
+            }
+        }
+        impl DirectQuery for Query {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                id: u64,
+                cursor: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                assert_eq!(id, 1);
+                assert!(cursor.is_none());
+                let name = if self.generation == 0 || self.stale_page.load(Ordering::Acquire) {
+                    "old"
+                } else {
+                    "fresh"
+                };
+                Ok(QueryPage {
+                    entries: vec![self.item(name)],
+                    next: None,
+                })
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<IndexedEntry>>> {
+                if self.sent {
+                    return Ok(None);
+                }
+                self.sent = true;
+                Ok(Some(vec![self.item(if self.generation == 0 {
+                    "old"
+                } else {
+                    "fresh"
+                })]))
+            }
+            fn lookup(&self, _: u64) -> io::Result<crate::scan::Observation> {
+                Err(io::ErrorKind::NotFound.into())
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        std::fs::write(root.join("old"), b"old").unwrap();
+        let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let old = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit(&[old]).unwrap();
+        std::fs::remove_file(root.join("old")).unwrap();
+        let api = api::Api::new(index.clone(), Arc::new(NoRefresh)).unwrap();
+        let generation = Arc::new(AtomicUsize::new(0));
+        let stale_page = Arc::new(AtomicBool::new(false));
+        let supervisor = DirectSupervisor::start(api.clone(), root.clone(), {
+            let root = root.clone();
+            let generation = generation.clone();
+            let stale_page = stale_page.clone();
+            move || {
+                let generation = generation.fetch_add(1, Ordering::AcqRel);
+                let root = root.clone();
+                let stale_page = stale_page.clone();
+                let (sender, worker) = api::direct_mft::spawn_direct_worker(4, move |requests| {
+                    api::direct_mft::serve_direct_requests(
+                        &mut Query {
+                            root,
+                            generation,
+                            sent: false,
+                            stale_page,
+                        },
+                        requests,
+                    );
+                    Ok(())
+                })?;
+                sender.mark_test_observed();
+                Ok((sender, worker))
+            }
+        });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    *status.borrow_and_update(),
+                    DirectSupervisorStatus::Ready { .. }
+                ) {
+                    break;
+                }
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let run = |api: api::Api, root: PathBuf| {
+            let worker = std::thread::spawn(move || {
+                let tracker = crate::loading::LoadingTracker::new(LoadingKind::RemoteMftRoot);
+                layout_direct_fresh(
+                    &api::Client::in_process(api),
+                    &root,
+                    &Treemap::with_minimum_footprint(1, 1),
+                    DirectMapOptions {
+                        metric: ByteMetric::Apparent,
+                        bounds: LayoutRect {
+                            left: 0.0,
+                            top: 0.0,
+                            right: 40.0,
+                            bottom: 20.0,
+                        },
+                        limits: StagedTreeLimits {
+                            max_children: 10,
+                            max_retained: 10,
+                        },
+                    },
+                    &tracker,
+                )
+                .map_err(|error| error.to_string())
+            });
+            tokio::task::spawn_blocking(move || worker.join().expect("fresh map thread panicked"))
+        };
+        let fresh = tokio::time::timeout(Duration::from_secs(10), run(api.clone(), root.clone()))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            fresh
+                .entries
+                .values()
+                .any(|entry| entry.entry.path.ends_with("fresh"))
+        );
+        assert!(
+            !fresh
+                .entries
+                .values()
+                .any(|entry| entry.entry.path.ends_with("old"))
+        );
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &root.join("old"))
+                .unwrap()
+                .is_some()
+        );
+        stale_page.store(true, Ordering::Release);
+        let stale = tokio::time::timeout(Duration::from_secs(10), run(api.clone(), root.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            stale.is_err(),
+            "a page absent from the fresh stream must be rejected"
+        );
+        supervisor.shutdown().await;
     }
 
     #[test]

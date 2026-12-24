@@ -532,6 +532,12 @@ pub(super) fn direct_service_supports(client: &Client, root: &Path) -> bool {
     })
 }
 
+pub(super) fn configured_walk_supports(client: &Client, root: &Path) -> Result<bool, FrameError> {
+    Ok(runtime()?
+        .block_on(client.configured_refresh_scope(root))?
+        .is_some())
+}
+
 #[cfg(test)]
 fn status_is_live(client: &Client) -> bool {
     let Ok(runtime) = runtime() else {
@@ -1087,6 +1093,7 @@ pub(super) fn open_server_refreshed(
     requested: &Path,
     mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
+    skip_direct: bool,
 ) -> Result<Snapshot, FrameError> {
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = fs::canonicalize(&root).unwrap_or(root);
@@ -1096,7 +1103,7 @@ pub(super) fn open_server_refreshed(
         zdirstat::loading::LoadingKind::RemoteIndex,
         cancellation,
     );
-    if direct_service_supports(&client, &canonical) {
+    if !skip_direct && direct_service_supports(&client, &canonical) {
         let direct = if let Some(publish) = preview.as_deref_mut() {
             runtime()?.block_on(api::source::cancel_remote(
                 tracker.as_ref(),

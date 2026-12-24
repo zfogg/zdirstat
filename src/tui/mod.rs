@@ -9,7 +9,7 @@ mod config;
 #[cfg(windows)]
 mod console_modes;
 mod direct_map;
-pub use direct_map::{DirectMapOptions, layout_direct_existing};
+pub use direct_map::{DirectMapOptions, layout_direct_existing, layout_direct_fresh};
 mod direct_totals;
 mod file_editor;
 mod file_target;

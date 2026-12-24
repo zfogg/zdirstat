@@ -714,6 +714,12 @@ mod tests {
             Bytes::Partial(9)
         );
         assert_eq!(single_directory.newest_file_mtime, Some(newest));
+        let mut changed_directory = directory.clone();
+        changed_directory.entry.created_at = None;
+        assert!(matches!(
+            totals.project_settled_entry(&changed_directory, generation, &|| false),
+            Err(api::Error::DirectResnapshot)
+        ));
         let single_file = totals
             .project_settled_entry(&file, generation, &|| false)
             .unwrap();
