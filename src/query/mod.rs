@@ -134,6 +134,50 @@ pub trait Backend: Send {
     ) -> Result<Snapshot, Error>;
 }
 
+/// Query a pinned, non-authoritative refresh publication without reading the
+/// older committed index. The owner must discard it when its stream is invalidated.
+pub struct Preview(pub crate::index::preview::PreviewHandle);
+
+impl Backend for Preview {
+    fn page(
+        &self,
+        query: &Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Page, Error> {
+        self.0
+            .with_query_read(|read| rank_page(read, query, limit, cursor, cancel))
+    }
+
+    fn jump(
+        &self,
+        hit: &Hit,
+        revision: Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, Error> {
+        self.0.with_query_read(|read| {
+            cancelled(cancel)?;
+            check_revision(read, revision)?;
+            let snapshot = read
+                .snapshot_with(&hit.root, |_| {
+                    if cancel() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "map jump cancelled",
+                        )
+                        .into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(index_error)?;
+            cancelled(cancel)?;
+            hit.check_snapshot(snapshot)
+        })
+    }
+}
+
 /// Each call opens a fresh, pinned, read-only SQLite transaction.
 pub struct Local(pub PathBuf);
 

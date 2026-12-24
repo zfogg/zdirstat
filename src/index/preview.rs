@@ -485,6 +485,26 @@ impl PreviewRegistry {
 }
 
 impl PreviewHandle {
+    /// Run a query against this publication's pinned transaction. Keeping
+    /// the lock for the whole query prevents mixing preview revisions.
+    pub(crate) fn with_query_read<T>(
+        &self,
+        query: impl FnOnce(&crate::index::Read) -> Result<T, crate::query::Error>,
+    ) -> Result<T, crate::query::Error> {
+        let read = self
+            .read
+            .lock()
+            .map_err(|_| crate::query::Error::Source("preview reader unavailable".into()))?;
+        let actual = read.watermark();
+        if actual != self.revision {
+            return Err(crate::query::Error::Changed {
+                expected: self.revision,
+                actual,
+            });
+        }
+        query(&read)
+    }
+
     /// Resolve an identity at this pinned preview revision.
     pub(crate) fn directory_for_path(
         &self,
@@ -1279,6 +1299,61 @@ mod tests {
             modified_at: None,
             created_at: None,
         }
+    }
+
+    #[test]
+    fn search_uses_pinned_preview_revision_and_honors_cancellation() {
+        use crate::query::{Backend, Filters, Preview, Query, View};
+        use crate::snapshot::ByteMetric;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let mut preview = PreviewIndex::new(root.clone()).unwrap();
+        for observation in [
+            observed(root.clone(), EntryKind::Directory),
+            observed(root.join("first"), EntryKind::File),
+        ] {
+            preview.accept(ScanEvent::Observed(&observation)).unwrap();
+        }
+        let old = Preview(preview.publish(1, Revision(0)).unwrap());
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.join("second"),
+                EntryKind::File,
+            )))
+            .unwrap();
+        let new = Preview(preview.publish(1, Revision(0)).unwrap());
+        let query = Query {
+            view: View::List,
+            text: Default::default(),
+            scope: Some(root.clone()),
+            metric: ByteMetric::Apparent,
+            filters: Filters::default(),
+        };
+        let old_page = old.page(&query, 10, None, &|| false).unwrap();
+        let new_page = new.page(&query, 10, None, &|| false).unwrap();
+        assert!(
+            old_page
+                .hits
+                .iter()
+                .any(|hit| hit.indexed.entry.path == root.join("first"))
+        );
+        assert!(
+            !old_page
+                .hits
+                .iter()
+                .any(|hit| hit.indexed.entry.path == root.join("second"))
+        );
+        assert!(
+            new_page
+                .hits
+                .iter()
+                .any(|hit| hit.indexed.entry.path == root.join("second"))
+        );
+        assert!(matches!(
+            new.page(&query, 10, None, &|| true),
+            Err(crate::query::Error::Cancelled)
+        ));
     }
 
     #[test]
