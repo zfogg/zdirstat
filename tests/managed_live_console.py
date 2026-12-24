@@ -339,6 +339,10 @@ def cleanup_review(binary, endpoint, root):
                     and "Loading reviewed evidence" not in text
                 ),
             )
+            if "Blocked:" in review:
+                raise AssertionError(
+                    "the reviewed selection is not executable:\n" + review
+                )
             if "3 targets" not in review:
                 raise AssertionError(
                     "expected exactly three reviewed targets:\n" + review
@@ -386,10 +390,13 @@ def cleanup_review(binary, endpoint, root):
             send("y\r")
             wait_for("Trash confirmation phrase", lambda text: "TRASH" in text)
             send("TRASH\r")
-            wait_for("cleanup results", lambda text: "Trashed" in text, timeout=45)
-            if folder.exists() or first.exists() or second.exists():
+            results = wait_for(
+                "cleanup results", lambda text: "Trashed" in text, timeout=45
+            )
+            remaining = [str(path) for path in (folder, first, second) if path.exists()]
+            if remaining:
                 raise AssertionError(
-                    "one or more reviewed targets were not moved to Trash"
+                    f"reviewed targets remained: {remaining}\n{results}"
                 )
             if not late.is_file() or not control.is_file():
                 raise AssertionError("an unreviewed file was removed")
@@ -410,6 +417,8 @@ def cleanup_review(binary, endpoint, root):
                 ),
             )
             send("\x1bOQ")  # hide Tree; Types can now show full columns
+            wait_for("Types expanded", lambda text: "File types" in text)
+            send("\t")  # hiding the focused Tree returns focus to Map
             wait_for("refreshed Types", lambda text: "> File types" in text)
             send("c/" + ext_b + "\r")
             wait_for(

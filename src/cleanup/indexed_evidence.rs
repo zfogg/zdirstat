@@ -54,7 +54,11 @@ impl NativeCleanupRoot {
 
     /// Check that a frozen indexed source still describes this captured root.
     pub fn matches_indexed(&self, root: &Entry) -> bool {
-        self.path == root.path
+        // Canonical Windows paths may retain the verbatim prefix while the
+        // indexed source uses its equivalent ordinary spelling. Do not resolve
+        // links or broaden the path: the captured native identity still has to
+        // match, and reconciliation retains the indexed source's exact path.
+        dunce::simplified(&self.path) == dunce::simplified(&root.path)
             && Some(self.object) == root.object
             && self.created == root.created_at
             && root.parent.is_none()
