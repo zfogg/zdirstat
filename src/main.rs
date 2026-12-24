@@ -1508,7 +1508,10 @@ fn dispatch(
         appearance
     };
     let mut skip_direct_refresh = false;
-    if mode == ScanMode::ServerRefresh && !show_cli_preview && output.is_some() {
+    if mode == ScanMode::ServerRefresh
+        && !show_cli_preview
+        && let Some(selected_output) = output
+    {
         match select_direct_server(config.as_ref().expect("indexed config"), options, root) {
             Ok(Some((client, scope))) => {
                 let result = render_remote_fresh_mft(
@@ -1516,7 +1519,7 @@ fn dispatch(
                     &scope,
                     &client,
                     DirectRender {
-                        output: output.expect("text output selected"),
+                        output: selected_output,
                         metric,
                         age_source,
                         glyphs,
