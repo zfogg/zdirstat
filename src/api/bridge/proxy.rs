@@ -1312,7 +1312,13 @@ impl Refresh for Proxy {
     }
 
     fn request(&self, root: &Path) -> RefreshReply {
-        if !(self.roots)().iter().any(|configured| configured == root) {
+        if !(self.roots)().iter().any(|configured| {
+            dunce::simplified(configured) == dunce::simplified(root)
+                || crate::api::mutation_path_in_scope(
+                    dunce::simplified(configured),
+                    dunce::simplified(root),
+                )
+        }) {
             return RefreshReply::Busy;
         }
         let (reply, received) = mpsc::sync_channel(1);
@@ -1653,8 +1659,8 @@ where
                     match response.message {
                         Response::Event { mut event } if response.id == 0 => {
                             match event.as_ref() {
-                                StreamEvent::Preview { instance: event_instance, root, .. } if event_instance == &instance && (commands.roots)().contains(root) => {}
-                                StreamEvent::Progress { roots } if roots.iter().all(|progress| (commands.roots)().contains(&progress.root)) => {}
+                                StreamEvent::Preview { instance: event_instance, root, .. } if event_instance == &instance && (commands.roots)().iter().any(|configured| dunce::simplified(configured) == dunce::simplified(root) || crate::api::mutation_path_in_scope(dunce::simplified(configured), dunce::simplified(root))) => {}
+                                StreamEvent::Progress { roots } if roots.iter().all(|progress| (commands.roots)().iter().any(|configured| dunce::simplified(configured) == dunce::simplified(&progress.root) || crate::api::mutation_path_in_scope(dunce::simplified(configured), dunce::simplified(&progress.root)))) => {}
                                 _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected or stale bridge event")),
                             }
                             if let StreamEvent::Preview { generation, .. } = event.as_mut() {

@@ -1639,23 +1639,73 @@ async fn snapshot(
 ) -> Result<Response, Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
     let roots = api.inner.refresh.roots();
-    let configured_root = matching_root(&roots, &root)?;
+    let configured_root = containing_root(&roots, &root);
     let configured = configured_root.is_some();
     api.read(move |read| {
-        let root = match indexed_root(&read, &root) {
-            Ok(root) => root,
-            Err(Failure::MissingRoot) if configured => configured_root.unwrap(),
-            Err(error) => return Err(error),
-        };
-        let snapshot = read.snapshot(&root)?;
-        let snapshot = match snapshot {
-            Some(snapshot) => Some(SnapshotData::from_snapshot(
-                snapshot,
-                read.completed_scan(&root)?,
-                read.completed_subtree_scans(&root)?,
-            )),
-            None if configured => None,
+        let indexed = read
+            .roots()?
+            .into_iter()
+            .filter(|candidate| {
+                configured_root.as_ref().is_none_or(|configured| {
+                    candidate.components().count() >= configured.components().count()
+                }) && (dunce::simplified(candidate) == dunce::simplified(&root)
+                    || super::mutation_path_in_scope(
+                        dunce::simplified(candidate),
+                        dunce::simplified(&root),
+                    ))
+            })
+            .max_by_key(|candidate| candidate.components().count());
+        let indexed = match indexed {
+            Some(indexed) => indexed,
+            None if configured => configured_root.unwrap(),
             None => return Err(Failure::MissingRoot),
+        };
+        let snapshot = if dunce::simplified(&indexed) == dunce::simplified(&root) {
+            match read.snapshot(&indexed)? {
+                Some(snapshot)
+                    if configured
+                        && snapshot.root().coverage == crate::snapshot::Coverage::Unobserved
+                        && !snapshot.root().stale
+                        && read
+                            .completed_scan(&indexed)?
+                            .is_none_or(|scan| scan.issues.is_empty()) =>
+                {
+                    None
+                }
+                Some(snapshot) => Some(SnapshotData::from_snapshot(
+                    snapshot,
+                    read.completed_scan(&indexed)?,
+                    read.completed_subtree_scans(&indexed)?,
+                )),
+                None if configured => None,
+                None => return Err(Failure::MissingRoot),
+            }
+        } else {
+            match read.by_path(
+                &indexed,
+                &indexed.join(
+                    dunce::simplified(&root)
+                        .strip_prefix(dunce::simplified(&indexed))
+                        .map_err(|_| Failure::BadRequest)?,
+                ),
+            )? {
+                Some(entry)
+                    if configured
+                        && entry.entry.coverage == crate::snapshot::Coverage::Unobserved
+                        && !entry.entry.stale
+                        && read
+                            .completed_scan(&indexed)?
+                            .is_none_or(|scan| scan.issues.is_empty()) =>
+                {
+                    None
+                }
+                Some(entry) if entry.entry.kind == crate::snapshot::EntryKind::Directory => read
+                    .snapshot_subtree(&indexed, entry.entry.id)?
+                    .map(|subtree| SnapshotData::from_snapshot(subtree, None, Vec::new())),
+                Some(_) => return Err(Failure::BadRequest),
+                None if configured => None,
+                None => return Err(Failure::MissingDirectory),
+            }
         };
         // Release the pinned SQLite read before serializing the response.
         let response = SnapshotResponse {
@@ -3167,6 +3217,12 @@ async fn search(
     let configured = roots.clone();
     let scoped = request.query.scope.is_some();
     let catch_up = request.catch_up && request.cursor.is_none();
+    let requested_scope = request.query.scope.clone();
+    let pending_scope = request.cursor.is_none()
+        && requested_scope.as_ref().is_some_and(|scope| {
+            dunce::canonicalize(scope)
+                .is_ok_and(|path| path.is_dir() && containing_root(&roots, &path).is_some())
+        });
     let cancelled = CancelSearch(Arc::new(AtomicBool::new(false)));
     let stop = Arc::clone(&cancelled.0);
     #[cfg(test)]
@@ -3186,8 +3242,8 @@ async fn search(
             );
             let first_scan = !configured.is_empty()
                 && configured.iter().try_fold(true, |pending, root| {
-                    read.root_revision(root)
-                        .map(|revision| pending && revision == Revision(0))
+                    read.completed_scan(root)
+                        .map(|scan| pending && scan.is_none())
                 })?;
             let first_scan = if first_scan
                 && let (Some(scope), Some(owner)) = (&request.query.scope, configured.first())
@@ -3195,18 +3251,61 @@ async fn search(
                 // An uncommitted configured root owns its scope ahead of a
                 // less-specific committed root.
                 !read.roots()?.into_iter().any(|root| {
-                    root.components().count() >= owner.components().count()
+                    root.components().count() > owner.components().count()
                         && report::scope_in_root(scope, &root).is_some()
                 })
             } else {
                 first_scan
             };
-            Ok((page, first_scan))
+            let unobserved_scope = if let Some(scope) = &request.query.scope
+                && let Some(owner) = containing_root(&configured, scope)
+            {
+                let indexed = read
+                    .roots()?
+                    .into_iter()
+                    .filter(|root| {
+                        root.components().count() >= owner.components().count()
+                            && report::scope_in_root(scope, root).is_some()
+                    })
+                    .max_by_key(|root| root.components().count());
+                if let Some(indexed) = indexed {
+                    let path = report::scope_in_root(scope, &indexed).expect("scope was checked");
+                    read.by_path(&indexed, &path)?.is_some_and(|entry| {
+                        entry.entry.coverage == crate::snapshot::Coverage::Unobserved
+                            && !entry.entry.stale
+                    }) && read
+                        .completed_scan(&indexed)?
+                        .is_none_or(|scan| scan.issues.is_empty())
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            Ok((page, first_scan || unobserved_scope))
         })
         .await?;
     if catch_up && matches!(page, Ok(_) | Err(report::Error::Unindexed(_))) {
         for root in roots {
-            request_refresh(&api, root);
+            let target = requested_scope
+                .as_ref()
+                .and_then(|scope| {
+                    let path = dunce::canonicalize(scope).ok()?;
+                    let path = if path.is_dir() {
+                        path
+                    } else {
+                        path.parent()?.to_path_buf()
+                    };
+                    containing_root(std::slice::from_ref(&root), &path).map(|_| {
+                        if dunce::simplified(&path) == dunce::simplified(&root) {
+                            root.clone()
+                        } else {
+                            path
+                        }
+                    })
+                })
+                .unwrap_or(root);
+            request_refresh(&api, target);
         }
     }
     if first_scan && matches!(&page, Ok(page) if scoped || page.revision == Revision(0)) {
@@ -3216,7 +3315,7 @@ async fn search(
         Ok(page) => Ok(Json(page)),
         Err(report::Error::Changed { .. } | report::Error::Restart) => Err(Failure::Changed),
         Err(report::Error::Invalid(reason)) => Err(Failure::SearchInput(reason)),
-        Err(report::Error::Unindexed(_)) if first_scan => Err(Failure::FirstScan),
+        Err(report::Error::Unindexed(_)) if first_scan || pending_scope => Err(Failure::FirstScan),
         Err(report::Error::Unindexed(_)) => Err(Failure::MissingRoot),
         Err(report::Error::Source(error))
             if matches!(
@@ -3238,7 +3337,27 @@ async fn refresh(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<RefreshReply>), Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    let root = matching_root(&api.inner.refresh.roots(), &root)?.ok_or(Failure::RefreshScope)?;
+    let roots = api.inner.refresh.roots();
+    if roots.is_empty() {
+        let requested = root.clone();
+        if api
+            .read(move |read| Ok(indexed_root(&read, &requested).is_ok()))
+            .await?
+        {
+            return Ok((StatusCode::TOO_MANY_REQUESTS, Json(RefreshReply::Busy)));
+        }
+    }
+    let root = if let Some(exact) = matching_root(&roots, &root)? {
+        exact
+    } else {
+        // Resolve links on the server, then check the resolved path again so a
+        // nested symlink cannot extend the configured scan scope.
+        let resolved = dunce::canonicalize(&root).map_err(|_| Failure::RefreshScope)?;
+        if !resolved.is_dir() || containing_root(&roots, &resolved).is_none() {
+            return Err(Failure::RefreshScope);
+        }
+        resolved
+    };
     let reply = request_refresh(&api, root);
     let code = match reply {
         RefreshReply::Queued | RefreshReply::AlreadyPending => StatusCode::ACCEPTED,
@@ -3416,6 +3535,20 @@ fn matching_root(
         return Err(Failure::BadRequest);
     }
     Ok(first)
+}
+
+fn containing_root(roots: &[PathBuf], requested: &std::path::Path) -> Option<PathBuf> {
+    roots
+        .iter()
+        .filter(|root| {
+            dunce::simplified(root) == dunce::simplified(requested)
+                || super::mutation_path_in_scope(
+                    dunce::simplified(root),
+                    dunce::simplified(requested),
+                )
+        })
+        .max_by_key(|root| root.components().count())
+        .cloned()
 }
 
 fn request_refresh(api: &Api, root: PathBuf) -> RefreshReply {

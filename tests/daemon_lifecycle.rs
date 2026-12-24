@@ -108,9 +108,8 @@ impl Fixture {
                 "--server", endpoint, "--metric", "apparent", "--color", "never",
             ])
             .arg(&self.root)
-            .env("PROGRAMDATA", &self.directory)
-            .env("APPDATA", &self.directory)
-            .env("XDG_CONFIG_HOME", &self.directory)
+            .env("PROGRAMDATA", self.directory.join("programdata"))
+            .env("APPDATA", self.directory.join("appdata"))
             .env_remove("ZDIRSTAT_ENDPOINT")
             .env_remove("ZDIRSTAT_API_CA_FILE")
             .env_remove("ZDIRSTAT_API_TOKEN_FILE")
@@ -555,6 +554,8 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
             "--endpoint",
             &endpoint,
         ])
+        .env("PROGRAMDATA", fixture.directory.join("programdata"))
+        .env("APPDATA", fixture.directory.join("appdata"))
         .env_remove("ZDIRSTAT_API_TOKEN_FILE")
         .env_remove("ZDIRSTAT_API_CA_FILE")
         .stdin(Stdio::piped())

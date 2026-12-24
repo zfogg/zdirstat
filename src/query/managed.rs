@@ -84,7 +84,34 @@ impl Backend for Managed {
                 cursor: cursor.map(str::to_owned),
                 catch_up: cursor.is_none() && self.needs_refresh.get(),
             };
-            let result = self.run(cancel, self.client.search(&request));
+            let result = self.run(cancel, async {
+                let mut polling = request.clone();
+                let mut deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                let mut previous = None;
+                loop {
+                    match self.client.search(&polling).await {
+                        Err(error @ api::Error::Response { .. })
+                            if matches!(&error, api::Error::Response { code, .. } if code == "first_scan") && request.catch_up => {
+                            polling.catch_up = false;
+                            if let Ok(status) = self.client.status().await {
+                                let progress = status.progress.into_iter().filter(|progress| {
+                                    query.scope.as_ref().is_none_or(|scope| {
+                                        dunce::simplified(scope).starts_with(dunce::simplified(&progress.root))
+                                            || dunce::simplified(&progress.root).starts_with(dunce::simplified(scope))
+                                    }) && matches!(progress.phase, api::RefreshPhase::Scanning | api::RefreshPhase::Committing)
+                                }).collect::<Vec<_>>();
+                                if !progress.is_empty() && previous.as_ref() != Some(&progress) {
+                                    deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                                    previous = Some(progress);
+                                }
+                            }
+                            if tokio::time::Instant::now() >= deadline { break Err(error); }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        result => break result,
+                    }
+                }
+            });
             if result.is_ok() && request.catch_up {
                 self.needs_refresh.set(false);
             }
