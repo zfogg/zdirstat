@@ -213,6 +213,55 @@ fn invalid_name() -> io::Error {
 }
 
 #[test]
+fn protected_nested_directory_supports_sqlite() {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+
+    let parent = super::PrivateDirectory::create(&super::default_parent().unwrap()).unwrap();
+    let ancestors = super::parent::pin(parent.path()).unwrap();
+    let sddl = if crate::util::elevation::is_elevated().unwrap() {
+        "O:BAD:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
+    } else {
+        "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
+    };
+    let sddl: Vec<u16> = sddl.encode_utf16().collect();
+    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: the descriptor pointer is writable and the string is terminated.
+    assert_ne!(
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let name = ".zdirstat-preview-0123456789abcdef0123456789abcdef";
+    let result = create(ancestors.last().unwrap(), name, descriptor);
+    // SAFETY: conversion allocated this descriptor and creation has returned.
+    unsafe { LocalFree(descriptor.cast()) };
+    let directory = result.expect("create protected nested directory");
+    let path = parent.path().join(name);
+    let database = path.join("preview.sqlite");
+    {
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE sample (value INTEGER); INSERT INTO sample VALUES (7);").unwrap();
+        let value: i64 = connection
+            .query_row("SELECT value FROM sample", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, 7);
+    }
+    std::fs::remove_file(database).unwrap();
+    mark_delete(&directory).unwrap();
+    drop(directory);
+    drop(ancestors);
+}
+
+#[test]
 fn creation_is_exclusive_and_handle_blocks_replacement() {
     use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
