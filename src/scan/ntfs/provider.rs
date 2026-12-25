@@ -2640,13 +2640,27 @@ fn scan_bulk_compact(
         super::compact::collect(volume, mft, root_object.volume, &mut progress)?
     };
     let reference = u64::try_from(root_object.file).map_err(io::Error::other)?;
+    let mut verification_total = 0u64;
     let paths = records.paths_under_with(reference, root, |processed, total| {
+        verification_total = total;
         on_event(ScanEvent::MftProgress {
             processed,
             total,
             verifying: true,
         })
     })?;
+    if on_event(ScanEvent::MftProgress {
+        processed: verification_total,
+        total: verification_total,
+        verifying: true,
+    })
+    .is_break()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "filesystem scan cancelled",
+        ));
+    }
     let (bases, unaccounted, unknown_bitmap) = records.into_bases();
     let current_root = native::observe(root)?.0;
     if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {

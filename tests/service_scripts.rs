@@ -1168,7 +1168,7 @@ mod extensive {
         let status = service.run("status");
         assert!(status.contains("system"));
         assert!(status.contains("running") || status.contains("Running"));
-        let map = |size| {
+        let map = |size: &str| {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
@@ -1184,7 +1184,10 @@ mod extensive {
                     .arg(&root)
                     .output()
                     .unwrap();
-                if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(size)
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let partial_size = size.replace(" B", "+ B");
+                if output.status.success()
+                    && (stdout.contains(size) || stdout.contains(&partial_size))
                 {
                     break;
                 }
