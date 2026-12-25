@@ -199,6 +199,8 @@ pub struct FreshDirectPage {
     pub root: PathBuf,
     pub instance: String,
     pub handle: crate::index::preview::PreviewHandle,
+    /// Whether initial discovery has completed for this instance.
+    pub finished: bool,
 }
 
 /// Stream disk-backed publications without materializing the entire tree.
@@ -209,11 +211,26 @@ pub async fn stream_fresh_direct_pages(
     progress: &dyn crate::loading::LoadingProgressReporter,
     publish: &mut dyn FnMut(Option<FreshDirectPage>) -> std::ops::ControlFlow<()>,
 ) -> Result<FreshDirectPage, super::Error> {
-    let result = stream_fresh_direct_pages_inner(client, requested, progress, &mut *publish).await;
+    let result =
+        stream_fresh_direct_pages_inner(client, requested, progress, &mut *publish, false).await;
     if result.is_err() {
         let _ = publish(None);
     }
     result
+}
+
+/// Keep a fresh preview subscribed after initial discovery so live changes
+/// update it and a disconnect or invalidation clears the consumer's view.
+pub async fn follow_fresh_direct_pages(
+    client: &super::Client,
+    requested: &Path,
+    progress: &dyn crate::loading::LoadingProgressReporter,
+    publish: &mut dyn FnMut(Option<FreshDirectPage>) -> std::ops::ControlFlow<()>,
+) -> Result<(), super::Error> {
+    let result =
+        stream_fresh_direct_pages_inner(client, requested, progress, &mut *publish, true).await;
+    let _ = publish(None);
+    result.map(|_| ())
 }
 
 async fn stream_fresh_direct_pages_inner(
@@ -221,6 +238,7 @@ async fn stream_fresh_direct_pages_inner(
     requested: &Path,
     progress: &dyn crate::loading::LoadingProgressReporter,
     publish: &mut dyn FnMut(Option<FreshDirectPage>) -> std::ops::ControlFlow<()>,
+    follow: bool,
 ) -> Result<FreshDirectPage, super::Error> {
     use super::{direct_live::DirectLiveEvent, direct_mft::DirectContinuity};
     use crate::flow::{InputFlowThrottle, TimedGate};
@@ -233,6 +251,7 @@ async fn stream_fresh_direct_pages_inner(
     }
     let instance = stream.instance().to_owned();
     let mut preview = DirectPreview::new(root.clone(), scope).map_err(preview_error)?;
+    let mut finished = false;
     let mut gate = TimedGate::new(
         std::time::Duration::from_millis(500),
         std::time::Instant::now(),
@@ -241,9 +260,29 @@ async fn stream_fresh_direct_pages_inner(
         if progress.is_cancelled() {
             return Err(super::Error::Cancelled);
         }
-        let event = tokio::select! {
-            result = stream.recv() => result?,
-            _ = wait_for_loading_cancellation(progress) => return Err(super::Error::Cancelled),
+        let receive = stream.recv();
+        tokio::pin!(receive);
+        let event = loop {
+            let delay = gate.delay(std::time::Instant::now());
+            tokio::select! {
+                result = &mut receive => break result?,
+                _ = wait_for_loading_cancellation(progress) => return Err(super::Error::Cancelled),
+                _ = async { tokio::time::sleep(delay.unwrap_or_default()).await }, if delay.is_some() => {
+                    if gate.take_ready(std::time::Instant::now())
+                        && let Some(handle) = preview.pinned().map_err(preview_error)?
+                    {
+                        client.verify_direct_mft_root(&root, &instance).await?;
+                        if publish(Some(FreshDirectPage {
+                            root: root.clone(),
+                            instance: instance.clone(),
+                            handle,
+                            finished,
+                        })).is_break() {
+                            return Err(super::Error::Cancelled);
+                        }
+                    }
+                }
+            }
         };
         match event {
             DirectLiveEvent::Batch {
@@ -260,20 +299,6 @@ async fn stream_fresh_direct_pages_inner(
                     total: None,
                 });
                 gate.changed();
-                if gate.take_ready(std::time::Instant::now())
-                    && let Some(handle) = preview.pinned().map_err(preview_error)?
-                {
-                    client.verify_direct_mft_root(&root, &instance).await?;
-                    if publish(Some(FreshDirectPage {
-                        root: root.clone(),
-                        instance: instance.clone(),
-                        handle,
-                    }))
-                    .is_break()
-                    {
-                        return Err(super::Error::Cancelled);
-                    }
-                }
             }
             DirectLiveEvent::Finished { .. } => {
                 client.verify_direct_mft_root(&root, &instance).await?;
@@ -288,11 +313,19 @@ async fn stream_fresh_direct_pages_inner(
                     completed: preview.files(),
                     total: Some(preview.files()),
                 });
-                return Ok(FreshDirectPage {
-                    root,
-                    instance,
+                let page = FreshDirectPage {
+                    root: root.clone(),
+                    instance: instance.clone(),
                     handle,
-                });
+                    finished: true,
+                };
+                if !follow {
+                    return Ok(page);
+                }
+                finished = true;
+                if publish(Some(page)).is_break() {
+                    return Err(super::Error::Cancelled);
+                }
             }
             DirectLiveEvent::Invalidated { .. } => return Err(super::Error::DirectResnapshot),
         }

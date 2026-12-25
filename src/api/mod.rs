@@ -52,7 +52,8 @@ pub use client::{
     Client, DirectDirectoryHandle, DirectDirectoryPager, DirectSubscription, Error, Subscription,
 };
 pub use direct_preview::{
-    FreshDirectPage, load_fresh_direct, load_fresh_direct_with_preview, stream_fresh_direct_pages,
+    FreshDirectPage, follow_fresh_direct_pages, load_fresh_direct, load_fresh_direct_with_preview,
+    stream_fresh_direct_pages,
 };
 pub(crate) use forced_refresh::stream_initial_scan_browsing;
 pub use forced_refresh::{
