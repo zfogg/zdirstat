@@ -132,6 +132,30 @@ fn decode_coverage(bits: u32) -> Result<Coverage, Error> {
     }
 }
 
+fn encode_bytes_tag(bytes: Bytes) -> u32 {
+    match bytes {
+        Bytes::Unknown => 0,
+        Bytes::Known(_) => 1,
+        Bytes::Partial(_) => 2,
+    }
+}
+
+fn write_bytes_value(out: &mut Vec<u8>, bytes: Bytes) {
+    match bytes {
+        Bytes::Unknown => {}
+        Bytes::Known(v) | Bytes::Partial(v) => write_u64_varint(out, v),
+    }
+}
+
+fn read_bytes(input: &mut &[u8], tag: u32) -> Result<Bytes, Error> {
+    match tag & 0b11 {
+        0 => Ok(Bytes::Unknown),
+        1 => Ok(Bytes::Known(read_u64_varint(input)?)),
+        2 => Ok(Bytes::Partial(read_u64_varint(input)?)),
+        _ => Err(Error::Invalid("invalid bytes tag in compact index entry")),
+    }
+}
+
 pub(in crate::index) fn encode_data(data: &Data) -> Result<Vec<u8>, Error> {
     let m = &data.metadata;
     let r = &data.rollup;
@@ -151,58 +175,50 @@ pub(in crate::index) fn encode_data(data: &Data) -> Result<Vec<u8>, Error> {
             flags |= 1 << 9;
         }
     }
-    if matches!(m.bytes.apparent, Bytes::Known(_)) {
-        flags |= 1 << 10;
-    }
-    if matches!(m.bytes.allocated, Bytes::Known(_)) {
-        flags |= 1 << 11;
-    }
+    flags |= encode_bytes_tag(m.bytes.apparent) << 10;
+    flags |= encode_bytes_tag(m.bytes.allocated) << 12;
     let contrib_matches = r.contribution == Some(m.bytes);
-    if r.contribution.is_some() {
-        flags |= 1 << 12;
+    if let Some(c) = r.contribution {
+        flags |= 1 << 14;
         if contrib_matches {
-            flags |= 1 << 13;
-        } else if let Some(c) = r.contribution {
-            if matches!(c.apparent, Bytes::Known(_)) {
-                flags |= 1 << 14;
-            }
-            if matches!(c.allocated, Bytes::Known(_)) {
-                flags |= 1 << 15;
-            }
+            flags |= 1 << 15;
+        } else {
+            flags |= encode_bytes_tag(c.apparent) << 16;
+            flags |= encode_bytes_tag(c.allocated) << 18;
         }
     }
     let leaf_counts = r.counts.files == 1 && r.counts.directories == 0;
     if leaf_counts {
-        flags |= 1 << 16;
+        flags |= 1 << 20;
     }
     if m.observed.is_some() {
-        flags |= 1 << 17;
+        flags |= 1 << 21;
     }
     let obj_obs_eq = m.object_observed.is_some() && m.object_observed == m.observed;
     if m.object_observed.is_some() {
-        flags |= 1 << 18;
+        flags |= 1 << 22;
         if obj_obs_eq {
-            flags |= 1 << 19;
+            flags |= 1 << 23;
         }
     }
     if m.modified.is_some() {
-        flags |= 1 << 20;
+        flags |= 1 << 24;
     }
     if m.created.is_some() {
-        flags |= 1 << 21;
+        flags |= 1 << 25;
     }
     let newest_eq = r.newest.is_some() && r.newest == m.modified;
     if r.newest.is_some() {
-        flags |= 1 << 22;
+        flags |= 1 << 26;
         if newest_eq {
-            flags |= 1 << 23;
+            flags |= 1 << 27;
         }
     }
     let earliest_eq = r.earliest.is_some() && r.earliest == m.created;
     if r.earliest.is_some() {
-        flags |= 1 << 24;
+        flags |= 1 << 28;
         if earliest_eq {
-            flags |= 1 << 25;
+            flags |= 1 << 29;
         }
     }
 
@@ -218,21 +234,13 @@ pub(in crate::index) fn encode_data(data: &Data) -> Result<Vec<u8>, Error> {
     {
         write_u64_varint(&mut out, links);
     }
-    if let Bytes::Known(v) = m.bytes.apparent {
-        write_u64_varint(&mut out, v);
-    }
-    if let Bytes::Known(v) = m.bytes.allocated {
-        write_u64_varint(&mut out, v);
-    }
+    write_bytes_value(&mut out, m.bytes.apparent);
+    write_bytes_value(&mut out, m.bytes.allocated);
     if let Some(c) = r.contribution
         && !contrib_matches
     {
-        if let Bytes::Known(v) = c.apparent {
-            write_u64_varint(&mut out, v);
-        }
-        if let Bytes::Known(v) = c.allocated {
-            write_u64_varint(&mut out, v);
-        }
+        write_bytes_value(&mut out, c.apparent);
+        write_bytes_value(&mut out, c.allocated);
     }
     if !leaf_counts {
         write_u64_varint(&mut out, r.counts.files);
@@ -293,38 +301,22 @@ pub(in crate::index) fn decode_data(bytes: &[u8]) -> Result<Data, Error> {
         None
     };
     let bytes_val = ByteSizes {
-        apparent: if (flags & (1 << 10)) != 0 {
-            Bytes::Known(read_u64_varint(&mut input)?)
-        } else {
-            Bytes::Unknown
-        },
-        allocated: if (flags & (1 << 11)) != 0 {
-            Bytes::Known(read_u64_varint(&mut input)?)
-        } else {
-            Bytes::Unknown
-        },
+        apparent: read_bytes(&mut input, flags >> 10)?,
+        allocated: read_bytes(&mut input, flags >> 12)?,
     };
-    let contribution = if (flags & (1 << 12)) != 0 {
-        Some(if (flags & (1 << 13)) != 0 {
+    let contribution = if (flags & (1 << 14)) != 0 {
+        Some(if (flags & (1 << 15)) != 0 {
             bytes_val
         } else {
             ByteSizes {
-                apparent: if (flags & (1 << 14)) != 0 {
-                    Bytes::Known(read_u64_varint(&mut input)?)
-                } else {
-                    Bytes::Unknown
-                },
-                allocated: if (flags & (1 << 15)) != 0 {
-                    Bytes::Known(read_u64_varint(&mut input)?)
-                } else {
-                    Bytes::Unknown
-                },
+                apparent: read_bytes(&mut input, flags >> 16)?,
+                allocated: read_bytes(&mut input, flags >> 18)?,
             }
         })
     } else {
         None
     };
-    let counts = if (flags & (1 << 16)) != 0 {
+    let counts = if (flags & (1 << 20)) != 0 {
         Counts {
             files: 1,
             directories: 0,
@@ -335,13 +327,13 @@ pub(in crate::index) fn decode_data(bytes: &[u8]) -> Result<Data, Error> {
             directories: read_u64_varint(&mut input)?,
         }
     };
-    let observed = if (flags & (1 << 17)) != 0 {
+    let observed = if (flags & (1 << 21)) != 0 {
         Some(Stamp(read_i128_varint(&mut input)?))
     } else {
         None
     };
-    let object_observed = if (flags & (1 << 18)) != 0 {
-        if (flags & (1 << 19)) != 0 {
+    let object_observed = if (flags & (1 << 22)) != 0 {
+        if (flags & (1 << 23)) != 0 {
             observed
         } else {
             Some(Stamp(read_i128_varint(&mut input)?))
@@ -349,18 +341,18 @@ pub(in crate::index) fn decode_data(bytes: &[u8]) -> Result<Data, Error> {
     } else {
         None
     };
-    let modified = if (flags & (1 << 20)) != 0 {
+    let modified = if (flags & (1 << 24)) != 0 {
         Some(Stamp(read_i128_varint(&mut input)?))
     } else {
         None
     };
-    let created = if (flags & (1 << 21)) != 0 {
+    let created = if (flags & (1 << 25)) != 0 {
         Some(Stamp(read_i128_varint(&mut input)?))
     } else {
         None
     };
-    let newest = if (flags & (1 << 22)) != 0 {
-        if (flags & (1 << 23)) != 0 {
+    let newest = if (flags & (1 << 26)) != 0 {
+        if (flags & (1 << 27)) != 0 {
             modified
         } else {
             Some(Stamp(read_i128_varint(&mut input)?))
@@ -368,8 +360,8 @@ pub(in crate::index) fn decode_data(bytes: &[u8]) -> Result<Data, Error> {
     } else {
         None
     };
-    let earliest = if (flags & (1 << 24)) != 0 {
-        if (flags & (1 << 25)) != 0 {
+    let earliest = if (flags & (1 << 28)) != 0 {
+        if (flags & (1 << 29)) != 0 {
             created
         } else {
             Some(Stamp(read_i128_varint(&mut input)?))

@@ -110,17 +110,6 @@ SELECT
 FROM state
 LIMIT 2;
 
--- name: FindEntryByPath :one
-SELECT
-  id,
-  path,
-  parent,
-  data
-FROM entries
-WHERE
-  root = :root
-  AND path = :path;
-
 -- name: FindEntryById :one
 SELECT
   id,
@@ -270,33 +259,6 @@ ORDER BY
   id
 LIMIT :limit;
 
--- name: VisitScopedEntries :many
-SELECT
-  id,
-  path,
-  parent,
-  data
-FROM entries
-WHERE
-  root = :root
-  AND path >= :lower
-  AND path < :upper
-ORDER BY
-  path;
-
--- name: VisitRootEntries :many
-SELECT
-  id,
-  path,
-  parent,
-  data
-FROM entries
-WHERE
-  root = :root
-  AND path >= :lower
-ORDER BY
-  path;
-
 -- name: PageExtensionEntries :many
 SELECT
   id,
@@ -315,10 +277,6 @@ LIMIT :limit;
 -- name: ListRootTypeKeys :many
 SELECT id,extension FROM entries INDEXED BY files_by_extension
 WHERE root=:root AND extension IS NOT NULL LIMIT :limit;
-
--- name: ListSubtreeTypeKeys :many
-SELECT id,extension FROM entries
-WHERE root=:root AND path>=:lower AND path<:upper AND extension IS NOT NULL LIMIT :limit;
 
 -- name: ReadRootScan :one
 SELECT

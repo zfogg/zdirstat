@@ -527,6 +527,19 @@ fn compact_data_roundtrip_and_size_savings() {
     );
     assert_eq!(decode_data(&encoded).unwrap(), sample);
     assert_eq!(decode_data(&legacy).unwrap(), sample);
+
+    // Ensure Partial and Unknown ByteSizes round-trip faithfully.
+    let mut partial = sample.clone();
+    partial.metadata.bytes = ByteSizes {
+        apparent: Bytes::Partial(1234),
+        allocated: Bytes::Unknown,
+    };
+    partial.rollup.contribution = Some(ByteSizes {
+        apparent: Bytes::Unknown,
+        allocated: Bytes::Partial(5678),
+    });
+    let partial_encoded = encode_data(&partial).unwrap();
+    assert_eq!(decode_data(&partial_encoded).unwrap(), partial);
 }
 
 #[test]
