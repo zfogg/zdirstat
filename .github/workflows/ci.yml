@@ -79,12 +79,3 @@ jobs:
         env:
           ZDIRSTAT_TEST_SYSTEM_SERVICE: "1"
         run: cargo test --locked --test service_scripts extensive::system_service_lifecycle -- --ignored --nocapture
-
-  windows-token-diagnostic:
-    if: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 73 }}
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Inspect hosted Windows token capabilities
-        shell: pwsh
-        run: ./scripts/ci-windows-token-info.ps1

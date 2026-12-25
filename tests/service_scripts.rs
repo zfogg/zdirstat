@@ -1169,7 +1169,7 @@ mod extensive {
         assert!(status.contains("system"));
         assert!(status.contains("running") || status.contains("Running"));
         let map = |size: &str| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
                     .args([

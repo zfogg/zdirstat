@@ -1118,7 +1118,10 @@ pub(super) async fn classify_managed_root(
     };
     loop {
         let state = tokio::select! {
-            _ = stop.changed() => return,
+            _ = stop.changed() => {
+                candidate.shutdown().await;
+                return;
+            }
             state = candidate.wait_for(Duration::from_millis(250)) => state,
         };
         match state {
@@ -1164,7 +1167,10 @@ pub(super) async fn classify_managed_root(
             return;
         }
         let checked = tokio::select! {
-            _ = stop.changed() => return,
+            _ = stop.changed() => {
+                candidate.shutdown().await;
+                return;
+            }
             result = tokio::time::timeout(Duration::from_secs(5), candidate.verify_for_migration()) => result,
         };
         if !matches!(checked, Ok(Ok(()))) {
@@ -1569,10 +1575,10 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
     };
     let config = path("config", true)?;
     let data = path("data-dir", false)?;
-    let log_dir = matches
-        .get_one::<PathBuf>("log-dir")
-        .cloned()
-        .unwrap_or_else(|| std::env::temp_dir().join("zdirstat"));
+    let log_dir = matches.get_one::<PathBuf>("log-dir").map_or_else(
+        || Ok(std::env::temp_dir().join("zdirstat")),
+        |path| absolute(path.clone(), "--log-dir"),
+    )?;
     let config_hash = matches.get_one::<String>("config-sha256").cloned();
     let allow_default_config = service
         && matches.value_source("config").is_none()
