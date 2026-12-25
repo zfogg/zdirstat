@@ -1436,26 +1436,13 @@ mod tests {
         )
         .unwrap();
         let linked_reference = u64::try_from(linked[0].object.unwrap().file).unwrap();
-        let hits = std::rc::Rc::new(std::cell::Cell::new(0));
-        let observed = hits.clone();
-        let staged_with_enriched_data =
-            ntfs::with_test_fresh_enrichment(
-                move |entry, _| {
-                    if entry.file_reference.get() == linked_reference {
-                        observed.set(observed.get() + 1);
-                        // Enrichment can supply data stored outside the base. The
-                        // verifier must use only its names, not replace the scan's data.
-                        entry.real_size ^= 1;
-                    }
-                },
-                || {
-                    scan_staged_verified(volume_root, 2, staging.path(), |_| {
-                        ControlFlow::Continue(())
-                    })
-                },
-            )
-            .unwrap();
-        assert!(hits.get() > 0, "staged enrichment hook was not reached");
+        let staged_with_enriched_data = scan_staged_verified(
+            volume_root,
+            2,
+            staging.path(),
+            |_| ControlFlow::Continue(()),
+        )
+        .unwrap();
         let mut staged_bytes = None;
         staged_with_enriched_data
             .stage
@@ -1467,6 +1454,30 @@ mod tests {
             })
             .unwrap();
         assert_eq!(staged_bytes, Some(linked[0].observed_bytes));
+        let (bulk_records, bulk_evidence) =
+            super::super::bulk::collect(&first_volume, &raw, raw.volume_serial(), |_, _| {
+                ControlFlow::Continue(())
+            })
+            .unwrap();
+        let hits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = hits.clone();
+        ntfs::with_test_fresh_enrichment(
+            move |entry, _| {
+                if entry.file_reference.get() == linked_reference {
+                    observed.set(observed.get() + 1);
+                    // Enrichment can supply data stored outside the base. The
+                    // verifier must use only its names, not replace the scan's data.
+                    entry.real_size ^= 1;
+                }
+            },
+            || {
+                ntfs::verify_fresh_bulk_records(&raw, &bulk_records.entries, &bulk_evidence, || {
+                    ControlFlow::Continue(())
+                })
+            },
+        )
+        .unwrap();
+        assert!(hits.get() > 0, "staged enrichment hook was not reached");
         for change_metadata in [false, true] {
             let hits = std::rc::Rc::new(std::cell::Cell::new(0));
             let observed = hits.clone();
@@ -1483,14 +1494,15 @@ mod tests {
                     }
                 },
                 || {
-                    scan_staged_verified(&first_path, 2, staging.path(), |_| {
-                        ControlFlow::Continue(())
-                    })
+                    ntfs::verify_fresh_bulk_records(
+                        &raw,
+                        &bulk_records.entries,
+                        &bulk_evidence,
+                        || ControlFlow::Continue(()),
+                    )
                 },
             );
-            let error = result
-                .err()
-                .expect("staged verification accepted changed enrichment");
+            let error = result.expect_err("staged verification accepted changed enrichment");
             assert!(hits.get() > 0, "staged enrichment hook was not reached");
             assert!(
                 error.to_string().contains(if change_metadata {
