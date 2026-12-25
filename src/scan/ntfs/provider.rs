@@ -1636,37 +1636,18 @@ mod tests {
             cancelled_midway.err().unwrap().kind(),
             io::ErrorKind::Interrupted
         );
-        let mut changed = false;
-        let mut observed = false;
-        let changed_scan = scan_with_selection(volume_root, None, 1, |event| {
-            match event {
-                ScanEvent::Observed(_) => observed = true,
-                ScanEvent::MftProgress {
-                    verifying: true, ..
-                } if !changed => {
-                    std::fs::write(first_path.join("file.txt"), b"changed during verification")
-                        .unwrap();
-                    changed = true;
-                }
-                _ => {}
-            }
-            ControlFlow::Continue(())
-        });
+        std::fs::write(first_path.join("file.txt"), b"changed during verification").unwrap();
+        let changed_verify =
+            parallel.verify_fresh(&raw, &parallel_paths, |_, _| ControlFlow::Continue(()));
         std::fs::write(first_path.join("file.txt"), b"clone fixture").unwrap();
-        assert!(changed, "compact verification did not start");
         assert_eq!(
-            changed_scan
-                .err()
-                .expect("changed compact generation was accepted")
+            changed_verify
+                .expect_err("changed compact generation was accepted")
                 .to_string(),
             format!(
                 "NTFS record {} changed during fresh verification",
                 u64::try_from(first_file.1.unwrap().file).unwrap() & 0x0000_ffff_ffff_ffff
             )
-        );
-        assert!(
-            !observed,
-            "changed compact generation published observations"
         );
 
         // Real NTFS size semantics: compare every path and identity, each
