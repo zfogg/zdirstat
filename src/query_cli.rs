@@ -207,6 +207,21 @@ impl Backend for LiveDirectBackend {
         Some(self.shared.progress.clone())
     }
 
+    fn live_snapshot(
+        &self,
+        root: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(zdirstat::index::Revision, zdirstat::snapshot::Snapshot), query::Error> {
+        let (page, epoch) = self.publication(cancel)?;
+        if dunce::simplified(root) != dunce::simplified(&page.root) {
+            return Err(query::Error::Unindexed(root.to_owned()));
+        }
+        self.verify(&page, epoch, cancel)?;
+        let result = query::Preview(page.handle.clone()).live_snapshot(root, cancel)?;
+        self.verify(&page, epoch, cancel)?;
+        Ok(result)
+    }
+
     fn page(
         &self,
         query: &Query,
@@ -291,6 +306,17 @@ impl Backend for RefreshedRootBackend {
 
     fn live_progress(&self) -> Option<query::LiveProgress> {
         self.inner.live_progress()
+    }
+
+    fn live_snapshot(
+        &self,
+        root: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(zdirstat::index::Revision, zdirstat::snapshot::Snapshot), query::Error> {
+        if dunce::simplified(root) != dunce::simplified(&self.root) {
+            return Err(query::Error::Unindexed(root.to_owned()));
+        }
+        self.inner.live_snapshot(root, cancel)
     }
 
     fn page(

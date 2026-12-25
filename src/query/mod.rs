@@ -133,6 +133,17 @@ pub trait Backend: Send {
         None
     }
 
+    /// Materialize a bounded map for a live query source, when supported.
+    fn live_snapshot(
+        &self,
+        _root: &Path,
+        _cancel: &dyn Fn() -> bool,
+    ) -> Result<(Revision, Snapshot), Error> {
+        Err(Error::Invalid(
+            "live map updates are unavailable for this source",
+        ))
+    }
+
     fn page(
         &self,
         query: &Query,
@@ -160,6 +171,32 @@ pub struct LiveProgress {
 pub struct Preview(pub crate::index::preview::PreviewHandle);
 
 impl Backend for Preview {
+    fn live_snapshot(
+        &self,
+        root: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(Revision, Snapshot), Error> {
+        self.0.with_query_read(|read| {
+            cancelled(cancel)?;
+            let revision = read.watermark();
+            let snapshot = read
+                .snapshot_with(root, |_| {
+                    if cancel() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "map refresh cancelled",
+                        )
+                        .into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(index_error)?
+                .ok_or_else(|| Error::Unindexed(root.to_owned()))?;
+            cancelled(cancel)?;
+            Ok((revision, snapshot))
+        })
+    }
     fn page(
         &self,
         query: &Query,

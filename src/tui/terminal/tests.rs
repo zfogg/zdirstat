@@ -12,6 +12,27 @@ use crate::{
 };
 
 #[test]
+fn invalidated_fresh_search_map_discards_old_entries_and_totals() {
+    use crate::snapshot::{Bytes, Coverage, LocalSnapshotProvider};
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("old"), b"old").unwrap();
+    let snapshot = NativeSnapshotProvider.open(temp.path()).unwrap();
+    assert!(snapshot.entries().count() > 1);
+    let cleared = invalidated_search_map(&snapshot).unwrap();
+    assert_eq!(cleared.entries().count(), 1);
+    assert_eq!(cleared.root().path, snapshot.root().path);
+    assert_eq!(cleared.root().coverage, Coverage::Unobserved);
+    assert_eq!(cleared.root().subtree_bytes.apparent, Bytes::Unknown);
+    assert!(cleared.root().stale);
+    assert!(
+        cleared
+            .issues()
+            .iter()
+            .any(|issue| issue.message.contains("invalidated"))
+    );
+}
+
+#[test]
 fn paged_scan_preview_renders_separately_from_the_interactive_map() {
     use crate::snapshot::LocalSnapshotProvider;
     let temp = tempfile::tempdir().unwrap();
