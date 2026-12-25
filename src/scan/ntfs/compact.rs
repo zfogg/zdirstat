@@ -890,7 +890,7 @@ where
     #[cfg(windows)]
     let mut expensive_checks = 0;
     let mut processed = 0u64;
-    super::parallel_full::visit(
+    super::parallel::full::visit(
         total,
         size,
         serial,

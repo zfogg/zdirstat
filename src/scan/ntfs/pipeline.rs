@@ -144,7 +144,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     before_records: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     drop(index);
-    let mut jobs = super::parallel_discovery::discover(
+    let mut jobs = super::parallel::discovery::discover(
         root,
         root_reference,
         volume_id,
@@ -181,7 +181,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     #[cfg(windows)]
     let mut expensive_checks = 0;
     const INDEX_BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16 * 1024).unwrap();
-    super::parallel_records::visit(
+    super::parallel::records::visit(
         &references,
         volume_id,
         workers,

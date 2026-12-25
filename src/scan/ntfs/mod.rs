@@ -10,12 +10,7 @@ mod compact;
 #[cfg(windows)]
 mod extents;
 pub mod index;
-#[cfg(any(windows, all(test, target_os = "linux")))]
-mod parallel_discovery;
-#[cfg(any(windows, all(test, target_os = "linux")))]
-mod parallel_full;
-#[cfg(any(windows, test))]
-mod parallel_records;
+mod parallel;
 mod pipeline;
 mod provider;
 pub mod volume;

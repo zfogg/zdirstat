@@ -27,8 +27,10 @@ mod tests {
         let volume = Volume::from_device_path(&image).unwrap();
         let mft = volume.raw_mft().unwrap();
         let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size()).unwrap();
-        let reader =
-            super::super::bulk::BufferedSeeker::new(4 * 1024 * 1024, mft.byte_reader().unwrap());
+        let reader = crate::scan::ntfs::bulk::BufferedSeeker::new(
+            4 * 1024 * 1024,
+            mft.byte_reader().unwrap(),
+        );
         let mut stream = ntfs_mft::MftStream::from_reader(reader, options).unwrap();
         let total = stream.record_count();
         let mut sequential = Vec::new();
@@ -141,14 +143,14 @@ mod tests {
         );
         let buffer = std::num::NonZeroUsize::new(16 * 1024).unwrap();
         let reader = raw.volume_byte_reader(buffer).unwrap();
-        let index = super::super::index::DirectoryIndex::new(reader).unwrap();
+        let index = crate::scan::ntfs::index::DirectoryIndex::new(reader).unwrap();
         assert_eq!(index.volume_serial(), serial);
     }
 }
 
 /// Read every slot from one of several independently verified volume handles.
 /// Results are unordered and bounded; callers must validate and assemble them.
-pub(super) fn visit<F>(
+pub(in crate::scan::ntfs) fn visit<F>(
     total: u64,
     record_size: usize,
     serial: u64,

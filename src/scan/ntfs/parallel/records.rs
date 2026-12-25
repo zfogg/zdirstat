@@ -21,7 +21,7 @@ enum Message<T> {
 /// range. Results can arrive out of order; callers must retain publication
 /// ordering separately. A dropped receiver unblocks workers on any error.
 #[cfg(any(windows, all(test, target_os = "linux")))]
-pub(super) fn visit<F>(
+pub(in crate::scan::ntfs) fn visit<F>(
     references: &[u64],
     volume_id: u64,
     workers: usize,
@@ -39,7 +39,7 @@ where
             crate::scan::native::apply_worker_token(&token)?;
             let volume = open_verified()?;
             let mft = volume.raw_mft().map_err(io::Error::other)?;
-            super::bulk::visit_selected(&volume, &mft, volume_id, slice, emit)
+            super::super::bulk::visit_selected(&volume, &mft, volume_id, slice, emit)
         },
         publish,
     )
@@ -70,7 +70,7 @@ where
             let send = send.clone();
             let cancelled = &cancelled;
             scope.spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let result = super::catch_worker_panic("NTFS record worker panicked", || {
                     const BATCH_SIZE: usize = 64;
                     let mut batch = Vec::new();
                     batch
@@ -79,10 +79,7 @@ where
                     let mut emitted = 0usize;
                     source(slice, &mut |reference, record| {
                         if cancelled.load(Ordering::Acquire) {
-                            return Err(io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "NTFS record verification cancelled",
-                            ));
+                            return Err(super::interrupted("NTFS record verification cancelled"));
                         }
                         if slice.get(emitted) != Some(&reference) {
                             return Err(io::Error::other(
@@ -94,12 +91,7 @@ where
                         batch.push((ordinal, reference, record));
                         if batch.len() == BATCH_SIZE {
                             send.send(Message::Batch(std::mem::take(&mut batch)))
-                                .map_err(|_| {
-                                    io::Error::new(
-                                        io::ErrorKind::Interrupted,
-                                        "NTFS record receiver stopped",
-                                    )
-                                })?;
+                                .map_err(|_| super::interrupted("NTFS record receiver stopped"))?;
                             batch
                                 .try_reserve_exact(BATCH_SIZE)
                                 .map_err(io::Error::other)?;
@@ -110,26 +102,17 @@ where
                         return Err(io::Error::other("NTFS worker omitted a requested record"));
                     }
                     if !batch.is_empty() {
-                        send.send(Message::Batch(batch)).map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::Interrupted,
-                                "NTFS record receiver stopped",
-                            )
-                        })?;
+                        send.send(Message::Batch(batch))
+                            .map_err(|_| super::interrupted("NTFS record receiver stopped"))?;
                     }
-                    Ok::<(), io::Error>(())
-                }));
+                    Ok(())
+                });
                 match result {
-                    Ok(Ok(())) => {
+                    Ok(()) => {
                         let _ = send.send(Message::Done);
                     }
-                    Ok(Err(error)) => {
+                    Err(error) => {
                         let _ = send.send(Message::Failed(error));
-                    }
-                    Err(_) => {
-                        let _ = send.send(Message::Failed(io::Error::other(
-                            "NTFS record worker panicked",
-                        )));
                     }
                 }
             });
