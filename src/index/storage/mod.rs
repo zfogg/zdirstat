@@ -143,6 +143,13 @@ pub(in crate::index) fn open(path: &Path) -> Result<Index, Error> {
         _ => return Err(Error::Invalid("unsupported index schema version")),
     }
     tx.commit()?;
+    if initial_version > 0 && initial_version < VERSION {
+        let auto_vacuum: i64 = connection.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+        if auto_vacuum != 2 {
+            connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
+        }
+        connection.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
+    }
     Ok(Index {
         database,
         pinned: None,
