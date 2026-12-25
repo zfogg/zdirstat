@@ -196,6 +196,14 @@ impl<R: Read + Seek> MftStream<R> {
         self.reader
     }
 
+    /// Access the source after discarding the stream's cached cursor and last
+    /// record. The next record read will seek to its requested position.
+    pub fn reader_mut(&mut self) -> &mut R {
+        self.reader_position = None;
+        self.record_buffer.clear();
+        &mut self.reader
+    }
+
     fn load(&mut self, number: u64) -> MftResult<RecordData> {
         self.load_into(number, Vec::new())
     }
@@ -492,3 +500,18 @@ impl<R: Read + Seek> Iterator for MftRecordIter<'_, R> {
 }
 
 impl<R: Read + Seek> std::iter::FusedIterator for MftRecordIter<'_, R> {}
+
+#[cfg(test)]
+mod reader_access_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn mutable_reader_access_invalidates_the_stream_cursor() {
+        let options = MftStreamOptions::new(1024).unwrap();
+        let mut stream = MftStream::from_reader(Cursor::new(vec![0; 2048]), options).unwrap();
+        stream.reader_mut().seek(SeekFrom::Start(1024)).unwrap();
+        assert!(stream.read_record(0).is_err());
+        assert_eq!(stream.reader_mut().position(), 1024);
+    }
+}

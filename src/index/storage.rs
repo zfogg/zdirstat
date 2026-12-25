@@ -1219,6 +1219,10 @@ impl Read {
         entry: EntryId,
     ) -> Result<Option<CompletedSubtreeScan>, Error> {
         let root = NativePath::new(&normalized(root)?);
+        // Version 1 has no per-directory scan report table.
+        if schema_version(&self.connection)? == 1 {
+            return Ok(None);
+        }
         ReadSubtreeScan::builder()
             .root(&root.0)
             .entry(entry.0 as i64)
@@ -1859,6 +1863,11 @@ mod tests {
             assert_eq!(candidates.revision, Some(original.revision));
             assert_eq!(candidates.candidates().len(), 3);
             let (snapshot, types) = read.snapshot_with_file_types(&root, None).unwrap().unwrap();
+            assert!(
+                read.completed_subtree_scan(&root, snapshot.root().id)
+                    .unwrap()
+                    .is_none()
+            );
             assert_eq!(types.scope().revision, Some(original.revision));
             for file in ["book.PDF", "backup.TAR.GZ", ".profile"] {
                 let key = SuffixRules.classify(Path::new(file));

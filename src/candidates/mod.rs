@@ -556,6 +556,14 @@ pub fn effective_index_issue_paths(
         .completed_scan(root)?
         .ok_or(index::Error::Invalid("candidate scan evidence unavailable"))?
         .issues;
+    if initial.iter().any(|issue| {
+        dunce::simplified(&issue.path) == dunce::simplified(root)
+            && issue.message == index::ROOT_IDENTITY_UNVERIFIED_ISSUE
+    }) {
+        return Err(index::Error::Invalid(
+            "candidate root identity requires a complete scan",
+        ));
+    }
     let scans = read.completed_subtree_scans_with(root, cancelled)?;
     let mut resets = HashMap::<PathBuf, usize>::new();
     for (index, scan) in scans.iter().enumerate() {

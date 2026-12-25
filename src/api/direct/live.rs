@@ -9,7 +9,7 @@ use std::{collections::VecDeque, io, sync::Arc, time::Duration};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
-use super::direct_mft::{DirectRequestSender, DirectoryProgress};
+use super::mft::{DirectRequestSender, DirectoryProgress};
 use crate::{flow::ThrottledBatch, index::IndexedEntry};
 
 pub(crate) const MAX_BATCH_ITEMS: usize = 8192;
@@ -48,7 +48,7 @@ fn account_entry(budget: &mut EntryBudget, entry: &IndexedEntry) -> io::Result<u
 
 /// Match the producer's encoded-entry budget without building another encoded
 /// batch. Each entry includes the same comma allowance used by the producer.
-pub(super) fn validate_entry_bytes(entries: &[IndexedEntry]) -> io::Result<()> {
+pub(in crate::api) fn validate_entry_bytes(entries: &[IndexedEntry]) -> io::Result<()> {
     encoded_entry_bytes(entries).map(|_| ())
 }
 
@@ -63,14 +63,19 @@ pub(crate) fn encoded_entry_bytes(entries: &[IndexedEntry]) -> io::Result<usize>
 fn metadata_complete_for_migration(indexed: &IndexedEntry) -> bool {
     use crate::snapshot::{Bytes, EntryKind};
     let entry = &indexed.entry;
-    entry.kind != EntryKind::File
-        || (entry.object.is_some()
-            // The direct aggregate currently leaves multi-link byte
-            // attribution incomplete, even when the link count is known.
-            && indexed.links == Some(1)
-            && entry.modified_at.is_some()
-            && matches!(entry.observed_bytes.apparent, Bytes::Known(_))
-            && matches!(entry.observed_bytes.allocated, Bytes::Known(_)))
+    let common = entry.object.is_some()
+        && entry.modified_at.is_some()
+        && entry.created_at.is_some()
+        && matches!(entry.observed_bytes.apparent, Bytes::Known(_))
+        && matches!(entry.observed_bytes.allocated, Bytes::Known(_));
+    common
+        && match entry.kind {
+            // Direct aggregation does not yet prove multi-link attribution.
+            EntryKind::File => indexed.links == Some(1),
+            EntryKind::Directory => true,
+            // Reparse and other special-file preservation is not established.
+            EntryKind::Symlink | EntryKind::Other => false,
+        }
 }
 
 /// These are provisional observations, not committed index revisions.
@@ -102,6 +107,11 @@ pub struct DirectLiveHub {
 type Observer = Arc<dyn Fn(&DirectLiveEvent) + Send + Sync>;
 
 impl DirectLiveHub {
+    #[cfg(test)]
+    pub(crate) fn receiver_count(&self) -> usize {
+        self.events.receiver_count()
+    }
+
     pub(crate) fn initial_finished(&self) -> bool {
         matches!(
             self.terminal.borrow().as_deref(),
@@ -467,7 +477,7 @@ async fn pump(
 mod tests {
     use super::*;
     use crate::{
-        api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage},
+        api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage},
         scan::Observation,
         snapshot::{ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind},
     };
@@ -505,12 +515,13 @@ mod tests {
     }
 
     #[test]
-    fn migration_requires_known_file_identity_links_and_sizes() {
+    fn migration_requires_complete_supported_entry_metadata() {
         let mut file = entry(2);
         assert!(!metadata_complete_for_migration(&file));
         file.entry.object = Some(crate::snapshot::ObjectId { volume: 1, file: 2 });
         file.links = Some(1);
         file.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        file.entry.created_at = Some(std::time::SystemTime::UNIX_EPOCH);
         file.entry.observed_bytes = ByteSizes {
             apparent: Bytes::Known(2),
             allocated: Bytes::Known(4),
@@ -529,6 +540,28 @@ mod tests {
         assert!(!metadata_complete_for_migration(&file));
         file.entry.kind = EntryKind::Directory;
         assert!(metadata_complete_for_migration(&file));
+        file.entry.observed_bytes.apparent = Bytes::Unknown;
+        assert!(!metadata_complete_for_migration(&file));
+        file.entry.observed_bytes.apparent = Bytes::Known(2);
+        file.entry.created_at = None;
+        assert!(!metadata_complete_for_migration(&file));
+        file.entry.created_at = Some(std::time::SystemTime::UNIX_EPOCH);
+        file.entry.kind = EntryKind::Symlink;
+        assert!(!metadata_complete_for_migration(&file));
+        file.entry.kind = EntryKind::Other;
+        assert!(!metadata_complete_for_migration(&file));
+    }
+
+    #[test]
+    fn empty_traversal_does_not_prove_root_metadata() {
+        let (source, _requests) = mft::direct_request_channel(1).unwrap();
+        source.mark_test_fenced();
+        source.mark_traversal_finished();
+        assert!(!source.migration_metadata_complete());
+        source.mark_test_root_metadata_complete();
+        assert!(source.migration_metadata_complete());
+        source.mark_migration_incomplete();
+        assert!(!source.migration_metadata_complete());
     }
 
     #[tokio::test]
@@ -559,6 +592,7 @@ mod tests {
                     for entry in entries {
                         entry.entry.object = Some(crate::snapshot::ObjectId { volume: 1, file: 2 });
                         entry.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+                        entry.entry.created_at = Some(std::time::SystemTime::UNIX_EPOCH);
                         entry.entry.observed_bytes = ByteSizes {
                             apparent: Bytes::Known(2),
                             allocated: Bytes::Known(4),
@@ -578,8 +612,8 @@ mod tests {
                 self.0.take_directory_updates(limit)
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut HardLinks(Stub {
                     valid: Arc::new(AtomicBool::new(true)),
                     scanned: false,
@@ -684,6 +718,7 @@ mod tests {
             sent: bool,
             pending: bool,
             update_busy: bool,
+            allow_follow: Arc<AtomicBool>,
         }
         impl DirectQuery for Following {
             fn verify(&self) -> io::Result<()> {
@@ -713,6 +748,7 @@ mod tests {
                             file: u128::from(entry.entry.id.0),
                         });
                         entry.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+                        entry.entry.created_at = Some(std::time::SystemTime::UNIX_EPOCH);
                         entry.entry.observed_bytes = ByteSizes {
                             apparent: Bytes::Known(2),
                             allocated: Bytes::Known(4),
@@ -727,7 +763,9 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<IndexedEntry>>> {
-                if !std::mem::replace(&mut self.pending, true) {
+                if !self.allow_follow.load(Ordering::Acquire)
+                    || !std::mem::replace(&mut self.pending, true)
+                {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 if std::mem::replace(&mut self.sent, true) {
@@ -736,6 +774,7 @@ mod tests {
                     let mut linked = entry(2);
                     linked.entry.object = Some(crate::snapshot::ObjectId { volume: 1, file: 2 });
                     linked.entry.modified_at = Some(std::time::SystemTime::UNIX_EPOCH);
+                    linked.entry.created_at = Some(std::time::SystemTime::UNIX_EPOCH);
                     linked.entry.observed_bytes = ByteSizes {
                         apparent: Bytes::Known(2),
                         allocated: Bytes::Known(4),
@@ -757,8 +796,10 @@ mod tests {
                 self.source.take_directory_updates(limit)
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let allow_follow = Arc::new(AtomicBool::new(false));
+        let worker_allow_follow = allow_follow.clone();
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Following {
                     source: Stub {
                         valid: Arc::new(AtomicBool::new(true)),
@@ -768,6 +809,7 @@ mod tests {
                     sent: false,
                     pending: false,
                     update_busy: false,
+                    allow_follow: worker_allow_follow,
                 },
                 requests,
             );
@@ -791,10 +833,16 @@ mod tests {
             finished.as_ref(),
             DirectLiveEvent::Finished { sequence: 1 }
         ));
+        assert!(
+            !source.migration_metadata_complete(),
+            "root metadata is unproven"
+        );
+        source.mark_test_root_metadata_complete();
         assert!(source.migration_metadata_complete());
         source.mark_test_fenced();
         let retirement_guard = source.retirement_guard().unwrap();
         assert!(!retirement_guard());
+        allow_follow.store(true, Ordering::Release);
         let next = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
             .await
             .unwrap()
@@ -854,8 +902,8 @@ mod tests {
                 }
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(&mut ThrottledUpdate { attempts: 0 }, requests);
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(&mut ThrottledUpdate { attempts: 0 }, requests);
             Ok(())
         })
         .unwrap();
@@ -940,8 +988,8 @@ mod tests {
                 Ok(updates)
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut DirectoryOnly {
                     following: false,
                     next: 0,
@@ -1021,8 +1069,8 @@ mod tests {
                 }
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Busy {
                     source: Stub {
                         valid: Arc::new(AtomicBool::new(true)),
@@ -1097,8 +1145,8 @@ mod tests {
                 Ok(Vec::new())
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(&mut Many { next: 2 }, requests);
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(&mut Many { next: 2 }, requests);
             Ok(())
         })
         .unwrap();
@@ -1167,8 +1215,8 @@ mod tests {
                 self.0.take_directory_updates(limit)
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut DirectoryOnly(Stub {
                     valid: Arc::new(AtomicBool::new(true)),
                     scanned: false,
@@ -1204,8 +1252,8 @@ mod tests {
     #[tokio::test]
     async fn background_receiver_drains_batches_without_clients() {
         let valid = Arc::new(AtomicBool::new(true));
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Stub {
                     valid,
                     scanned: false,
@@ -1239,8 +1287,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_waiting_change_batch_invalidates_the_live_stream() {
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Stub {
                     valid: Arc::new(AtomicBool::new(true)),
                     scanned: false,
@@ -1278,8 +1326,8 @@ mod tests {
     async fn producer_fans_out_ordered_provisional_observations_and_finishes() {
         let valid = Arc::new(AtomicBool::new(true));
         let worker_valid = valid.clone();
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Stub {
                     valid: worker_valid,
                     scanned: false,
@@ -1339,8 +1387,8 @@ mod tests {
 
     #[tokio::test]
     async fn end_of_scan_propagates_failed_final_verification() {
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Stub {
                     valid: Arc::new(AtomicBool::new(false)),
                     scanned: true,
@@ -1361,8 +1409,8 @@ mod tests {
     #[tokio::test]
     async fn failed_continuity_invalidates_without_publishing_buffered_entries() {
         let valid = Arc::new(AtomicBool::new(false));
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Stub {
                     valid,
                     scanned: false,

@@ -156,16 +156,32 @@ pub(super) fn server(
     } else {
         None
     };
-    let roots = match matches.get_many::<PathBuf>("root") {
-        Some(roots) => roots
-            .map(PathBuf::as_path)
-            .map(crate::local_input::resolve_directory)
-            .collect::<Result<Vec<_>, _>>()?,
-        None if runs_indexer => vec![crate::local_input::resolve_directory(
-            &crate::index_cli::default_root()?,
-        )?],
+    let requested_roots: Vec<PathBuf> = match matches.get_many::<PathBuf>("root") {
+        Some(roots) => roots.cloned().collect(),
+        None if runs_indexer => vec![crate::index_cli::default_root()?],
         None => Vec::new(),
     };
+    #[cfg(windows)]
+    let selections: Vec<_> = requested_roots
+        .iter()
+        .map(|root| {
+            if runs_indexer
+                && matches
+                    .get_one::<String>("scan-method")
+                    .is_some_and(|v| v == "mft")
+            {
+                crate::local_input::expand_home(root).ok().and_then(|root| {
+                    api::direct::supervisor::SelectedDirectRoot::capture(&root).ok()
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let roots = requested_roots
+        .iter()
+        .map(|root| crate::local_input::resolve_directory(root))
+        .collect::<Result<Vec<_>, _>>()?;
     if runs_indexer {
         for root in &roots {
             crate::local_input::check_scan_root(root)?;
@@ -256,7 +272,14 @@ pub(super) fn server(
                     let legacy = legacy
                         .map(|path| read.root_revision(&path).map(|revision| (path, revision)))
                         .transpose()?;
-                    candidates.push((root.clone(), legacy));
+                    candidates.push((
+                        root.clone(),
+                        legacy,
+                        #[cfg(windows)]
+                        crate::daemon_cli::select_configured_root(root, &selections),
+                        #[cfg(not(windows))]
+                        (),
+                    ));
                 }
                 None => walk_roots.push(root.clone()),
             }
@@ -264,6 +287,8 @@ pub(super) fn server(
     } else {
         walk_roots.clone_from(&roots);
     }
+    #[cfg(windows)]
+    drop(selections);
     let refresh = if runs_indexer {
         Some(RefreshHandle::new(walk_roots)?)
     } else {
@@ -384,9 +409,12 @@ pub(super) fn server(
             )?;
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if classify {
-                for (root, legacy) in candidates {
+                for candidate in candidates {
+                    #[cfg(windows)] let (root, legacy, selected) = candidate;
+                    #[cfg(not(windows))] let (root, legacy, ()) = candidate;
+                    let token = api.begin_managed_classification(&root)?;
                     classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
-                        root, legacy, api.clone(), refresh.clone(), rate, true, false, true, reconcile_interval, stopped.clone(),
+                        root, token, #[cfg(windows)] selected, legacy, api.clone(), refresh.clone(), rate, true, false, true, reconcile_interval, stopped.clone(),
                     )));
                 }
             }
@@ -578,7 +606,11 @@ pub(super) fn open(
     {
         tracker.update(zdirstat::loading::LoadingKind::RemoteMftDirectory, 0, None);
         return runtime
-            .block_on(api::direct_snapshot::load(&client, &root, tracker.as_ref()))
+            .block_on(api::direct::snapshot::load(
+                &client,
+                &root,
+                tracker.as_ref(),
+            ))
             .map(|snapshot| (snapshot, None))
             .map_err(|error| existing_direct_error(&client, error));
     }
@@ -753,7 +785,7 @@ pub(super) fn open_existing(
             return runtime()?
                 .block_on(api::source::cancel_remote(
                     tracker.as_ref(),
-                    api::direct_snapshot::load_existing_with_preview(
+                    api::direct::snapshot::load_existing_with_preview(
                         &client,
                         &direct_root,
                         tracker.as_ref(),
@@ -765,7 +797,7 @@ pub(super) fn open_existing(
         return runtime()?
             .block_on(api::source::cancel_remote(
                 tracker.as_ref(),
-                api::direct_snapshot::load_existing(&client, &direct_root, tracker.as_ref()),
+                api::direct::snapshot::load_existing(&client, &direct_root, tracker.as_ref()),
             ))?
             .map_err(|error| existing_direct_error(&client, error));
     }

@@ -14,17 +14,30 @@ use std::{
 
 static HAS_PATHS: AtomicBool = AtomicBool::new(false);
 
-fn paths() -> &'static Mutex<Vec<PathBuf>> {
-    static PATHS: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+#[derive(Clone, PartialEq, Eq)]
+struct RegisteredPath {
+    canonical: PathBuf,
+    #[cfg(windows)]
+    short: Option<PathBuf>,
+}
+
+fn paths() -> &'static Mutex<Vec<RegisteredPath>> {
+    static PATHS: OnceLock<Mutex<Vec<RegisteredPath>>> = OnceLock::new();
     PATHS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-pub(crate) struct InternalDirectory(PathBuf);
+pub(crate) struct InternalDirectory(RegisteredPath);
 
 impl InternalDirectory {
     pub(crate) fn register(path: &Path) -> io::Result<Self> {
         let path = dunce::canonicalize(path)?;
-        Ok(Self::insert(path))
+        #[cfg(windows)]
+        let short = short_path(&path);
+        Ok(Self::insert(
+            path,
+            #[cfg(windows)]
+            short,
+        ))
     }
 
     /// Register one known file path, including a sidecar that may not exist
@@ -36,16 +49,29 @@ impl InternalDirectory {
         let name = path.file_name().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "internal file has no name")
         })?;
-        Ok(Self::insert(dunce::canonicalize(parent)?.join(name)))
+        let parent = dunce::canonicalize(parent)?;
+        #[cfg(windows)]
+        let short = short_path(&parent.join(name))
+            .or_else(|| short_path(&parent).map(|parent| parent.join(name)));
+        Ok(Self::insert(
+            parent.join(name),
+            #[cfg(windows)]
+            short,
+        ))
     }
 
-    fn insert(path: PathBuf) -> Self {
+    fn insert(path: PathBuf, #[cfg(windows)] short: Option<PathBuf>) -> Self {
         let mut registered = paths()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        registered.push(path.clone());
+        let entry = RegisteredPath {
+            canonical: path,
+            #[cfg(windows)]
+            short,
+        };
+        registered.push(entry.clone());
         HAS_PATHS.store(true, Ordering::Release);
-        Self(path)
+        Self(entry)
     }
 }
 
@@ -77,25 +103,141 @@ pub(crate) fn contains(path: &Path) -> bool {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .any(|directory| {
-            let directory = dunce::simplified(directory);
+            let canonical = dunce::simplified(&directory.canonical);
             #[cfg(target_os = "macos")]
             {
-                path.starts_with(directory)
+                path.starts_with(canonical)
                     || private_alias
                         .as_ref()
-                        .is_some_and(|alias| alias.starts_with(directory))
+                        .is_some_and(|alias| alias.starts_with(canonical))
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
             {
-                path.starts_with(directory)
+                path.starts_with(canonical)
+                    || directory.short.as_ref().is_some_and(|short| {
+                        matches_short_components(path, canonical, dunce::simplified(short))
+                    })
+            }
+            #[cfg(not(any(target_os = "macos", windows)))]
+            {
+                path.starts_with(canonical)
             }
         })
+}
+
+#[cfg(windows)]
+fn matches_short_components(path: &Path, canonical: &Path, short: &Path) -> bool {
+    // Preserve spelling here: Windows directories can opt into case-sensitive
+    // names, so folding case could hide a distinct user directory.
+    let mut candidate = path.components();
+    let mut abbreviated = short.components();
+    for component in canonical.components() {
+        let (Some(actual), Some(alias)) = (candidate.next(), abbreviated.next()) else {
+            return false;
+        };
+        if actual != component && actual != alias {
+            return false;
+        }
+    }
+    abbreviated.next().is_none()
+}
+
+#[cfg(windows)]
+fn short_path(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let input: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut output = vec![0u16; 32_768];
+    // SAFETY: both buffers are valid, and the input is NUL terminated.
+    let len =
+        unsafe { GetShortPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32) };
+    if len == 0 || len as usize >= output.len() {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(
+        &output[..len as usize],
+    )))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{fs, ops::ControlFlow};
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_short_alias_matches_registered_directory_and_deleted_child() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+        let temp = tempfile::tempdir().unwrap();
+        let internal = temp.path().join("internal directory with long name");
+        fs::create_dir(&internal).unwrap();
+        let input: Vec<u16> = internal.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut output = vec![0u16; 32_768];
+        // SAFETY: both buffers are valid, and the input is NUL terminated.
+        let len =
+            unsafe { GetShortPathNameW(input.as_ptr(), output.as_mut_ptr(), output.len() as u32) };
+        assert!(len > 0 && (len as usize) < output.len());
+        let alias = PathBuf::from(std::ffi::OsString::from_wide(&output[..len as usize]));
+        if !alias.as_os_str().to_string_lossy().contains('~') {
+            // 8.3 aliases are optional on Windows volumes.
+            return;
+        }
+        let registration = InternalDirectory::register(&internal).unwrap();
+        assert!(contains(&alias));
+        assert!(contains(&alias.join("deleted-child")));
+        assert!(!contains(&temp.path().join("unrelated")));
+        fs::remove_dir(&internal).unwrap();
+        assert!(contains(&alias));
+        assert!(contains(&alias.join("deleted-child")));
+        drop(registration);
+        assert!(!contains(&alias));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_short_and_long_components_keep_exact_directory_boundaries() {
+        let long = Path::new(r"C:\Users\Long User\Internal Directory");
+        let short = Path::new(r"C:\Users\LONGUS~1\INTERN~1");
+        assert!(matches_short_components(
+            Path::new(r"C:\Users\LONGUS~1\Internal Directory\missing"),
+            long,
+            short
+        ));
+        assert!(matches_short_components(
+            Path::new(r"C:\Users\Long User\INTERN~1\missing"),
+            long,
+            short
+        ));
+        assert!(!matches_short_components(
+            Path::new(r"C:\Users\LONGUS~1\Internal Directory Other\missing"),
+            long,
+            short
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registered_file_retains_its_short_name_after_deletion() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("a long registered filename.sqlite");
+        fs::write(&file, b"state").unwrap();
+        let canonical = dunce::canonicalize(&file).unwrap();
+        let Some(short) = short_path(&canonical) else {
+            return;
+        };
+        if short == canonical {
+            return; // The volume may not generate 8.3 names.
+        }
+        let registration = InternalDirectory::register_file(&file).unwrap();
+        fs::remove_file(file).unwrap();
+        assert!(contains(&short));
+        assert!(!contains(&short.with_file_name("unrelated")));
+        drop(registration);
+        assert!(!contains(&short));
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

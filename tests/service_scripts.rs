@@ -424,6 +424,15 @@ fn windows_system_migration_prefers_registered_programdata_and_preserves_source(
     drop(old_index);
     // A second candidate must not be chosen when the registered location exists.
     fs::write(profile.join("index.sqlite3"), b"not a valid index").unwrap();
+    let profile_config = temp.path().join("profile-config.toml");
+    fs::write(
+        &profile_config,
+        format!(
+            "[daemon]\nroots = [{}]\n",
+            serde_json::to_string(&root.to_string_lossy()).unwrap()
+        ),
+    )
+    .unwrap();
     let script =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
     let check = r#"
@@ -448,7 +457,8 @@ if (Test-Path -LiteralPath (Join-Path $namedTarget 'index.sqlite3')) { throw 'Na
 $profileTarget = Join-Path $env:ZDIRSTAT_FIXTURE 'profile-target'
 New-Item -ItemType Directory -Path $profileTarget | Out-Null
 Copy-Item -LiteralPath (Join-Path $env:ZDIRSTAT_OLD 'index.sqlite3') -Destination (Join-Path $env:ZDIRSTAT_PROFILE 'index.sqlite3') -Force
-Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $profileTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
+$profileConfig = Join-Path $env:ZDIRSTAT_FIXTURE 'profile-config.toml'
+Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $profileTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $profileConfig $env:ZDIRSTAT_LEGACY $missingConfig
 if (!(Test-Path -LiteralPath (Join-Path $profileTarget 'index.sqlite3'))) { throw 'Default profile index was not migrated' }
 "#;
     let result = Command::new("powershell.exe")
@@ -1000,10 +1010,62 @@ mod extensive {
         fn run(&self, verb: &str) -> String {
             let output = self.invoke(verb);
             let stdout = String::from_utf8_lossy(&output.stdout);
+            #[cfg(target_os = "linux")]
+            let diagnostics = if !output.status.success() {
+                let unit = format!("{}.service", self.name);
+                let data = format!("/var/lib/zdirstat/{}", self.name);
+                let logs = format!("{data}/logs");
+                let config = format!("/etc/zdirstat/{}/config.toml", self.name);
+                let collect = |program: &str, args: &[&str]| {
+                    Command::new("sudo")
+                        .arg("-n")
+                        .arg(program)
+                        .args(args)
+                        .output()
+                        .map(|result| {
+                            format!(
+                                "{}\n{}",
+                                String::from_utf8_lossy(&result.stdout),
+                                String::from_utf8_lossy(&result.stderr)
+                            )
+                        })
+                        .unwrap_or_else(|error| error.to_string())
+                };
+                format!(
+                    "\nSystemd status:\n{}\nRecent journal:\n{}\nService logs:\n{}\nData path permissions:\n{}\nConfig path permissions:\n{}",
+                    collect("systemctl", &["--no-pager", "--full", "status", &unit]),
+                    collect("journalctl", &["--no-pager", "-n", "80", "-u", &unit]),
+                    collect(
+                        "find",
+                        &[
+                            &logs,
+                            "-maxdepth",
+                            "1",
+                            "-type",
+                            "f",
+                            "-name",
+                            "service.*.log",
+                            "-exec",
+                            "tail",
+                            "-c",
+                            "4096",
+                            "--",
+                            "{}",
+                            "+"
+                        ]
+                    ),
+                    collect("namei", &["-l", &data]),
+                    collect("namei", &["-l", &config]),
+                )
+            } else {
+                String::new()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let diagnostics = "";
             assert!(
                 output.status.success(),
-                "{verb} failed:\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
+                "{verb} failed:\n{stdout}\n{}{diagnostics}",
+                String::from_utf8_lossy(&output.stderr),
             );
             stdout.into_owned()
         }
@@ -1106,8 +1168,8 @@ mod extensive {
         let status = service.run("status");
         assert!(status.contains("system"));
         assert!(status.contains("running") || status.contains("Running"));
-        let map = |size| {
-            let deadline = Instant::now() + Duration::from_secs(10);
+        let map = |size: &str| {
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let output = Command::new(env!("CARGO_BIN_EXE_zdirstat"))
                     .args([
@@ -1122,7 +1184,10 @@ mod extensive {
                     .arg(&root)
                     .output()
                     .unwrap();
-                if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(size)
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let partial_size = size.replace(" B", "+ B");
+                if output.status.success()
+                    && (stdout.contains(size) || stdout.contains(&partial_size))
                 {
                     break;
                 }

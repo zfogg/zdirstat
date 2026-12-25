@@ -94,6 +94,30 @@ impl Volume {
         })
     }
 
+    /// Reopen the same Windows object read-only without resolving its path.
+    /// This does not create a snapshot or guarantee filesystem cache freshness.
+    ///
+    /// # Errors
+    /// Returns an error if Windows cannot reopen the existing object.
+    #[cfg(windows)]
+    pub fn reopen_object(&self) -> Result<Self, MftError> {
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, ReOpenFile};
+        // SAFETY: the original volume handle is live, the requested access is
+        // read-only, and the returned handle is uniquely owned by Volume.
+        let handle = unsafe {
+            ReOpenFile(
+                self.handle,
+                FILE_GENERIC_READ.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                FILE_FLAG_OVERLAPPED,
+            )
+        }?;
+        Ok(Self {
+            handle,
+            source: self.source.clone(),
+        })
+    }
+
     /// Capture a source that duplicates this open volume, without resolving its
     /// mount point or drive letter again. Each duplicate retains the same OS
     /// file object; raw reads use explicit offsets.

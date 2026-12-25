@@ -179,7 +179,7 @@ fn wait_for_pid(client: &Client, pid: u32) {
 
 #[test]
 fn managed_mft_selects_direct_or_walk_without_duplicate_indexing() {
-    use zdirstat::api::direct_mft::{DirectContinuity, DirectStartupPhase};
+    use zdirstat::api::direct::mft::{DirectContinuity, DirectStartupPhase};
     let fixture = Fixture::new();
     fs::write(fixture.root.join("file"), b"data").unwrap();
     let mut command = fixture.daemon(&fixture.data);
@@ -223,7 +223,7 @@ fn managed_mft_selects_direct_or_walk_without_duplicate_indexing() {
             zdirstat::loading::LoadingKind::RemoteMftDirectory,
         );
         let snapshot = runtime
-            .block_on(zdirstat::api::direct_snapshot::load(
+            .block_on(zdirstat::api::direct::snapshot::load(
                 &client,
                 &fixture.root,
                 &tracker,
@@ -471,17 +471,42 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
         .unwrap();
     let reopened_snapshot = runtime.block_on(client.snapshot(&fixture.root)).unwrap();
     let snapshot = reopened_snapshot.snapshot.unwrap().into_snapshot().unwrap();
-    let expected_bytes = match reopened_snapshot.watermark.0 {
-        1 => 8,
-        2 => 99,
-        revision => panic!("unexpected revision after restart: {revision}"),
-    };
+    // A restart can now publish multiple incremental revisions. Every
+    // committed snapshot must still reconcile its own file measurements.
+    let expected_bytes: u64 = snapshot
+        .entries()
+        .filter(|entry| entry.kind == zdirstat::snapshot::EntryKind::File)
+        .map(|entry| match entry.observed_bytes.apparent {
+            zdirstat::snapshot::Bytes::Known(bytes) => bytes,
+            other => panic!("unexpected file measurement: {other:?}"),
+        })
+        .sum();
     assert_eq!(
         snapshot.root().subtree_bytes.apparent,
         zdirstat::snapshot::Bytes::Known(expected_bytes)
     );
-    until("a committed revision after restart", || {
-        status(&client).is_some_and(|status| status.watermark.0 > 1)
+    until("the completed restart scan", || {
+        runtime
+            .block_on(client.snapshot(&fixture.root))
+            .ok()
+            .and_then(|response| response.snapshot)
+            .and_then(|snapshot| snapshot.into_snapshot().ok())
+            .is_some_and(|snapshot| {
+                snapshot.root().coverage == zdirstat::snapshot::Coverage::Complete
+                    && snapshot.root().subtree_bytes.apparent
+                        == zdirstat::snapshot::Bytes::Known(99)
+                    && snapshot.entries().any(|entry| {
+                        entry.path == fixture.root.join("original.txt")
+                            && entry.observed_bytes.apparent == zdirstat::snapshot::Bytes::Known(19)
+                    })
+                    && (0..8).all(|number| {
+                        snapshot.entries().any(|entry| {
+                            entry.path == fixture.root.join(format!("more-{number}"))
+                                && entry.observed_bytes.apparent
+                                    == zdirstat::snapshot::Bytes::Known(10)
+                        })
+                    })
+            })
     });
     assert!(expect_success(fixture.indexed_stdout(&endpoint)).contains("99 B"));
     expect_success(fixture.control("request-stop"));
@@ -495,15 +520,15 @@ fn binary_serves_retained_data_during_restart_and_rejects_two_owners() {
 }
 
 #[test]
-fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
-    let mut fixture = Fixture::new();
-    // The real managed watcher intentionally ignores events below its state
-    // directory. These two regular files model dropped watcher hints.
-    fixture.data = fixture.root.join("service state");
-    fs::create_dir(&fixture.data).unwrap();
-    let first = fixture.data.join("fixture-old");
-    let second = fixture.data.join("fixture-new");
+fn cleanup_forces_a_committed_refresh_after_external_link_mutation() {
+    let fixture = Fixture::new();
+    // Write through a hard link outside the watched root while keeping fixture
+    // data outside the excluded service state directory.
+    let first = fixture.root.join("fixture-old");
+    let second = fixture.root.join("fixture-new");
+    let outside_link = fixture.directory.join("outside-hardlink");
     fs::write(&first, "first").unwrap();
+    fs::hard_link(&first, &outside_link).unwrap();
     fs::write(&second, "second").unwrap();
     let endpoint = format!("http://127.0.0.1:{}", fixture.port);
     let client = Client::new(&endpoint, None, None).unwrap();
@@ -532,13 +557,7 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
     assert!(initial.entries().any(|entry| entry.path == first));
     assert!(initial.entries().any(|entry| entry.path == second));
 
-    fs::remove_file(&first).unwrap();
-    assert_eq!(
-        runtime.block_on(client.refresh(&fixture.root)).unwrap(),
-        RefreshReply::Fresh
-    );
-    let cached = read_index().snapshot.unwrap().into_snapshot().unwrap();
-    assert!(cached.entries().any(|entry| entry.path == first));
+    fs::write(&outside_link, "first changed").unwrap();
 
     let mut child = fixture
         .command()
@@ -594,11 +613,9 @@ fn cleanup_forces_a_committed_refresh_when_watchers_ignore_the_mutation() {
     assert!(committed.watermark >= published);
     assert!(committed.watermark > before);
     let committed = committed.snapshot.unwrap().into_snapshot().unwrap();
-    assert!(
-        !committed
-            .entries()
-            .any(|entry| entry.path == first || entry.path == second)
-    );
+    assert!(committed.entries().any(|entry| entry.path == first
+        && entry.observed_bytes.apparent == zdirstat::snapshot::Bytes::Known(13)));
+    assert!(!committed.entries().any(|entry| entry.path == second));
 }
 
 #[test]
@@ -616,10 +633,8 @@ fn indexed_worker_cleanup_publishes_a_real_daemon_revision() {
             input::Input,
         },
     };
-    let mut fixture = Fixture::new();
-    fixture.data = fixture.root.join("service state");
-    fs::create_dir(&fixture.data).unwrap();
-    let file = fixture.data.join("worker disposable");
+    let fixture = Fixture::new();
+    let file = fixture.root.join("worker disposable");
     fs::write(&file, b"worker fixture").unwrap();
     let endpoint = format!("http://127.0.0.1:{}", fixture.port);
     let client = Client::new(&endpoint, None, None).unwrap();

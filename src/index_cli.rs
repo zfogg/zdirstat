@@ -267,6 +267,19 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         .get_one::<PathBuf>("root")
         .cloned()
         .map_or_else(default_root, Ok)?;
+    let requested_mft = matches
+        .get_one::<String>("scan-method")
+        .is_some_and(|value| value == "mft");
+    #[cfg(windows)]
+    let selected = requested_mft
+        .then(|| {
+            crate::local_input::expand_home(&requested)
+                .ok()
+                .and_then(|path| {
+                    zdirstat::api::direct::supervisor::SelectedDirectRoot::capture(&path).ok()
+                })
+        })
+        .flatten();
     let root = crate::local_input::resolve_directory(&requested)?;
     crate::local_input::check_scan_root(&root)?;
     let data = matches
@@ -285,9 +298,6 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let lease = Arc::new(lease);
     let index = Index::open(&database)?;
     let roots = vec![root.clone()];
-    let requested_mft = matches
-        .get_one::<String>("scan-method")
-        .is_some_and(|value| value == "mft");
     let configured = RefreshHandle::new(roots.clone())?.roots();
     let internal_paths = Some(
         zdirstat::daemon::ServiceInternalPaths::register(
@@ -316,7 +326,14 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
                 let legacy = legacy
                     .map(|path| read.root_revision(&path).map(|revision| (path, revision)))
                     .transpose()?;
-                candidates.push((configured_root.clone(), legacy));
+                candidates.push((
+                    configured_root.clone(),
+                    legacy,
+                    #[cfg(windows)]
+                    selected.clone(),
+                    #[cfg(not(windows))]
+                    (),
+                ));
             }
             None => walk_roots.push(configured_root.clone()),
         }
@@ -381,9 +398,17 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
         let (classification_stop, stopped) = tokio::sync::watch::channel(false);
         let mut classifications = Vec::new();
         #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-        for (root, legacy) in candidates {
+        for candidate in candidates {
+            #[cfg(windows)]
+            let (root, legacy, selected) = candidate;
+            #[cfg(not(windows))]
+            let (root, legacy, ()) = candidate;
+            let token = direct_api.begin_managed_classification(&root)?;
             classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
                 root,
+                token,
+                #[cfg(windows)]
+                selected,
                 legacy,
                 direct_api.clone(),
                 handle.clone(),
@@ -526,9 +551,9 @@ mod tests {
             Arc::new(crate::daemon_cli::ManagedRefresh(walk.clone())),
         )
         .unwrap();
-        let (sender, _receiver) = api::direct_mft::direct_request_channel(2).unwrap();
+        let (sender, _receiver) = api::direct::mft::direct_request_channel(2).unwrap();
         let instance = api.attach_direct(root.clone(), sender).unwrap();
-        let (other_sender, _other_receiver) = api::direct_mft::direct_request_channel(2).unwrap();
+        let (other_sender, _other_receiver) = api::direct::mft::direct_request_channel(2).unwrap();
         api.attach_direct(other.clone(), other_sender).unwrap();
         let control = IndexerBridgeControl {
             roots: vec![root.clone()],

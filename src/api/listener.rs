@@ -65,6 +65,28 @@ fn open_private_file(path: &Path) -> io::Result<File> {
 }
 
 impl WriterLease {
+    /// Check a stopped writer without creating a lock owned by the caller.
+    /// Service control may run as root while the writer runs as another user.
+    pub fn ensure_stopped(data_dir: &Path) -> io::Result<()> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(data_dir.join("writer.lock"))
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match file.try_lock() {
+            Ok(()) => Ok(()),
+            Err(TryLockError::WouldBlock) => Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!("another zdirstat writer owns {data_dir:?}"),
+            )),
+            Err(TryLockError::Error(error)) => Err(error),
+        }
+    }
+
     pub fn acquire(data_dir: &Path) -> io::Result<Self> {
         create_private_directories(data_dir)?;
         let file = open_private_file(&data_dir.join("writer.lock"))?;
@@ -516,6 +538,22 @@ pub(super) async fn serve_connection(
 #[cfg(test)]
 mod writer_lease_tests {
     use super::*;
+
+    #[test]
+    fn stopped_probe_does_not_create_a_lock_and_detects_an_active_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        WriterLease::ensure_stopped(&state).unwrap();
+        assert!(!state.exists());
+        let lease = WriterLease::acquire(&state).unwrap();
+        assert_eq!(
+            WriterLease::ensure_stopped(&state).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(lease);
+        WriterLease::ensure_stopped(&state).unwrap();
+        assert!(state.join("writer.lock").exists());
+    }
 
     #[cfg(unix)]
     #[test]

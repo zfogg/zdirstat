@@ -49,9 +49,9 @@ impl MftExtentReader {
             .share_mode(7)
             .custom_flags(0x0200_0000 | 0x0020_0000)
             .open(path)?;
-        let identity = super::file_identity(&file)?
+        let identity = crate::scan::file_identity(&file)?
             .ok_or_else(|| io::Error::other("MFT file identity unavailable"))?;
-        if identity.volume != serial || identity.file as u64 & 0x0000_ffff_ffff_ffff != 0 {
+        if identity.volume != serial || super::record_number(identity.file as u64) != 0 {
             return Err(io::Error::other("MFT retrieval pointer source changed"));
         }
         if mft.volume_serial() != serial {
@@ -194,7 +194,7 @@ impl Seek for MftExtentReader {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ntfs_volume;
+    use super::super::volume as ntfs_volume;
     use super::*;
 
     #[test]
@@ -286,8 +286,7 @@ mod tests {
         let volume = ntfs_mft::Volume::from_drive_letter(letter.chars().next().unwrap()).unwrap();
         let mft = volume.raw_mft().unwrap();
         let index =
-            super::super::ntfs_index::DirectoryIndex::new(ntfs_volume::open(&volume).unwrap())
-                .unwrap();
+            super::super::index::DirectoryIndex::new(ntfs_volume::open(&volume).unwrap()).unwrap();
         let mut mapped = MftExtentReader::open(&volume, &mft, index.volume_serial()).unwrap();
         let mut logical = mft.byte_reader().unwrap();
         let mut offsets = vec![0, 4096, 4 * 1024 * 1024];
@@ -336,7 +335,7 @@ mod tests {
         }
         let root = mft.read_record(5).unwrap().unwrap();
         let mut inspector =
-            super::super::ntfs::MftInspector::for_discovery(&mft, &volume, index.volume_serial())
+            super::super::MftInspector::for_discovery(&mft, &volume, index.volume_serial())
                 .unwrap();
         let observed = inspector
             .read_reference(&mft, root.file_reference.get())
@@ -344,12 +343,8 @@ mod tests {
         assert_eq!(observed.file_reference, root.file_reference);
         assert!(observed.is_directory);
         assert!(
-            super::super::ntfs::MftInspector::for_discovery(
-                &mft,
-                &volume,
-                index.volume_serial() ^ 1,
-            )
-            .is_err()
+            super::super::MftInspector::for_discovery(&mft, &volume, index.volume_serial() ^ 1,)
+                .is_err()
         );
     }
 }

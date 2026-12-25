@@ -15,7 +15,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 const SCHEMA: &str = "
@@ -33,7 +33,16 @@ CREATE TABLE IF NOT EXISTS initial_scan_seen (
   root BLOB NOT NULL, parent BLOB NOT NULL, path BLOB NOT NULL,
   PRIMARY KEY(root, parent, path)
 );
+CREATE TABLE IF NOT EXISTS initial_scan_passes (
+  root BLOB PRIMARY KEY, started BLOB NOT NULL,
+  FOREIGN KEY(root) REFERENCES initial_scan_roots(root) ON DELETE CASCADE
+);
 ";
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_CHECKPOINT_LOOKUP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = std::cell::RefCell::new(None);
+}
 
 /// A persistent queue for one root, stored beside its committed index.
 pub struct InitialScan {
@@ -97,7 +106,10 @@ impl Index {
         let identity = bincode::serialize(&object)?;
         let mut connection = storage::connect(&self.database, true, false)?;
         connection.execute_batch(SCHEMA)?;
-        let tx = connection.transaction()?;
+        // Reserve the writer before reading the checkpoint. A deferred
+        // read-to-write upgrade can fail immediately with BUSY_SNAPSHOT when
+        // another root commits between the lookup and the update.
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let previous: Option<Vec<u8>> = tx
             .query_row(
                 "SELECT object FROM initial_scan_roots WHERE root=?1",
@@ -105,10 +117,17 @@ impl Index {
                 |row| row.get(0),
             )
             .optional()?;
+        #[cfg(test)]
+        AFTER_CHECKPOINT_LOOKUP.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
         if previous
             .as_ref()
             .is_some_and(|prior| *prior != identity || object.is_none())
         {
+            tx.execute("DELETE FROM initial_scan_passes WHERE root=?1", [&key.0])?;
             tx.execute("DELETE FROM initial_scan_seen WHERE root=?1", [&key.0])?;
             tx.execute(
                 "DELETE FROM initial_scan_directories WHERE root=?1",
@@ -121,6 +140,11 @@ impl Index {
             params![&key.0, identity],
         )?;
         if inserted != 0 {
+            let started = bincode::serialize(&storage::Stamp::from(SystemTime::now()))?;
+            tx.execute(
+                "INSERT INTO initial_scan_passes(root,started) VALUES(?1,?2)",
+                params![&key.0, started],
+            )?;
             tx.execute(
                 "INSERT INTO initial_scan_directories(root,path,finished) VALUES(?1,?1,0)",
                 [&key.0],
@@ -190,7 +214,7 @@ impl InitialScan {
     pub fn begin_reconciliation(&self) -> Result<(), Error> {
         let root = NativePath::new(&self.root);
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let active: Option<i64> = tx
             .query_row(
                 "SELECT reconcile_active FROM initial_scan_roots WHERE root=?1 AND complete=1",
@@ -200,6 +224,8 @@ impl InitialScan {
             .optional()?;
         match active {
             Some(0) => {
+                let started = bincode::serialize(&storage::Stamp::from(SystemTime::now()))?;
+                tx.execute("INSERT INTO initial_scan_passes(root,started) VALUES(?1,?2) ON CONFLICT(root) DO UPDATE SET started=excluded.started", params![&root.0, started])?;
                 tx.execute(
                     "UPDATE initial_scan_directories SET finished=0,deferred=0 WHERE root=?1",
                     [&root.0],
@@ -407,7 +433,7 @@ impl InitialScan {
         let root = NativePath::new(&self.root);
         let directory = NativePath::new(&directory);
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM initial_scan_directories WHERE root=?1 AND path=?2 AND finished=0)", params![&root.0, &directory.0], |row| row.get(0))?;
         if !pending {
             return Err(Error::Invalid("initial scan directory is not pending"));
@@ -428,12 +454,14 @@ impl InitialScan {
     pub fn begin_catch_up(&self) -> Result<bool, Error> {
         let root = NativePath::new(&self.root);
         let mut connection = self.connection()?;
-        let tx = connection.transaction()?;
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let needs_pass: bool = tx.query_row(
             "SELECT verify_after_pending=1 AND NOT EXISTS (SELECT 1 FROM initial_scan_directories WHERE root=?1 AND finished=0) FROM initial_scan_roots WHERE root=?1",
             [&root.0], |row| row.get(0),
         )?;
         if needs_pass {
+            let started = bincode::serialize(&storage::Stamp::from(SystemTime::now()))?;
+            tx.execute("INSERT INTO initial_scan_passes(root,started) VALUES(?1,?2) ON CONFLICT(root) DO UPDATE SET started=excluded.started", params![&root.0, started])?;
             tx.execute(
                 "UPDATE initial_scan_directories SET finished=0,deferred=0 WHERE root=?1",
                 [&root.0],
@@ -466,8 +494,193 @@ impl InitialScan {
 mod tests {
     use super::*;
 
+    #[test]
+    fn checkpoint_lookup_reserves_writer_against_a_competing_root() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let database = temp.path().join("index.sqlite3");
+        let index = Index::open(&database).unwrap();
+        let connection = Connection::open(&database).unwrap();
+        connection.execute_batch("CREATE TABLE checkpoint_race_probe(value INTEGER); INSERT INTO checkpoint_race_probe VALUES(0);").unwrap();
+        drop(connection);
+        let observed = Arc::new(AtomicBool::new(false));
+        let ran = observed.clone();
+        let competing_database = database.clone();
+        AFTER_CHECKPOINT_LOOKUP.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let connection = Connection::open(competing_database).unwrap();
+                connection.busy_timeout(Duration::ZERO).unwrap();
+                let error = connection.execute("UPDATE checkpoint_race_probe SET value=1", []).unwrap_err();
+                assert!(matches!(error, rusqlite::Error::SqliteFailure(code, _) if code.code == rusqlite::ErrorCode::DatabaseBusy));
+                ran.store(true, Ordering::Release);
+            }));
+        });
+        let first_object = crate::scan::observe_file(&first).unwrap().0.object;
+        let first_scan = index.initial_scan(&first, first_object).unwrap();
+        assert!(
+            observed.load(Ordering::Acquire),
+            "checkpoint hook was not reached"
+        );
+        let connection = Connection::open(&database).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT value FROM checkpoint_race_probe", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        connection
+            .execute("UPDATE checkpoint_race_probe SET value=2", [])
+            .unwrap();
+        let second_object = crate::scan::observe_file(&second).unwrap().0.object;
+        let second_scan = index.initial_scan(&second, second_object).unwrap();
+        assert!(!first_scan.is_complete().unwrap());
+        assert!(!second_scan.is_complete().unwrap());
+    }
+
+    #[test]
+    fn finalization_commits_report_and_checkpoint_together() {
+        use crate::index::Update;
+        use std::ops::ControlFlow;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let object = crate::scan::observe_file(&root).unwrap().0.object.unwrap();
+        let checkpoint = index.initial_scan(&root, Some(object)).unwrap();
+        checkpoint
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE roots SET scan=NULL WHERE path=?1",
+                [&NativePath::new(&root).0],
+            )
+            .unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_none()
+        );
+        let before = index.read().unwrap().root_revision(&root).unwrap();
+        let finish = || Update::finish_initial(root.clone(), before, object, SystemTime::now());
+        assert!(index.commit_revision(&[finish()]).is_err());
+        assert!(!checkpoint.is_complete().unwrap());
+        assert_eq!(index.read().unwrap().root_revision(&root).unwrap(), before);
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_none()
+        );
+        checkpoint.finish_directory(&root, &[]).unwrap();
+        let wrong_object = ObjectId {
+            volume: object.volume,
+            file: object.file ^ 1,
+        };
+        let wrong = Update::finish_initial(root.clone(), before, wrong_object, SystemTime::now());
+        assert!(index.commit_revision(&[wrong]).is_err());
+        assert!(!checkpoint.is_complete().unwrap());
+        assert_eq!(index.read().unwrap().root_revision(&root).unwrap(), before);
+        checkpoint
+            .connection()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_initial_report BEFORE UPDATE OF scan ON roots BEGIN SELECT RAISE(ABORT, 'injected report failure'); END;",
+            )
+            .unwrap();
+        assert!(index.commit_revision(&[finish()]).is_err());
+        assert!(!checkpoint.is_complete().unwrap());
+        assert_eq!(index.read().unwrap().root_revision(&root).unwrap(), before);
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_none()
+        );
+        checkpoint
+            .connection()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_initial_report")
+            .unwrap();
+        index.commit_revision(&[finish()]).unwrap();
+        assert!(checkpoint.is_complete().unwrap());
+        let read = index.read().unwrap();
+        assert!(read.completed_scan(&root).unwrap().is_some());
+        assert!(read.root_revision(&root).unwrap() > before);
+    }
+
     fn object(file: u128) -> Option<ObjectId> {
         Some(ObjectId { volume: 7, file })
+    }
+
+    fn pass_started(scan: &InitialScan) -> Option<storage::Stamp> {
+        let root = NativePath::new(&scan.root);
+        let bytes: Option<Vec<u8>> = scan
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT started FROM initial_scan_passes WHERE root=?1",
+                [&root.0],
+                |row| row.get(0),
+            )
+            .optional()
+            .unwrap();
+        bytes.map(|bytes| bincode::deserialize(&bytes).unwrap())
+    }
+
+    #[test]
+    fn resumed_or_legacy_pass_gets_a_new_start_only_when_catch_up_begins() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+        let scan = index.initial_scan(&root, object(1)).unwrap();
+        assert!(pass_started(&scan).is_some());
+        // Simulate an older checkpoint that predates pass timestamps.
+        scan.connection()
+            .unwrap()
+            .execute("DELETE FROM initial_scan_passes", [])
+            .unwrap();
+        drop(scan);
+        let resumed = index.initial_scan(&root, object(1)).unwrap();
+        assert!(pass_started(&resumed).is_none());
+        resumed.finish_directory(&root, &[]).unwrap();
+        assert!(resumed.begin_catch_up().unwrap());
+        assert!(pass_started(&resumed).is_some());
+        let marker = storage::Stamp(i128::MIN);
+        resumed
+            .connection()
+            .unwrap()
+            .execute(
+                "UPDATE initial_scan_passes SET started=?1",
+                [bincode::serialize(&marker).unwrap()],
+            )
+            .unwrap();
+        drop(resumed);
+        let interrupted_catch_up = index.initial_scan(&root, object(1)).unwrap();
+        assert_eq!(pass_started(&interrupted_catch_up), Some(marker));
+        interrupted_catch_up.finish_directory(&root, &[]).unwrap();
+        assert!(interrupted_catch_up.begin_catch_up().unwrap());
+        assert_ne!(pass_started(&interrupted_catch_up), Some(marker));
     }
 
     #[test]
@@ -594,11 +807,20 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
         let scan = index.initial_scan(&root, object(1)).unwrap();
+        let marker = storage::Stamp(i128::MIN);
+        scan.connection()
+            .unwrap()
+            .execute(
+                "UPDATE initial_scan_passes SET started=?1",
+                [bincode::serialize(&marker).unwrap()],
+            )
+            .unwrap();
         scan.finish_directory(&root, &[]).unwrap();
         scan.finish_root().unwrap();
         assert!(index.initial_scan(&root, object(2)).is_err());
         drop(scan);
         let replaced = index.initial_scan(&root, object(2)).unwrap();
+        assert_ne!(pass_started(&replaced), Some(marker));
         assert!(!replaced.is_complete().unwrap());
         assert_eq!(replaced.next_directory().unwrap(), Some(root));
     }

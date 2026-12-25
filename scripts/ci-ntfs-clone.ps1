@@ -92,6 +92,22 @@ try {
         $sparseStream.WriteByte(42)
     } finally { $sparseStream.Dispose() }
     $null = New-Item -ItemType HardLink -Path (Join-Path $accounting 'sparse-alias.bin') -Target $sparse -ErrorAction Stop
+    # Force FILE_NAME attributes into extension records for the compact pass.
+    $manyLinks = Join-Path $accounting 'many-links'
+    $null = New-Item -ItemType Directory -Path $manyLinks -ErrorAction Stop
+    $linkSource = Join-Path $manyLinks 'original.txt'
+    [IO.File]::WriteAllText($linkSource, 'many hard links')
+    for ($i = 0; $i -lt 20; $i++) {
+        $null = New-Item -ItemType HardLink -Path (Join-Path $manyLinks ('link-{0:D2}.txt' -f $i)) -Target $linkSource -ErrorAction Stop
+    }
+    # Distinct sparse records exercise cancellation between costly allocation
+    # verification reads, rather than only the ordinary record-progress poll.
+    for ($i = 0; $i -lt 17; $i++) {
+        $pollFile = Join-Path $accounting ('sparse-poll-{0:D2}.bin' -f $i)
+        [IO.File]::WriteAllBytes($pollFile, [byte[]]::new(0))
+        & fsutil.exe sparse setflag $pollFile
+        if ($LASTEXITCODE -ne 0) { throw 'Could not mark a cancellation fixture sparse.' }
+    }
     $compressed = Join-Path $accounting 'compressed.bin'
     [IO.File]::WriteAllBytes($compressed, [byte[]]::new(128KB))
     & compact.exe /c /i $compressed
@@ -155,11 +171,18 @@ try {
         throw 'Cloned fixture directories are unavailable.'
     }
     $env:CARGO_TERM_COLOR = 'never'
-    $testOutput = & cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_rejects_cloned_volume -- --exact --ignored --nocapture 2>&1
+    $proofOutput = & cargo test --locked --features ntfs-root-proof-tests --test ntfs_root_volume_binding cloned_ntfs_root_binding_rejects_cross_volume -- --exact --ignored --nocapture 2>&1
+    $proofExit = $LASTEXITCODE
+    $proofOutput | ForEach-Object { Write-Host "$_" }
+    $proofPassed = @($proofOutput | Where-Object {
+        "$_" -like '*test cloned_ntfs_root_binding_rejects_cross_volume ... ok*'
+    }).Count -eq 1
+    if ($proofExit -ne 0 -or !$proofPassed) { throw 'Focused cloned-volume proof did not pass exactly once.' }
+    $testOutput = & cargo test --locked --lib scan::ntfs::provider::tests::live_root_device_proof_rejects_cloned_volume -- --exact --ignored --nocapture 2>&1
     $testExit = $LASTEXITCODE
     $testOutput | ForEach-Object { Write-Host "$_" }
     $passed = @($testOutput | Where-Object {
-        "$_" -like '*test scan::ntfs_provider::tests::live_root_device_proof_rejects_cloned_volume ... ok*'
+        "$_" -like '*test scan::ntfs::provider::tests::live_root_device_proof_rejects_cloned_volume ... ok*'
     }).Count -eq 1
     if ($testExit -ne 0 -or !$passed) { throw 'Cloned-volume identity test did not pass exactly once.' }
 } catch {

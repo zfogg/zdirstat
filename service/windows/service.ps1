@@ -98,8 +98,54 @@ function Test-Elevated {
     $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Ensure-Directory([string] $Path) {
-    [void] [IO.Directory]::CreateDirectory($Path)
+function Set-AdminOwner([string] $Path, [bool] $File = $false) {
+    $admin = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $trusted = @(
+        'S-1-5-18',
+        'S-1-5-32-544',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    )
+    $current = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $item = Get-Item -LiteralPath $Path -Force
+    $acl = if ($PSVersionTable.PSVersion.Major -ge 6) {
+        [IO.FileSystemAclExtensions]::GetAccessControl($item)
+    } elseif ($File) {
+        [IO.File]::GetAccessControl($item.FullName)
+    } else {
+        [IO.Directory]::GetAccessControl($item.FullName)
+    }
+    $acl.SetOwner($admin)
+    if ($current -and ($current.Value -notin $trusted)) {
+        $acl.PurgeAccessRules($current)
+    }
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        [IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)
+    } elseif ($File) {
+        [IO.File]::SetAccessControl($item.FullName, $acl)
+    } else {
+        [IO.Directory]::SetAccessControl($item.FullName, $acl)
+    }
+}
+
+function Ensure-Directory([string] $Path, [switch] $AdminOwned) {
+    $missing = [Collections.Generic.List[string]]::new()
+    if ($AdminOwned) {
+        $cursor = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+        while ($cursor -and !(Test-Path -LiteralPath $cursor)) {
+            $missing.Add($cursor)
+            $parent = [IO.Path]::GetDirectoryName($cursor)
+            if (!$parent -or $parent -eq $cursor) { break }
+            $cursor = $parent
+        }
+    }
+    if ($AdminOwned) {
+        for ($i = $missing.Count - 1; $i -ge 0; $i--) {
+            [void] [IO.Directory]::CreateDirectory($missing[$i])
+            Set-AdminOwner $missing[$i]
+        }
+    } else {
+        [void] [IO.Directory]::CreateDirectory($Path)
+    }
     if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
         throw "Service directory '$Path' is a reparse point."
     }
@@ -206,7 +252,7 @@ function Copy-SystemIndexIfNeeded([string] $Binary, [string] $Target, [string] $
             $expectedConfig = if (Test-Path -LiteralPath $Config -PathType Leaf) { $Config }
                 elseif (Test-Path -LiteralPath $ProgramDataConfig -PathType Leaf) { $ProgramDataConfig }
                 elseif (Test-Path -LiteralPath $LegacyConfig -PathType Leaf) { $LegacyConfig }
-                elseif ($options.ContainsKey('Config')) { $options['Config'] }
+                elseif ($options -and $options.ContainsKey('Config')) { $options['Config'] }
                 else { '' }
             if (!$expectedConfig -or !(Test-Path -LiteralPath $expectedConfig -PathType Leaf)) {
                 Write-Warning "The profile index at '$($candidate.Data)' was retained; its roots cannot be matched to a system configuration."
@@ -260,10 +306,10 @@ namespace Zdirstat {
     } finally { [void] [Zdirstat.NativeArguments]::LocalFree($pointer) }
 }
 
-function Assert-WritableDirectory([string] $Path) {
+function Assert-WritableDirectory([string] $Path, [switch] $AdminOwned) {
     $probe = $null
     try {
-        Ensure-Directory $Path
+        Ensure-Directory $Path -AdminOwned:$AdminOwned
         $probe = Join-Path $Path ([IO.Path]::GetRandomFileName())
         $handle = [IO.File]::Open($probe, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
         $handle.Dispose()
@@ -550,9 +596,9 @@ try {
                 Assert-AdminOnlyInstallPath $systemProfile
                 if (Test-Path -LiteralPath $data) { Assert-AdminOnlyInstallPath $data }
             }
-            Assert-WritableDirectory $program
+            Assert-WritableDirectory $program -AdminOwned:($scope -eq 'system' -and !$stage -and (Test-Elevated))
             if ($relocateProgram) {
-                Assert-WritableDirectory $relocateProgram
+                Assert-WritableDirectory $relocateProgram -AdminOwned:($scope -eq 'system' -and !$stage -and (Test-Elevated))
                 Assert-AdminOnlyInstallPath $relocateProgram
                 $relocatedExecutable = Join-Path $relocateProgram 'zdirstat.exe'
                 Assert-RegularFile $relocatedExecutable
@@ -564,7 +610,7 @@ try {
             }
             Ensure-Directory $configDirectory
             if (!$stage -and $scope -eq 'system') {
-                Ensure-Directory $data
+                Ensure-Directory $data -AdminOwned:(Test-Elevated)
                 Assert-AdminOnlyInstallPath $data
                 $profileCandidate = if ($name -eq 'zdirstat') { $profileData } else { '' }
                 if (!$registration) { Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $config $legacyData (Join-Path $legacyConfigDirectory 'config.toml') }
@@ -581,7 +627,7 @@ try {
             # parent. Do it only after checking for old state to migrate.
             if ($scope -eq 'system' -and !$stage) {
                 Assert-AdminOnlyInstallPath $data
-                Ensure-Directory $logDirectory
+                Ensure-Directory $logDirectory -AdminOwned:(Test-Elevated)
                 Assert-AdminOnlyInstallPath $logDirectory
             }
             if (!$stage -and !(Test-Path -LiteralPath $config)) {
@@ -639,6 +685,9 @@ try {
                 $temporary = Join-Path $program ([IO.Path]::GetRandomFileName())
                 $backup = Join-Path $program ([IO.Path]::GetRandomFileName())
                 Install-ExecutableAtomically $source $executable $temporary $backup $sourceHash
+                if ($scope -eq 'system' -and !$stage -and (Test-Elevated)) {
+                    Set-AdminOwner $executable $true
+                }
             }
             if ($scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))) {
                 Assert-AdminOnlyInstallPath $executable $true

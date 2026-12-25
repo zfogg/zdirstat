@@ -1,9 +1,10 @@
 //! Incremental, restartable first traversal for a managed service.
 use super::{Pacer, Preview, Progress, Settings, Shared, check_directory, is_internal_path};
 use crate::{
-    index::{Change, Error, Index, IndexedEntry, Read},
+    index::{Change, Error, Index, IndexedEntry, Read, Revision, Update},
     scan::{Observation, ScanEvent, observe_file},
     snapshot::{Coverage, EntryKind, ObjectId},
+    telemetry::{self, Outcome},
 };
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -286,7 +287,23 @@ impl<F: Fn(Preview)> Drop for InitialPreview<'_, F> {
 pub(super) struct CommitRequest {
     pub root: PathBuf,
     pub changes: Vec<Change>,
+    finish: Option<(ObjectId, SystemTime)>,
     pub reply: SyncSender<Result<(), String>>,
+}
+
+impl CommitRequest {
+    pub(super) fn update(&mut self, revision: Revision) -> Update {
+        match self.finish.take() {
+            Some((object, finished_at)) => {
+                Update::finish_initial(self.root.clone(), revision, object, finished_at)
+            }
+            None => Update::changes(
+                self.root.clone(),
+                revision,
+                std::mem::take(&mut self.changes),
+            ),
+        }
+    }
 }
 
 fn commit(
@@ -298,10 +315,21 @@ fn commit(
     if changes.is_empty() {
         return Ok(());
     }
+    send_commit(sender, root, std::mem::take(changes), None, shared)
+}
+
+fn send_commit(
+    sender: &SyncSender<CommitRequest>,
+    root: &Path,
+    changes: Vec<Change>,
+    finish: Option<(ObjectId, SystemTime)>,
+    shared: &Shared,
+) -> Result<(), Error> {
     let (reply, receiver) = mpsc::sync_channel(1);
     let mut request = CommitRequest {
         root: root.to_owned(),
-        changes: std::mem::take(changes),
+        changes,
+        finish,
         reply,
     };
     loop {
@@ -639,14 +667,44 @@ fn run_with_observer(
     observe: &impl Fn(&Path) -> io::Result<(Observation, Vec<io::Error>)>,
 ) -> Result<bool, Error> {
     let (index, root, root_object) = scan;
-    let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
     let checkpoint = index.initial_scan(root, root_object)?;
     let completed = checkpoint.is_complete()?;
-    if completed {
+    if completed || root_object.is_none() {
         return Ok(false);
     }
+    let operation = telemetry::operation("scan");
+    let attached = operation.attach();
+    let result = run_pending(scan, runtime, status, report, preview, observe, checkpoint);
+    drop(attached);
+    operation.finish(match &result {
+        Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted => Outcome::Cancelled,
+        Err(_) => Outcome::Error,
+        Ok(_) => Outcome::Success,
+    });
+    result
+}
+
+fn run_pending(
+    scan: (&Index, &Path, Option<ObjectId>),
+    runtime: (
+        &Arc<Shared>,
+        &Pacer,
+        &Pacer,
+        &SyncSender<CommitRequest>,
+        &Settings,
+    ),
+    status: &mut Progress,
+    report: &impl Fn(Progress),
+    preview: (&impl Fn(Preview), bool),
+    observe: &impl Fn(&Path) -> io::Result<(Observation, Vec<io::Error>)>,
+    checkpoint: crate::index::initial_scan::InitialScan,
+) -> Result<bool, Error> {
+    let (index, root, root_object) = scan;
+    let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
     let (publish_preview, preview_enabled) = preview;
-    let generation = super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let generation = shared.active_preview_generation(root).unwrap_or_else(|| {
+        super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    });
     let fresh = index.read()?.by_path(root, root)?.is_none();
     let builder = if preview_enabled {
         let result = if fresh {
@@ -1148,7 +1206,16 @@ fn run_with_observer(
         mark_stale(index, sender, root, root, shared)?;
         return Err(io::Error::other("initial scan root changed before completion").into());
     }
-    checkpoint.finish_root()?;
+    let Some(object) = root_object else {
+        return Ok(false);
+    };
+    send_commit(
+        sender,
+        root,
+        Vec::new(),
+        Some((object, SystemTime::now())),
+        shared,
+    )?;
     Ok(true)
 }
 
@@ -1254,6 +1321,14 @@ mod tests {
         std::fs::write(root.join("removed"), b"old").unwrap();
         let handle = super::super::RefreshHandle::new(vec![root]).unwrap();
         let root = handle.roots()[0].clone();
+        let generation =
+            super::super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut roots = handle.0.roots.lock().unwrap();
+            let state = roots.get_mut(&root).unwrap();
+            state.active = true;
+            state.active_generation = Some(generation);
+        }
         let file = root.join("removed");
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
@@ -1280,19 +1355,16 @@ mod tests {
         let pacer = Pacer::new(settings.observations_per_second);
         let (sender, receiver) = mpsc::sync_channel::<CommitRequest>(2);
         let saw_before_commit = std::cell::Cell::new(false);
+        let saw_reserved_generation = std::cell::Cell::new(false);
         std::thread::scope(|scope| {
             let writer_index = &index;
             scope.spawn(move || {
-                while let Ok(request) = receiver.recv() {
+                while let Ok(mut request) = receiver.recv() {
                     let result = writer_index
                         .read()
                         .and_then(|read| read.root_revision(&request.root))
                         .and_then(|revision| {
-                            writer_index.commit_revision(&[Update::changes(
-                                request.root,
-                                revision,
-                                request.changes,
-                            )])
+                            writer_index.commit_revision(&[request.update(revision)])
                         })
                         .map(|_| ())
                         .map_err(|error| error.to_string());
@@ -1316,6 +1388,7 @@ mod tests {
             };
             let publish = |event: Preview| {
                 if let Preview::Paged(page) = event {
+                    saw_reserved_generation.set(page.generation == generation);
                     let page = page.directory(None, None, None, 10).unwrap().unwrap();
                     let absent_from_preview =
                         page.children.iter().all(|entry| entry.entry.path != file);
@@ -1344,6 +1417,10 @@ mod tests {
         assert!(
             saw_before_commit.get(),
             "removal was not previewed before its commit"
+        );
+        assert!(
+            saw_reserved_generation.get(),
+            "initial preview ignored its scheduled generation"
         );
         assert!(
             index
@@ -1497,13 +1574,9 @@ mod tests {
         std::thread::scope(|scope| {
             let index = &index;
             scope.spawn(move || {
-                let request = receiver.recv().unwrap();
+                let mut request = receiver.recv().unwrap();
                 let revision = index.read().unwrap().root_revision(&request.root).unwrap();
-                let result = index.commit_revision(&[Update::changes(
-                    request.root,
-                    revision,
-                    request.changes,
-                )]);
+                let result = index.commit_revision(&[request.update(revision)]);
                 request
                     .reply
                     .send(result.map(|_| ()).map_err(|error| error.to_string()))
@@ -1577,16 +1650,12 @@ mod tests {
         std::thread::scope(|scope| {
             let writer_index = &index;
             scope.spawn(move || {
-                while let Ok(request) = receiver.recv() {
+                while let Ok(mut request) = receiver.recv() {
                     let result = writer_index
                         .read()
                         .and_then(|read| read.root_revision(&request.root))
                         .and_then(|revision| {
-                            writer_index.commit_revision(&[Update::changes(
-                                request.root,
-                                revision,
-                                request.changes,
-                            )])
+                            writer_index.commit_revision(&[request.update(revision)])
                         })
                         .map(|_| ())
                         .map_err(|error| error.to_string());
@@ -1878,6 +1947,7 @@ mod tests {
         let _restore = Restore(blocked.clone());
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0)).unwrap();
         let (sender, receiver) = mpsc::channel();
+        let watched_root = root.clone();
         let runtime = super::super::Runtime::start_revisions_with_preview(
             index.clone(),
             Settings {
@@ -1891,7 +1961,7 @@ mod tests {
             handle,
             |_| Ok(()),
             move |status| {
-                if !status.active {
+                if !status.active && status.path == watched_root {
                     let _ = sender.send(status.error);
                 }
             },

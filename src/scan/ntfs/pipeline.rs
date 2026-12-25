@@ -9,11 +9,13 @@ use std::{
 use ntfs_mft::{FileNameNamespace, RawMft, RawMftEntry, Volume};
 
 use super::{
+    FIRST_USER_RECORD, MftEvidence, MftInspector,
+    index::{Child, DirectoryIndex, Namespace},
+    provider, record_number,
+};
+use crate::scan::{
     Observation,
     bounded_pipeline::{self, Drive, Event},
-    ntfs::MftInspector,
-    ntfs_index::{Child, DirectoryIndex, Namespace},
-    ntfs_provider,
 };
 
 /// One path, not one object: hard-linked paths must be submitted separately.
@@ -39,7 +41,7 @@ pub(crate) fn verified_mft_link_observation<R: Read + Seek>(
     mft: &RawMft<'_>,
     inspector: &mut MftInspector,
     index: &mut DirectoryIndex<R>,
-) -> io::Result<(Observation, super::ntfs::MftEvidence)> {
+) -> io::Result<(Observation, MftEvidence)> {
     #[cfg(windows)]
     index.verify_volume_serial(volume)?;
     let job = Job {
@@ -55,7 +57,7 @@ pub(crate) fn verified_mft_link_observation<R: Read + Seek>(
     if evidence.changed_or_unreadable {
         return Err(io::Error::other("NTFS record changed during verification"));
     }
-    let observation = ntfs_provider::observation(&job.path, &entry, &evidence, volume);
+    let observation = provider::observation(&job.path, &entry, &evidence, volume);
     Ok((observation, evidence))
 }
 
@@ -68,7 +70,7 @@ pub(super) enum ScanOutput {
 
 #[cfg(any(windows, test))]
 fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<(Vec<u64>, Vec<usize>)> {
-    const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
+    use super::RECORD_MASK;
     ordered.sort_unstable_by_key(|(reference, _)| reference & RECORD_MASK);
     let mut references = Vec::new();
     let mut offsets = Vec::new();
@@ -142,7 +144,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     before_records: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     drop(index);
-    let mut jobs = super::ntfs_parallel_discovery::discover(
+    let mut jobs = super::parallel::discovery::discover(
         root,
         root_reference,
         volume_id,
@@ -176,8 +178,10 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     let mut extended_index = None;
     let extended_mft = volume.raw_mft().map_err(io::Error::other)?;
     let mut allocation_inspector = None;
+    #[cfg(windows)]
+    let mut expensive_checks = 0;
     const INDEX_BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16 * 1024).unwrap();
-    super::ntfs_parallel_records::visit(
+    super::parallel::records::visit(
         &references,
         volume_id,
         workers,
@@ -211,7 +215,13 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                 Err(error) => return Err(error),
             };
             let entry = &record.entry;
-            let evidence = super::ntfs::batched_evidence(
+            #[cfg(windows)]
+            super::poll_expensive_verification(
+                &mut expensive_checks,
+                entry.is_sparse || entry.is_compressed,
+                || publish(Event::Processed(ScanOutput::Progress)),
+            )?;
+            let evidence = super::batched_evidence(
                 &extended_mft,
                 entry,
                 record.metadata,
@@ -254,7 +264,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                     continue;
                 }
                 observations[position] =
-                    Some(ScanOutput::Observation(ntfs_provider::observation_owned(
+                    Some(ScanOutput::Observation(provider::observation_owned(
                         std::mem::take(&mut job.path),
                         entry,
                         &evidence,
@@ -423,7 +433,9 @@ fn discover_with<R: Read + Seek>(
         usize::MAX,
         || cancelled.load(Ordering::Acquire),
         |(parent_path, parent_reference), child| {
-            if child.namespace == Namespace::Dos || child.reference & 0x0000_ffff_ffff_ffff < 24 {
+            if child.namespace == Namespace::Dos
+                || record_number(child.reference) < FIRST_USER_RECORD
+            {
                 return Ok(None);
             }
             names.try_reserve(1).map_err(io::Error::other)?;
@@ -564,14 +576,12 @@ pub(super) fn verify_and_size(
     extended_name: &mut dyn FnMut(&Job) -> io::Result<bool>,
 ) -> io::Result<Observation> {
     let entry = verify_reference(&job, mft, inspector, extended_name)?;
-    discovered(ntfs_provider::entry_kind(&entry) == crate::snapshot::EntryKind::File)?;
+    discovered(provider::entry_kind(&entry) == crate::snapshot::EntryKind::File)?;
     let evidence = inspector.inspect(&entry);
     if evidence.changed_or_unreadable {
         return Err(io::Error::other("NTFS record changed during verification"));
     }
-    Ok(ntfs_provider::observation(
-        &job.path, &entry, &evidence, volume,
-    ))
+    Ok(provider::observation(&job.path, &entry, &evidence, volume))
 }
 
 pub(super) fn verify_reference(
@@ -793,7 +803,7 @@ mod windows_image_tests {
         }
         assert_eq!(single, parallel);
         let started = std::time::Instant::now();
-        let records = super::super::ntfs_compact::collect_parallel(
+        let records = super::super::compact::collect_parallel(
             &mft,
             volume_id,
             8,
@@ -852,7 +862,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut found = Vec::new();
         run_scoped_batched(
             index,
@@ -903,8 +913,7 @@ mod tests {
             .file_reference
             .get();
         let scan = |workers| {
-            let index =
-                DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+            let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
             let mut found = Vec::new();
             let start = std::time::Instant::now();
             let discovery = std::cell::Cell::new(std::time::Duration::ZERO);
@@ -963,8 +972,7 @@ mod tests {
             .file_reference
             .get();
         let scan = |workers| {
-            let index =
-                DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+            let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
             let mut found = Vec::new();
             let start = std::time::Instant::now();
             let discovery = std::cell::Cell::new(std::time::Duration::ZERO);
@@ -998,7 +1006,7 @@ mod tests {
         assert_eq!(single, parallel);
         let bulk_start = std::time::Instant::now();
         let records =
-            super::super::ntfs_compact::collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(()))
+            super::super::compact::collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(()))
                 .unwrap();
         let paths = records.paths_under(reference, &root).unwrap();
         let mut bulk = Vec::new();
@@ -1010,7 +1018,7 @@ mod tests {
         bulk.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(single, bulk);
         let parallel_bulk_start = std::time::Instant::now();
-        let records = super::super::ntfs_compact::collect_parallel(
+        let records = super::super::compact::collect_parallel(
             &mft,
             mft.volume_serial(),
             8,
@@ -1058,7 +1066,7 @@ mod tests {
     }
 
     fn compare_image_snapshots(root: &std::path::Path, image: &std::path::Path) -> (usize, u64) {
-        use super::super::{NativeSnapshotProvider, Scan, native};
+        use crate::scan::{NativeSnapshotProvider, Scan, ScanEvent, native};
         use crate::snapshot::{Coverage, ObjectId};
         assert!(
             std::process::Command::new("sync")
@@ -1077,7 +1085,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let (mut root_observation, issues) = native::observe(root).unwrap();
         root_observation.object = Some(ObjectId {
             volume: 0,
@@ -1085,7 +1093,7 @@ mod tests {
         });
         let started = std::time::SystemTime::now();
         let timer = std::time::Instant::now();
-        let mut callback = |_: super::super::ScanEvent<'_>| ControlFlow::Continue(());
+        let mut callback = |_: ScanEvent<'_>| ControlFlow::Continue(());
         let mut scan = Scan::new(&mut callback);
         scan.add(None, root_observation, issues);
         let mut parents = std::collections::HashMap::from([(root.to_owned(), 0usize)]);
@@ -1176,7 +1184,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut published = 0;
         let error = run_scoped_batched_with(
             index,
@@ -1224,7 +1232,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let verifying = std::cell::Cell::new(false);
         let mut published = 0;
         let error = run_scoped_batched_with(
@@ -1280,7 +1288,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut published = 0;
         let mut reached_verification = false;
         let error = run_scoped_batched_with(
@@ -1327,8 +1335,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let mut index =
-            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut jobs = Vec::new();
         discover_with(
             &mut index,
@@ -1367,7 +1374,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut vanished = Vec::new();
         run_scoped_batched_with(
             index,
@@ -1414,7 +1421,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut vanished = Vec::new();
         let mut observed = Vec::new();
         let mut found = 0;
@@ -1459,7 +1466,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut changed = Vec::new();
         run_scoped_batched_with(
             index,
@@ -1506,7 +1513,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut paths = Vec::new();
         let mut discovery_finished = false;
         run_scoped_batched(
@@ -1549,7 +1556,7 @@ mod tests {
         for number in 0..260 {
             std::fs::write(root.path().join(format!("cancel-{number:03}")), b"").unwrap();
         }
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut saw_progress = false;
         let error = run_scoped_batched(
             index,
@@ -1579,8 +1586,7 @@ mod tests {
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = tempfile::tempdir_in(&mount).unwrap();
         let volume = Volume::from_mount_point(&mount).unwrap();
-        let source =
-            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let source = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         source.verify_volume_serial(source.volume_serial()).unwrap();
         assert!(
             source
@@ -1599,8 +1605,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let mut index =
-            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut selected = None;
         index
             .visit_children(
@@ -1683,8 +1688,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let mut index =
-            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut child = None;
         index
             .visit_children(
@@ -1734,8 +1738,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let mut index =
-            DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let mut index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut file = None;
         index
             .visit_children(
@@ -1790,7 +1793,7 @@ mod tests {
             .unwrap()
             .file_reference
             .get();
-        let index = DirectoryIndex::new(super::super::ntfs_volume::open(&volume).unwrap()).unwrap();
+        let index = DirectoryIndex::new(super::super::volume::open(&volume).unwrap()).unwrap();
         let mut found = 0;
         let mut entries = Vec::new();
         run_scoped(

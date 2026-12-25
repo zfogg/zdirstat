@@ -13,7 +13,10 @@ use std::{
 use fast_ntfs::{Ntfs, NtfsAttributeType, NtfsFileFlags, structured_values::NtfsFileNamespace};
 
 fn is_root_self_link(parent: u64, child: u64, directory: bool, name: &[u16]) -> bool {
-    parent & 0x0000_ffff_ffff_ffff == 5 && child == parent && directory && name == [b'.' as u16]
+    super::record_number(parent) == super::ROOT_DIRECTORY_RECORD
+        && child == parent
+        && directory
+        && name == [b'.' as u16]
 }
 
 /// The name namespace is preserved so callers can distinguish DOS aliases.
@@ -87,7 +90,7 @@ fn packed(number: u64, sequence: u16) -> u64 {
 
 impl<R: Read + Seek> DirectoryIndex<R> {
     pub(crate) fn verify_extended_name(&mut self, parent: u64, child: &Child) -> io::Result<bool> {
-        let number = child.reference & 0x0000_ffff_ffff_ffff;
+        let number = super::record_number(child.reference);
         let file = self
             .ntfs
             .file(&mut self.reader, number)
@@ -221,7 +224,7 @@ impl<R: Read + Seek> DirectoryIndex<R> {
         mut finished: impl FnMut() -> io::Result<()>,
         mut visit: impl FnMut(Child) -> ControlFlow<()>,
     ) -> io::Result<Visit> {
-        let number = parent & 0x0000_ffff_ffff_ffff;
+        let number = super::record_number(parent);
         let sequence = (parent >> 48) as u16;
         let directory = self
             .ntfs

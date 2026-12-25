@@ -70,6 +70,7 @@ pub struct Proxy {
     roots: Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>,
     commands: async_mpsc::Sender<Command>,
     session: Arc<RwLock<Option<(String, u64)>>>,
+    requires_session: bool,
     direct_slots: Arc<tokio::sync::Semaphore>,
 }
 
@@ -368,7 +369,7 @@ impl Proxy {
             };
             let configured = (self.roots)();
             let mut seen = std::collections::BTreeSet::new();
-            if roots.len() > crate::api::direct_mft::MAX_DIRECT_ROOTS
+            if roots.len() > crate::api::direct::mft::MAX_DIRECT_ROOTS
                 || roots.iter().any(|root| {
                     !configured.contains(&root.root)
                         || !seen.insert(&root.root)
@@ -579,7 +580,7 @@ impl RemoteDirectQuery {
     }
 }
 
-impl crate::api::direct_mft::DirectQuery for RemoteDirectQuery {
+impl crate::api::direct::mft::DirectQuery for RemoteDirectQuery {
     fn verify(&self) -> io::Result<()> {
         match self.call(DirectOperation::Verify, || false)? {
             DirectResult::Verified => Ok(()),
@@ -596,7 +597,7 @@ impl crate::api::direct_mft::DirectQuery for RemoteDirectQuery {
         max_work: usize,
         limit: usize,
         cancelled: &mut dyn FnMut() -> std::ops::ControlFlow<()>,
-    ) -> io::Result<crate::api::direct_mft::QueryPage> {
+    ) -> io::Result<crate::api::direct::mft::QueryPage> {
         match self.call(
             DirectOperation::Page {
                 directory,
@@ -654,7 +655,7 @@ impl crate::api::direct_mft::DirectQuery for RemoteDirectQuery {
     fn take_directory_updates(
         &mut self,
         limit: usize,
-    ) -> io::Result<Vec<crate::api::direct_mft::DirectoryProgress>> {
+    ) -> io::Result<Vec<crate::api::direct::mft::DirectoryProgress>> {
         match self.call(DirectOperation::Updates { limit }, || false)? {
             DirectResult::Updates { directories } => Ok(directories),
             _ => Err(io::Error::new(
@@ -672,7 +673,7 @@ pub async fn spawn_remote_direct_worker(
     database: PathBuf,
     root: PathBuf,
     instance: String,
-) -> io::Result<crate::api::direct_supervisor::DirectWorker> {
+) -> io::Result<crate::api::direct::supervisor::DirectWorker> {
     let (sender, worker, _) =
         spawn_remote_with_lease(proxy, database, root, instance, None).await?;
     Ok((sender, worker))
@@ -685,11 +686,11 @@ async fn spawn_remote_with_lease(
     instance: String,
     owner: Option<(String, u64)>,
 ) -> io::Result<(
-    crate::api::direct_mft::DirectRequestSender,
+    crate::api::direct::mft::DirectRequestSender,
     std::thread::JoinHandle<io::Result<()>>,
     super::ScanToken,
 )> {
-    use crate::api::direct_mft::DirectContinuity;
+    use crate::api::direct::mft::DirectContinuity;
     let roots = proxy.direct_roots(&database).await?;
     let mut waiting = roots
         .iter()
@@ -745,7 +746,7 @@ async fn spawn_remote_with_lease(
     };
     let worker_lease = lease.clone();
     let runtime = remote_direct_runtime()?;
-    let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(8, move |requests| {
+    let (sender, worker) = crate::api::direct::mft::spawn_direct_worker(8, move |requests| {
         let mut source = RemoteDirectQuery {
             proxy,
             database,
@@ -754,7 +755,7 @@ async fn spawn_remote_with_lease(
             runtime,
             lease: worker_lease,
         };
-        crate::api::direct_mft::serve_direct_requests(&mut source, requests);
+        crate::api::direct::mft::serve_direct_requests(&mut source, requests);
         Ok(())
     })?;
     sender.mark_proxy_observed();
@@ -782,7 +783,7 @@ struct RemoteRestarter {
     requests: async_mpsc::Sender<RemoteRestartRequest>,
 }
 
-impl crate::api::direct_supervisor::RestartSource for RemoteRestarter {
+impl crate::api::direct::supervisor::RestartSource for RemoteRestarter {
     fn try_restart(
         &self,
         expected: &str,
@@ -838,7 +839,7 @@ impl Drop for RemoteRegistrations {
 
 struct PreparedRemote {
     source: String,
-    sender: crate::api::direct_mft::DirectRequestSender,
+    sender: crate::api::direct::mft::DirectRequestSender,
     worker: std::thread::JoinHandle<io::Result<()>>,
     lease: super::ScanToken,
 }
@@ -868,7 +869,7 @@ async fn prepare_remote_restart(
 /// indexer session. A lost session removes its registrations; a transient
 /// discovery failure alone does not replace a still-live scan generation.
 pub async fn supervise_remote_direct(proxy: Arc<Proxy>, database: PathBuf, api: crate::api::Api) {
-    use crate::api::direct_mft::DirectContinuity;
+    use crate::api::direct::mft::DirectContinuity;
     use futures_util::{StreamExt, stream::FuturesUnordered};
     let mut registrations = RemoteRegistrations {
         api,
@@ -1283,6 +1284,16 @@ impl DirectExpectation {
 }
 
 impl Refresh for Proxy {
+    fn roots_if_available(&self) -> Option<Vec<PathBuf>> {
+        // Pair the session and root snapshot with RootGuard's disconnect lock.
+        let session = self.session.read().ok()?;
+        let roots = (self.roots)();
+        if session.is_none() && (self.requires_session || roots.is_empty()) {
+            None
+        } else {
+            Some(roots)
+        }
+    }
     fn reconcile(&self, root: &Path, completion: ReconcileCompletion) -> bool {
         self.request_reconciliation(root, None, completion)
     }
@@ -1374,6 +1385,7 @@ pub fn channel_dynamic(
             roots: roots.clone(),
             commands,
             session: session.clone(),
+            requires_session: false,
             direct_slots: Arc::new(tokio::sync::Semaphore::new(4)),
         }),
         ProxyCommands {
@@ -1394,8 +1406,11 @@ pub fn channel_discovered(
 ) -> (Arc<Proxy>, ProxyCommands) {
     let roots = Arc::new(RwLock::new(Vec::new()));
     let shared = Arc::clone(&roots);
-    let (proxy, mut commands) =
+    let (mut proxy, mut commands) =
         channel_dynamic(move || shared.read().map(|roots| roots.clone()).unwrap_or_default());
+    Arc::get_mut(&mut proxy)
+        .expect("new proxy has one owner")
+        .requires_session = true;
     commands.discovered = Some(DiscoveredRoots {
         shared: roots,
         fallback: Arc::new(fallback),
@@ -1550,13 +1565,14 @@ where
     }
     impl Drop for RootGuard {
         fn drop(&mut self) {
+            let mut session = self.session.write().ok();
             if let Some(roots) = &self.roots
                 && let Ok(mut roots) = roots.write()
             {
                 roots.clear();
             }
-            if let Ok(mut session) = self.session.write() {
-                *session = None;
+            if let Some(session) = session.as_mut() {
+                **session = None;
             }
         }
     }
@@ -1837,6 +1853,36 @@ mod tests {
     use crate::api::bridge::{IndexerControl, serve_indexer};
     use std::sync::Mutex;
 
+    #[test]
+    fn unavailable_scope_differs_from_connected_empty_scope() {
+        let (proxy, commands) = channel_discovered(Vec::new);
+        assert!(proxy.roots_if_available().is_none());
+        *commands
+            .discovered
+            .as_ref()
+            .unwrap()
+            .shared
+            .write()
+            .unwrap() = vec![PathBuf::from("root")];
+        assert!(proxy.roots_if_available().is_none());
+        *proxy.session.write().unwrap() = Some(("fixture".into(), 1));
+        assert_eq!(
+            proxy.roots_if_available(),
+            Some(vec![PathBuf::from("root")])
+        );
+        commands
+            .discovered
+            .as_ref()
+            .unwrap()
+            .shared
+            .write()
+            .unwrap()
+            .clear();
+        assert_eq!(proxy.roots_if_available(), Some(Vec::new()));
+        *proxy.session.write().unwrap() = None;
+        assert!(proxy.roots_if_available().is_none());
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn bridged_direct_stream_invalidates_after_discovery() {
         bridged_direct_stream_invalidates(false, false, false, false).await;
@@ -1902,7 +1948,7 @@ mod tests {
         count: u64,
         wait_mode: u8,
     ) {
-        use crate::api::direct_mft::{
+        use crate::api::direct::mft::{
             self, DirectQuery, DirectRestartState, DirectoryProgress, QueryPage,
         };
         use std::{
@@ -1960,10 +2006,10 @@ mod tests {
                         } else {
                             format!("fresh-{offset}")
                         };
-                        direct_mft::ObservedLink {
+                        mft::ObservedLink {
                             id,
                             parent_id: 1,
-                            link: direct_mft::LinkIdentity {
+                            link: mft::LinkIdentity {
                                 parent: 1,
                                 reference: id,
                                 name: name.clone().into(),
@@ -2071,7 +2117,7 @@ mod tests {
         let indexer = crate::api::Api::new(index.clone(), Arc::new(NoRoots)).unwrap();
         let scans = Arc::new(AtomicUsize::new(0));
         let workers = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let supervisor = crate::api::direct_supervisor::DirectSupervisor::start_with_interval(
+        let supervisor = crate::api::direct::supervisor::DirectSupervisor::start_with_interval(
             indexer.clone(),
             root.clone(),
             {
@@ -2083,8 +2129,8 @@ mod tests {
                     let scans = scans.clone();
                     let valid = Arc::new(AtomicBool::new(true));
                     let worker_valid = valid.clone();
-                    let (sender, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-                        direct_mft::serve_direct_requests(
+                    let (sender, worker) = mft::spawn_direct_worker(4, move |requests| {
+                        mft::serve_direct_requests(
                             &mut Source {
                                 root,
                                 emitted: false,
@@ -2109,7 +2155,7 @@ mod tests {
         let mut status = supervisor.subscribe();
         let mut first = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if let crate::api::direct_supervisor::DirectSupervisorStatus::Ready { instance } =
+                if let crate::api::direct::supervisor::DirectSupervisorStatus::Ready { instance } =
                     status.borrow_and_update().clone()
                 {
                     break instance;
@@ -2119,12 +2165,11 @@ mod tests {
         })
         .await
         .unwrap();
-        type TestWorkers =
-            Arc<std::sync::Mutex<Vec<(direct_mft::DirectRequestSender, Arc<AtomicBool>)>>>;
+        type TestWorkers = Arc<std::sync::Mutex<Vec<(mft::DirectRequestSender, Arc<AtomicBool>)>>>;
         async fn first_change(
             workers: &TestWorkers,
             status: &mut tokio::sync::watch::Receiver<
-                crate::api::direct_supervisor::DirectSupervisorStatus,
+                crate::api::direct::supervisor::DirectSupervisorStatus,
             >,
             first: &str,
         ) -> String {
@@ -2135,24 +2180,24 @@ mod tests {
                 workers[0].1.store(false, Ordering::Release);
             }
             tokio::time::timeout(Duration::from_secs(5), async {
-                    loop {
-                        if let crate::api::direct_supervisor::DirectSupervisorStatus::Ready {
-                            instance,
-                        } = status.borrow_and_update().clone()
-                            && instance != first
-                        {
-                            break instance;
-                        }
-                        status.changed().await.unwrap();
+                loop {
+                    if let crate::api::direct::supervisor::DirectSupervisorStatus::Ready {
+                        instance,
+                    } = status.borrow_and_update().clone()
+                        && instance != first
+                    {
+                        break instance;
                     }
-                })
-                .await
-                .unwrap()
+                    status.changed().await.unwrap();
+                }
+            })
+            .await
+            .unwrap()
         }
         async fn second_change(
             workers: &TestWorkers,
             status: &mut tokio::sync::watch::Receiver<
-                crate::api::direct_supervisor::DirectSupervisorStatus,
+                crate::api::direct::supervisor::DirectSupervisorStatus,
             >,
             second: &str,
         ) {
@@ -2163,7 +2208,7 @@ mod tests {
             }
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
-                    if matches!(&*status.borrow_and_update(), crate::api::direct_supervisor::DirectSupervisorStatus::WaitingForChanges { instance } if instance == second) { break; }
+                    if matches!(&*status.borrow_and_update(), crate::api::direct::supervisor::DirectSupervisorStatus::WaitingForChanges { instance } if instance == second) { break; }
                     status.changed().await.unwrap();
                 }
             }).await.unwrap();
@@ -2349,11 +2394,11 @@ mod tests {
             .unwrap();
         if directory_only {
             assert!(
-                matches!(batch, crate::api::direct_live::DirectLiveEvent::Batch { sequence: 1, entries, directories } if entries.is_empty() && directories.len() == 1 && directories[0].id == crate::snapshot::EntryId(1))
+                matches!(batch, crate::api::direct::live::DirectLiveEvent::Batch { sequence: 1, entries, directories } if entries.is_empty() && directories.len() == 1 && directories[0].id == crate::snapshot::EntryId(1))
             );
         } else if count == 1 {
             assert!(
-                matches!(batch, crate::api::direct_live::DirectLiveEvent::Batch { sequence: 1, entries, .. } if entries.len() == 1 && entries[0].entry.path == root.join("fresh"))
+                matches!(batch, crate::api::direct::live::DirectLiveEvent::Batch { sequence: 1, entries, .. } if entries.len() == 1 && entries[0].entry.path == root.join("fresh"))
             );
         } else {
             let mut ids = Vec::new();
@@ -2361,12 +2406,12 @@ mod tests {
             let mut next = batch;
             loop {
                 match next {
-                    crate::api::direct_live::DirectLiveEvent::Batch { entries, .. } => {
+                    crate::api::direct::live::DirectLiveEvent::Batch { entries, .. } => {
                         largest = largest.max(entries.len());
                         ids.extend(entries.into_iter().map(|entry| entry.entry.id.0));
                     }
-                    crate::api::direct_live::DirectLiveEvent::Finished { .. } => break,
-                    crate::api::direct_live::DirectLiveEvent::Invalidated { .. } => {
+                    crate::api::direct::live::DirectLiveEvent::Finished { .. } => break,
+                    crate::api::direct::live::DirectLiveEvent::Invalidated { .. } => {
                         panic!("unexpected invalidation")
                     }
                 }
@@ -2395,7 +2440,7 @@ mod tests {
         fail_at_end: bool,
         follow: bool,
     ) {
-        use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -2450,7 +2495,7 @@ mod tests {
                 if !self.follow.swap(false, Ordering::SeqCst) {
                     return Ok(None);
                 }
-                use crate::api::direct_mft::{LinkIdentity, ObservedLink};
+                use crate::api::direct::mft::{LinkIdentity, ObservedLink};
                 use crate::snapshot::{ByteSizes, Bytes, EntryKind};
                 let path = self.root.join("follow");
                 Ok(Some(vec![
@@ -2549,8 +2594,8 @@ mod tests {
         let follow_requested = Arc::new(AtomicBool::new(false));
         let source_follow = follow_requested.clone();
         let source_root = root.clone();
-        let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, move |requests| {
-            crate::api::direct_mft::serve_direct_requests(
+        let (sender, worker) = crate::api::direct::mft::spawn_direct_worker(4, move |requests| {
+            crate::api::direct::mft::serve_direct_requests(
                 &mut Source {
                     valid: source_valid,
                     verifies: source_verifies,
@@ -2652,7 +2697,7 @@ mod tests {
             assert!(matches!(
                 tokio::time::timeout(Duration::from_secs(5), subscription.recv())
                     .await.unwrap().unwrap(),
-                crate::api::direct_live::DirectLiveEvent::Batch { entries, directories, .. }
+                crate::api::direct::live::DirectLiveEvent::Batch { entries, directories, .. }
                     if entries.is_empty() && directories.len() == 1
                         && directories[0].subtree_bytes.apparent == crate::snapshot::Bytes::Partial(5)
             ));
@@ -2662,7 +2707,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            crate::api::direct_live::DirectLiveEvent::Finished { .. }
+            crate::api::direct::live::DirectLiveEvent::Finished { .. }
         ));
         if follow {
             follow_requested.store(true, Ordering::SeqCst);
@@ -2671,7 +2716,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(
-                matches!(event, crate::api::direct_live::DirectLiveEvent::Batch { entries, .. } if entries.len() == 1 && entries[0].entry.path == root.join("follow"))
+                matches!(event, crate::api::direct::live::DirectLiveEvent::Batch { entries, .. } if entries.len() == 1 && entries[0].entry.path == root.join("follow"))
             );
         }
         assert!(
@@ -2719,7 +2764,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_remote_restart_does_not_block_other_roots() {
-        use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::atomic::{AtomicBool, Ordering},
@@ -2830,8 +2875,8 @@ mod tests {
         let mut workers = Vec::new();
         let mut sources = BTreeMap::new();
         for root in [&slow, &fast] {
-            let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, |requests| {
-                crate::api::direct_mft::serve_direct_requests(&mut Source, requests);
+            let (sender, worker) = crate::api::direct::mft::spawn_direct_worker(4, |requests| {
+                crate::api::direct::mft::serve_direct_requests(&mut Source, requests);
                 Ok(())
             })
             .unwrap();
@@ -3065,7 +3110,7 @@ mod tests {
         };
         assert!(DirectExpectation::Lookup.validate(&root, &result).is_err());
         let result = DirectResult::Updates {
-            directories: vec![crate::api::direct_mft::DirectoryProgress {
+            directories: vec![crate::api::direct::mft::DirectoryProgress {
                 id: EntryId(1),
                 descendants: Default::default(),
                 subtree_bytes: ByteSizes {
@@ -3083,7 +3128,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn direct_proxy_fences_and_cancels_its_own_connection() {
-        use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::atomic::{AtomicBool, Ordering},
@@ -3250,7 +3295,7 @@ mod tests {
         let block_scan = Arc::new(AtomicBool::new(false));
         let stall_restart = Arc::new(AtomicBool::new(false));
         let restart_entered = Arc::new(AtomicBool::new(false));
-        let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(4, {
+        let (sender, worker) = crate::api::direct::mft::spawn_direct_worker(4, {
             let root = root.clone();
             let entered = entered.clone();
             let busy = busy.clone();
@@ -3258,7 +3303,7 @@ mod tests {
             let release = release.clone();
             let block_scan = block_scan.clone();
             move |requests| {
-                crate::api::direct_mft::serve_direct_requests(
+                crate::api::direct::mft::serve_direct_requests(
                     &mut Source {
                         root,
                         scanned: false,
@@ -3466,7 +3511,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(batch, crate::api::direct_live::DirectLiveEvent::Batch { entries, .. }
+            matches!(batch, crate::api::direct::live::DirectLiveEvent::Batch { entries, .. }
             if entries.len() == 1 && entries[0].entry.path == root.join("fresh"))
         );
         assert!(matches!(
@@ -3474,7 +3519,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap(),
-            crate::api::direct_live::DirectLiveEvent::Finished { .. }
+            crate::api::direct::live::DirectLiveEvent::Finished { .. }
         ));
         let new = monitor_api.bridge_direct_source(&root).unwrap().instance;
         assert_ne!(old, new);
@@ -3514,7 +3559,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             relay.startup_status().continuity,
-            crate::api::direct_mft::DirectContinuity::Observed
+            crate::api::direct::mft::DirectContinuity::Observed
         );
         assert!(
             spawn_remote_direct_worker(

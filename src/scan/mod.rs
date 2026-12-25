@@ -14,32 +14,19 @@ mod dust_adapter;
 pub(crate) mod internal_paths;
 mod native;
 pub mod ntfs;
-mod ntfs_alloc;
-mod ntfs_bulk;
-#[cfg(any(windows, all(test, target_os = "linux")))]
-mod ntfs_compact;
-#[cfg(windows)]
-mod ntfs_extents;
-pub mod ntfs_index;
-#[cfg(any(windows, all(test, target_os = "linux")))]
-mod ntfs_parallel_discovery;
-#[cfg(any(windows, all(test, target_os = "linux")))]
-mod ntfs_parallel_full;
-#[cfg(any(windows, test))]
-mod ntfs_parallel_records;
-mod ntfs_pipeline;
 #[allow(
     unused_imports,
     reason = "direct-MFT service integration consumes this seam"
 )]
-pub(crate) use ntfs_pipeline::verified_mft_link_observation;
-mod ntfs_provider;
+pub(crate) use ntfs::verified_mft_link_observation;
 #[cfg(windows)]
-pub(crate) use ntfs_provider::full_volume_record_capacity;
+pub(crate) use ntfs::{DirectRootSelection, full_volume_record_capacity};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[allow(unused_imports, reason = "direct-MFT service source integration")]
-pub(crate) use ntfs_provider::{PinnedScopedIndex, RootVerificationFlow};
-pub mod ntfs_volume;
+pub(crate) use ntfs::{PinnedScopedIndex, RootVerificationFlow};
+#[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
+#[doc(hidden)]
+pub use ntfs::{probe_windows_retained_root_path, probe_windows_root_volume_binding};
 mod parallel;
 pub use dust_adapter::DustSnapshotProvider;
 pub mod preview;
@@ -85,6 +72,24 @@ static NTFS_FALLBACKS: Count = Count::new("zdirstat.scan.ntfs.fallbacks", "{scan
 static NTFS_DURATION: Distribution = Distribution::seconds("zdirstat.scan.ntfs.duration");
 static NTFS_ENTRIES: Count = Count::new("zdirstat.scan.ntfs.entries", "{entry}");
 static NTFS_ISSUES: Count = Count::new("zdirstat.scan.ntfs.issues", "{issue}");
+static MANAGED_NTFS_FALLBACKS: Count = Count::new("zdirstat.daemon.ntfs.fallbacks", "{selection}");
+
+#[doc(hidden)]
+pub const MANAGED_MFT_FALLBACK_REASON: &str = "direct MFT unavailable";
+
+/// Record a managed direct-MFT selection that chose the walk backend,
+/// including when that backend was already active.
+/// Attribute values are fixed and never contain a path or an OS error string.
+#[doc(hidden)]
+pub fn record_managed_mft_fallback() {
+    MANAGED_NTFS_FALLBACKS.add(
+        1,
+        &[
+            KeyValue::new("backend.selected", "walk"),
+            KeyValue::new("fallback.reason", MANAGED_MFT_FALLBACK_REASON),
+        ],
+    );
+}
 
 fn record_scan_metrics(
     operation: &telemetry::Operation,
@@ -242,16 +247,10 @@ fn report_mft_fallback(
     error: &io::Error,
     on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<()> {
-    let reason = if error.kind() == io::ErrorKind::Unsupported
-        && error.to_string() == "NTFS root-to-volume identity cannot be verified"
-    {
-        "root-to-volume identity is unverified"
-    } else {
-        match error.kind() {
-            io::ErrorKind::PermissionDenied => "raw volume access was denied",
-            io::ErrorKind::Unsupported => "volume or capability is unsupported",
-            _ => "MFT access or validation failed",
-        }
+    let reason = match error.kind() {
+        io::ErrorKind::PermissionDenied => "raw volume access was denied",
+        io::ErrorKind::Unsupported => "volume or capability is unsupported",
+        _ => "MFT access or validation failed",
     };
     if on_event(ScanEvent::Fallback).is_break()
         || on_event(ScanEvent::FallbackReason(reason)).is_break()
@@ -409,11 +408,10 @@ impl NativeSnapshotProvider {
         if prefer_mft && ancestors.is_empty() {
             start_provider("ntfs-mft", &mut on_event)?;
             let mut emitted = false;
-            let result =
-                ntfs_provider::scan_staged(root, worker_limit, staging_directory, |event| {
-                    emitted |= !matches!(event, ScanEvent::MftProgress { .. });
-                    on_event(event)
-                });
+            let result = ntfs::scan_staged(root, worker_limit, staging_directory, |event| {
+                emitted |= !matches!(event, ScanEvent::MftProgress { .. });
+                on_event(event)
+            });
             match result {
                 Ok(scan) => {
                     if on_event(ScanEvent::Provider("ntfs-mft")).is_break() {
@@ -695,7 +693,7 @@ impl NativeSnapshotProvider {
     ) -> io::Result<Snapshot> {
         start_provider("ntfs-mft", &mut on_event)?;
         let mut emitted = false;
-        let result = ntfs_provider::scan(root, previous, MAX_WORKERS, |event| {
+        let result = ntfs::scan(root, previous, MAX_WORKERS, |event| {
             emitted |= !matches!(
                 event,
                 ScanEvent::MftProgress { .. }
@@ -723,8 +721,8 @@ impl NativeSnapshotProvider {
                         on_event(event)
                     };
                     let workers = thread::available_parallelism()
-                        .map_or(1, |value| value.get())
-                        .min(MAX_WORKERS);
+                        .map_or(1, |value| value.get().saturating_mul(2))
+                        .min(32);
                     let fast = if workers > 1 {
                         windows_dirscan_parallel::scan(root, previous, workers, &mut callback)
                     } else {
@@ -1546,7 +1544,7 @@ fn order_new_entries(nodes: &[Node], new_entries: &mut Vec<usize>) {
         new_entries.sort_unstable_by(|&a, &b| nodes[a].entry.path.cmp(&nodes[b].entry.path));
         return;
     }
-    let mut children = HashMap::<usize, Vec<(usize, &std::ffi::OsStr)>>::new();
+    let mut children = vec![Vec::<(usize, &std::ffi::OsStr)>::new(); nodes.len()];
     let mut valid_tree = true;
     for (index, node) in nodes.iter().enumerate() {
         if index == 0 && node.parent.is_none() {
@@ -1566,14 +1564,16 @@ fn order_new_entries(nodes: &[Node], new_entries: &mut Vec<usize>) {
             valid_tree = false;
             break;
         }
-        children.entry(parent).or_default().push((index, name));
+        children[parent].push((index, name));
     }
     if !valid_tree {
         new_entries.sort_unstable_by(|&a, &b| nodes[a].entry.path.cmp(&nodes[b].entry.path));
         return;
     }
-    for siblings in children.values_mut() {
-        siblings.sort_unstable_by(|a, b| a.1.cmp(b.1));
+    for siblings in &mut children {
+        if siblings.len() > 1 {
+            siblings.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        }
     }
     let mut is_new = vec![false; nodes.len()];
     for &index in new_entries.iter() {
@@ -1585,16 +1585,22 @@ fn order_new_entries(nodes: &[Node], new_entries: &mut Vec<usize>) {
         if is_new[index] {
             new_entries.push(index);
         }
-        if nodes[index].entry.kind == EntryKind::Directory
-            && let Some(siblings) = children.get(&index)
-        {
+        if nodes[index].entry.kind == EntryKind::Directory {
+            let siblings = &children[index];
             stack.extend(siblings.iter().rev().map(|&(child, _)| child));
         }
     }
 }
 
 fn account(nodes: &mut [Node]) {
-    let mut owners: HashMap<ObjectId, usize> = HashMap::new();
+    // NOTE: zdirstat attributes each hard-linked filesystem object once
+    // (`ByteAttribution::OncePerObject`) so shared hard links are not
+    // double-counted in subtree totals. WinDirStat 2.9.3 has a bug where it
+    // counts hard-linked paths multiple times, inflating totals on trees with
+    // hard links (e.g. ~0.6 GiB higher on ~/src/ascii-chat).
+    // TODO: Fix hard-link deduplication in WinDirStat and send them a pull request.
+    let mut owners: rustc_hash::FxHashMap<ObjectId, usize> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(nodes.len(), rustc_hash::FxBuildHasher);
     for (index, node) in nodes.iter().enumerate() {
         let entry = &node.entry;
         if let (EntryKind::File, Some(object)) = (entry.kind, entry.object) {
@@ -1699,6 +1705,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(reason, Some("raw volume access was denied"));
+        let error = io::Error::new(io::ErrorKind::Unsupported, "unsupported filesystem");
+        report_mft_fallback(&error, &mut |event| {
+            if let ScanEvent::FallbackReason(value) = event {
+                reason = Some(value);
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(reason, Some("volume or capability is unsupported"));
         let stopped = report_mft_fallback(&error, &mut |event| {
             if matches!(event, ScanEvent::FallbackReason(_)) {
                 ControlFlow::Break(())

@@ -179,7 +179,7 @@ pub struct DirectDirectoryHandle {
     pub path: std::path::PathBuf,
     pub instance: String,
     pub id: crate::snapshot::EntryId,
-    pub continuity: super::direct_mft::DirectContinuity,
+    pub continuity: super::direct::mft::DirectContinuity,
 }
 
 pub(super) fn validate_direct_entries(
@@ -257,7 +257,7 @@ impl DirectDirectoryPager {
     pub async fn next_page(
         &mut self,
         client: &Client,
-    ) -> Result<Option<super::direct_mft::QueryPage>, Error> {
+    ) -> Result<Option<super::direct::mft::QueryPage>, Error> {
         if self.done {
             return Ok(None);
         }
@@ -265,7 +265,7 @@ impl DirectDirectoryPager {
             tokio::time::sleep_until(deadline).await;
             self.next_poll = None;
         }
-        let request = super::direct_mft::DirectDirectoryRequest {
+        let request = super::direct::mft::DirectDirectoryRequest {
             root: self.root.clone(),
             instance: self.instance.clone(),
             directory: self.directory,
@@ -496,14 +496,14 @@ impl Client {
     }
 
     /// List direct-MFT scopes registered by this service process.
-    pub async fn direct_mft_roots(&self) -> Result<Vec<super::direct_mft::DirectRoot>, Error> {
-        let roots: Vec<super::direct_mft::DirectRoot> = self
+    pub async fn direct_mft_roots(&self) -> Result<Vec<super::direct::mft::DirectRoot>, Error> {
+        let roots: Vec<super::direct::mft::DirectRoot> = self
             .request(Method::GET, "/v2/mft/roots", Bytes::new(), false)
             .await?;
-        if roots.len() > super::direct_mft::MAX_DIRECT_ROOTS
+        if roots.len() > super::direct::mft::MAX_DIRECT_ROOTS
             || roots.iter().any(|root| {
                 !root.root.is_absolute()
-                    || root.root.as_os_str().len() > super::direct_mft::MAX_DIRECT_ROOT_BYTES
+                    || root.root.as_os_str().len() > super::direct::mft::MAX_DIRECT_ROOT_BYTES
                     || root
                         .root
                         .components()
@@ -556,7 +556,8 @@ impl Client {
                 "invalid direct MFT path or work budget".into(),
             ));
         }
-        let mut selected: Option<(super::direct_mft::DirectRoot, std::path::PathBuf, usize)> = None;
+        let mut selected: Option<(super::direct::mft::DirectRoot, std::path::PathBuf, usize)> =
+            None;
         for root in self.direct_mft_roots().await? {
             if !root.root.is_absolute()
                 || root
@@ -594,16 +595,16 @@ impl Client {
             return Ok(None);
         };
         match root.startup.phase {
-            super::direct_mft::DirectStartupPhase::Starting => {
+            super::direct::mft::DirectStartupPhase::Starting => {
                 return Err(Error::DirectStarting {
                     entries_inspected: root.startup.entries_inspected,
                 });
             }
-            super::direct_mft::DirectStartupPhase::Failed
-            | super::direct_mft::DirectStartupPhase::Stopped => {
+            super::direct::mft::DirectStartupPhase::Failed
+            | super::direct::mft::DirectStartupPhase::Stopped => {
                 return Err(Error::DirectUnavailable);
             }
-            super::direct_mft::DirectStartupPhase::Ready => {}
+            super::direct::mft::DirectStartupPhase::Ready => {}
         }
         let relative = mapped
             .strip_prefix(&root.root)
@@ -1032,8 +1033,8 @@ impl Client {
     /// Read a provisional direct-MFT directory page with an opaque cursor.
     pub async fn direct_mft_directory(
         &self,
-        request: &super::direct_mft::DirectDirectoryRequest,
-    ) -> Result<super::direct_mft::DirectDirectoryReply, Error> {
+        request: &super::direct::mft::DirectDirectoryRequest,
+    ) -> Result<super::direct::mft::DirectDirectoryReply, Error> {
         self.post("/v2/mft/directory", request, false).await
     }
 
@@ -1047,10 +1048,10 @@ impl Client {
                 "invalid direct MFT verification request".into(),
             ));
         }
-        let reply: super::direct_mft::DirectVerifyReply = self
+        let reply: super::direct::mft::DirectVerifyReply = self
             .post(
                 "/v2/mft/verify",
-                &super::direct_mft::DirectVerifyRequest {
+                &super::direct::mft::DirectVerifyRequest {
                     root: root.to_owned(),
                     instance: instance.to_owned(),
                 },
@@ -1318,10 +1319,10 @@ impl Client {
         &self,
         root: &Path,
         instance: &str,
-    ) -> Result<super::direct_mft::DirectRestartTicket, Error> {
+    ) -> Result<super::direct::mft::DirectRestartTicket, Error> {
         self.post(
             "/v2/mft/restart",
-            &super::direct_mft::DirectVerifyRequest {
+            &super::direct::mft::DirectVerifyRequest {
                 root: root.into(),
                 instance: instance.into(),
             },
@@ -1332,8 +1333,8 @@ impl Client {
 
     pub async fn direct_mft_restart_status(
         &self,
-        ticket: &super::direct_mft::DirectRestartTicket,
-    ) -> Result<super::direct_mft::DirectRestartStatus, Error> {
+        ticket: &super::direct::mft::DirectRestartTicket,
+    ) -> Result<super::direct::mft::DirectRestartStatus, Error> {
         self.post("/v2/mft/restart/status", ticket, false).await
     }
 
@@ -1345,7 +1346,7 @@ impl Client {
         reporter: &dyn crate::loading::LoadingProgressReporter,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<(std::path::PathBuf, std::path::PathBuf, DirectSubscription), Error> {
-        use super::direct_mft::{DirectRestartState, DirectStartupPhase};
+        use super::direct::mft::{DirectRestartState, DirectStartupPhase};
         if !requested.is_absolute()
             || requested
                 .components()
@@ -1590,7 +1591,7 @@ impl Client {
         &self,
         root: &Path,
         instance: &str,
-        ticket: &super::direct_mft::DirectRestartTicket,
+        ticket: &super::direct::mft::DirectRestartTicket,
     ) -> Result<DirectSubscription, Error> {
         if ticket.id.len() != 32 || !ticket.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(protocol("invalid direct MFT restart ticket"));
@@ -1636,7 +1637,7 @@ impl Client {
                 client_async_with_config(request, self.connect().await?, Some(config))
                     .await
                     .map_err(websocket_error)?;
-            let open = super::direct_mft::DirectStreamRequest {
+            let open = super::direct::mft::DirectStreamRequest {
                 root: root.to_owned(),
                 instance: instance.to_owned(),
                 restart_ticket,
@@ -2007,21 +2008,21 @@ struct DirectReady {
     resnapshot: bool,
     provisional: bool,
     #[serde(default)]
-    continuity: super::direct_mft::DirectContinuity,
+    continuity: super::direct::mft::DirectContinuity,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DirectFrame {
     instance: String,
-    event: super::direct_live::DirectLiveEvent,
+    event: super::direct::live::DirectLiveEvent,
 }
 
 pub struct DirectSubscription {
     stream: WebSocketStream<Socket>,
     root: std::path::PathBuf,
     instance: String,
-    continuity: super::direct_mft::DirectContinuity,
+    continuity: super::direct::mft::DirectContinuity,
     sequence: Option<u64>,
     finished: bool,
     scan_finished: bool,
@@ -2031,13 +2032,13 @@ impl DirectSubscription {
     pub fn instance(&self) -> &str {
         &self.instance
     }
-    pub fn continuity(&self) -> super::direct_mft::DirectContinuity {
+    pub fn continuity(&self) -> super::direct::mft::DirectContinuity {
         self.continuity
     }
     /// A returned batch is provisional. `Finished` marks the end of initial
     /// discovery; keep receiving to detect later invalidation. Any error
     /// requires reopening both the stream and directory snapshot.
-    pub async fn recv(&mut self) -> Result<super::direct_live::DirectLiveEvent, Error> {
+    pub async fn recv(&mut self) -> Result<super::direct::live::DirectLiveEvent, Error> {
         if self.finished {
             return Err(Error::DirectResnapshot);
         }
@@ -2048,7 +2049,7 @@ impl DirectSubscription {
         result
     }
 
-    async fn receive(&mut self) -> Result<super::direct_live::DirectLiveEvent, Error> {
+    async fn receive(&mut self) -> Result<super::direct::live::DirectLiveEvent, Error> {
         loop {
             match timeout(STREAM_TIMEOUT, self.stream.next())
                 .await
@@ -2069,14 +2070,14 @@ impl DirectSubscription {
                     if self.scan_finished
                         && matches!(
                             frame.event,
-                            super::direct_live::DirectLiveEvent::Finished { .. }
+                            super::direct::live::DirectLiveEvent::Finished { .. }
                         )
                     {
                         return Err(Error::DirectResnapshot);
                     }
                     if matches!(
                         frame.event,
-                        super::direct_live::DirectLiveEvent::Finished { .. }
+                        super::direct::live::DirectLiveEvent::Finished { .. }
                     ) {
                         self.scan_finished = true;
                     }
@@ -2096,9 +2097,9 @@ impl DirectSubscription {
 fn validate_direct_live_event(
     root: &Path,
     last: &mut Option<u64>,
-    event: &super::direct_live::DirectLiveEvent,
+    event: &super::direct::live::DirectLiveEvent,
 ) -> Result<(), Error> {
-    use super::direct_live::DirectLiveEvent;
+    use super::direct::live::DirectLiveEvent;
     use crate::snapshot::{Bytes, Coverage};
     match event {
         DirectLiveEvent::Invalidated { .. } => Err(Error::DirectResnapshot),
@@ -2116,9 +2117,9 @@ fn validate_direct_live_event(
         } => {
             if *sequence == 0
                 || (entries.is_empty() && directories.is_empty())
-                || entries.len() > super::direct_live::MAX_BATCH_ITEMS
-                || directories.len() > super::direct_live::MAX_DIRECTORY_UPDATES
-                || super::direct_live::validate_entry_bytes(entries).is_err()
+                || entries.len() > super::direct::live::MAX_BATCH_ITEMS
+                || directories.len() > super::direct::live::MAX_DIRECTORY_UPDATES
+                || super::direct::live::validate_entry_bytes(entries).is_err()
                 || last.is_some_and(|last| last.checked_add(1) != Some(*sequence))
             {
                 return Err(Error::DirectResnapshot);
@@ -2287,14 +2288,14 @@ impl Subscription {
 mod direct_page_validation_tests {
     use super::*;
     use crate::{
-        api::direct_mft::{LinkIdentity, ObservedLink},
+        api::direct::mft::{LinkIdentity, ObservedLink},
         scan::Observation,
         snapshot::{ByteSizes, Bytes, Coverage, EntryId, EntryKind},
     };
 
     #[tokio::test]
     async fn direct_subscription_accepts_ordered_updates_after_discovery_and_rejects_gaps() {
-        use super::super::direct_live::DirectLiveEvent;
+        use super::super::direct::live::DirectLiveEvent;
         let fixture_dir = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(fixture_dir.path()).unwrap();
         let observation = fixture(&root);
@@ -2375,7 +2376,7 @@ mod direct_page_validation_tests {
         let mut stream = client.subscribe_direct_mft(&root, &instance).await.unwrap();
         assert!(matches!(
             stream.recv().await.unwrap(),
-            super::super::direct_live::DirectLiveEvent::Finished { sequence: 0 }
+            super::super::direct::live::DirectLiveEvent::Finished { sequence: 0 }
         ));
         assert!(matches!(stream.recv().await, Err(Error::Disconnected)));
         server.await.unwrap();
@@ -2464,7 +2465,7 @@ mod direct_page_validation_tests {
 
     #[test]
     fn direct_live_rejects_gaps_invalidations_and_out_of_scope_entries() {
-        use super::super::direct_live::DirectLiveEvent;
+        use super::super::direct::live::DirectLiveEvent;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         let entry = fixture(&root);
@@ -2537,7 +2538,7 @@ mod direct_page_validation_tests {
             Err(Error::DirectResnapshot)
         ));
         assert_eq!(sequence, Some(12));
-        let mut directory = super::super::direct_mft::DirectoryProgress {
+        let mut directory = super::super::direct::mft::DirectoryProgress {
             id: EntryId(1),
             descendants: Default::default(),
             subtree_bytes: ByteSizes {
@@ -2574,7 +2575,7 @@ mod direct_page_validation_tests {
 
     #[test]
     fn direct_live_accepts_large_bounded_batches_and_rejects_oversized_batches() {
-        use super::super::direct_live::{DirectLiveEvent, MAX_BATCH_ITEMS};
+        use super::super::direct::live::{DirectLiveEvent, MAX_BATCH_ITEMS};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         let entries: Vec<_> = (2..1026)

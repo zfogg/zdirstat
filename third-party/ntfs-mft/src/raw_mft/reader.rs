@@ -131,6 +131,39 @@ pub(super) fn read_record_at(
     Ok(Some(entry))
 }
 
+/// Capture the fixed-up base bytes and then enrich the entry derived from that
+/// same read. The returned bytes are unaffected by subsequent extension reads.
+pub(super) fn read_record_with_base_at(
+    reader: &mut VolumeReader,
+    boot: &BootSector,
+    extent_map: &ExtentMap,
+    record_number: u64,
+    build_options: EntryBuildOptions,
+) -> Result<Option<(RawMftEntry, Vec<u8>)>, MftError> {
+    let Some(record) = parse_record_at(reader, extent_map, record_number)? else {
+        return Ok(None);
+    };
+    let mut base = Vec::new();
+    base.try_reserve_exact(record.data.len())
+        .map_err(|error| io_err(std::io::Error::other(error)))?;
+    base.extend_from_slice(record.data);
+    let (mut entry, attr_list) = RawMftEntry::from_record_with_attr_list(&record, build_options);
+    if let Some(attr_list) = attr_list
+        && should_enrich_from_attr_list(&entry)
+    {
+        let _ = enrich_from_attr_list(
+            &mut entry,
+            attr_list,
+            record_number,
+            reader,
+            boot,
+            extent_map,
+            build_options,
+        );
+    }
+    Ok(Some((entry, base)))
+}
+
 /// Materialize the contents of a non-resident attribute into memory by
 /// reading its decoded data runs from disk.
 /// Metadata payloads are bounded independently of their untrusted run lengths.

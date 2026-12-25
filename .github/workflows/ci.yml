@@ -33,12 +33,41 @@ jobs:
         env:
           ZDIRSTAT_NTFS_TEST_ROOT: ${{ runner.temp }}
         run: |
-          cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --list | grep -F 'scan::ntfs_provider::tests::live_root_device_proof_matches_pinned_volume: test'
-          cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --nocapture
+          cargo test --locked --lib scan::ntfs::provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --list | grep -F 'scan::ntfs::provider::tests::live_root_device_proof_matches_pinned_volume: test'
+          cargo test --locked --lib scan::ntfs::provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --nocapture
       - name: Check Windows root binding against a disposable NTFS clone
         if: ${{ runner.os == 'Windows' && !cancelled() && steps.lint.outcome == 'success' }}
         shell: pwsh
         run: ./scripts/ci-ntfs-clone.ps1
+      - name: Check Windows preview handles and managed MFT fallback ownership
+        if: ${{ runner.os == 'Windows' && !cancelled() && steps.lint.outcome == 'success' }}
+        shell: bash
+        run: |
+          cargo test --locked --lib private_windows::atomic_create:: -- --nocapture
+          cargo test --locked --lib stale_managed_selection_cannot_publish_attach_or_admit_walk
+          cargo test --locked --lib walk_completion_cannot_be_overwritten_by_admission_status
+          cargo test --locked --lib existing_walk_keeps_its_progress_when_selected_as_fallback
+          cargo test --locked --lib busy_walk_admission_is_distinct_from_obsolete_selection
+          cargo test --locked --lib direct_attachment_rejects_a_verbatim_alias_of_an_existing_root
+          cargo test --locked --lib poll_coalesces_only_plain_root_reconciliations_and_flushes_each_batch
+          cargo test --locked --lib poll_root_hint_queues_a_followup_while_a_scan_is_active
+          cargo test --locked --bin zdirstat failed_direct_candidate_is_added_to_walk_backend
+          cargo test --locked --test telemetry daemon_mft_fallback_reports_provider_reason_and_metrics -- --nocapture
+      - name: Check direct worker drain before fallback
+        if: ${{ !cancelled() && steps.lint.outcome == 'success' }}
+        run: |
+          cargo test --locked --lib fallback_shutdown_retains_the_root_until_the_worker_exits
+          cargo test --locked --lib managed_token_cannot_admit_walk_until_direct_worker_drains
+          cargo test --locked --lib service_shutdown_interrupts_fallback_drain_without_admission
+          cargo test --locked --lib dropped_unpolled_fallback_drain_keeps_worker_ownership
+          cargo test --locked --lib dropped_polled_fallback_drain_keeps_worker_ownership
+          cargo test --locked --lib service_stop_reaches_a_dropped_fallback_drain
+          cargo test --locked --lib service_stop_reaches_an_unpolled_fallback_drain
+          cargo test --locked --lib service_stop_reaches_drain_constructed_outside_runtime
+          cargo test --locked --lib panicked_supervisor_never_authorizes_fallback
+          cargo test --locked --lib requested_restart_is_single_flight_and_returns_a_fresh_verified_instance
+          cargo test --locked --bin zdirstat background_start_failure_drains_worker_before_walk_admission
+          cargo test --locked --bin zdirstat service_stop_interrupts_background_failure_without_walk_admission
       # Several integration tests each start their own services and workers.
       # Bound concurrent tests so hosted runners do not oversubscribe and time out.
       - if: ${{ !cancelled() && steps.lint.outcome == 'success' }}

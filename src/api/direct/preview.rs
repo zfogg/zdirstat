@@ -28,14 +28,14 @@ pub(crate) const MAX_PREVIEW_PATH_BYTES: usize = 64 * 1024 * 1024;
 #[error("direct MFT preview exceeds its memory limits")]
 struct PreviewSnapshotLimit;
 
-pub(crate) fn preview_error(error: io::Error) -> super::Error {
+pub(crate) fn preview_error(error: io::Error) -> crate::api::Error {
     if error
         .get_ref()
         .is_some_and(|source| source.is::<PreviewSnapshotLimit>())
     {
-        super::Error::DirectSnapshotLimit
+        crate::api::Error::DirectSnapshotLimit
     } else {
-        super::Error::Protocol(format!("direct MFT preview: {error}"))
+        crate::api::Error::Protocol(format!("direct MFT preview: {error}"))
     }
 }
 
@@ -62,7 +62,7 @@ pub(crate) struct ReadPreview {
 struct ReadPreviewState {
     generation: u64,
     revision: u64,
-    handle: Option<super::DirectDirectoryHandle>,
+    handle: Option<crate::api::DirectDirectoryHandle>,
     preview: Option<DirectPreview>,
 }
 
@@ -79,11 +79,12 @@ impl ReadPreview {
     pub(crate) fn snapshot_since(
         &self,
         previous: Option<(u64, u64)>,
-    ) -> Result<Option<(u64, u64, super::DirectDirectoryHandle, Snapshot)>, super::Error> {
+    ) -> Result<Option<(u64, u64, crate::api::DirectDirectoryHandle, Snapshot)>, crate::api::Error>
+    {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| super::Error::DirectResnapshot)?;
+            .map_err(|_| crate::api::Error::DirectResnapshot)?;
         let key = (state.generation, state.revision);
         if previous == Some(key) {
             return Ok(None);
@@ -94,7 +95,7 @@ impl ReadPreview {
         let preview = state
             .preview
             .as_mut()
-            .ok_or(super::Error::DirectResnapshot)?;
+            .ok_or(crate::api::Error::DirectResnapshot)?;
         let snapshot = preview
             .snapshot_bounded(MAX_PREVIEW_ENTRIES, MAX_PREVIEW_PATH_BYTES)
             .map_err(preview_error)?;
@@ -102,14 +103,14 @@ impl ReadPreview {
     }
 }
 
-impl super::direct_snapshot::DirectReadObserver for ReadPreview {
-    fn begin(&self, handle: &super::DirectDirectoryHandle) -> Result<(), super::Error> {
+impl super::snapshot::DirectReadObserver for ReadPreview {
+    fn begin(&self, handle: &crate::api::DirectDirectoryHandle) -> Result<(), crate::api::Error> {
         let preview = DirectPreview::new_at(handle.path.clone(), handle.path.clone(), handle.id)
-            .map_err(|error| super::Error::Protocol(format!("direct MFT preview: {error}")))?;
+            .map_err(|error| crate::api::Error::Protocol(format!("direct MFT preview: {error}")))?;
         let mut state = self
             .state
             .lock()
-            .map_err(|_| super::Error::DirectResnapshot)?;
+            .map_err(|_| crate::api::Error::DirectResnapshot)?;
         state.generation = state.generation.wrapping_add(1);
         state.revision = 0;
         state.handle = Some(handle.clone());
@@ -117,32 +118,34 @@ impl super::direct_snapshot::DirectReadObserver for ReadPreview {
         Ok(())
     }
 
-    fn page(&self, entries: &[IndexedEntry]) -> Result<(), super::Error> {
+    fn page(&self, entries: &[IndexedEntry]) -> Result<(), crate::api::Error> {
         let mut state = self
             .state
             .lock()
-            .map_err(|_| super::Error::DirectResnapshot)?;
+            .map_err(|_| crate::api::Error::DirectResnapshot)?;
         let preview = state
             .preview
             .as_mut()
-            .ok_or(super::Error::DirectResnapshot)?;
+            .ok_or(crate::api::Error::DirectResnapshot)?;
         let mut start = 0;
         let mut bytes = 0usize;
         for (index, entry) in entries.iter().enumerate() {
-            let size = super::direct_live::encoded_entry_bytes(std::slice::from_ref(entry))
-                .map_err(|error| super::Error::Protocol(format!("direct MFT preview: {error}")))?;
-            if size > super::direct_live::MAX_BATCH_BYTES {
-                return Err(super::Error::Protocol(
+            let size =
+                super::live::encoded_entry_bytes(std::slice::from_ref(entry)).map_err(|error| {
+                    crate::api::Error::Protocol(format!("direct MFT preview: {error}"))
+                })?;
+            if size > super::live::MAX_BATCH_BYTES {
+                return Err(crate::api::Error::Protocol(
                     "direct MFT preview entry exceeds its limit".into(),
                 ));
             }
-            if index - start == super::direct_live::MAX_BATCH_ITEMS
-                || size > super::direct_live::MAX_BATCH_BYTES - bytes
+            if index - start == super::live::MAX_BATCH_ITEMS
+                || size > super::live::MAX_BATCH_BYTES - bytes
             {
                 preview
                     .ingest(&entries[start..index], &[])
                     .map_err(|error| {
-                        super::Error::Protocol(format!("direct MFT preview: {error}"))
+                        crate::api::Error::Protocol(format!("direct MFT preview: {error}"))
                     })?;
                 start = index;
                 bytes = 0;
@@ -150,9 +153,9 @@ impl super::direct_snapshot::DirectReadObserver for ReadPreview {
             bytes += size;
         }
         if start < entries.len() {
-            preview
-                .ingest(&entries[start..], &[])
-                .map_err(|error| super::Error::Protocol(format!("direct MFT preview: {error}")))?;
+            preview.ingest(&entries[start..], &[]).map_err(|error| {
+                crate::api::Error::Protocol(format!("direct MFT preview: {error}"))
+            })?;
             state.revision = state.revision.wrapping_add(1);
         }
         Ok(())
@@ -170,21 +173,21 @@ impl super::direct_snapshot::DirectReadObserver for ReadPreview {
 /// Load a fresh direct stream without consulting a previous snapshot. The
 /// staging databases are temporary and do not become the service index.
 pub async fn load_fresh_direct(
-    client: &super::Client,
+    client: &crate::api::Client,
     requested: &Path,
     progress: &dyn crate::loading::LoadingProgressReporter,
-) -> Result<Snapshot, super::Error> {
+) -> Result<Snapshot, crate::api::Error> {
     load_fresh_direct_inner(client, requested, progress, None).await
 }
 
 /// Show only observations from the newly admitted direct traversal. A failed
 /// traversal invalidates every provisional frame before returning.
 pub async fn load_fresh_direct_with_preview(
-    client: &super::Client,
+    client: &crate::api::Client,
     requested: &Path,
     progress: &dyn crate::loading::LoadingProgressReporter,
     publish: &mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>,
-) -> Result<Snapshot, super::Error> {
+) -> Result<Snapshot, crate::api::Error> {
     let result = load_fresh_direct_inner(client, requested, progress, Some(&mut *publish)).await;
     if result.is_err() {
         let _ = publish(None);
@@ -193,18 +196,18 @@ pub async fn load_fresh_direct_with_preview(
 }
 
 async fn load_fresh_direct_inner(
-    client: &super::Client,
+    client: &crate::api::Client,
     requested: &Path,
     progress: &dyn crate::loading::LoadingProgressReporter,
     mut publish: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
-) -> Result<Snapshot, super::Error> {
-    use super::{direct_live::DirectLiveEvent, direct_mft::DirectContinuity};
+) -> Result<Snapshot, crate::api::Error> {
+    use crate::api::{direct::live::DirectLiveEvent, direct::mft::DirectContinuity};
     use crate::flow::{InputFlowThrottle, TimedGate};
     let (root, scope, mut stream) = client
         .start_fresh_direct_mft(requested, progress, || false)
         .await?;
     if stream.continuity() == DirectContinuity::Unknown {
-        return Err(super::Error::DirectUnavailable);
+        return Err(crate::api::Error::DirectUnavailable);
     }
     let instance = stream.instance().to_owned();
     let mut preview = DirectPreview::new(root.clone(), scope)?;
@@ -228,7 +231,7 @@ async fn load_fresh_direct_inner(
                             Ok(snapshot) => {
                                 client.verify_direct_mft_root(&root, &instance).await?;
                                 if publish(Some(snapshot)).is_break() {
-                                    return Err(super::Error::Protocol(
+                                    return Err(crate::api::Error::Protocol(
                                         "direct MFT preview cancelled".into(),
                                     ));
                                 }
@@ -257,7 +260,7 @@ async fn load_fresh_direct_inner(
                 });
                 return Ok(snapshot);
             }
-            DirectLiveEvent::Invalidated { .. } => return Err(super::Error::DirectResnapshot),
+            DirectLiveEvent::Invalidated { .. } => return Err(crate::api::Error::DirectResnapshot),
         }
     }
 }
@@ -328,7 +331,7 @@ impl DirectPreview {
     pub(crate) fn ingest(
         &mut self,
         entries: &[IndexedEntry],
-        directories: &[super::direct_mft::DirectoryProgress],
+        directories: &[super::mft::DirectoryProgress],
     ) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::other("direct preview is invalidated"));
@@ -343,11 +346,11 @@ impl DirectPreview {
     fn ingest_batch(
         &mut self,
         entries: &[IndexedEntry],
-        directories: &[super::direct_mft::DirectoryProgress],
+        directories: &[super::mft::DirectoryProgress],
     ) -> io::Result<()> {
-        if entries.len() > super::direct_live::MAX_BATCH_ITEMS
-            || directories.len() > super::direct_live::MAX_DIRECTORY_UPDATES
-            || super::direct_live::validate_entry_bytes(entries).is_err()
+        if entries.len() > super::live::MAX_BATCH_ITEMS
+            || directories.len() > super::live::MAX_DIRECTORY_UPDATES
+            || super::live::validate_entry_bytes(entries).is_err()
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -518,7 +521,7 @@ impl DirectPreview {
     /// will supply pages. Upstream entry IDs are not preview entry IDs.
     pub(crate) fn matches_directory_progress(
         &mut self,
-        directories: &[super::direct_mft::DirectoryProgress],
+        directories: &[super::mft::DirectoryProgress],
     ) -> io::Result<bool> {
         let Some(pinned) = self.pinned()? else {
             return Ok(false);
@@ -665,19 +668,19 @@ impl DirectPreview {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::direct_mft::{LinkIdentity, ObservedLink};
-    use crate::api::direct_snapshot::DirectReadObserver;
+    use crate::api::direct::mft::{LinkIdentity, ObservedLink};
+    use crate::api::direct::snapshot::DirectReadObserver;
 
     #[test]
     fn read_preview_advances_and_invalidates_its_generation() {
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
-        let handle = super::super::DirectDirectoryHandle {
+        let handle = crate::api::DirectDirectoryHandle {
             root: root.clone(),
             path: root.clone(),
             instance: "instance".into(),
             id: EntryId(42),
-            continuity: super::super::direct_mft::DirectContinuity::Observed,
+            continuity: super::super::mft::DirectContinuity::Observed,
         };
         let preview = ReadPreview::default();
         preview.begin(&handle).unwrap();
@@ -742,17 +745,17 @@ mod tests {
         let entries = preview.snapshot_bounded(1, usize::MAX).unwrap_err();
         assert!(matches!(
             preview_error(entries),
-            super::super::Error::DirectSnapshotLimit
+            crate::api::Error::DirectSnapshotLimit
         ));
         let bytes = preview.snapshot_bounded(10, 0).unwrap_err();
         assert!(matches!(
             preview_error(bytes),
-            super::super::Error::DirectSnapshotLimit
+            crate::api::Error::DirectSnapshotLimit
         ));
         assert_eq!(preview.snapshot().unwrap().entries().count(), 2);
         assert!(matches!(
             preview_error(io::Error::other("unrelated")),
-            super::super::Error::Protocol(_)
+            crate::api::Error::Protocol(_)
         ));
     }
 
@@ -770,14 +773,14 @@ mod tests {
         assert!(preview.publish().unwrap());
         let owner: Arc<dyn Send + Sync> = preview.owner();
         let local =
-            super::super::LocalIndex::open_with_owner(&preview.database(), Some(owner)).unwrap();
+            crate::api::LocalIndex::open_with_owner(&preview.database(), Some(owner)).unwrap();
         let client = local.client();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         runtime.block_on(async {
-            let mut request = super::super::DirectoryRequest {
+            let mut request = crate::api::DirectoryRequest {
                 root,
                 directory: None,
                 after: None,
@@ -968,7 +971,7 @@ mod tests {
                 .is_some()
         );
         drop(read);
-        let oversized = vec![entries[0].clone(); super::super::direct_live::MAX_BATCH_ITEMS + 1];
+        let oversized = vec![entries[0].clone(); super::super::live::MAX_BATCH_ITEMS + 1];
         assert!(preview.ingest(&oversized, &[]).is_err());
 
         let mut byte_bounded = DirectPreview::new(root.clone(), root.clone()).unwrap();

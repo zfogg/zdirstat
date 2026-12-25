@@ -14,8 +14,8 @@ use std::{
 use crate::{
     api::{
         self,
-        direct_snapshot::DirectReadObserver,
-        direct_traversal_stage::{DirectTraversalStage, DirectoryPass},
+        direct::snapshot::DirectReadObserver,
+        direct::traversal_stage::{DirectTraversalStage, DirectoryPass},
     },
     index::{self, IndexedEntry},
     loading::{LoadingKind, LoadingProgress, LoadingProgressReporter, LoadingReporter},
@@ -264,7 +264,7 @@ fn layout_direct_generation(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let handle = runtime.block_on(api::direct_snapshot::wait_for_directory(
+    let handle = runtime.block_on(api::direct::snapshot::wait_for_directory(
         || client.resolve_direct_mft_directory(requested, 1_000_000),
         &reporter,
     ))?;
@@ -275,7 +275,7 @@ fn layout_direct_generation(
     }
     let totals = DirectReadTotals::with_hardlink_settlement(&handle);
     runtime
-        .block_on(api::direct_snapshot::visit_existing_observed(
+        .block_on(api::direct::snapshot::visit_existing_observed(
             client, requested, &reporter, &totals,
         ))
         .map_err(|error| match error {
@@ -401,7 +401,7 @@ impl FreshStream {
             DirectTraversalStage::new_memory(
                 handle.id,
                 &handle.path,
-                api::direct_snapshot::MAX_REMOTE_STAGE_BYTES,
+                api::direct::snapshot::MAX_REMOTE_STAGE_BYTES,
             )
             .map_err(fresh_stage_error)?,
         ));
@@ -617,8 +617,8 @@ struct FreshPreviewBounds {
 impl Default for FreshPreviewBounds {
     fn default() -> Self {
         Self {
-            entries: api::direct_preview::MAX_PREVIEW_ENTRIES,
-            path_bytes: api::direct_preview::MAX_PREVIEW_PATH_BYTES,
+            entries: api::direct::preview::MAX_PREVIEW_ENTRIES,
+            path_bytes: api::direct::preview::MAX_PREVIEW_PATH_BYTES,
             layout: None,
         }
     }
@@ -668,7 +668,7 @@ fn layout_direct_fresh_inner(
     preview_bounds: FreshPreviewBounds,
 ) -> Result<PagedTreeLayout, Box<dyn std::error::Error + Send + Sync>> {
     use crate::flow::{InputFlowThrottle, TimedGate};
-    use api::{direct_live::DirectLiveEvent, direct_mft::DirectContinuity};
+    use api::{direct::live::DirectLiveEvent, direct::mft::DirectContinuity};
     if tokio::runtime::Handle::try_current().is_ok() {
         return Err("direct map must run outside an async runtime".into());
     }
@@ -708,7 +708,7 @@ fn layout_direct_fresh_inner(
                     && preview.is_none()
                     && let Some(handle) = &selection.handle
                 {
-                    preview = Some(api::direct_preview::DirectPreview::new_at(
+                    preview = Some(api::direct::preview::DirectPreview::new_at(
                         scope.clone(),
                         scope.clone(),
                         handle.id,
@@ -745,7 +745,7 @@ fn layout_direct_fresh_inner(
                                 }
                             }
                             Some(Err(error)) if error.kind() == io::ErrorKind::NotFound => {}
-                            Some(Err(error)) => match api::direct_preview::preview_error(error) {
+                            Some(Err(error)) => match api::direct::preview::preview_error(error) {
                                 api::Error::DirectSnapshotLimit => {
                                     paged_preview = true;
                                 }
@@ -900,8 +900,8 @@ mod tests {
     use super::*;
     use crate::{
         api::{
-            direct_mft::{DirectContinuity, LinkIdentity, ObservedLink},
-            direct_snapshot::DirectReadObserver,
+            direct::mft::{DirectContinuity, LinkIdentity, ObservedLink},
+            direct::snapshot::DirectReadObserver,
         },
         map::{LayoutRect, LayoutRequest, SourceDirectory, Treemap},
         snapshot::{ByteMetric, ByteSizes, Bytes, Counts, Coverage, Entry, EntryId},
@@ -1094,7 +1094,7 @@ mod tests {
         let (handle, fresh) = selection.finish().unwrap();
         assert_eq!(handle.id, EntryId(2));
         let mut preview =
-            api::direct_preview::DirectPreview::new_at(scope.clone(), scope.clone(), handle.id)
+            api::direct::preview::DirectPreview::new_at(scope.clone(), scope.clone(), handle.id)
                 .unwrap();
         preview.ingest(&scoped, &[]).unwrap();
         let provisional = preview.snapshot().unwrap();
@@ -1132,8 +1132,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fresh_direct_map_uses_stream_evidence_and_rejects_stale_pages() {
         use api::{
-            direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
-            direct_supervisor::{DirectSupervisor, DirectSupervisorStatus},
+            direct::mft::{DirectQuery, DirectoryProgress, QueryPage},
+            direct::supervisor::{DirectSupervisor, DirectSupervisorStatus},
         };
         use std::{ops::ControlFlow, sync::atomic::AtomicUsize};
         struct NoRefresh;
@@ -1196,7 +1196,7 @@ mod tests {
                 assert_eq!(id, 1);
                 assert!(cursor.is_none());
                 let name = if self.generation == 0 || self.stale_page.load(Ordering::Acquire) {
-                    "old"
+                    "old-entry"
                 } else {
                     "fresh"
                 };
@@ -1216,7 +1216,7 @@ mod tests {
                 }
                 self.sent = true;
                 Ok(Some(vec![self.item(if self.generation == 0 {
-                    "old"
+                    "old-entry"
                 } else {
                     "fresh"
                 })]))
@@ -1232,11 +1232,11 @@ mod tests {
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
         let root = dunce::canonicalize(root).unwrap();
-        std::fs::write(root.join("old"), b"old").unwrap();
+        std::fs::write(root.join("old-entry"), b"old").unwrap();
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let old = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         index.commit(&[old]).unwrap();
-        std::fs::remove_file(root.join("old")).unwrap();
+        std::fs::remove_file(root.join("old-entry")).unwrap();
         let api = api::Api::new(index.clone(), Arc::new(NoRefresh)).unwrap();
         let generation = Arc::new(AtomicUsize::new(0));
         let stale_page = Arc::new(AtomicBool::new(false));
@@ -1248,8 +1248,8 @@ mod tests {
                 let generation = generation.fetch_add(1, Ordering::AcqRel);
                 let root = root.clone();
                 let stale_page = stale_page.clone();
-                let (sender, worker) = api::direct_mft::spawn_direct_worker(4, move |requests| {
-                    api::direct_mft::serve_direct_requests(
+                let (sender, worker) = api::direct::mft::spawn_direct_worker(4, move |requests| {
+                    api::direct::mft::serve_direct_requests(
                         &mut Query {
                             root,
                             generation,
@@ -1295,7 +1295,7 @@ mod tests {
                             !projection
                                 .entries
                                 .values()
-                                .any(|entry| entry.entry.path.ends_with("old"))
+                                .any(|entry| entry.entry.path.ends_with("old-entry"))
                         );
                         let metrics = crate::map::TerminalMetrics::default();
                         let clip = crate::map::CellRect {
@@ -1323,7 +1323,7 @@ mod tests {
                             text.contains("fresh"),
                             "paged frame must show the newly scanned file: {text}"
                         );
-                        assert!(!text.contains("old"));
+                        assert!(!text.contains("old-entry"));
                         paged_frames.fetch_add(1, Ordering::AcqRel);
                     }
                     ControlFlow::Continue(())
@@ -1378,13 +1378,13 @@ mod tests {
             !fresh
                 .entries
                 .values()
-                .any(|entry| entry.entry.path.ends_with("old"))
+                .any(|entry| entry.entry.path.ends_with("old-entry"))
         );
         assert!(
             index
                 .read()
                 .unwrap()
-                .by_path(&root, &root.join("old"))
+                .by_path(&root, &root.join("old-entry"))
                 .unwrap()
                 .is_some()
         );
@@ -1437,7 +1437,7 @@ mod tests {
         .into_provisional_indexed();
         let totals = DirectReadTotals::with_hardlink_settlement(&handle);
         totals.begin(&handle).unwrap();
-        let mut stage = crate::api::direct_traversal_stage::DirectTraversalStage::new(
+        let mut stage = crate::api::direct::traversal_stage::DirectTraversalStage::new(
             handle.id,
             &root,
             protected.path(),
@@ -1565,7 +1565,7 @@ mod tests {
 
     #[test]
     fn local_direct_map_reads_pages_without_requesting_a_refresh() {
-        use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -1653,11 +1653,14 @@ mod tests {
         .into_provisional_indexed();
         let valid = Arc::new(AtomicBool::new(true));
         let pages = Arc::new(AtomicUsize::new(0));
-        let (sender, worker) = api::direct_mft::spawn_direct_worker(4, {
+        let (sender, worker) = api::direct::mft::spawn_direct_worker(4, {
             let valid = valid.clone();
             let pages = pages.clone();
             move |requests| {
-                api::direct_mft::serve_direct_requests(&mut Query { item, valid, pages }, requests);
+                api::direct::mft::serve_direct_requests(
+                    &mut Query { item, valid, pages },
+                    requests,
+                );
                 Ok(())
             }
         })
@@ -1778,11 +1781,11 @@ mod tests {
     #[test]
     #[ignore = "requires a read-only NTFS image with sample/hello.txt and sample/sub/hardlink.txt"]
     fn local_direct_map_reads_real_ntfs_image_without_a_snapshot() {
-        use crate::api::direct_mft::{
+        use crate::api::direct::mft::{
             self, Checkpoint, DirectoryNode, Guarded, MemoryFrontier, QuerySession, Raw,
             VerifiedObservation, WithMetadata,
         };
-        use crate::scan::ntfs_index::DirectoryIndex;
+        use crate::scan::ntfs::index::DirectoryIndex;
         use std::{num::NonZeroUsize, ops::ControlFlow};
         struct NoRefresh;
         impl api::Refresh for NoRefresh {
@@ -1800,7 +1803,7 @@ mod tests {
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = api::Api::new(index, Arc::new(NoRefresh)).unwrap();
         let worker_root = root.clone();
-        let (sender, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+        let (sender, worker) = mft::spawn_direct_worker(4, move |requests| {
             let volume = ntfs_mft::Volume::from_fixture_image(&image).map_err(io::Error::other)?;
             let mft = volume.raw_mft().map_err(io::Error::other)?;
             let mut index = DirectoryIndex::new(
@@ -1843,7 +1846,7 @@ mod tests {
             );
             let source = WithMetadata::new(
                 guarded,
-                |parent: &Path, link: &direct_mft::LinkIdentity| metadata.read(parent, link),
+                |parent: &Path, link: &mft::LinkIdentity| metadata.read(parent, link),
                 |_, path: &Path| {
                     if path.starts_with(&worker_root) {
                         Ok(())
@@ -1862,7 +1865,7 @@ mod tests {
                 MemoryFrontier::new(128)?,
                 128,
             )?;
-            direct_mft::serve_direct_requests(&mut query, requests);
+            mft::serve_direct_requests(&mut query, requests);
             Ok(())
         })
         .unwrap();

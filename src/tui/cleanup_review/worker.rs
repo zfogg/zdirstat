@@ -2828,32 +2828,19 @@ mod tests {
         }
         let read = index.read().unwrap();
         let revision = read.watermark();
-        let mut scopes = Vec::new();
-        for root in &roots {
-            let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
-            let entry = read
-                .by_path(root, &root.join("file"))
-                .unwrap()
-                .unwrap()
-                .entry;
-            let mut marks = IndexedMarks::new(temp.path(), root, revision).unwrap();
-            marks
-                .append(
-                    root,
-                    revision,
-                    &[SelectionMark {
-                        path: entry.path,
-                        object: entry.object,
-                        kind: entry.kind,
-                        created: entry.created_at,
-                    }],
-                )
-                .unwrap();
-            scopes.push(IndexedScopeMarks {
-                root: root_entry,
-                marks,
-            });
-        }
+        let original = roots
+            .iter()
+            .map(|root| {
+                let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
+                let entry = read
+                    .by_path(root, &root.join("file"))
+                    .unwrap()
+                    .unwrap()
+                    .entry;
+                assert!(root_entry.object.is_some() && entry.object.is_some());
+                (root_entry, entry)
+            })
+            .collect::<Vec<_>>();
         drop(read);
         let bound = ListenerConfig {
             port: 0,
@@ -2865,29 +2852,95 @@ mod tests {
         let client = Client::new(&format!("http://{}", bound.addresses()[0]), None, None).unwrap();
         let server = tokio::spawn(bound.serve(std::future::pending()));
         let mut stream = client.subscribe(revision).await.unwrap();
-        let worker = MixedReviewWorker::start_from_scopes(UnstagedUnionWorkerConfig {
-            directory: temp.path().to_owned(),
-            client: client.clone(),
-            scopes,
-            authorized_local_roots: roots
-                .iter()
-                .map(|root| NativeCleanupRoot::capture(root).unwrap())
-                .collect(),
-            docker: MixedDockerInput::Owned(Vec::new()),
-            expected_docker: 0,
-            engine: DockerEngine::default(),
-            refresh: indexed_refresh_callback(client.clone()),
-            test_remove: None,
-            test_sessions: None,
-            test_stage_probe: None,
-            test_execution_probe: None,
-        })
-        .unwrap();
-        let mut widget = match next(&worker).await {
-            MixedWorkerReply::Ready(widget) => widget,
-            MixedWorkerReply::Failed { error, .. } => panic!("expected review: {error}"),
-            MixedWorkerReply::Closed { error } => panic!("review closed before ready: {error:?}"),
-            _ => panic!("expected review"),
+        // A live daemon can advance its watermark while opening a review.
+        // Rebuild the frozen marks only after confirming every selected object
+        // and root still match the original test selection. A conflict must
+        // never authorize the stale attempt.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let (worker, mut widget) = loop {
+            let read = index.read().unwrap();
+            let current = read.watermark();
+            let mut scopes = Vec::new();
+            for (root, (original_root, original_entry)) in roots.iter().zip(&original) {
+                let root_entry = read.by_path(root, root).unwrap().unwrap().entry;
+                let entry = read
+                    .by_path(root, &root.join("file"))
+                    .unwrap()
+                    .unwrap()
+                    .entry;
+                assert_eq!(
+                    (root_entry.id, root_entry.object),
+                    (original_root.id, original_root.object)
+                );
+                assert_eq!(
+                    (entry.id, entry.object, entry.kind, entry.created_at),
+                    (
+                        original_entry.id,
+                        original_entry.object,
+                        original_entry.kind,
+                        original_entry.created_at
+                    )
+                );
+                let mut marks = IndexedMarks::new(temp.path(), root, current).unwrap();
+                marks
+                    .append(
+                        root,
+                        current,
+                        &[SelectionMark {
+                            path: entry.path,
+                            object: entry.object,
+                            kind: entry.kind,
+                            created: entry.created_at,
+                        }],
+                    )
+                    .unwrap();
+                scopes.push(IndexedScopeMarks {
+                    root: root_entry,
+                    marks,
+                });
+            }
+            drop(read);
+            let worker = MixedReviewWorker::start_from_scopes(UnstagedUnionWorkerConfig {
+                directory: temp.path().to_owned(),
+                client: client.clone(),
+                scopes,
+                authorized_local_roots: roots
+                    .iter()
+                    .map(|root| NativeCleanupRoot::capture(root).unwrap())
+                    .collect(),
+                docker: MixedDockerInput::Owned(Vec::new()),
+                expected_docker: 0,
+                engine: DockerEngine::default(),
+                refresh: indexed_refresh_callback(client.clone()),
+                test_remove: None,
+                test_sessions: None,
+                test_stage_probe: None,
+                test_execution_probe: None,
+            })
+            .unwrap();
+            match next(&worker).await {
+                MixedWorkerReply::Ready(widget) => break (worker, widget),
+                MixedWorkerReply::Failed { error, .. }
+                    if matches!(
+                        error.as_str(),
+                        "API returned 409: index watermark changed; restart the query"
+                            | "selection start rejected: API returned 409: index watermark changed; restart the query"
+                            | "API returned 409: index watermark changed; restart the query; close: None"
+                            | "selection start rejected: API returned 409: index watermark changed; restart the query; close: None"
+                    ) =>
+                {
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "review kept conflicting: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                MixedWorkerReply::Failed { error, .. } => panic!("expected review: {error}"),
+                MixedWorkerReply::Closed { error } => {
+                    panic!("review closed before ready: {error:?}")
+                }
+                _ => panic!("expected review"),
+            }
         };
         worker.submit(widget.initial_request()).unwrap();
         let page = match next(&worker).await {

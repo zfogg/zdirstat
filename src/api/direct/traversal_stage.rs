@@ -18,7 +18,7 @@ use crate::{
     snapshot::{ByteSizes, Bytes, Entry, EntryId, EntryKind, ObjectId, Snapshot},
 };
 
-use super::Error;
+use crate::api::Error;
 
 const SPACE_CHECK_INTERVAL: usize = 256;
 const MAX_DIRECTORY_PASSES: usize = 8;
@@ -479,7 +479,7 @@ impl DirectTraversalStage {
         entries: &[IndexedEntry],
         start: usize,
     ) -> Result<(), Error> {
-        if entries.len() > super::MAX_QUERY_PAGE as usize {
+        if entries.len() > crate::api::MAX_QUERY_PAGE as usize {
             return Err(Error::Protocol(
                 "direct MFT traversal page limit exceeded".into(),
             ));
@@ -879,7 +879,7 @@ fn observation_digest(entry: &Entry) -> Result<[u8; 32], Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::direct_mft::{LinkIdentity, ObservedLink};
+    use crate::api::direct::mft::{LinkIdentity, ObservedLink};
     use crate::snapshot::{ByteSizes, Bytes};
     use std::time::SystemTime;
 
@@ -1210,7 +1210,7 @@ mod tests {
         let directory = entry(2, 1, first.clone(), EntryKind::Directory);
         let directory_entry = directory.entry.clone();
         let file = entry(3, 1, root.join("file"), EntryKind::File);
-        let oversized = vec![file.clone(); super::super::MAX_QUERY_PAGE as usize + 1];
+        let oversized = vec![file.clone(); crate::api::MAX_QUERY_PAGE as usize + 1];
         assert!(matches!(
             stage.append(EntryId(1), &oversized, 1),
             Err(Error::Protocol(_))

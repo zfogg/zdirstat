@@ -8,7 +8,7 @@ function Assert-AdminOnlyInstallAcl($Acl, [string] $Path, [bool] $Target) {
         'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464' # TrustedInstaller
     )
     # FileSystemRights has signed generic bits; compare their unsigned bit pattern.
-    $targetMask = [uint32] 1343029590 # write, delete, change ACL/owner, generic write/all
+    $targetMask = [uint32] 1343029590 # write, delete/delete child (0x40), change ACL/owner, generic write/all
     $ancestorMask = [uint32] 269287488 # delete child/self, change ACL/owner, generic all
     $owner = $Acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     if ($owner -notin $trustedOwners) {
@@ -22,7 +22,7 @@ function Assert-AdminOnlyInstallAcl($Acl, [string] $Path, [bool] $Target) {
         $inheritOnly = [bool] ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly)
         if ($sid -in $trustedOwners -or ($sid -eq 'S-1-3-0' -and $inheritOnly)) { continue }
         if (!$Target -and $inheritOnly) { continue }
-        if ($Target -and $inheritOnly -and !($rule.InheritanceFlags -band [Security.AccessControl.InheritanceFlags]::ObjectInherit)) { continue }
+        if ($Target -and $inheritOnly -and !($rule.InheritanceFlags -band ([Security.AccessControl.InheritanceFlags]::ObjectInherit -bor [Security.AccessControl.InheritanceFlags]::ContainerInherit))) { continue }
         $rights = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int] $rule.FileSystemRights), 0)
         if ($rights -band $mask) {
             throw "System service install path '$Path' grants write or replacement access to $sid. Choose an administrator-protected directory."

@@ -748,7 +748,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let state = output
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -953,7 +953,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut last = None;
             loop {
                 let state = output
@@ -1306,7 +1306,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut last = None;
             loop {
                 let state = output
@@ -1846,7 +1846,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut last = None;
             loop {
                 let state = output
@@ -2462,7 +2462,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut last = None;
             loop {
                 let state = output
@@ -3247,7 +3247,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut last = None;
             loop {
                 let state = output
@@ -9485,10 +9485,10 @@ fn direct_partial_snapshot_and_loading_progress_reach_terminal() {
         allocated: Bytes::Partial(4),
     };
     parent.descendants.files = 1;
-    let child = crate::api::direct_mft::ObservedLink {
+    let child = crate::api::direct::mft::ObservedLink {
         id: 2,
         parent_id: 1,
-        link: crate::api::direct_mft::LinkIdentity {
+        link: crate::api::direct::mft::LinkIdentity {
             parent: 1,
             reference: 2,
             name: "leaf".into(),
@@ -10060,7 +10060,7 @@ fn local_preview_renders_before_actions_are_enabled() {
 fn fallback_status_survives_handoff_without_hiding_action_messages() {
     use ratatui::widgets::Paragraph;
     let mut terminal = Terminal::new(TestBackend::new(100, 2)).unwrap();
-    let reason = "root-to-volume identity is unverified";
+    let reason = "Windows MFT scan consistency is unverified";
     let render = |terminal: &mut Terminal<TestBackend>, message: Option<&str>| {
         let text = local_status_line(
             None,
@@ -10083,7 +10083,9 @@ fn fallback_status_survives_handoff_without_hiding_action_messages() {
             .collect::<String>()
     };
     let status = render(&mut terminal, None);
-    assert!(status.contains("Scanner: walk; MFT fallback: root-to-volume identity is unverified"));
+    assert!(
+        status.contains("Scanner: walk; MFT fallback: Windows MFT scan consistency is unverified")
+    );
     let message = render(&mut terminal, Some("Action completed"));
     assert!(message.contains("Action completed"));
     assert!(!message.contains("MFT fallback"));

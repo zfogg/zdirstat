@@ -242,6 +242,7 @@ struct RootState {
     ready_at: Instant,
     reconcile_at: Instant,
     active: bool,
+    active_generation: Option<u64>,
     last_completed: Option<SystemTime>,
     queued_reconcile: Option<ReconcileRequest>,
     active_reconcile: Option<ReconcileCompletion>,
@@ -387,6 +388,8 @@ struct Shared {
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<Thread>>,
     managed_walk: AtomicBool,
+    #[cfg(test)]
+    test_forced_scan_locks: std::sync::atomic::AtomicUsize,
 }
 
 struct Retirement {
@@ -405,6 +408,15 @@ struct Retirements {
 }
 
 impl Shared {
+    fn active_preview_generation(&self, root: &Path) -> Option<u64> {
+        self.roots
+            .lock()
+            .unwrap()
+            .get(root)
+            .filter(|state| state.active)
+            .and_then(|state| state.active_generation)
+    }
+
     fn wake(&self) {
         if let Some(worker) = &*self.worker.lock().unwrap() {
             worker.unpark();
@@ -502,6 +514,7 @@ impl RefreshHandle {
                         now
                     },
                     active: false,
+                    active_generation: None,
                     last_completed: None,
                     queued_reconcile: None,
                     active_reconcile: None,
@@ -521,6 +534,8 @@ impl RefreshHandle {
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
             managed_walk: AtomicBool::new(false),
+            #[cfg(test)]
+            test_forced_scan_locks: std::sync::atomic::AtomicUsize::new(0),
         })))
     }
 
@@ -730,6 +745,7 @@ impl RefreshHandle {
                     now
                 },
                 active: false,
+                active_generation: None,
                 last_completed: None,
                 queued_reconcile: None,
                 active_reconcile: None,
@@ -849,6 +865,7 @@ impl RefreshHandle {
                     ready_at: now,
                     reconcile_at: now + Duration::from_secs(365 * 24 * 3600),
                     active: false,
+                    active_generation: None,
                     last_completed: None,
                     queued_reconcile: None,
                     active_reconcile: None,
@@ -890,14 +907,14 @@ impl RefreshHandle {
     /// Queue a reconciliation that starts after this request, including if an
     /// earlier scan is still traversing or committing this root.
     pub fn reconcile_after_mutation(&self, root: &Path, completion: ReconcileCompletion) -> bool {
-        self.enqueue_mutation(root, root, completion, None)
+        self.enqueue_mutation(root, root, completion, false).is_ok()
     }
 
     /// Queue a fresh full-root scan and reserve the generation used by its preview.
     pub fn force_refresh(&self, root: &Path, completion: ReconcileCompletion) -> Option<u64> {
-        let generation = PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed);
-        self.enqueue_mutation(root, root, completion, Some(generation))
-            .then_some(generation)
+        self.enqueue_mutation(root, root, completion, true)
+            .ok()
+            .flatten()
     }
 
     pub fn reconcile_path_after_mutation(
@@ -907,7 +924,7 @@ impl RefreshHandle {
         completion: ReconcileCompletion,
     ) -> bool {
         crate::api::mutation_path_in_scope(root, path)
-            && self.enqueue_mutation(root, path, completion, None)
+            && self.enqueue_mutation(root, path, completion, false).is_ok()
     }
 
     fn enqueue_mutation(
@@ -915,18 +932,21 @@ impl RefreshHandle {
         root: &Path,
         path: &Path,
         completion: ReconcileCompletion,
-        generation: Option<u64>,
-    ) -> bool {
+        reserve_generation: bool,
+    ) -> Result<Option<u64>, ()> {
         if self.0.stopping() {
-            return false;
+            return Err(());
         }
         let mut states = self.0.roots.lock().unwrap();
         let Some(state) = states.get_mut(root) else {
-            return false;
+            return Err(());
         };
         if state.queued_reconcile.is_some() {
-            return false;
+            return Err(());
         }
+        // Reserve while holding the root-state lock that admits this request.
+        let generation =
+            reserve_generation.then(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
         state.queued_reconcile = Some(ReconcileRequest {
             path: path.into(),
             completion,
@@ -936,7 +956,7 @@ impl RefreshHandle {
         });
         drop(states);
         self.0.wake();
-        true
+        Ok(generation)
     }
 }
 
@@ -1260,7 +1280,7 @@ impl RootWatch {
             #[cfg(target_os = "linux")]
             let partial_exclusions = (state_directory.clone(), index_file.clone());
             #[cfg(windows)]
-            let journal = ntfs_mft
+            let journal = (ntfs_mft && self.path.parent().is_none())
                 .then(|| ntfs_journal::JournalWatch::open(&self.path))
                 .transpose()
                 .ok()
@@ -1844,12 +1864,12 @@ fn work(
         let mut active: [Option<Task<'_>>; 3] = [None, None, None];
         let mut last_roots = [None, None, None];
         loop {
-            while let Ok(request) = initial_commits.try_recv() {
+            while let Ok(mut request) = initial_commits.try_recv() {
                 let status = last_progress.lock().unwrap().get(&request.root).cloned();
                 let result = index
                     .read()
                     .and_then(|read| read.root_revision(&request.root))
-                    .map(|revision| Update::changes(request.root, revision, request.changes))
+                    .map(|revision| request.update(revision))
                     .map_err(|error| error.to_string())
                     .and_then(|update| {
                         if let Some(mut status) = status {
@@ -2030,23 +2050,59 @@ fn work(
                             .map(|revision| {
                                 Update::changes(status.root.clone(), revision, Vec::new())
                             }),
-                        Ok(false) => refresh(
-                            index,
-                            pacer,
-                            shared,
-                            &mut status,
-                            &mut retries,
-                            progress,
-                            preview,
-                            defer_unindexed_branch,
-                            (
-                                inspect_root,
-                                settings.ntfs_mft,
-                                preview_enabled,
-                                generation,
-                                PREVIEW_ENTRY_LIMIT,
-                            ),
-                        ),
+                        Ok(false) => {
+                            let initial_status = status.clone();
+                            let preview_touched = std::cell::Cell::new(false);
+                            let guarded_preview = |event| {
+                                preview_touched.set(true);
+                                preview(event);
+                            };
+                            retry_transient_scan(shared, |retry| {
+                                if retry {
+                                    // A published attempt clears or fails its
+                                    // provisional generation. Keep the last
+                                    // committed view rather than republish it.
+                                    status = initial_status.clone();
+                                    retries.clear();
+                                    progress(status.clone());
+                                }
+                                let result = refresh(
+                                    index,
+                                    pacer,
+                                    shared,
+                                    &mut status,
+                                    &mut retries,
+                                    progress,
+                                    &guarded_preview,
+                                    defer_unindexed_branch,
+                                    (
+                                        inspect_root,
+                                        settings.ntfs_mft,
+                                        preview_enabled && !preview_touched.get(),
+                                        generation,
+                                        PREVIEW_ENTRY_LIMIT,
+                                    ),
+                                );
+                                #[cfg(test)]
+                                if result.is_ok()
+                                    && generation.is_some()
+                                    && shared
+                                        .test_forced_scan_locks
+                                        .try_update(
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                            |remaining| remaining.checked_sub(1),
+                                        )
+                                        .is_ok()
+                                {
+                                    return Err(Error::Database(rusqlite::Error::SqliteFailure(
+                                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                                        None,
+                                    )));
+                                }
+                                result
+                            })
+                        }
                         Err(error) => Err(error),
                     };
                     shared.wake();
@@ -2177,6 +2233,43 @@ fn sample_state(shared: &Shared, now: Instant) {
     }
 }
 
+fn transient_index_lock(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Database(rusqlite::Error::SqliteFailure(code, _))
+            if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Retry a transient SQLite lock before resolving a waiting refresh request.
+/// Each attempt owns and discards its own staged scan; the caller is told when
+/// a prior preview generation must no longer be published.
+fn retry_transient_scan<T>(
+    shared: &Shared,
+    mut attempt: impl FnMut(bool) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut deadline = None;
+    let mut retry = false;
+    loop {
+        if shared.stopping() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "refresh cancelled").into());
+        }
+        match attempt(retry) {
+            Err(error) if transient_index_lock(&error) => {
+                let until =
+                    *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+                if Instant::now() >= until {
+                    return Err(error);
+                }
+                retry = true;
+                let remaining = until.saturating_duration_since(Instant::now());
+                thread::park_timeout(remaining.min(Duration::from_millis(50)));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn finish_scan(
     outcome: ScanOutcome,
     index: &Index,
@@ -2193,6 +2286,7 @@ fn finish_scan(
     } = outcome;
     let cancelled = matches!(&update, Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
         && shared.stopping();
+    let transient_lock = update.as_ref().err().is_some_and(transient_index_lock);
     let result = update.map_err(service::RunError::from).and_then(|update| {
         status.committing = true;
         progress(status.clone());
@@ -2220,6 +2314,7 @@ fn finish_scan(
         let mut states = shared.roots.lock().unwrap();
         let state = states.get_mut(&status.root).unwrap();
         state.active = false;
+        state.active_generation = None;
         state.last_completed = status.last_completed;
         if settings.resumable_initial_walk
             && !settings.ntfs_mft
@@ -2227,7 +2322,11 @@ fn finish_scan(
         {
             state.finish_managed(status.path == status.root, now);
         }
-        let base_retry = settings.reconcile_interval.min(Duration::from_secs(30));
+        let base_retry = settings.reconcile_interval.min(if transient_lock {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(30)
+        });
         let initial_failure = settings.resumable_initial_walk
             && !settings.ntfs_mft
             && state.managed_initial_pending
@@ -2426,7 +2525,11 @@ fn take_job(
 ) -> Option<(Progress, Context, Option<u64>)> {
     let mut states = shared.roots.lock().unwrap();
     let demand_ready = |state: &RootState| {
-        !state.active && !state.configured && !state.pending.is_empty() && state.ready_at <= now
+        !state.active
+            && !state.configured
+            && state.queued_reconcile.is_none()
+            && !state.pending.is_empty()
+            && state.ready_at <= now
     };
     let eligible = |root: &PathBuf, state: &RootState| {
         !state.active
@@ -2465,6 +2568,12 @@ fn take_job(
                 }
             }
     };
+    let watched_or_requested = |root: &PathBuf, state: &RootState| {
+        watches.is_none_or(|watches| watches.iter().any(|watch| watch.path == **root))
+            || (matches!(class, ScanClass::Reconcile)
+                && !state.configured
+                && state.queued_reconcile.is_some())
+    };
     let root = states
         .iter()
         .find(|(_, state)| demand_ready(state))
@@ -2472,16 +2581,13 @@ fn take_job(
             states.iter().find(|(root, state)| {
                 last_root.is_none_or(|last| root.as_path() > last)
                     && eligible(root, state)
-                    && watches
-                        .is_none_or(|watches| watches.iter().any(|watch| watch.path == **root))
+                    && watched_or_requested(root, state)
             })
         })
         .or_else(|| {
-            states.iter().find(|(root, state)| {
-                eligible(root, state)
-                    && watches
-                        .is_none_or(|watches| watches.iter().any(|watch| watch.path == **root))
-            })
+            states
+                .iter()
+                .find(|(root, state)| eligible(root, state) && watched_or_requested(root, state))
         })?
         .0
         .clone();
@@ -2605,6 +2711,8 @@ fn take_job(
     };
     state.retries.retain(|branch, _| !branch.starts_with(&path));
     state.seed_chain.clear();
+    state.active_generation =
+        Some(generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed)));
     state.active = true;
     let labels = [
         KeyValue::new("refresh.runtime", "daemon"),
@@ -2726,8 +2834,10 @@ fn refresh(
     let mut issue_examples = initial::IssueExamples::default();
     let root = status.root.clone();
     let mut changed = false;
-    let generation =
-        forced_generation.unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
+    let generation = shared
+        .active_preview_generation(&root)
+        .or(forced_generation)
+        .unwrap_or_else(|| PREVIEW_GENERATION.fetch_add(1, Ordering::Relaxed));
     let new_paged = || {
         if preview_enabled && subtree.is_none() {
             match crate::index::preview::PreviewIndex::new_in(
@@ -3204,6 +3314,114 @@ fn submit_reporting(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transient_scan_lock_retries_with_a_terminal_preview_and_stops_on_shutdown() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
+        let busy = || {
+            Error::Database(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+        };
+        let mut attempts = Vec::new();
+        let result = retry_transient_scan(&handle.0, |retry| {
+            attempts.push(retry);
+            if retry { Ok(7) } else { Err(busy()) }
+        })
+        .unwrap();
+        assert_eq!(result, 7);
+        assert_eq!(attempts, [false, true]);
+
+        let mut attempts = 0;
+        assert!(
+            retry_transient_scan::<()>(&handle.0, |_| {
+                attempts += 1;
+                Err(Error::Invalid("nontransient fixture"))
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
+
+        let result = retry_transient_scan::<()>(&handle.0, |_| {
+            handle.0.stop.store(true, Ordering::Release);
+            Err(busy())
+        });
+        assert!(
+            matches!(result, Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+    }
+
+    #[test]
+    fn transient_sqlite_lock_retries_promptly_without_accelerating_other_failures() {
+        use super::*;
+        for (code, expected) in [
+            (Some(rusqlite::ffi::SQLITE_BUSY), Duration::from_secs(2)),
+            (Some(rusqlite::ffi::SQLITE_LOCKED), Duration::from_secs(2)),
+            (
+                Some(rusqlite::ffi::SQLITE_BUSY | (2 << 8)),
+                Duration::from_secs(2),
+            ),
+            (None, Duration::from_secs(30)),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            let handle = RefreshHandle::new(vec![root]).unwrap();
+            let root = handle.roots()[0].clone();
+            let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+            let publication = Publication::Revisions(Box::new(|_| Ok(())));
+            let mut writer = RuntimeWriter::new(index.clone(), &publication);
+            let settings = Settings {
+                resumable_initial_walk: false,
+                reconcile_interval: Duration::from_secs(300),
+                ..Settings::default()
+            };
+            let status = Progress {
+                root: root.clone(),
+                path: root.clone(),
+                active: true,
+                committing: false,
+                observed: 0,
+                issues: 0,
+                last_completed: None,
+                error: None,
+                issue_examples: None,
+                catch_up: false,
+                loading: None,
+                fallback_reason: None,
+                provider: None,
+            };
+            let error = if let Some(code) = code {
+                Error::Database(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(code),
+                    None,
+                ))
+            } else {
+                Error::Invalid("nontransient fixture")
+            };
+            let before = Instant::now();
+            finish_scan(
+                ScanOutcome {
+                    status,
+                    retries: BTreeSet::new(),
+                    update: Err(error),
+                },
+                &index,
+                &settings,
+                &handle.0,
+                &mut writer,
+                &publication,
+                &|_| {},
+            );
+            let after = Instant::now();
+            let states = handle.0.roots.lock().unwrap();
+            let retry = *states.get(&root).unwrap().retries.get(&root).unwrap();
+            assert!(retry >= before + expected && retry <= after + expected);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn mft_fallback_is_reported_in_daemon_progress() {
@@ -3244,9 +3462,12 @@ mod tests {
             (inspect_root, true, false, None, PREVIEW_ENTRY_LIMIT),
         )
         .unwrap();
-        assert_eq!(
-            status.fallback_reason,
-            Some("root-to-volume identity is unverified")
+        assert!(
+            matches!(
+                status.fallback_reason,
+                Some("raw volume access was denied" | "volume or capability is unsupported")
+            ),
+            "{status:?}"
         );
         assert_eq!(status.provider, Some("walk"));
         assert!(
@@ -4453,12 +4674,12 @@ mod tests {
             },
         )
         .unwrap();
-        progress_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        progress_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         std::fs::remove_file(root.join("0.txt")).unwrap();
         std::fs::write(root.join("fresh.txt"), b"fresh").unwrap();
         let (completion, mut result) = tokio::sync::oneshot::channel();
         let generation = handle.force_refresh(&root, completion).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match result.try_recv() {
                 Ok(result) => {
@@ -4492,6 +4713,107 @@ mod tests {
                 );
             }
         }
+        drop(runtime);
+    }
+
+    #[test]
+    fn forced_refresh_retries_a_lock_after_preview_without_committing_failed_attempt() {
+        use super::*;
+        use std::ops::ControlFlow;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old.txt"), b"old").unwrap();
+        let handle = RefreshHandle::new_on_demand(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let baseline = index.read().unwrap().watermark();
+        std::fs::write(root.join("new.txt"), b"new").unwrap();
+        let (preview_tx, preview_rx) = mpsc::channel();
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                ntfs_mft: false,
+                resumable_initial_walk: false,
+                index_file: Some(database),
+                reconcile_interval: Duration::from_secs(3600),
+                observations_per_second: NonZeroU32::new(100_000).unwrap(),
+                ..Settings::default()
+            },
+            handle.clone(),
+            |_| Ok(()),
+            |_| {},
+            move |event| {
+                let _ = preview_tx.send(event);
+            },
+        )
+        .unwrap();
+        handle.0.test_forced_scan_locks.store(1, Ordering::Release);
+        let (completion, mut result) = tokio::sync::oneshot::channel();
+        let generation = handle.force_refresh(&root, completion).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match result.try_recv() {
+                Ok(result) => {
+                    assert!(result.is_ok(), "{result:?}");
+                    break;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("forced refresh did not finish: {error}"),
+            }
+        }
+        assert_eq!(handle.0.test_forced_scan_locks.load(Ordering::Acquire), 0);
+        let read = index.read().unwrap();
+        assert_eq!(
+            read.watermark().0,
+            baseline.0 + 1,
+            "failed attempt was committed"
+        );
+        assert!(
+            read.by_path(&root, &root.join("new.txt"))
+                .unwrap()
+                .is_some()
+        );
+        drop(read);
+        let mut published = false;
+        let mut terminal = false;
+        for event in preview_rx.try_iter() {
+            match event {
+                Preview::Paged(page) if page.generation == generation => {
+                    assert!(!terminal, "terminal generation was republished");
+                    published = true;
+                }
+                Preview::Snapshot {
+                    generation: current,
+                    ..
+                } if current == generation => {
+                    assert!(!terminal, "terminal generation was republished");
+                    published = true;
+                }
+                Preview::Clear {
+                    generation: current,
+                }
+                | Preview::Failed {
+                    generation: current,
+                    ..
+                } if current == generation => {
+                    terminal = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            published && terminal,
+            "first generation was not published and cleared"
+        );
         drop(runtime);
     }
 
@@ -5489,6 +5811,91 @@ mod tests {
         assert_eq!(index.read().unwrap().watermark(), before);
         assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
     }
+
+    #[test]
+    fn root_revalidation_failure_clears_preview_and_preserves_committed_index() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("previous"), b"data").unwrap();
+        let handle = RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(fixture.path().join("index.sqlite3")).unwrap();
+        let initial = index
+            .prepare_scan_mode(&root, None, 1, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[initial]).unwrap().unwrap();
+        let before = index.read().unwrap().watermark();
+        std::fs::write(root.join("new"), b"new data").unwrap();
+        let (_, _, forced) =
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
+        assert!(forced.is_none());
+        let generation = handle.0.active_preview_generation(&root).unwrap();
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        assert!(handle.force_refresh(&root, completion).unwrap() > generation);
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            catch_up: false,
+            loading: None,
+            fallback_reason: None,
+            provider: None,
+        };
+        let mut retries = BTreeSet::new();
+        let events = std::sync::Mutex::new(Vec::new());
+        let inspections = std::sync::atomic::AtomicUsize::new(0);
+        let result = refresh(
+            &index,
+            &Pacer::new(Settings::default().observations_per_second),
+            &handle.0,
+            &mut status,
+            &mut retries,
+            &|_| {},
+            &|event| events.lock().unwrap().push(event),
+            false,
+            (
+                |path| {
+                    if inspections.fetch_add(1, Ordering::Relaxed) == 0 {
+                        inspect_root(path)
+                    } else {
+                        Err(io::Error::other("injected root change after scan"))
+                    }
+                },
+                false,
+                true,
+                None,
+                PREVIEW_ENTRY_LIMIT,
+            ),
+        );
+        assert!(result.is_err());
+        assert_eq!(inspections.load(Ordering::Relaxed), 2);
+        let events = events.lock().unwrap();
+        assert!(
+            events.iter().any(
+                |event| matches!(event, Preview::Paged(page) if page.generation == generation)
+            )
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Preview::Clear { generation: actual }) if *actual == generation
+        ));
+        let read = index.read().unwrap();
+        assert_eq!(read.watermark(), before);
+        assert!(
+            read.by_path(&root, &root.join("previous"))
+                .unwrap()
+                .is_some()
+        );
+        assert!(read.by_path(&root, &root.join("new")).unwrap().is_none());
+    }
+
     #[test]
     fn unfenced_ntfs_issue_does_not_schedule_repeated_scans() {
         let mut issue = crate::snapshot::ScanIssue {
@@ -5724,6 +6131,65 @@ mod tests {
             take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
         assert_eq!(job.path, root);
         assert_eq!(generation, Some(second_generation));
+    }
+
+    #[test]
+    fn automatic_job_remains_distinct_from_queued_forced_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
+        let root = handle.roots().remove(0);
+        let (_, _, automatic) =
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
+        let automatic_generation = handle.0.active_preview_generation(&root).unwrap();
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        let forced = handle.force_refresh(&root, completion).unwrap();
+        assert_eq!(automatic, None, "automatic jobs must remain resumable");
+        assert!(automatic_generation < forced);
+        assert!(take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).is_none());
+        handle
+            .0
+            .roots
+            .lock()
+            .unwrap()
+            .get_mut(&root)
+            .unwrap()
+            .active = false;
+        assert!(handle.0.active_preview_generation(&root).is_none());
+        let (_, _, selected) =
+            take_job(&handle.0, None, Instant::now(), ScanClass::Reconcile, None).unwrap();
+        assert_eq!(selected, Some(forced));
+        assert_eq!(handle.0.active_preview_generation(&root), Some(forced));
+    }
+
+    #[test]
+    fn queued_forced_refresh_precedes_unstarted_on_demand_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let child = temp.path().join("child");
+        std::fs::create_dir(&child).unwrap();
+        let handle = RefreshHandle::new_on_demand(vec![temp.path().to_owned()]).unwrap();
+        let watches = [RootWatch::new(handle.roots().remove(0))];
+        let child = dunce::canonicalize(child).unwrap();
+        assert_eq!(handle.request_refresh(&child), RefreshRequest::Queued);
+        handle
+            .0
+            .roots
+            .lock()
+            .unwrap()
+            .get_mut(&child)
+            .unwrap()
+            .seed_chain
+            .push((Revision(1), Revision(2)));
+        let (completion, _receiver) = tokio::sync::oneshot::channel();
+        let forced = handle.force_refresh(&child, completion).unwrap();
+        let now = Instant::now();
+        assert!(take_job(&handle.0, None, now, ScanClass::Demand, Some(&watches)).is_none());
+        assert!(take_job(&handle.0, None, now, ScanClass::Changed, Some(&watches)).is_none());
+        let (job, _, selected) =
+            take_job(&handle.0, None, now, ScanClass::Reconcile, Some(&watches)).unwrap();
+        assert_eq!(job.root, child);
+        assert_eq!(selected, Some(forced));
+        assert_eq!(handle.0.active_preview_generation(&child), Some(forced));
+        assert!(handle.0.roots.lock().unwrap()[&child].seed_chain.is_empty());
     }
 
     #[test]

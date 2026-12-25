@@ -294,6 +294,9 @@ async fn follow(
                 continue;
             }
         };
+        // A restarted service can allocate generations from a new sequence.
+        // The previous stream has ended and its preview was cleared on disconnect.
+        replica.preview_generation = None;
         let mut replay_to = replica.revision;
         let mut preview_batch = PreviewBatch::new(time::Instant::now());
         let mut paged_tasks = tokio::task::JoinSet::new();
@@ -940,6 +943,7 @@ mod tests;
 #[derive(Default)]
 struct Replica {
     revision: Revision,
+    preview_generation: Option<(Revision, u64)>,
     snapshot: Option<Arc<Snapshot>>,
     entries: BTreeMap<EntryId, Entry>,
     paths: BTreeMap<PathBuf, EntryId>,
@@ -953,20 +957,24 @@ struct Replica {
 
 impl Replica {
     fn preview(
-        &self,
+        &mut self,
         state: &mut LiveView,
         root: &Path,
         preview_root: &Path,
         generation: u64,
         base: Revision,
         data: Option<crate::api::SnapshotData>,
-    ) {
+    ) -> bool {
         if dunce::simplified(preview_root) != dunce::simplified(root)
             || self.revision != base
             || self.dirty
+            || self
+                .preview_generation
+                .is_some_and(|(current_base, current)| current_base == base && generation < current)
         {
-            return;
+            return false;
         }
+        self.preview_generation = Some((base, generation));
         match data {
             Some(data) => match data.into_snapshot() {
                 Ok(snapshot)
@@ -982,12 +990,13 @@ impl Replica {
             None if state
                 .preview
                 .as_ref()
-                .is_some_and(|(current, _)| *current == generation) =>
+                .is_some_and(|(current, _)| *current <= generation) =>
             {
                 state.preview = None;
             }
             None => {}
         }
+        true
     }
     fn reset(&mut self, root: &Path, response: SnapshotResponse) -> Result<(), FrameError> {
         let mut initialized = Self {

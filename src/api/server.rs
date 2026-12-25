@@ -55,6 +55,7 @@ const MAX_UNACKED: usize = 8;
 const MAX_CLIENTS: usize = 32;
 const MAX_FORCED_REFRESHES: usize = 128;
 const MAX_PREVIEW_ROOTS: usize = 256;
+const WALK_FALLBACK_STATUS: &str = "Backend: walk; direct MFT unavailable";
 const MAX_PREVIEW_BYTES: usize = 64 * 1024 * 1024;
 const UNACKED_BYTES_THRESHOLD: usize = 512 * 1024;
 const HEARTBEAT: Duration = Duration::from_secs(15);
@@ -87,7 +88,8 @@ impl WeakApi {
 struct Shared {
     index: Index,
     direct: Mutex<BTreeMap<PathBuf, DirectBackend>>,
-    direct_restarts: Mutex<BTreeMap<String, super::direct_mft::DirectRestartStatus>>,
+    backend_owners: Mutex<BackendOwners>,
+    direct_restarts: Mutex<BTreeMap<String, super::direct::mft::DirectRestartStatus>>,
     refresh: Arc<dyn Refresh>,
     published: watch::Sender<Revision>,
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
@@ -116,12 +118,46 @@ struct Shared {
 #[derive(Clone)]
 struct DirectBackend {
     instance: String,
-    sender: super::direct_mft::DirectRequestSender,
-    live: Arc<Mutex<Option<super::direct_live::DirectLiveHub>>>,
-    restarter: Option<Arc<dyn super::direct_supervisor::RestartSource>>,
+    sender: super::direct::mft::DirectRequestSender,
+    live: Arc<Mutex<Option<super::direct::live::DirectLiveHub>>>,
+    restarter: Option<Arc<dyn super::direct::supervisor::RestartSource>>,
     reservation: Arc<Mutex<Option<DirectStreamReservation>>>,
     background: Arc<std::sync::atomic::AtomicBool>,
 }
+
+#[derive(Default)]
+struct BackendOwners {
+    next: u64,
+    roots: BTreeMap<PathBuf, BackendOwner>,
+}
+
+#[derive(Clone, Copy)]
+struct BackendOwner {
+    generation: u64,
+    walk_fallback: bool,
+    managed: bool,
+}
+
+/// Ownership of a managed root's backend-selection attempt.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct ManagedBackendToken {
+    root: PathBuf,
+    generation: u64,
+}
+
+/// An obsolete selection cannot publish or admit another backend.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct StaleManagedBackend;
+
+impl std::fmt::Display for StaleManagedBackend {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("managed backend ownership changed")
+    }
+}
+
+impl std::error::Error for StaleManagedBackend {}
 
 struct DirectStreamReservation {
     ticket: String,
@@ -251,6 +287,7 @@ impl Api {
             inner: Arc::new(Shared {
                 index,
                 direct: Mutex::new(BTreeMap::new()),
+                backend_owners: Mutex::new(BackendOwners::default()),
                 direct_restarts: Mutex::new(BTreeMap::new()),
                 refresh,
                 published: watch::channel(watermark).0,
@@ -285,10 +322,30 @@ impl Api {
     pub fn attach_direct(
         &self,
         root: PathBuf,
-        sender: super::direct_mft::DirectRequestSender,
+        sender: super::direct::mft::DirectRequestSender,
+    ) -> io::Result<String> {
+        self.attach_direct_owned(root, sender, None)
+    }
+
+    /// Attach only while this managed selection still owns the root.
+    #[doc(hidden)]
+    pub fn attach_managed_direct(
+        &self,
+        root: PathBuf,
+        sender: super::direct::mft::DirectRequestSender,
+        token: &ManagedBackendToken,
+    ) -> io::Result<String> {
+        self.attach_direct_owned(root, sender, Some(token))
+    }
+
+    fn attach_direct_owned(
+        &self,
+        root: PathBuf,
+        sender: super::direct::mft::DirectRequestSender,
+        token: Option<&ManagedBackendToken>,
     ) -> io::Result<String> {
         if !root.is_absolute()
-            || root.as_os_str().len() > super::direct_mft::MAX_DIRECT_ROOT_BYTES
+            || root.as_os_str().len() > super::direct::mft::MAX_DIRECT_ROOT_BYTES
             || root
                 .components()
                 .any(|part| matches!(part, std::path::Component::ParentDir))
@@ -299,22 +356,67 @@ impl Api {
             ));
         }
         let instance = direct_instance()?;
+        let key = dunce::simplified(&root).to_owned();
+        let mut owners = self
+            .inner
+            .backend_owners
+            .lock()
+            .map_err(|_| io::Error::other("managed backend ownership unavailable"))?;
+        if let Some(token) = token {
+            if token.root != key
+                || !owners.roots.get(&key).is_some_and(|owner| {
+                    owner.generation == token.generation && !owner.walk_fallback
+                })
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "managed backend ownership changed",
+                ));
+            }
+        } else if owners
+            .roots
+            .get(&key)
+            .is_some_and(|owner| owner.walk_fallback)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "walk backend must be retired before direct attachment",
+            ));
+        }
         let mut roots = self
             .inner
             .direct
             .lock()
             .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
-        if roots.contains_key(&root) {
+        if roots
+            .keys()
+            .any(|existing| dunce::simplified(existing) == key)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "direct MFT root already registered",
             ));
         }
-        if roots.len() >= super::direct_mft::MAX_DIRECT_ROOTS {
+        if roots.len() >= super::direct::mft::MAX_DIRECT_ROOTS {
             return Err(io::Error::other("direct MFT root limit reached"));
         }
+        if token.is_none() {
+            let generation = owners
+                .next
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("managed backend generation exhausted"))?;
+            owners.next = generation;
+            owners.roots.insert(
+                key.clone(),
+                BackendOwner {
+                    generation,
+                    walk_fallback: false,
+                    managed: false,
+                },
+            );
+        }
         roots.insert(
-            root,
+            root.clone(),
             DirectBackend {
                 instance: instance.clone(),
                 sender,
@@ -324,6 +426,8 @@ impl Api {
                 background: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         );
+        drop(roots);
+        self.clear_walk_fallback_status(&root);
         Ok(instance)
     }
 
@@ -397,7 +501,7 @@ impl Api {
                 instance.to_owned(),
                 identity.clone(),
             );
-            let (mut hub, first, start) = super::direct_live::DirectLiveHub::start_paused_observed(
+            let (mut hub, first, start) = super::direct::live::DirectLiveHub::start_paused_observed(
                 backend.sender.clone(),
                 identity,
                 Some(observer),
@@ -497,6 +601,12 @@ impl Api {
 
     /// Stop a failed or obsolete worker before registering a fresh generation.
     pub fn detach_direct(&self, root: &std::path::Path) -> io::Result<bool> {
+        let key = dunce::simplified(root).to_owned();
+        let mut owners = self
+            .inner
+            .backend_owners
+            .lock()
+            .map_err(|_| io::Error::other("managed backend ownership unavailable"))?;
         let removed = self
             .inner
             .direct
@@ -504,6 +614,7 @@ impl Api {
             .map_err(|_| io::Error::other("direct MFT registry unavailable"))?
             .remove(root);
         if let Some(backend) = removed {
+            owners.roots.remove(&key);
             backend.sender.shutdown();
             Ok(true)
         } else {
@@ -517,7 +628,7 @@ impl Api {
         &self,
         root: &std::path::Path,
         expected: &str,
-        sender: super::direct_mft::DirectRequestSender,
+        sender: super::direct::mft::DirectRequestSender,
     ) -> io::Result<String> {
         let instance = direct_instance()?;
         if instance == expected {
@@ -573,6 +684,12 @@ impl Api {
         root: &std::path::Path,
         expected: &str,
     ) -> io::Result<bool> {
+        let key = dunce::simplified(root).to_owned();
+        let mut owners = self
+            .inner
+            .backend_owners
+            .lock()
+            .map_err(|_| io::Error::other("managed backend ownership unavailable"))?;
         let mut roots = self
             .inner
             .direct
@@ -588,6 +705,9 @@ impl Api {
         };
         drop(roots);
         if let Some(backend) = removed {
+            if owners.roots.get(&key).is_some_and(|owner| !owner.managed) {
+                owners.roots.remove(&key);
+            }
             backend.sender.shutdown();
             Ok(true)
         } else {
@@ -599,7 +719,7 @@ impl Api {
         &self,
         root: &std::path::Path,
         instance: &str,
-        restarter: Arc<dyn super::direct_supervisor::RestartSource>,
+        restarter: Arc<dyn super::direct::supervisor::RestartSource>,
     ) -> io::Result<()> {
         let mut roots = self
             .inner
@@ -623,7 +743,7 @@ impl Api {
         &self,
         root: &std::path::Path,
         instance: &str,
-        sender: &super::direct_mft::DirectRequestSender,
+        sender: &super::direct::mft::DirectRequestSender,
     ) -> bool {
         self.inner.direct.lock().is_ok_and(|roots| {
             roots
@@ -673,8 +793,192 @@ impl Api {
         result
     }
 
+    /// Reserve ownership before scheduling a managed classification task.
+    #[doc(hidden)]
+    pub fn begin_managed_classification(
+        &self,
+        root: &std::path::Path,
+    ) -> io::Result<ManagedBackendToken> {
+        if !root.is_absolute()
+            || root
+                .components()
+                .any(|part| matches!(part, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid managed root",
+            ));
+        }
+        let key = dunce::simplified(root).to_owned();
+        let mut owners = self
+            .inner
+            .backend_owners
+            .lock()
+            .map_err(|_| io::Error::other("managed backend ownership unavailable"))?;
+        if owners
+            .roots
+            .get(&key)
+            .is_some_and(|owner| owner.walk_fallback)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "walk backend must be retired before reclassification",
+            ));
+        }
+        let direct = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        if direct.keys().any(|path| dunce::simplified(path) == key) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "direct backend is already registered",
+            ));
+        }
+        let generation = owners
+            .next
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("managed backend generation exhausted"))?;
+        owners.next = generation;
+        owners.roots.insert(
+            key.clone(),
+            BackendOwner {
+                generation,
+                walk_fallback: false,
+                managed: true,
+            },
+        );
+        Ok(ManagedBackendToken {
+            root: key,
+            generation,
+        })
+    }
+
+    /// Admit a walk only if the selection still owns this root. The closure
+    /// runs under the ownership lock, serializing admission with attachment.
+    #[doc(hidden)]
+    pub fn admit_managed_walk(
+        &self,
+        token: &ManagedBackendToken,
+        root: &std::path::Path,
+        admit: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<bool> {
+        if dunce::simplified(root) != token.root {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "managed backend root changed",
+            ));
+        }
+        let status_root = matching_root(&self.inner.refresh.roots(), root)
+            .map_err(|_| io::Error::other("ambiguous configured root"))?
+            .unwrap_or_else(|| root.to_owned());
+        let mut owners = self
+            .inner
+            .backend_owners
+            .lock()
+            .map_err(|_| io::Error::other("managed backend ownership unavailable"))?;
+        if !owners
+            .roots
+            .get(&token.root)
+            .is_some_and(|owner| owner.generation == token.generation && !owner.walk_fallback)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                StaleManagedBackend,
+            ));
+        }
+        let direct = self
+            .inner
+            .direct
+            .lock()
+            .map_err(|_| io::Error::other("direct MFT registry unavailable"))?;
+        if direct
+            .keys()
+            .any(|path| dunce::simplified(path) == token.root)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                StaleManagedBackend,
+            ));
+        }
+        drop(direct);
+        let admitted = admit()?;
+        owners
+            .roots
+            .get_mut(&token.root)
+            .expect("ownership checked above")
+            .walk_fallback = true;
+        // A newly admitted worker can wake immediately. It cannot publish its
+        // progress until this ownership lock is released, so this queued
+        // update cannot overwrite a later scanning or completion update.
+        if admitted {
+            let progress = Progress {
+                root: status_root.clone(),
+                phase: RefreshPhase::Queued,
+                observed: 0,
+                issues: 0,
+                message: Some(format!("Using filesystem walk. {WALK_FALLBACK_STATUS}")),
+                loading: None,
+            };
+            self.inner.progress.send_modify(|roots| {
+                roots.insert(status_root, Arc::new(progress));
+            });
+        } else {
+            self.inner.progress.send_if_modified(|roots| {
+                let Some(progress) = roots.get_mut(&status_root) else {
+                    return false;
+                };
+                let progress = Arc::make_mut(progress);
+                if progress
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.ends_with(WALK_FALLBACK_STATUS))
+                {
+                    return false;
+                }
+                progress.message = Some(match progress.message.take() {
+                    Some(message) => format!("{message}. {WALK_FALLBACK_STATUS}"),
+                    None => WALK_FALLBACK_STATUS.to_owned(),
+                });
+                true
+            });
+        }
+        Ok(admitted)
+    }
+
+    fn clear_walk_fallback_status(&self, root: &std::path::Path) {
+        self.inner.progress.send_if_modified(|progress| {
+            let Some(value) = progress.get_mut(root) else {
+                return false;
+            };
+            let Some(message) = value.message.as_deref() else {
+                return false;
+            };
+            let cleaned = if message == WALK_FALLBACK_STATUS {
+                None
+            } else if let Some(prefix) = message.strip_suffix(WALK_FALLBACK_STATUS) {
+                prefix.strip_suffix(". ").map(str::to_owned)
+            } else {
+                return false;
+            };
+            Arc::make_mut(value).message = cleaned;
+            true
+        });
+    }
+
     /// Replace provisional progress for a configured root without changing the index.
-    pub fn progress(&self, mut progress: Progress) {
+    pub fn progress(&self, progress: Progress) {
+        self.progress_owned(None, progress);
+    }
+
+    /// Publish only if this managed classification still owns the root.
+    #[doc(hidden)]
+    pub fn managed_progress(&self, token: &ManagedBackendToken, progress: Progress) -> bool {
+        self.progress_owned(Some(token), progress)
+    }
+
+    fn progress_owned(&self, token: Option<&ManagedBackendToken>, mut progress: Progress) -> bool {
         let finished = matches!(
             progress.phase,
             super::RefreshPhase::Complete | super::RefreshPhase::Failed
@@ -682,6 +986,18 @@ impl Api {
         let finished_root = finished.then(|| progress.root.clone());
         if let Ok(Some(configured)) = matching_root(&self.inner.refresh.roots(), &progress.root) {
             progress.root = configured;
+        }
+        let Ok(owners) = self.inner.backend_owners.lock() else {
+            return false;
+        };
+        if let Some(token) = token
+            && (dunce::simplified(&progress.root) != token.root
+                || !owners
+                    .roots
+                    .get(&token.root)
+                    .is_some_and(|owner| owner.generation == token.generation))
+        {
+            return false;
         }
         if let Some(root) = finished_root {
             self.inner.preview.send_if_modified(|current| {
@@ -722,9 +1038,26 @@ impl Api {
                 true
             });
         }
+        // Keep the backend choice locked through publication so a concurrent
+        // backend transition cannot clear the annotation before it is stored.
+        if owners
+            .roots
+            .get(dunce::simplified(&progress.root))
+            .is_some_and(|owner| owner.walk_fallback)
+            && progress
+                .message
+                .as_deref()
+                .is_none_or(|message| !message.ends_with(WALK_FALLBACK_STATUS))
+        {
+            progress.message = Some(match progress.message {
+                Some(message) => format!("{message}. {WALK_FALLBACK_STATUS}"),
+                None => WALK_FALLBACK_STATUS.to_owned(),
+            });
+        }
         self.inner.progress.send_modify(|roots| {
             roots.insert(progress.root.clone(), Arc::new(progress));
         });
+        true
     }
 
     /// Announce an available source only while that exact instance has not
@@ -810,7 +1143,7 @@ impl Api {
             instance.to_owned(),
             identity.clone(),
         );
-        let (mut hub, receiver, start) = super::direct_live::DirectLiveHub::start_paused_observed(
+        let (mut hub, receiver, start) = super::direct::live::DirectLiveHub::start_paused_observed(
             backend.sender.clone(),
             identity,
             Some(observer),
@@ -831,7 +1164,7 @@ impl Api {
         root: &std::path::Path,
         instance: &str,
     ) -> io::Result<()> {
-        use super::direct_live::DirectLiveEvent;
+        use super::direct::live::DirectLiveEvent;
         let mut terminal = {
             let roots = self
                 .inner
@@ -895,7 +1228,7 @@ impl Api {
             .map_err(|_| io::Error::other("direct MFT live state unavailable"))?;
         Ok(live
             .as_ref()
-            .is_some_and(super::direct_live::DirectLiveHub::initial_finished))
+            .is_some_and(super::direct::live::DirectLiveHub::initial_finished))
     }
 
     /// A remote indexer may resend an older per-root status when another root
@@ -1633,6 +1966,37 @@ async fn status(State(api): State<Api>) -> Result<Json<Status>, Failure> {
     Ok(Json(status))
 }
 
+fn retained_unobserved_snapshot(
+    snapshot: crate::snapshot::Snapshot,
+    ancestor_issues: Vec<crate::snapshot::ScanIssue>,
+) -> SnapshotData {
+    let root = snapshot.root().path.clone();
+    let mut data = SnapshotData::from_snapshot(snapshot, None, Vec::new());
+    for entry in &mut data.entries {
+        entry.stale = true;
+    }
+    for issue in ancestor_issues {
+        let projected = crate::snapshot::project_ancestor_issue(&issue, &root);
+        if !data.issues.contains(&projected) {
+            data.issues.push(projected);
+        }
+    }
+    data.issues.push(crate::snapshot::ScanIssue {
+        path: root,
+        kind: std::io::ErrorKind::WouldBlock,
+        message: crate::snapshot::RETAINED_REFRESH_ISSUE.into(),
+    });
+    data
+}
+
+fn retained_observations(snapshot: crate::snapshot::Snapshot) -> Option<SnapshotData> {
+    let root = snapshot.root().id;
+    let has_observed_descendants = snapshot
+        .entries()
+        .any(|entry| entry.id != root && entry.observed_at.is_some());
+    has_observed_descendants.then(|| retained_unobserved_snapshot(snapshot, Vec::new()))
+}
+
 async fn snapshot(
     State(api): State<Api>,
     request: Result<Json<RootRequest>, JsonRejection>,
@@ -1665,12 +2029,19 @@ async fn snapshot(
                 Some(snapshot)
                     if configured
                         && snapshot.root().coverage == crate::snapshot::Coverage::Unobserved
-                        && !snapshot.root().stale
-                        && read
-                            .completed_scan(&indexed)?
-                            .is_none_or(|scan| scan.issues.is_empty()) =>
+                        && !snapshot.root().stale =>
                 {
-                    None
+                    match read.completed_scan(&indexed)? {
+                        None => retained_observations(snapshot),
+                        Some(scan) if scan.issues.is_empty() => {
+                            Some(retained_unobserved_snapshot(snapshot, Vec::new()))
+                        }
+                        Some(scan) => Some(SnapshotData::from_snapshot(
+                            snapshot,
+                            Some(scan),
+                            read.completed_subtree_scans(&indexed)?,
+                        )),
+                    }
                 }
                 Some(snapshot) => Some(SnapshotData::from_snapshot(
                     snapshot,
@@ -1691,13 +2062,49 @@ async fn snapshot(
             )? {
                 Some(entry)
                     if configured
+                        && entry.entry.kind == crate::snapshot::EntryKind::Directory
                         && entry.entry.coverage == crate::snapshot::Coverage::Unobserved
-                        && !entry.entry.stale
-                        && read
-                            .completed_scan(&indexed)?
-                            .is_none_or(|scan| scan.issues.is_empty()) =>
+                        && !entry.entry.stale =>
                 {
-                    None
+                    match read.completed_scan(&indexed)? {
+                        None => {
+                            let prior = read.completed_subtree_scan(&indexed, entry.entry.id)?;
+                            if prior.as_ref().is_some_and(|scan| {
+                                dunce::simplified(&scan.path)
+                                    == dunce::simplified(&entry.entry.path)
+                            }) {
+                                read.snapshot_subtree(&indexed, entry.entry.id)?
+                                    .map(|subtree| {
+                                        retained_unobserved_snapshot(subtree, Vec::new())
+                                    })
+                            } else {
+                                read.snapshot_subtree(&indexed, entry.entry.id)?
+                                    .and_then(retained_observations)
+                            }
+                        }
+                        Some(scan) if scan.issues.is_empty() => read
+                            .snapshot_subtree(&indexed, entry.entry.id)?
+                            .map(|subtree| retained_unobserved_snapshot(subtree, Vec::new())),
+                        Some(scan) => {
+                            let scope = dunce::simplified(&entry.entry.path);
+                            let ancestors: Vec<_> = scan
+                                .issues
+                                .into_iter()
+                                .filter(|issue| {
+                                    let path = dunce::simplified(&issue.path);
+                                    path != scope && scope.starts_with(path)
+                                })
+                                .collect();
+                            read.snapshot_subtree(&indexed, entry.entry.id)?
+                                .map(|subtree| {
+                                    if ancestors.is_empty() {
+                                        SnapshotData::from_snapshot(subtree, None, Vec::new())
+                                    } else {
+                                        retained_unobserved_snapshot(subtree, ancestors)
+                                    }
+                                })
+                        }
+                    }
                 }
                 Some(entry) if entry.entry.kind == crate::snapshot::EntryKind::Directory => read
                     .snapshot_subtree(&indexed, entry.entry.id)?
@@ -1781,7 +2188,8 @@ async fn candidate_session_start(
                 Ok(None) => Err(Failure::MissingRoot),
                 Err(
                     index::Error::LimitExceeded { .. }
-                    | index::Error::Invalid("candidate scan evidence unavailable"),
+                    | index::Error::Invalid("candidate scan evidence unavailable")
+                    | index::Error::Invalid("candidate root identity requires a complete scan"),
                 ) => Err(Failure::CandidateEvidenceUnavailable),
                 Err(error) => Err(error.into()),
             }
@@ -2442,12 +2850,12 @@ async fn type_members(
 
 async fn direct_roots(
     State(api): State<Api>,
-) -> Result<Json<Vec<super::direct_mft::DirectRoot>>, Failure> {
+) -> Result<Json<Vec<super::direct::mft::DirectRoot>>, Failure> {
     let roots = api.inner.direct.lock().map_err(|_| Failure::Internal)?;
     Ok(Json(
         roots
             .iter()
-            .map(|(root, backend)| super::direct_mft::DirectRoot {
+            .map(|(root, backend)| super::direct::mft::DirectRoot {
                 root: root.clone(),
                 instance: backend.instance.clone(),
                 provisional: true,
@@ -2459,9 +2867,9 @@ async fn direct_roots(
 
 async fn direct_restart(
     State(api): State<Api>,
-    request: Result<Json<super::direct_mft::DirectVerifyRequest>, JsonRejection>,
-) -> Result<(StatusCode, Json<super::direct_mft::DirectRestartTicket>), Failure> {
-    use super::direct_mft::{DirectRestartState, DirectRestartStatus, DirectRestartTicket};
+    request: Result<Json<super::direct::mft::DirectVerifyRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<super::direct::mft::DirectRestartTicket>), Failure> {
+    use super::direct::mft::{DirectRestartState, DirectRestartStatus, DirectRestartTicket};
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
     if request.instance.len() != 32
         || !request
@@ -2599,8 +3007,8 @@ async fn direct_restart(
 
 async fn direct_restart_status(
     State(api): State<Api>,
-    request: Result<Json<super::direct_mft::DirectRestartTicket>, JsonRejection>,
-) -> Result<Json<super::direct_mft::DirectRestartStatus>, Failure> {
+    request: Result<Json<super::direct::mft::DirectRestartTicket>, JsonRejection>,
+) -> Result<Json<super::direct::mft::DirectRestartStatus>, Failure> {
     let Json(ticket) = request.map_err(|_| Failure::BadRequest)?;
     if ticket.id.len() != 32 || !ticket.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Failure::BadRequest);
@@ -2617,8 +3025,8 @@ async fn direct_restart_status(
 
 async fn direct_verify(
     State(api): State<Api>,
-    request: Result<Json<super::direct_mft::DirectVerifyRequest>, JsonRejection>,
-) -> Result<Json<super::direct_mft::DirectVerifyReply>, Failure> {
+    request: Result<Json<super::direct::mft::DirectVerifyRequest>, JsonRejection>,
+) -> Result<Json<super::direct::mft::DirectVerifyReply>, Failure> {
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
     if request.instance.len() != 32
         || !request
@@ -2661,15 +3069,15 @@ async fn direct_verify(
     if !current {
         return Err(Failure::Changed);
     }
-    Ok(Json(super::direct_mft::DirectVerifyReply {
+    Ok(Json(super::direct::mft::DirectVerifyReply {
         instance: backend.instance,
     }))
 }
 
 async fn direct_directory_page(
     State(api): State<Api>,
-    request: Result<Json<super::direct_mft::DirectDirectoryRequest>, JsonRejection>,
-) -> Result<Json<super::direct_mft::DirectDirectoryReply>, Failure> {
+    request: Result<Json<super::direct::mft::DirectDirectoryRequest>, JsonRejection>,
+) -> Result<Json<super::direct::mft::DirectDirectoryReply>, Failure> {
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
         || (request.instance.is_none() && (request.directory.is_some() || request.cursor.is_some()))
@@ -2718,7 +3126,7 @@ async fn direct_directory_page(
     if !current {
         return Err(Failure::Changed);
     }
-    Ok(Json(super::direct_mft::DirectDirectoryReply {
+    Ok(Json(super::direct::mft::DirectDirectoryReply {
         instance: backend.instance,
         provisional: true,
         page,
@@ -3372,7 +3780,26 @@ async fn force_refresh(
     request: Result<Json<RootRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<ForceRefreshTicket>), Failure> {
     let Json(RootRequest { root }) = request.map_err(|_| Failure::BadRequest)?;
-    let root = matching_root(&api.inner.refresh.roots(), &root)?.ok_or(Failure::RefreshScope)?;
+    let roots = if let Some(roots) = api.inner.refresh.roots_if_available() {
+        roots
+    } else {
+        let requested = root.clone();
+        if api
+            .read(move |read| match indexed_root(&read, &requested) {
+                Ok(_) => Ok(true),
+                Err(Failure::MissingRoot) => Ok(false),
+                Err(error) => Err(error),
+            })
+            .await?
+        {
+            // An indexer bridge can still be connecting. Indexed data is not
+            // authorization to refresh, but a retryable response avoids
+            // misreporting its temporarily unavailable scope as forbidden.
+            return Err(Failure::ForceBusy);
+        }
+        return Err(Failure::RefreshScope);
+    };
+    let root = matching_root(&roots, &root)?.ok_or(Failure::RefreshScope)?;
     let (completion, completed) = tokio::sync::oneshot::channel();
     let generation = {
         let mut requests = api.inner.forced.lock().unwrap();
@@ -3607,8 +4034,8 @@ fn direct_live_observer(
     root: PathBuf,
     instance: String,
     identity: Arc<()>,
-) -> Arc<dyn Fn(&super::direct_live::DirectLiveEvent) + Send + Sync> {
-    use super::direct_live::DirectLiveEvent;
+) -> Arc<dyn Fn(&super::direct::live::DirectLiveEvent) + Send + Sync> {
+    use super::direct::live::DirectLiveEvent;
     use std::sync::atomic::AtomicU64;
     let observed = AtomicU64::new(0);
     let finished = std::sync::atomic::AtomicBool::new(false);
@@ -3685,14 +4112,14 @@ fn direct_live_observer(
 }
 
 async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamError> {
-    use super::direct_live::{DirectLiveEvent, DirectLiveHub};
+    use super::direct::live::{DirectLiveEvent, DirectLiveHub};
     use tokio::sync::broadcast::error::RecvError;
 
     // The native path codec preserves non-UTF-8 names and avoids embedding a
     // potentially sensitive root in the WebSocket URL or request logs.
     let request = match timeout(REQUEST_TIMEOUT, socket.recv()).await {
         Ok(Some(Ok(Message::Text(text)))) => {
-            match serde_json::from_str::<super::direct_mft::DirectStreamRequest>(&text) {
+            match serde_json::from_str::<super::direct::mft::DirectStreamRequest>(&text) {
                 Ok(request) => request,
                 Err(_) => return send(&mut socket, Message::Close(None)).await,
             }
@@ -3876,10 +4303,10 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
 // matching broadcast event. Drain the subscriber's already-queued batches
 // first; otherwise a late subscriber can receive Finished before a batch.
 fn direct_initial_events(
-    receiver: &mut tokio::sync::broadcast::Receiver<Arc<super::direct_live::DirectLiveEvent>>,
-    status: Option<Arc<super::direct_live::DirectLiveEvent>>,
-) -> Result<std::collections::VecDeque<Arc<super::direct_live::DirectLiveEvent>>, ()> {
-    use super::direct_live::DirectLiveEvent;
+    receiver: &mut tokio::sync::broadcast::Receiver<Arc<super::direct::live::DirectLiveEvent>>,
+    status: Option<Arc<super::direct::live::DirectLiveEvent>>,
+) -> Result<std::collections::VecDeque<Arc<super::direct::live::DirectLiveEvent>>, ()> {
+    use super::direct::live::DirectLiveEvent;
     use tokio::sync::broadcast::error::TryRecvError;
     let mut pending = std::collections::VecDeque::new();
     let Some(finished) =
@@ -4050,12 +4477,12 @@ struct CommitFrame(Vec<u8>);
 /// with a partial frame.
 fn encode_direct_frame(
     instance: &str,
-    event: &super::direct_live::DirectLiveEvent,
+    event: &super::direct::live::DirectLiveEvent,
 ) -> serde_json::Result<Option<String>> {
     #[derive(serde::Serialize)]
     struct DirectFrame<'a> {
         instance: &'a str,
-        event: &'a super::direct_live::DirectLiveEvent,
+        event: &'a super::direct::live::DirectLiveEvent,
     }
     let mut frame = CommitFrame(Vec::new());
     match serde_json::to_writer(&mut frame, &DirectFrame { instance, event }) {
@@ -4279,6 +4706,369 @@ mod tests {
     use super::*;
     use std::{path::Path, thread};
     use tokio::sync::{Notify, oneshot};
+
+    #[tokio::test]
+    async fn unobserved_refresh_retains_a_completed_subtree_without_a_root_report() {
+        use crate::index::{Change, Update};
+        use crate::snapshot::Coverage;
+        use std::ops::ControlFlow;
+
+        struct OneRoot(PathBuf);
+        impl Refresh for OneRoot {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("child")).unwrap();
+        std::fs::write(root.join("child/file"), b"retained").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let child = root.join("child");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let observations = [&root, &child]
+            .into_iter()
+            .map(|path| Change::Put {
+                observation: crate::scan::observe_file(path).unwrap().0,
+                coverage: Coverage::Unobserved,
+            })
+            .collect();
+        index
+            .commit_revision(&[Update::changes(root.clone(), Revision(0), observations)])
+            .unwrap();
+        let child_id = index
+            .read()
+            .unwrap()
+            .by_path(&root, &child)
+            .unwrap()
+            .unwrap()
+            .entry
+            .id;
+        let api = Api::new(index.clone(), Arc::new(OneRoot(root.clone()))).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        assert!(client.snapshot(&child).await.unwrap().snapshot.is_none());
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let file = crate::scan::observe_file(&child.join("file")).unwrap().0;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation: file,
+                    coverage: Coverage::Complete,
+                }],
+            )])
+            .unwrap();
+        let provisional = client.snapshot(&child).await.unwrap().snapshot.unwrap();
+        assert!(provisional.completed_scan.is_none());
+        assert!(provisional.entries.iter().all(|entry| entry.stale));
+        assert!(
+            provisional
+                .entries
+                .iter()
+                .any(|entry| entry.path == child.join("file"))
+        );
+
+        let update = index
+            .scan_subtree(&root, child_id, |_| ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let read = index.read().unwrap();
+        assert!(read.completed_scan(&root).unwrap().is_none());
+        assert!(
+            read.completed_subtree_scan(&root, child_id)
+                .unwrap()
+                .is_some()
+        );
+        let revision = read.root_revision(&root).unwrap();
+        drop(read);
+        let observation = crate::scan::observe_file(&child).unwrap().0;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        let data = client.snapshot(&child).await.unwrap().snapshot.unwrap();
+        assert!(data.completed_scan.is_none());
+        assert!(data.entries.iter().all(|entry| entry.stale));
+        assert!(
+            data.entries
+                .iter()
+                .any(|entry| entry.path == child.join("file"))
+        );
+        assert!(
+            data.issues
+                .iter()
+                .any(|issue| issue.path == child && issue.kind == std::io::ErrorKind::WouldBlock)
+        );
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let mut replacement = crate::scan::observe_file(&child).unwrap().0;
+        replacement.object.as_mut().unwrap().file ^= 1;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation: replacement,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        assert!(client.snapshot(&child).await.unwrap().snapshot.is_none());
+        api.stop();
+    }
+
+    #[tokio::test]
+    async fn unobserved_refresh_serves_prior_snapshot_as_explicitly_stale() {
+        use crate::index::{Change, Update};
+        use crate::snapshot::Coverage;
+        use std::ops::ControlFlow;
+        struct OneRoot(PathBuf);
+        impl Refresh for OneRoot {
+            fn roots(&self) -> Vec<PathBuf> {
+                vec![self.0.clone()]
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Fresh
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("child/grand")).unwrap();
+        std::fs::write(root.join("child/file"), b"retained").unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let child = root.join("child");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let child_observation = crate::scan::observe_file(&child).unwrap().0;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation: child_observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        assert_eq!(
+            index
+                .read()
+                .unwrap()
+                .by_path(&root, &child)
+                .unwrap()
+                .unwrap()
+                .entry
+                .coverage,
+            Coverage::Unobserved
+        );
+        let api = Api::new(index.clone(), Arc::new(OneRoot(root.clone()))).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let data = client.snapshot(&child).await.unwrap().snapshot.unwrap();
+        assert!(data.completed_scan.is_none());
+        assert!(data.entries.iter().all(|entry| entry.stale));
+        assert!(
+            data.entries
+                .iter()
+                .any(|entry| entry.path == child.join("file"))
+        );
+        assert!(
+            data.issues
+                .iter()
+                .any(|issue| issue.path == child && issue.kind == std::io::ErrorKind::WouldBlock)
+        );
+
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let root_observation = crate::scan::observe_file(&root).unwrap().0;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation: root_observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        let data = client.snapshot(&root).await.unwrap().snapshot.unwrap();
+        assert!(data.completed_scan.is_none());
+        assert!(data.entries.iter().all(|entry| entry.stale));
+        assert!(
+            data.issues
+                .iter()
+                .any(|issue| issue.path == root && issue.kind == std::io::ErrorKind::WouldBlock)
+        );
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let mut replacement = crate::scan::observe_file(&root).unwrap().0;
+        replacement.object.as_mut().unwrap().file ^= 1;
+        let child_observation = crate::scan::observe_file(&child).unwrap().0;
+        let file_observation = crate::scan::observe_file(&child.join("file")).unwrap().0;
+        let grand_observation = crate::scan::observe_file(&child.join("grand")).unwrap().0;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![
+                    Change::Put {
+                        observation: replacement,
+                        coverage: Coverage::Unobserved,
+                    },
+                    Change::Put {
+                        observation: child_observation,
+                        coverage: Coverage::Unobserved,
+                    },
+                    Change::Put {
+                        observation: file_observation,
+                        coverage: Coverage::Complete,
+                    },
+                    Change::Put {
+                        observation: grand_observation,
+                        coverage: Coverage::Unobserved,
+                    },
+                ],
+            )])
+            .unwrap();
+        let mut data = client.snapshot(&child).await.unwrap().snapshot.unwrap();
+        assert!(data.entries.iter().all(|entry| entry.stale));
+        assert!(
+            data.issues
+                .iter()
+                .all(|issue| issue.path.starts_with(&child))
+        );
+        assert!(data.issues.iter().any(|issue| issue.path == child
+            && issue.message == crate::index::ROOT_IDENTITY_UNVERIFIED_ISSUE));
+        data.issues.push(crate::snapshot::ScanIssue {
+            path: root.clone(),
+            kind: std::io::ErrorKind::PermissionDenied,
+            message: "private ancestor detail".into(),
+        });
+        data.issues.push(crate::snapshot::ScanIssue {
+            path: child.join("grand-other"),
+            kind: std::io::ErrorKind::Other,
+            message: "unrelated sibling".into(),
+        });
+        let snapshot = data.into_snapshot().unwrap();
+        let grand = snapshot
+            .entries()
+            .find(|entry| entry.path == child.join("grand"))
+            .unwrap()
+            .id;
+        let grand_snapshot = snapshot.subtree(grand).unwrap();
+        assert!(
+            grand_snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.path == child.join("grand")
+                    && issue.message == crate::index::ROOT_IDENTITY_UNVERIFIED_ISSUE)
+        );
+        assert!(
+            grand_snapshot
+                .issues()
+                .iter()
+                .all(|issue| issue.path.starts_with(child.join("grand")))
+        );
+        assert!(
+            !grand_snapshot
+                .issues()
+                .iter()
+                .any(|issue| issue.message == "private ancestor detail"
+                    || issue.message == "unrelated sibling")
+        );
+        api.stop();
+
+        let first = Index::open(temp.path().join("first.sqlite")).unwrap();
+        let observation = crate::scan::observe_file(&root).unwrap().0;
+        first
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                Revision(0),
+                vec![Change::Put {
+                    observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        let api = Api::new(first.clone(), Arc::new(OneRoot(root.clone()))).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        assert!(client.snapshot(&root).await.unwrap().snapshot.is_none());
+        let revision = first.read().unwrap().root_revision(&root).unwrap();
+        let changes = [&child, &child.join("file")]
+            .into_iter()
+            .map(|path| Change::Put {
+                observation: crate::scan::observe_file(path).unwrap().0,
+                coverage: Coverage::Complete,
+            })
+            .collect();
+        first
+            .commit_revision(&[Update::changes(root.clone(), revision, changes)])
+            .unwrap();
+        let data = client.snapshot(&root).await.unwrap().snapshot.unwrap();
+        assert!(data.completed_scan.is_none());
+        assert!(data.entries.iter().all(|entry| entry.stale));
+        assert!(
+            data.entries
+                .iter()
+                .any(|entry| entry.path == child.join("file"))
+        );
+        assert!(
+            data.issues
+                .iter()
+                .any(|issue| issue.path == root && issue.kind == std::io::ErrorKind::WouldBlock)
+        );
+        api.stop();
+    }
+
+    #[tokio::test]
+    async fn candidate_session_rejects_replaced_root_until_a_full_scan() {
+        use crate::index::{Change, Update};
+        use crate::snapshot::Coverage;
+        use std::ops::ControlFlow;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let mut observation = crate::scan::observe_file(&root).unwrap().0;
+        observation.object.as_mut().unwrap().file ^= 1;
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                revision,
+                vec![Change::Put {
+                    observation,
+                    coverage: Coverage::Unobserved,
+                }],
+            )])
+            .unwrap();
+        let watermark = index.read().unwrap().watermark();
+        let api = Api::new(index, Arc::new(NoRoots)).unwrap();
+        let client = crate::api::Client::in_process(api.clone());
+        let error = client
+            .candidate_session_start(&crate::api::CandidateSessionStart {
+                root,
+                watermark,
+                rules: crate::api::CandidateRules::default(),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, crate::api::Error::Response { status: 422, ref code, .. } if code == "candidate_evidence_unavailable")
+        );
+        api.stop();
+    }
 
     #[cfg(windows)]
     #[tokio::test]
@@ -4527,7 +5317,7 @@ mod tests {
 
     #[test]
     fn direct_frame_encoding_preserves_wire_format_and_rejects_oversize() {
-        use super::super::direct_live::DirectLiveEvent;
+        use super::super::direct::live::DirectLiveEvent;
         let event = DirectLiveEvent::Finished { sequence: 42 };
         let actual = encode_direct_frame("instance", &event).unwrap().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&actual).unwrap();
@@ -4544,7 +5334,7 @@ mod tests {
 
     #[test]
     fn direct_late_join_places_completion_before_later_batches() {
-        use super::super::direct_live::DirectLiveEvent;
+        use super::super::direct::live::DirectLiveEvent;
         let (sender, mut receiver) = tokio::sync::broadcast::channel(4);
         sender
             .send(Arc::new(DirectLiveEvent::Batch {
@@ -4567,7 +5357,7 @@ mod tests {
 
     #[test]
     fn direct_late_join_drains_batches_before_finished_and_rejects_lag() {
-        use super::super::direct_live::DirectLiveEvent;
+        use super::super::direct::live::DirectLiveEvent;
         let (sender, mut receiver) = tokio::sync::broadcast::channel(2);
         sender
             .send(Arc::new(DirectLiveEvent::Batch {
@@ -4612,6 +5402,225 @@ mod tests {
     }
 
     #[test]
+    fn managed_walk_fallback_survives_progress_and_clears_for_direct_backend() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let other = temp.path().join("other");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let progress = |root: PathBuf| Progress {
+            root,
+            phase: RefreshPhase::Complete,
+            observed: 1,
+            issues: 0,
+            message: None,
+            loading: None,
+        };
+        let token = api.begin_managed_classification(&root).unwrap();
+        api.admit_managed_walk(&token, &root, || Ok(true)).unwrap();
+        api.progress(progress(root.clone()));
+        api.progress(progress(other.clone()));
+        {
+            let values = api.inner.progress.borrow();
+            assert_eq!(
+                values[&root].message.as_deref(),
+                Some("Backend: walk; direct MFT unavailable")
+            );
+            assert_eq!(values[&other].message, None);
+        }
+        let (sender, _requests) = super::super::direct::mft::direct_request_channel(1).unwrap();
+        assert_eq!(
+            api.attach_direct(root.clone(), sender).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn stale_managed_selection_cannot_publish_attach_or_admit_walk() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let old = api.begin_managed_classification(&root).unwrap();
+        let current = api.begin_managed_classification(&root).unwrap();
+        let progress = Progress {
+            root: root.clone(),
+            phase: RefreshPhase::Queued,
+            observed: 0,
+            issues: 0,
+            message: Some("obsolete".into()),
+            loading: None,
+        };
+        assert!(!api.managed_progress(&old, progress));
+        assert!(!api.inner.progress.borrow().contains_key(&root));
+        let called = std::cell::Cell::new(false);
+        assert!(
+            api.admit_managed_walk(&old, &root, || {
+                called.set(true);
+                Ok(true)
+            })
+            .is_err()
+        );
+        assert!(!called.get());
+        let (stale, _stale_requests) =
+            super::super::direct::mft::direct_request_channel(1).unwrap();
+        assert!(
+            api.attach_managed_direct(root.clone(), stale, &old)
+                .is_err()
+        );
+        let (sender, _requests) = super::super::direct::mft::direct_request_channel(1).unwrap();
+        let instance = api
+            .attach_managed_direct(root.clone(), sender, &current)
+            .unwrap();
+        assert!(
+            api.admit_managed_walk(&old, &root, || {
+                called.set(true);
+                Ok(true)
+            })
+            .is_err()
+        );
+        assert!(!called.get());
+        assert!(api.detach_direct_instance(&root, &instance).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn direct_attachment_rejects_a_verbatim_alias_of_an_existing_root() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap().join("root");
+        let wide: Vec<_> = root.as_os_str().encode_wide().collect();
+        let unc = wide.starts_with(&[u16::from(b'\\'), u16::from(b'\\')]);
+        let mut alias: Vec<_> = if unc { r"\\?\UNC\" } else { r"\\?\" }
+            .encode_utf16()
+            .collect();
+        alias.extend_from_slice(if unc { &wide[2..] } else { &wide });
+        let alias = PathBuf::from(std::ffi::OsString::from_wide(&alias));
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let (first, _first_requests) =
+            super::super::direct::mft::direct_request_channel(1).unwrap();
+        api.attach_direct(root, first).unwrap();
+        let (second, _second_requests) =
+            super::super::direct::mft::direct_request_channel(1).unwrap();
+        assert_eq!(
+            api.attach_direct(alias, second).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn walk_completion_cannot_be_overwritten_by_admission_status() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let token = api.begin_managed_classification(&root).unwrap();
+        let worker_api = api.clone();
+        let worker_root = root.clone();
+        let (started, ready) = std::sync::mpsc::channel();
+        let mut worker = None;
+        api.admit_managed_walk(&token, &root, || {
+            worker = Some(std::thread::spawn(move || {
+                started.send(()).unwrap();
+                worker_api.progress(Progress {
+                    root: worker_root,
+                    phase: RefreshPhase::Complete,
+                    observed: 1,
+                    issues: 0,
+                    message: None,
+                    loading: None,
+                });
+            }));
+            ready.recv().unwrap();
+            Ok(true)
+        })
+        .unwrap();
+        worker.unwrap().join().unwrap();
+        let progress = api.inner.progress.borrow();
+        assert_eq!(progress[&root].phase, RefreshPhase::Complete);
+        assert_eq!(
+            progress[&root].message.as_deref(),
+            Some(WALK_FALLBACK_STATUS)
+        );
+    }
+
+    #[test]
+    fn existing_walk_keeps_its_progress_when_selected_as_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        api.progress(Progress {
+            root: root.clone(),
+            phase: RefreshPhase::Complete,
+            observed: 42,
+            issues: 1,
+            message: Some("prior issue".into()),
+            loading: None,
+        });
+        let token = api.begin_managed_classification(&root).unwrap();
+        assert!(!api.admit_managed_walk(&token, &root, || Ok(false)).unwrap());
+        let progress = api.inner.progress.borrow();
+        assert_eq!(progress[&root].phase, RefreshPhase::Complete);
+        assert_eq!(progress[&root].observed, 42);
+        assert_eq!(progress[&root].issues, 1);
+        assert_eq!(
+            progress[&root].message.as_deref(),
+            Some("prior issue. Backend: walk; direct MFT unavailable")
+        );
+    }
+
+    #[test]
+    fn busy_walk_admission_is_distinct_from_obsolete_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let api = Api::new(
+            Index::open(temp.path().join("index.sqlite")).unwrap(),
+            Arc::new(NoRoots),
+        )
+        .unwrap();
+        let token = api.begin_managed_classification(&root).unwrap();
+        let error = api
+            .admit_managed_walk(&token, &root, || {
+                Err(io::Error::from(io::ErrorKind::WouldBlock))
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert!(
+            !error
+                .get_ref()
+                .is_some_and(|source| source.is::<StaleManagedBackend>())
+        );
+        let replacement = api.begin_managed_classification(&root).unwrap();
+        let stale = api
+            .admit_managed_walk(&token, &root, || Ok(true))
+            .unwrap_err();
+        assert!(
+            stale
+                .get_ref()
+                .is_some_and(|source| source.is::<StaleManagedBackend>())
+        );
+        api.admit_managed_walk(&replacement, &root, || Ok(true))
+            .unwrap();
+    }
+
+    #[test]
     fn bridge_restart_reservation_is_cancelled_or_fenced_to_replacement() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -4620,13 +5629,13 @@ mod tests {
             Arc::new(NoRoots),
         )
         .unwrap();
-        let (first, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let (first, _requests) = super::super::direct::mft::direct_request_channel(1).unwrap();
         let first_id = api.attach_direct(root.clone(), first).unwrap();
         let pending = api.reserve_bridge_direct(&root, &first_id).unwrap();
         assert!(api.reserve_bridge_direct(&root, &first_id).is_err());
         drop(pending);
         let mut pending = api.reserve_bridge_direct(&root, &first_id).unwrap();
-        let (second, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let (second, _requests) = super::super::direct::mft::direct_request_channel(1).unwrap();
         let second_id = api.replace_direct(&root, &first_id, second).unwrap();
         assert!(pending.mark_ready(&first_id).is_err());
         pending.mark_ready(&second_id).unwrap();
@@ -4640,7 +5649,7 @@ mod tests {
 
     #[tokio::test]
     async fn bridge_claim_subscribes_before_reserved_traversal_starts() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::atomic::{AtomicUsize, Ordering},
@@ -4706,13 +5715,13 @@ mod tests {
             Arc::new(NoRoots),
         )
         .unwrap();
-        let (old, _requests) = direct_mft::direct_request_channel(1).unwrap();
+        let (old, _requests) = mft::direct_request_channel(1).unwrap();
         let first = api.attach_direct(root.clone(), old).unwrap();
         let mut reservation = api.reserve_bridge_direct(&root, &first).unwrap();
         let scans = Arc::new(AtomicUsize::new(0));
         let worker_scans = scans.clone();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(
                 &mut Source {
                     scans: worker_scans,
                     sent: false,
@@ -4734,7 +5743,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(first.as_ref(), super::super::direct_live::DirectLiveEvent::Batch { sequence: 1, directories, .. } if directories.len() == 1)
+            matches!(first.as_ref(), super::super::direct::live::DirectLiveEvent::Batch { sequence: 1, directories, .. } if directories.len() == 1)
         );
         assert!(scans.load(Ordering::Acquire) > 0);
         assert!(api.detach_direct(&root).unwrap());
@@ -4773,7 +5782,7 @@ mod tests {
         let root = temp.path().join("root");
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (sender, _requests) = super::super::direct_mft::direct_request_channel(2).unwrap();
+        let (sender, _requests) = super::super::direct::mft::direct_request_channel(2).unwrap();
         let instance = api.attach_direct(root.clone(), sender).unwrap();
         let advertised = api.bridge_direct_roots().unwrap();
         assert_eq!(advertised.len(), 1);
@@ -4961,13 +5970,13 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
     async fn direct_root_reports_startup_progress_without_waiting_for_pages() {
-        use crate::api::direct_mft::{self, DirectStartupPhase};
+        use crate::api::direct::{self, mft::DirectStartupPhase};
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = mount.join("sample");
         let temp = tempfile::tempdir().unwrap();
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (sender, worker) = direct_mft::spawn_pinned_scoped_mft(
+        let (sender, worker) = direct::mft::spawn_pinned_scoped_mft(
             root.clone(),
             || Err(io::Error::other("checkpoint must not be needed")),
             128,
@@ -5022,7 +6031,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
     async fn direct_loading_reports_progress_and_finishes_when_fixture_is_ready() {
-        use crate::api::direct_mft::{self, Checkpoint};
+        use crate::api::direct::{self, mft::Checkpoint};
         use crate::loading::{LoadingKind, LoadingSource, LoadingTracker};
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = mount.join("sample");
@@ -5035,9 +6044,9 @@ mod tests {
             volume: [2; 16],
             journal: 1,
             generation: 1,
-            continuity: direct_mft::DirectContinuity::Fenced,
+            continuity: direct::mft::DirectContinuity::Fenced,
         };
-        let (sender, worker) = direct_mft::spawn_pinned_scoped_mft(
+        let (sender, worker) = direct::mft::spawn_pinned_scoped_mft(
             root.clone(),
             move || Ok(checkpoint.clone()),
             128,
@@ -5126,7 +6135,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_direct_page_source_requires_a_restart() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use crate::api::source::{DirectMftPageSource, IncrementalDirectorySource};
         use std::ops::ControlFlow;
         struct Blocking;
@@ -5163,8 +6172,8 @@ mod tests {
         let root = temp.path().join("root");
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(&mut Blocking, requests);
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(&mut Blocking, requests);
             Ok(())
         })
         .unwrap();
@@ -5190,7 +6199,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_pager_retries_busy_without_losing_its_cursor_and_can_be_cancelled() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -5242,11 +6251,11 @@ mod tests {
         .unwrap();
         let busy = Arc::new(AtomicBool::new(true));
         let calls = Arc::new(AtomicUsize::new(0));
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, {
+        let (sender, worker) = mft::spawn_direct_worker(2, {
             let busy = busy.clone();
             let calls = calls.clone();
             move |requests| {
-                direct_mft::serve_direct_requests(&mut Source { busy, calls }, requests);
+                mft::serve_direct_requests(&mut Source { busy, calls }, requests);
                 Ok(())
             }
         })
@@ -5280,7 +6289,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_pager_throttles_empty_continuations() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::ops::ControlFlow;
         struct Pending;
         impl DirectQuery for Pending {
@@ -5316,8 +6325,8 @@ mod tests {
         let root = temp.path().join("root");
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(&mut Pending, requests);
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(&mut Pending, requests);
             Ok(())
         })
         .unwrap();
@@ -5359,7 +6368,7 @@ mod tests {
             Arc::new(NoRoots),
         )
         .unwrap();
-        let (sender, requests) = super::super::direct_mft::direct_request_channel(2).unwrap();
+        let (sender, requests) = super::super::direct::mft::direct_request_channel(2).unwrap();
         let instance = api.attach_direct(root.clone(), sender.clone()).unwrap();
         api.start_background_direct(&root, &instance).unwrap();
         let weak = api.downgrade();
@@ -5380,7 +6389,7 @@ mod tests {
     }
 
     async fn managed_refresh_continues_after_disconnect(managed_before_claim: bool) {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::{ops::ControlFlow, sync::atomic::AtomicBool};
 
         struct Source {
@@ -5429,7 +6438,7 @@ mod tests {
             Arc::new(NoRoots),
         )
         .unwrap();
-        let (old, _requests) = direct_mft::direct_request_channel(2).unwrap();
+        let (old, _requests) = mft::direct_request_channel(2).unwrap();
         let first = api.attach_direct(root.clone(), old).unwrap();
         let reservation = api
             .inner
@@ -5440,7 +6449,7 @@ mod tests {
             .unwrap()
             .reservation
             .clone();
-        let ticket = direct_mft::DirectRestartTicket { id: "a".repeat(32) };
+        let ticket = mft::DirectRestartTicket { id: "a".repeat(32) };
         *reservation.lock().unwrap() = Some(DirectStreamReservation {
             ticket: ticket.id.clone(),
             bridge: false,
@@ -5452,11 +6461,11 @@ mod tests {
         }
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, {
+        let (sender, worker) = mft::spawn_direct_worker(2, {
             let entered = entered.clone();
             let release = release.clone();
             move |requests| {
-                direct_mft::serve_direct_requests(&mut Source { entered, release }, requests);
+                mft::serve_direct_requests(&mut Source { entered, release }, requests);
                 Ok(())
             }
         })
@@ -5486,8 +6495,22 @@ mod tests {
             assert!(api.start_background_direct(&root, &replacement).unwrap());
             assert!(api.start_background_direct(&root, &replacement).unwrap());
         }
+        let receiver_count = || {
+            let roots = api.inner.direct.lock().unwrap();
+            let backend = roots.get(&root).unwrap();
+            assert_eq!(backend.instance, replacement);
+            let live = backend.live.lock().unwrap();
+            live.as_ref().unwrap().receiver_count()
+        };
+        assert_eq!(receiver_count(), 2, "background and requesting client");
         drop(stream);
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        timeout(Duration::from_secs(3), async {
+            while receiver_count() != 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("server did not release the disconnected client receiver");
         release.store(true, Ordering::Release);
         timeout(Duration::from_secs(3), async {
             loop {
@@ -5512,17 +6535,17 @@ mod tests {
 
     #[tokio::test]
     async fn combined_service_starts_one_background_direct_traversal() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::atomic::{AtomicUsize, Ordering},
         };
         struct Source(Arc<AtomicUsize>, PathBuf);
         fn child(root: &std::path::Path) -> crate::index::IndexedEntry {
-            direct_mft::ObservedLink {
+            mft::ObservedLink {
                 id: 2,
                 parent_id: 1,
-                link: direct_mft::LinkIdentity {
+                link: mft::LinkIdentity {
                     parent: 1,
                     reference: 2,
                     name: "child".into(),
@@ -5593,8 +6616,8 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let source_calls = calls.clone();
         let source_root = root.clone();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(&mut Source(source_calls, source_root), requests);
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(&mut Source(source_calls, source_root), requests);
             Ok(())
         })
         .unwrap();
@@ -5649,7 +6672,7 @@ mod tests {
         let mut feed = api.bridge_direct_feed(&root, &instance).unwrap().unwrap();
         assert!(matches!(
             feed.next().await.unwrap().as_ref(),
-            super::super::direct_live::DirectLiveEvent::Finished { .. }
+            super::super::direct::live::DirectLiveEvent::Finished { .. }
         ));
         let listener = crate::api::ListenerConfig {
             port: 0,
@@ -5671,11 +6694,11 @@ mod tests {
         let mut late = client.subscribe_direct_mft(&root, &instance).await.unwrap();
         assert!(matches!(
             late.recv().await.unwrap(),
-            super::super::direct_live::DirectLiveEvent::Finished { .. }
+            super::super::direct::live::DirectLiveEvent::Finished { .. }
         ));
         let progress =
             crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
-        let snapshot = super::super::direct_snapshot::load_existing(&client, &root, &progress)
+        let snapshot = super::super::direct::snapshot::load_existing(&client, &root, &progress)
             .await
             .unwrap();
         assert!(
@@ -5693,7 +6716,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_directory_requires_the_current_instance_and_configured_root() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::ops::ControlFlow;
         struct Fake(
             PathBuf,
@@ -5727,10 +6750,10 @@ mod tests {
                     });
                 }
                 assert_eq!(id, 1);
-                let child = direct_mft::ObservedLink {
+                let child = mft::ObservedLink {
                     id: 2,
                     parent_id: 1,
-                    link: direct_mft::LinkIdentity {
+                    link: mft::LinkIdentity {
                         parent: 1,
                         reference: 2,
                         name: "child".into(),
@@ -5767,10 +6790,10 @@ mod tests {
                 }
                 self.2 = true;
                 Ok(Some(vec![
-                    direct_mft::ObservedLink {
+                    mft::ObservedLink {
                         id: 2,
                         parent_id: 1,
-                        link: direct_mft::LinkIdentity {
+                        link: mft::LinkIdentity {
                             parent: 1,
                             reference: 2,
                             name: "child".into(),
@@ -5811,8 +6834,8 @@ mod tests {
         let worker_valid = valid.clone();
         let scan_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_calls = scan_calls.clone();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(
                 &mut Fake(worker_root, worker_valid, false, worker_calls),
                 requests,
             );
@@ -5824,7 +6847,7 @@ mod tests {
                 .is_err()
         );
         let instance = api.attach_direct(root.clone(), sender).unwrap();
-        let request = |instance, directory| super::super::direct_mft::DirectDirectoryRequest {
+        let request = |instance, directory| super::super::direct::mft::DirectDirectoryRequest {
             root: root.clone(),
             instance,
             directory,
@@ -5840,7 +6863,7 @@ mod tests {
         let client = crate::api::Client::in_process(api.clone());
         let tracker =
             crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
-        let existing = super::super::direct_snapshot::load_existing(&client, &root, &tracker)
+        let existing = super::super::direct::snapshot::load_existing(&client, &root, &tracker)
             .await
             .unwrap();
         assert_eq!(existing.root().descendants.directories, 1);
@@ -5955,7 +6978,7 @@ mod tests {
             tokio_tungstenite::client_async(format!("ws://{address}/v2/mft/stream"), stream)
                 .await
                 .unwrap();
-        let stale_request = super::super::direct_mft::DirectVerifyRequest {
+        let stale_request = super::super::direct::mft::DirectVerifyRequest {
             root: root.clone(),
             instance: "0".repeat(32),
         };
@@ -5974,7 +6997,7 @@ mod tests {
             tokio_tungstenite::client_async(format!("ws://{address}/v2/mft/stream"), stream)
                 .await
                 .unwrap();
-        let open = super::super::direct_mft::DirectVerifyRequest {
+        let open = super::super::direct::mft::DirectVerifyRequest {
             root: root.clone(),
             instance: instance.clone(),
         };
@@ -6064,7 +7087,7 @@ mod tests {
         api.direct_ready_progress(&root, "old-instance");
         let stale_observer =
             direct_live_observer(api.clone(), root.clone(), instance.clone(), Arc::new(()));
-        stale_observer(&super::super::direct_live::DirectLiveEvent::Invalidated { sequence: 1 });
+        stale_observer(&super::super::direct::live::DirectLiveEvent::Invalidated { sequence: 1 });
         let status = client.status().await.unwrap();
         assert_eq!(
             status
@@ -6076,10 +7099,10 @@ mod tests {
             RefreshPhase::Complete
         );
         let mut direct = client.subscribe_direct_mft(&root, &instance).await.unwrap();
-        assert_eq!(direct.continuity(), direct_mft::DirectContinuity::Unknown);
+        assert_eq!(direct.continuity(), mft::DirectContinuity::Unknown);
         assert!(matches!(
             direct.recv().await.unwrap(),
-            super::super::direct_live::DirectLiveEvent::Finished { .. }
+            super::super::direct::live::DirectLiveEvent::Finished { .. }
         ));
         valid.store(false, std::sync::atomic::Ordering::Release);
         assert!(matches!(
@@ -6135,7 +7158,7 @@ mod tests {
         valid.store(true, std::sync::atomic::Ordering::Release);
         let progress =
             crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
-        let snapshot = super::super::direct_snapshot::load(&client, &root, &progress)
+        let snapshot = super::super::direct::snapshot::load(&client, &root, &progress)
             .await
             .unwrap();
         assert_eq!(snapshot.root().coverage, crate::snapshot::Coverage::Partial);
@@ -6472,6 +7495,56 @@ mod tests {
         root: PathBuf,
         next: std::sync::atomic::AtomicU64,
         completions: std::sync::Mutex<Vec<crate::api::ReconcileCompletion>>,
+    }
+
+    #[tokio::test]
+    async fn forced_refresh_waits_for_disconnected_indexer_scope_without_authorizing_it() {
+        struct Disconnected;
+        impl Refresh for Disconnected {
+            fn roots(&self) -> Vec<PathBuf> {
+                Vec::new()
+            }
+            fn request(&self, _: &Path) -> RefreshReply {
+                RefreshReply::Busy
+            }
+            fn roots_if_available(&self) -> Option<Vec<PathBuf>> {
+                None
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("source");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit(&[scan]).unwrap();
+        let api = Api::new(index.clone(), Arc::new(Disconnected)).unwrap();
+        assert!(matches!(
+            force_refresh(
+                State(api.clone()),
+                Ok(Json(RootRequest { root: root.clone() }))
+            )
+            .await,
+            Err(Failure::ForceBusy)
+        ));
+        assert!(matches!(
+            force_refresh(
+                State(api.clone()),
+                Ok(Json(RootRequest {
+                    root: temp.path().join("other")
+                }))
+            )
+            .await,
+            Err(Failure::RefreshScope)
+        ));
+        assert!(api.inner.forced.lock().unwrap().is_empty());
+        let unconfigured = Api::new(index, Arc::new(NoRoots)).unwrap();
+        assert!(matches!(
+            force_refresh(State(unconfigured), Ok(Json(RootRequest { root }))).await,
+            Err(Failure::RefreshScope)
+        ));
     }
 
     impl Refresh for HeldForcedRefreshes {

@@ -1213,7 +1213,9 @@ async fn standalone_fast_refresh_returns_the_committed_snapshot() {
         loop {
             match zdirstat::api::stream_forced_refresh(&client, &root, |_| {}).await {
                 Ok(snapshot) => break snapshot,
-                Err(error) if error.contains("force_refresh_busy") => {
+                Err(error)
+                    if error == "API returned 429: forced refresh is busy or unavailable" =>
+                {
                     tokio::time::sleep(Duration::from_millis(100)).await
                 }
                 Err(error) => panic!("forced refresh failed: {error}"),
@@ -1598,7 +1600,7 @@ async fn foreground_mft_server_selects_direct_or_walk_without_duplicate_indexing
         loop {
             let direct = client.direct_mft_roots().await.unwrap();
             if direct.iter().any(|item| {
-                item.startup.phase == zdirstat::api::direct_mft::DirectStartupPhase::Ready
+                item.startup.phase == zdirstat::api::direct::mft::DirectStartupPhase::Ready
             }) {
                 break true;
             }
@@ -4945,12 +4947,28 @@ async fn requested_directory_cache_reopens_and_catches_up_after_restart() {
     );
     tokio::time::timeout(WAIT, async {
         loop {
-            let latest = client
+            let response = client
                 .snapshot(&requested)
                 .await
-                .unwrap()
-                .snapshot
-                .unwrap()
+                .unwrap();
+            if response.snapshot.is_none() {
+                let read = Index::read_existing(data.join("index.sqlite3")).unwrap();
+                let entry = read.by_path(&root, &requested).unwrap();
+                let subtree = entry.as_ref().map(|entry| {
+                    read.completed_subtree_scan(&root, entry.entry.id).unwrap()
+                });
+                panic!(
+                    "retained requested snapshot disappeared: previous_root={:?}, roots={:?}, direct_root={:?}, direct_report={:?}, root={:?}, entry={entry:?}, root_report={:?}, subtree_report={subtree:?}, watermark={:?}",
+                    old.root(),
+                    read.roots().unwrap(),
+                    read.by_path(&requested, &requested).unwrap(),
+                    read.completed_scan(&requested).unwrap(),
+                    read.by_path(&root, &root).unwrap(),
+                    read.completed_scan(&root).unwrap(),
+                    read.watermark(),
+                );
+            }
+            let latest = response.snapshot.unwrap()
                 .into_snapshot()
                 .unwrap();
             if latest.root().subtree_bytes.apparent == zdirstat::snapshot::Bytes::Known(16) {

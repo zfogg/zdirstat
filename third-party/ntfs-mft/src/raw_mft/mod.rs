@@ -65,7 +65,7 @@ use crate::{
     raw_mft::{
         entry_build::EntryBuildOptions,
         layout::{boot::BootSector, extent::ExtentMap},
-        reader::read_record_at,
+        reader::{read_record_at, read_record_with_base_at},
         volume_reader::VolumeReader,
     },
     volume::Volume,
@@ -115,6 +115,16 @@ pub struct RawMft<'a> {
 }
 
 impl<'a> RawMft<'a> {
+    /// Reopen the same Windows volume object without resolving its path.
+    /// Reopening does not create a snapshot or prove live metadata freshness.
+    ///
+    /// # Errors
+    /// Returns an error if Windows cannot reopen the volume object.
+    #[cfg(windows)]
+    pub fn reopen_volume_object(&self) -> Result<Volume, MftError> {
+        self.volume.reopen_object()
+    }
+
     /// Create a volume reader using this MFT's discovered sector geometry.
     fn volume_reader(&self, buffer_bytes: NonZeroUsize) -> Result<VolumeReader, MftError> {
         VolumeReader::new(self.volume, self.boot.bytes_per_sector as u64, buffer_bytes)
@@ -168,6 +178,26 @@ impl<'a> RawMft<'a> {
     pub fn read_record(&self, number: u64) -> Result<Option<RawMftEntry>, MftError> {
         let mut reader = self.volume_reader(DEFAULT_BUFFER_BYTES)?;
         read_record_at(
+            &mut reader,
+            &self.boot,
+            self.extent_map.as_ref(),
+            number,
+            EntryBuildOptions::full(),
+        )
+    }
+
+    /// Read and enrich a record, returning the fixed-up base bytes from the
+    /// same read used to construct the entry. Enrichment may be incomplete;
+    /// this method does not establish a live filesystem snapshot.
+    ///
+    /// # Errors
+    /// Returns I/O, record-validation, allocation, and extent errors.
+    pub fn read_record_with_base_bytes(
+        &self,
+        number: u64,
+    ) -> Result<Option<(RawMftEntry, Vec<u8>)>, MftError> {
+        let mut reader = self.volume_reader(DEFAULT_BUFFER_BYTES)?;
+        read_record_with_base_at(
             &mut reader,
             &self.boot,
             self.extent_map.as_ref(),

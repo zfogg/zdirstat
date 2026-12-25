@@ -15,6 +15,8 @@ use windows_sys::Win32::{
     Storage::FileSystem::{CreateDirectoryW, GetVolumeInformationW, GetVolumePathNameW},
 };
 
+#[cfg(test)]
+mod atomic_create;
 mod parent;
 
 pub(super) fn default_parent() -> io::Result<PathBuf> {
@@ -41,14 +43,27 @@ impl PrivateDirectory {
     }
 
     pub(super) fn create(parent: &Path) -> io::Result<Self> {
-        let parent = dunce::canonicalize(parent)?;
-        ensure_persistent_acls(&parent)?;
-        let ancestors = parent::pin(&parent)?;
+        let parent = dunce::canonicalize(parent).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("canonicalize preview parent: {error}"),
+            )
+        })?;
+        ensure_persistent_acls(&parent).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("verify preview filesystem ACLs: {error}"),
+            )
+        })?;
+        let ancestors = parent::pin(&parent).map_err(|error| {
+            io::Error::new(error.kind(), format!("pin preview parent: {error}"))
+        })?;
         // An elevated user's ordinary SID is also present in its unelevated
-        // token. Use the Administrators owner and suppress implicit owner ACL
-        // changes on descendants, while allowing System and Administrators.
+        // token. Use the Administrators owner and restrict OWNER RIGHTS (OW)
+        // to READ_CONTROL only, while allowing System and Administrators full
+        // access (including creating protected nested preview directories).
         let sddl = if crate::util::elevation::is_elevated()? {
-            "O:BAD:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
+            "O:BAD:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
         } else {
             "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
         };
@@ -102,7 +117,10 @@ impl PrivateDirectory {
             }
             let error = io::Error::last_os_error();
             if error.kind() != io::ErrorKind::AlreadyExists {
-                return Err(error);
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("create private preview directory: {error}"),
+                ));
             }
         }
         Err(io::Error::new(
@@ -174,18 +192,152 @@ mod tests {
         FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, WRITE_DAC,
     };
 
-    fn fixture() -> tempfile::TempDir {
+    fn fixture() -> PrivateDirectory {
         let base = default_parent().unwrap();
-        tempfile::Builder::new()
-            .prefix("zdirstat-acl-test-")
-            .tempdir_in(base)
-            .unwrap()
+        PrivateDirectory::create(&base).unwrap()
+    }
+
+    // Only exercise candidate descriptors inside the disposable hosted runner's
+    // already protected test parent. These are diagnostics, not production ACLs.
+    fn diagnose_nested_creation(parent: &Path) {
+        if std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
+            || std::env::var("RUNNER_ENVIRONMENT").as_deref() != Ok("github-hosted")
+            || std::env::var("RUNNER_OS").as_deref() != Ok("Windows")
+        {
+            return;
+        }
+        let inherited = parent.join("diagnostic-inherited-child");
+        match std::fs::create_dir(&inherited) {
+            Ok(()) => {
+                let name: Vec<u16> = inherited.as_os_str().encode_wide().chain(Some(0)).collect();
+                let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+                let status = unsafe {
+                    GetNamedSecurityInfoW(
+                        name.as_ptr(),
+                        SE_FILE_OBJECT,
+                        OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        &mut descriptor,
+                    )
+                };
+                if status == 0 {
+                    let mut text = ptr::null_mut();
+                    let mut length = 0u32;
+                    let converted = unsafe {
+                        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                            descriptor,
+                            SDDL_REVISION_1,
+                            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                            &mut text,
+                            &mut length,
+                        )
+                    };
+                    if converted != 0 {
+                        let value = String::from_utf16_lossy(unsafe {
+                            std::slice::from_raw_parts(text, length as usize)
+                        });
+                        eprintln!("nested preview ACL diagnostic inherited descriptor: {value}");
+                        unsafe { LocalFree(text.cast()) };
+                    } else {
+                        eprintln!(
+                            "nested preview ACL diagnostic inherited conversion: {}",
+                            io::Error::last_os_error()
+                        );
+                    }
+                    unsafe { LocalFree(descriptor.cast()) };
+                } else {
+                    eprintln!("nested preview ACL diagnostic inherited query: {status}");
+                }
+                match parent::pin(&inherited) {
+                    Ok(guard) => {
+                        eprintln!("nested preview ACL diagnostic inherited guard: accepted");
+                        drop(guard);
+                    }
+                    Err(error) => {
+                        eprintln!("nested preview ACL diagnostic inherited guard: {error}")
+                    }
+                }
+                if let Err(error) = std::fs::remove_dir(&inherited) {
+                    eprintln!("nested preview ACL diagnostic inherited cleanup: {error}");
+                }
+            }
+            Err(error) => eprintln!("nested preview ACL diagnostic inherited creation: {error}"),
+        }
+        for (label, sddl) in [
+            (
+                "administrator owner without owner-rights deny",
+                "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0",
+            ),
+            (
+                "administrator owner with inherit-only owner-rights deny",
+                "O:BAD:P(D;OICIIO;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0",
+            ),
+            (
+                "default owner with owner-rights deny",
+                "D:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0",
+            ),
+        ] {
+            let sddl: Vec<u16> = sddl.encode_utf16().collect();
+            let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+            let converted = unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl.as_ptr(),
+                    SDDL_REVISION_1,
+                    &mut descriptor,
+                    ptr::null_mut(),
+                )
+            };
+            if converted == 0 {
+                eprintln!(
+                    "nested preview ACL diagnostic {label}: descriptor conversion failed: {}",
+                    io::Error::last_os_error()
+                );
+                continue;
+            }
+            let attributes = SECURITY_ATTRIBUTES {
+                nLength: mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: descriptor,
+                bInheritHandle: 0,
+            };
+            let path = parent.join(format!("diagnostic-{}", label.len()));
+            let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+            let created = unsafe { CreateDirectoryW(name.as_ptr(), &attributes) } != 0;
+            let error = (!created).then(io::Error::last_os_error);
+            unsafe {
+                LocalFree(descriptor.cast());
+            }
+            if created {
+                match std::fs::remove_dir(&path) {
+                    Ok(()) => {
+                        eprintln!("nested preview ACL diagnostic {label}: created and removed")
+                    }
+                    Err(error) => {
+                        eprintln!("nested preview ACL diagnostic {label}: cleanup failed: {error}")
+                    }
+                }
+            } else {
+                eprintln!("nested preview ACL diagnostic {label}: {}", error.unwrap());
+            }
+        }
     }
 
     #[test]
     fn preview_directory_has_private_inheritable_acl_and_is_removed() {
         let parent = fixture();
-        let private = PrivateDirectory::create(parent.path()).unwrap();
+        // Distinguish inability to add any child from failure to create one
+        // with the explicit protected security descriptor below.
+        let control = parent.path().join("ordinary-child-control");
+        let guard = parent::pin(parent.path()).unwrap();
+        std::fs::create_dir(&control).expect("ordinary child creation in protected parent");
+        std::fs::remove_dir(&control).unwrap();
+        drop(guard);
+        let private = PrivateDirectory::create(parent.path()).unwrap_or_else(|error| {
+            diagnose_nested_creation(parent.path());
+            panic!("nested private preview creation failed: {error}")
+        });
         let path = private.path().to_owned();
         let name: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -233,7 +385,7 @@ mod tests {
         }
         assert!(sddl.starts_with("D:P"), "{sddl}");
         if crate::util::elevation::is_elevated().unwrap() {
-            assert!(sddl.contains("(D;OICI;"), "{sddl}");
+            assert!(sddl.contains("(A;OICI;RC;;;OW)"), "{sddl}");
         }
         assert_eq!(sddl.matches("OICI").count(), 3, "{sddl}");
         for sid in ["OW", "SY", "BA"] {

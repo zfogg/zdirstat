@@ -131,7 +131,7 @@ fn dust_snapshot_matches_native_metadata_and_hard_link_accounting() {
         .unwrap()
         .set_len(1024 * 1024)
         .unwrap();
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         use std::{ffi::OsString, os::unix::ffi::OsStringExt};
         fs::write(

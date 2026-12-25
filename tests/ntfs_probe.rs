@@ -3,7 +3,7 @@
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
 fn fenced_direct_query_reads_an_immutable_ntfs_fixture() {
     use std::{io, ops::ControlFlow};
-    use zdirstat::api::direct_mft::{Checkpoint, Guarded, Raw, children};
+    use zdirstat::api::direct::mft::{Checkpoint, Guarded, Raw, children};
 
     let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
     let volume = ntfs_mft::Volume::from_device_path(image).unwrap();
@@ -19,7 +19,7 @@ fn fenced_direct_query_reads_an_immutable_ntfs_fixture() {
                 volume: [2; 16],
                 journal: 3,
                 generation: 4,
-                continuity: zdirstat::api::direct_mft::DirectContinuity::Fenced,
+                continuity: zdirstat::api::direct::mft::DirectContinuity::Fenced,
             })
         },
         |parent, path: &std::path::Path| {
@@ -109,7 +109,7 @@ fn directory_index_streams_scoped_sequence_verified_children() {
         io::{BufReader, ErrorKind},
         ops::ControlFlow,
     };
-    use zdirstat::scan::ntfs_index::{DirectoryIndex, Namespace, Visit};
+    use zdirstat::scan::ntfs::index::{DirectoryIndex, Namespace, Visit};
 
     let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
     let file = std::fs::File::open(image).unwrap();
@@ -264,9 +264,9 @@ fn directory_index_streams_scoped_sequence_verified_children() {
 fn volume_reader_opens_ntfs_image_for_scoped_index() {
     let path = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
     let volume = ntfs_mft::Volume::from_device_path(path).unwrap();
-    let reader = zdirstat::scan::ntfs_volume::open(&volume).unwrap();
+    let reader = zdirstat::scan::ntfs::volume::open(&volume).unwrap();
     let mut index =
-        zdirstat::scan::ntfs_index::DirectoryIndex::new(std::io::BufReader::new(reader)).unwrap();
+        zdirstat::scan::ntfs::index::DirectoryIndex::new(std::io::BufReader::new(reader)).unwrap();
     assert_ne!(index.root_reference().unwrap(), 0);
 }
 
@@ -278,9 +278,9 @@ fn scoped_records_match_index_names_and_hard_links() {
     let path = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
     let volume = ntfs_mft::Volume::from_device_path(path).unwrap();
     let mft = volume.raw_mft().unwrap();
-    let reader = zdirstat::scan::ntfs_volume::open(&volume).unwrap();
+    let reader = zdirstat::scan::ntfs::volume::open(&volume).unwrap();
     let mut index =
-        zdirstat::scan::ntfs_index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
+        zdirstat::scan::ntfs::index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
     let root = index.root_reference().unwrap();
     let mut sample = None;
     index
@@ -333,9 +333,9 @@ fn volume_reader_opens_selected_ntfs_mount() {
     let volume = ntfs_mft::Volume::from_mount_point(path).unwrap();
     let mft = volume.raw_mft().unwrap();
     let root = mft.read_record(5).unwrap().unwrap();
-    let reader = zdirstat::scan::ntfs_volume::open(&volume).unwrap();
+    let reader = zdirstat::scan::ntfs::volume::open(&volume).unwrap();
     let mut index =
-        zdirstat::scan::ntfs_index::DirectoryIndex::new(std::io::BufReader::new(reader)).unwrap();
+        zdirstat::scan::ntfs::index::DirectoryIndex::new(std::io::BufReader::new(reader)).unwrap();
     assert_eq!(index.root_reference().unwrap(), root.file_reference.get());
 }
 

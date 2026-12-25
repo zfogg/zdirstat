@@ -509,16 +509,90 @@ impl DirectRecovery {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+async fn drain_direct_for_fallback(
+    supervisor: api::direct::supervisor::DirectSupervisor,
+    root: &Path,
+    api: &Api,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    token: Option<&api::ManagedBackendToken>,
+    message: String,
+) -> Option<String> {
+    match supervisor.shutdown_for_fallback(stop).await {
+        Ok(()) => Some(message),
+        Err(error) => {
+            if !*stop.borrow() {
+                let progress = api::Progress {
+                    root: root.to_owned(),
+                    phase: RefreshPhase::Failed,
+                    observed: 0,
+                    issues: 1,
+                    message: Some(format!("Could not safely stop direct MFT: {error}")),
+                    loading: None,
+                };
+                if let Some(token) = token {
+                    api.managed_progress(token, progress);
+                } else {
+                    api.progress(progress);
+                }
+            }
+            None
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "supervisor, ownership, shutdown and reconciliation controls are independent"
+)]
 async fn monitor_managed_direct(
-    supervisor: api::direct_supervisor::DirectSupervisor,
+    supervisor: api::direct::supervisor::DirectSupervisor,
     root: &Path,
     api: &Api,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     limit: Duration,
     background: bool,
     reconcile_interval: Duration,
+    token: Option<&api::ManagedBackendToken>,
 ) -> Option<String> {
-    use api::direct_supervisor::DirectSupervisorStatus;
+    monitor_managed_direct_with_start(
+        supervisor,
+        root,
+        api,
+        stop,
+        limit,
+        background,
+        reconcile_interval,
+        token,
+        |api, root, instance| api.start_background_direct(root, instance),
+    )
+    .await
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the injected start operation is independent of supervisor controls"
+)]
+async fn monitor_managed_direct_with_start(
+    supervisor: api::direct::supervisor::DirectSupervisor,
+    root: &Path,
+    api: &Api,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+    limit: Duration,
+    background: bool,
+    reconcile_interval: Duration,
+    token: Option<&api::ManagedBackendToken>,
+    start_background: impl Fn(&Api, &Path, &str) -> io::Result<bool>,
+) -> Option<String> {
+    use api::direct::supervisor::DirectSupervisorStatus;
+    let report = |progress| {
+        if let Some(token) = token {
+            api.managed_progress(token, progress);
+        } else {
+            api.progress(progress);
+        }
+    };
     let mut status = supervisor.subscribe();
     let mut recovery = DirectRecovery::default();
     let mut deferred_background = None;
@@ -540,7 +614,7 @@ async fn monitor_managed_direct(
                 recovery.ready();
                 api.direct_ready_progress(root, &instance);
                 if background {
-                    match api.start_background_direct(root, &instance) {
+                    match start_background(api, root, &instance) {
                         Ok(true) => deferred_background = None,
                         Ok(false) => deferred_background = Some(instance.clone()),
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
@@ -551,8 +625,15 @@ async fn monitor_managed_direct(
                             deferred_background = None
                         }
                         Err(error) => {
-                            supervisor.shutdown().await;
-                            return Some(format!("could not start direct MFT traversal: {error}"));
+                            return drain_direct_for_fallback(
+                                supervisor,
+                                root,
+                                api,
+                                stop,
+                                token,
+                                format!("could not start direct MFT traversal: {error}"),
+                            )
+                            .await;
                         }
                     }
                     if api
@@ -590,10 +671,17 @@ async fn monitor_managed_direct(
                 deferred_background = None;
                 periodic = None;
                 if recovery.failed(Instant::now(), limit) {
-                    supervisor.shutdown().await;
-                    return Some(format!("direct MFT recovery did not succeed: {message}"));
+                    return drain_direct_for_fallback(
+                        supervisor,
+                        root,
+                        api,
+                        stop,
+                        token,
+                        format!("direct MFT recovery did not succeed: {message}"),
+                    )
+                    .await;
                 }
-                api.progress(api::Progress {
+                report(api::Progress {
                     root: root.to_owned(),
                     phase: RefreshPhase::Scanning,
                     observed: 0,
@@ -606,7 +694,7 @@ async fn monitor_managed_direct(
                 deferred_background = None;
                 periodic = None;
                 recovery.ready();
-                api.progress(api::Progress {
+                report(api::Progress {
                     root: root.to_owned(),
                     phase: RefreshPhase::Queued,
                     observed: 0,
@@ -619,7 +707,7 @@ async fn monitor_managed_direct(
                 deferred_background = None;
                 periodic = None;
                 recovery.ready();
-                api.progress(api::Progress {
+                report(api::Progress {
                     root: root.to_owned(),
                     phase: RefreshPhase::Queued,
                     observed: 0,
@@ -632,8 +720,15 @@ async fn monitor_managed_direct(
                 return Some("direct MFT supervisor stopped".into());
             }
             DirectSupervisorStatus::StorageExhausted { message } => {
-                supervisor.shutdown().await;
-                return Some(format!("direct MFT temporary storage is full: {message}"));
+                return drain_direct_for_fallback(
+                    supervisor,
+                    root,
+                    api,
+                    stop,
+                    token,
+                    format!("direct MFT temporary storage is full: {message}"),
+                )
+                .await;
             }
         }
         let recovery_wait = recovery
@@ -643,14 +738,16 @@ async fn monitor_managed_direct(
             _ = stop.changed() => { supervisor.shutdown().await; return None; }
             changed = status.changed() => {
                 if changed.is_err() {
-                    supervisor.shutdown().await;
-                    return Some("direct MFT supervisor stopped".into());
+                    return drain_direct_for_fallback(
+                        supervisor, root, api, stop, token,
+                        "direct MFT supervisor stopped".into(),
+                    ).await;
                 }
             }
             _ = tokio::time::sleep(recovery_wait), if recovering => {}
             _ = tokio::time::sleep(Duration::from_millis(500)), if deferred_background.is_some() => {
                 if let Some(instance) = deferred_background.take() {
-                    match api.start_background_direct(root, &instance) {
+                    match start_background(api, root, &instance) {
                         Ok(true) => {},
                         Ok(false) => deferred_background = Some(instance),
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
@@ -658,8 +755,10 @@ async fn monitor_managed_direct(
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
                         Err(error) => {
-                            supervisor.shutdown().await;
-                            return Some(format!("could not start direct MFT traversal: {error}"));
+                            return drain_direct_for_fallback(
+                                supervisor, root, api, stop, token,
+                                format!("could not start direct MFT traversal: {error}"),
+                            ).await;
                         }
                     }
                 }
@@ -691,10 +790,10 @@ async fn retire_legacy_for_direct(
     walk: &RefreshHandle,
     root: PathBuf,
     expected: zdirstat::index::Revision,
-    sender: &api::direct_mft::DirectRequestSender,
+    sender: &api::direct::mft::DirectRequestSender,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    if sender.startup_status().continuity != api::direct_mft::DirectContinuity::Fenced {
+    if sender.startup_status().continuity != api::direct::mft::DirectContinuity::Fenced {
         return Err("direct MFT continuity is not established".into());
     }
     if !sender.migration_metadata_complete() {
@@ -705,7 +804,7 @@ async fn retire_legacy_for_direct(
         .map_err(|error| error.to_string())?;
     let fenced = sender.clone();
     let source_guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        fenced.startup_status().continuity != api::direct_mft::DirectContinuity::Fenced
+        fenced.startup_status().continuity != api::direct::mft::DirectContinuity::Fenced
             || !fenced.migration_metadata_complete()
             || observed()
     });
@@ -717,7 +816,7 @@ async fn retire_legacy_verified(
     walk: &RefreshHandle,
     root: PathBuf,
     expected: zdirstat::index::Revision,
-    sender: &api::direct_mft::DirectRequestSender,
+    sender: &api::direct::mft::DirectRequestSender,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     source_guard: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<(), String> {
@@ -811,7 +910,7 @@ async fn retire_after_direct_traversal(
             };
             if completed.is_ok() {
                 if source.sender.startup_status().continuity
-                    != api::direct_mft::DirectContinuity::Fenced
+                    != api::direct::mft::DirectContinuity::Fenced
                 {
                     eprintln!(
                         "zdirstat: retaining legacy index because direct MFT continuity is not established"
@@ -821,7 +920,7 @@ async fn retire_after_direct_traversal(
                 }
                 if !source.sender.migration_metadata_complete() {
                     eprintln!(
-                        "zdirstat: retaining legacy index because the completed direct MFT traversal has incomplete file metadata"
+                        "zdirstat: retaining legacy index because direct MFT root or entry metadata is incomplete"
                     );
                     incomplete_instance = Some(source.instance);
                     continue;
@@ -858,6 +957,7 @@ async fn retire_after_direct_traversal(
 fn fallback_to_walk(
     root: &Path,
     api: &Api,
+    token: &api::ManagedBackendToken,
     walk: &RefreshHandle,
     on_demand: bool,
     stop: &tokio::sync::watch::Receiver<bool>,
@@ -866,36 +966,50 @@ fn fallback_to_walk(
     if *stop.borrow() {
         return;
     }
-    eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
-    api.progress(api::Progress {
-        root: root.to_owned(),
-        phase: RefreshPhase::Queued,
-        observed: 0,
-        issues: 0,
-        message: Some("Using filesystem walk".into()),
-        loading: None,
+    let admitted = api.admit_managed_walk(token, root, || {
+        if *stop.borrow() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "service stopped",
+            ));
+        }
+        if on_demand {
+            walk.add_root_on_demand(root.to_owned())
+        } else {
+            walk.add_root(root.to_owned())
+        }
     });
-    let admitted = if on_demand {
-        walk.add_root_on_demand(root.to_owned())
-    } else {
-        walk.add_root(root.to_owned())
-    };
     match admitted {
-        Ok(_) => {}
-        Err(error) => api.progress(api::Progress {
-            root: root.to_owned(),
-            phase: RefreshPhase::Failed,
-            observed: 0,
-            issues: 1,
-            message: Some(error.to_string()),
-            loading: None,
-        }),
+        Ok(_) => {
+            eprintln!("direct MFT unavailable for {root:?}; using walk: {message}");
+            zdirstat::scan::record_managed_mft_fallback();
+        }
+        Err(error)
+            if error
+                .get_ref()
+                .is_some_and(|source| source.is::<api::StaleManagedBackend>()) =>
+        {
+            eprintln!("discarding obsolete direct MFT fallback: {error}");
+        }
+        Err(error) => {
+            api.managed_progress(
+                token,
+                api::Progress {
+                    root: root.to_owned(),
+                    phase: RefreshPhase::Failed,
+                    observed: 0,
+                    issues: 1,
+                    message: Some(error.to_string()),
+                    loading: None,
+                },
+            );
+        }
     }
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 async fn stop_direct_candidate(
-    candidate: &mut api::direct_supervisor::DirectCandidate,
+    candidate: &mut api::direct::supervisor::DirectCandidate,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
     if *stop.borrow() {
@@ -914,6 +1028,8 @@ async fn stop_direct_candidate(
 )]
 pub(super) async fn classify_managed_root(
     root: PathBuf,
+    token: api::ManagedBackendToken,
+    #[cfg(windows)] selected: Option<api::direct::supervisor::SelectedDirectRoot>,
     legacy: Option<(PathBuf, zdirstat::index::Revision)>,
     api: Api,
     walk: RefreshHandle,
@@ -924,18 +1040,47 @@ pub(super) async fn classify_managed_root(
     reconcile_interval: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    use api::direct_supervisor::{DirectCandidate, DirectCandidateState};
+    use api::direct::supervisor::{DirectCandidate, DirectCandidateState};
     let fallback_stop = stop.clone();
-    let fallback =
-        |message: String| fallback_to_walk(&root, &api, &walk, on_demand, &fallback_stop, &message);
-    let mut candidate = match DirectCandidate::observed_with_policy(
+    let fallback = |message: String| {
+        fallback_to_walk(
+            &root,
+            &api,
+            &token,
+            &walk,
+            on_demand,
+            &fallback_stop,
+            &message,
+        )
+    };
+    #[cfg(windows)]
+    let candidate = selected
+        .ok_or_else(|| std::io::Error::other("configured root identity could not be pinned"))
+        .and_then(|selected| {
+            if selected.root() != root {
+                return Err(std::io::Error::other(
+                    "configured root changed during selection",
+                ));
+            }
+            DirectCandidate::observed_selected_with_policy(
+                selected,
+                1_000_000,
+                8,
+                observations_per_second,
+                Duration::from_secs(1),
+                estimate_initial_rate,
+            )
+        });
+    #[cfg(unix)]
+    let candidate = DirectCandidate::observed_with_policy(
         root.clone(),
         1_000_000,
         8,
         observations_per_second,
         Duration::from_secs(1),
         estimate_initial_rate,
-    ) {
+    );
+    let mut candidate = match candidate {
         Ok(candidate) => candidate,
         Err(error) => {
             fallback(error.to_string());
@@ -953,7 +1098,7 @@ pub(super) async fn classify_managed_root(
     // A legacy root remains available through its committed index until the
     // retirement transaction and reset watermark have both completed.
     let mut registration = if legacy.is_none() {
-        match api.attach_direct(candidate_root.clone(), sender.clone()) {
+        match api.attach_managed_direct(candidate_root.clone(), sender.clone(), &token) {
             Ok(instance) => Some(DirectStartupRegistration {
                 api: api.clone(),
                 root: candidate_root.clone(),
@@ -961,15 +1106,10 @@ pub(super) async fn classify_managed_root(
                 armed: true,
             }),
             Err(error) => {
-                api.progress(api::Progress {
-                    root: root.clone(),
-                    phase: RefreshPhase::Failed,
-                    observed: 0,
-                    issues: 1,
-                    message: Some(error.to_string()),
-                    loading: None,
-                });
-                let _ = stop_direct_candidate(&mut candidate, &mut stop).await;
+                if !stop_direct_candidate(&mut candidate, &mut stop).await {
+                    return;
+                }
+                fallback(error.to_string());
                 return;
             }
         }
@@ -978,7 +1118,10 @@ pub(super) async fn classify_managed_root(
     };
     loop {
         let state = tokio::select! {
-            _ = stop.changed() => return,
+            _ = stop.changed() => {
+                candidate.shutdown().await;
+                return;
+            }
             state = candidate.wait_for(Duration::from_millis(250)) => state,
         };
         match state {
@@ -986,18 +1129,21 @@ pub(super) async fn classify_managed_root(
                 let observed = candidate
                     .startup_status()
                     .map_or(0, |status| status.entries_inspected);
-                api.progress(api::Progress {
-                    root: root.clone(),
-                    phase: RefreshPhase::Scanning,
-                    observed,
-                    issues: 0,
-                    message: Some("Checking direct MFT root".into()),
-                    loading: Some(zdirstat::loading::LoadingProgress {
-                        kind: zdirstat::loading::LoadingKind::RemoteMftRoot,
-                        completed: observed,
-                        total: None,
-                    }),
-                });
+                api.managed_progress(
+                    &token,
+                    api::Progress {
+                        root: root.clone(),
+                        phase: RefreshPhase::Scanning,
+                        observed,
+                        issues: 0,
+                        message: Some("Checking direct MFT root".into()),
+                        loading: Some(zdirstat::loading::LoadingProgress {
+                            kind: zdirstat::loading::LoadingKind::RemoteMftRoot,
+                            completed: observed,
+                            total: None,
+                        }),
+                    },
+                );
             }
             DirectCandidateState::Failed { message } => {
                 drop(registration.take());
@@ -1021,7 +1167,10 @@ pub(super) async fn classify_managed_root(
             return;
         }
         let checked = tokio::select! {
-            _ = stop.changed() => return,
+            _ = stop.changed() => {
+                candidate.shutdown().await;
+                return;
+            }
             result = tokio::time::timeout(Duration::from_secs(5), candidate.verify_for_migration()) => result,
         };
         if !matches!(checked, Ok(Ok(()))) {
@@ -1032,16 +1181,17 @@ pub(super) async fn classify_managed_root(
             fallback("direct MFT candidate could not be verified for migration".into());
             return;
         }
-        let instance = match api.attach_direct(candidate_root.clone(), sender.clone()) {
-            Ok(instance) => instance,
-            Err(error) => {
-                if !stop_direct_candidate(&mut candidate, &mut stop).await {
+        let instance =
+            match api.attach_managed_direct(candidate_root.clone(), sender.clone(), &token) {
+                Ok(instance) => instance,
+                Err(error) => {
+                    if !stop_direct_candidate(&mut candidate, &mut stop).await {
+                        return;
+                    }
+                    fallback(error.to_string());
                     return;
                 }
-                fallback(error.to_string());
-                return;
-            }
-        };
+            };
         registration = Some(DirectStartupRegistration {
             api: api.clone(),
             root: candidate_root.clone(),
@@ -1051,7 +1201,7 @@ pub(super) async fn classify_managed_root(
     }
     let mut registration = match registration {
         Some(registration) => registration,
-        None => match api.attach_direct(candidate_root.clone(), sender) {
+        None => match api.attach_managed_direct(candidate_root.clone(), sender, &token) {
             Ok(instance) => DirectStartupRegistration {
                 api: api.clone(),
                 root: candidate_root,
@@ -1107,6 +1257,7 @@ pub(super) async fn classify_managed_root(
         Duration::from_secs(15),
         background,
         reconcile_interval,
+        Some(&token),
     )
     .await;
     migration_stop.send_replace(true);
@@ -1115,6 +1266,26 @@ pub(super) async fn classify_managed_root(
     }
     if let Some(message) = result {
         fallback(message);
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn select_configured_root(
+    root: &std::path::Path,
+    selections: &[Option<api::direct::supervisor::SelectedDirectRoot>],
+) -> Option<api::direct::supervisor::SelectedDirectRoot> {
+    if selections.iter().any(Option::is_none) {
+        return None;
+    }
+    let mut matching = selections
+        .iter()
+        .flatten()
+        .filter(|selected| selected.root() == root);
+    let first = matching.next().cloned();
+    if matching.next().is_some() {
+        None
+    } else {
+        first
     }
 }
 
@@ -1127,8 +1298,17 @@ async fn serve(
     config_mode: (Option<&str>, bool),
     ntfs_mft: Option<bool>,
 ) -> RunResult {
-    let config = FileConfig::read_or_default(config_path, config_mode.0, config_mode.1)?;
-    let mut settings = config.refresh_settings(config_path, data_dir)?;
+    let config = FileConfig::read_or_default(config_path, config_mode.0, config_mode.1).map_err(
+        |error| {
+            format!(
+                "could not read service configuration {}: {error}",
+                config_path.display()
+            )
+        },
+    )?;
+    let mut settings = config
+        .refresh_settings(config_path, data_dir)
+        .map_err(|error| format!("could not resolve service settings: {error}"))?;
     if let Some(ntfs_mft) = ntfs_mft {
         settings.ntfs_mft = ntfs_mft;
     }
@@ -1140,10 +1320,37 @@ async fn serve(
         .index_file
         .clone()
         .unwrap_or_else(|| data_dir.join("index.sqlite3"));
-    let (lease, database) = WriterLease::acquire_for_index(data_dir, &requested_database)?;
+    let (lease, database) =
+        WriterLease::acquire_for_index(data_dir, &requested_database).map_err(|error| {
+            format!(
+                "could not acquire service index {}: {error}",
+                requested_database.display()
+            )
+        })?;
     settings.index_file = Some(database.clone());
-    let index = Index::open(&database)?;
-    let mut control = Control::create(data_dir)?;
+    let index = Index::open(&database).map_err(|error| {
+        format!(
+            "could not open service index {}: {error}",
+            database.display()
+        )
+    })?;
+    let mut control = Control::create(data_dir).map_err(|error| {
+        format!(
+            "could not create service control in {}: {error}",
+            data_dir.display()
+        )
+    })?;
+    #[cfg(windows)]
+    let selections: Vec<_> = settings
+        .roots
+        .iter()
+        .map(|root| {
+            settings
+                .ntfs_mft
+                .then(|| api::direct::supervisor::SelectedDirectRoot::capture(root).ok())
+                .flatten()
+        })
+        .collect();
     let configured = RefreshHandle::new(settings.roots.clone())?.roots();
     let internal_paths = Some(
         zdirstat::daemon::ServiceInternalPaths::register(
@@ -1173,11 +1380,22 @@ async fn serve(
                 let legacy = legacy
                     .map(|path| read.root_revision(&path).map(|revision| (path, revision)))
                     .transpose()?;
-                candidates.push((root.clone(), legacy));
+                #[cfg(windows)]
+                let selected = select_configured_root(root, &selections);
+                candidates.push((
+                    root.clone(),
+                    legacy,
+                    #[cfg(windows)]
+                    selected,
+                    #[cfg(not(windows))]
+                    (),
+                ));
             }
             None => walk_roots.push(root.clone()),
         }
     }
+    #[cfg(windows)]
+    drop(selections);
     drop(read);
     if classify {
         for root in &walk_roots {
@@ -1230,9 +1448,17 @@ async fn serve(
     let mut classifications = Vec::new();
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     if classify {
-        for (root, legacy) in candidates {
+        for candidate in candidates {
+            #[cfg(windows)]
+            let (root, legacy, selected) = candidate;
+            #[cfg(not(windows))]
+            let (root, legacy, ()) = candidate;
+            let token = api.begin_managed_classification(&root)?;
             classifications.push(tokio::spawn(classify_managed_root(
                 root,
+                token,
+                #[cfg(windows)]
+                selected,
                 legacy,
                 api.clone(),
                 refresh.clone(),
@@ -1278,7 +1504,7 @@ fn control(matches: &ArgMatches, verb: &str) -> RunResult {
         "--data-dir",
     )?;
     if verb == "stopped" {
-        WriterLease::acquire(&data)?;
+        WriterLease::ensure_stopped(&data)?;
         return Ok(());
     }
     if verb == "request-stop" {
@@ -1349,10 +1575,10 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
     };
     let config = path("config", true)?;
     let data = path("data-dir", false)?;
-    let log_dir = matches
-        .get_one::<PathBuf>("log-dir")
-        .cloned()
-        .unwrap_or_else(|| std::env::temp_dir().join("zdirstat"));
+    let log_dir = matches.get_one::<PathBuf>("log-dir").map_or_else(
+        || Ok(std::env::temp_dir().join("zdirstat")),
+        |path| absolute(path.clone(), "--log-dir"),
+    )?;
     let config_hash = matches.get_one::<String>("config-sha256").cloned();
     let allow_default_config = service
         && matches.value_source("config").is_none()
@@ -1368,7 +1594,12 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
             == Some(clap_builder::parser::ValueSource::CommandLine);
     service::supervise(scm_name, move |shutdown| {
         let _parent = parent.attach();
-        fs::create_dir_all(&data)?;
+        fs::create_dir_all(&data).map_err(|error| {
+            format!(
+                "could not open service data directory {}: {error}",
+                data.display()
+            )
+        })?;
         #[cfg(windows)]
         let privileged_log = shutdown.is_windows_managed(false);
         #[cfg(not(windows))]
@@ -1603,18 +1834,22 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api = zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk))).unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));
-        let supervisor =
-            zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+        let supervisor = zdirstat::api::direct::supervisor::DirectSupervisor::start(
+            api.clone(),
+            root.clone(),
+            {
                 let attempts = attempts.clone();
                 move || {
                     attempts.fetch_add(1, Ordering::AcqRel);
                     Err(io::Error::other("device unavailable"))
                 }
-            });
+            },
+        );
         let (_stop, mut stopped) = tokio::sync::watch::channel(false);
         let message = tokio::time::timeout(
             Duration::from_secs(2),
@@ -1626,6 +1861,7 @@ mod tests {
                 Duration::from_millis(30),
                 false,
                 Duration::from_secs(900),
+                None,
             ),
         )
         .await
@@ -1637,25 +1873,203 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
+    async fn background_start_failure_drains_worker_before_walk_admission() {
+        background_start_failure_case(false).await;
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn service_stop_interrupts_background_failure_without_walk_admission() {
+        background_start_failure_case(true).await;
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    async fn background_start_failure_case(interrupt: bool) {
+        use std::{
+            io,
+            ops::ControlFlow,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+        use zdirstat::api::{
+            self,
+            direct::mft::{DirectQuery, DirectoryProgress, QueryPage},
+        };
+        struct Source;
+        impl DirectQuery for Source {
+            fn verify(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn page(
+                &mut self,
+                _: u64,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<QueryPage> {
+                unreachable!()
+            }
+            fn scan_next(
+                &mut self,
+                _: usize,
+                _: usize,
+                _: &mut dyn FnMut() -> ControlFlow<()>,
+            ) -> io::Result<Option<Vec<zdirstat::index::IndexedEntry>>> {
+                Ok(None)
+            }
+            fn lookup(&self, _: u64) -> io::Result<zdirstat::scan::Observation> {
+                unreachable!()
+            }
+            fn take_directory_updates(&mut self, _: usize) -> io::Result<Vec<DirectoryProgress>> {
+                Ok(Vec::new())
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
+        let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
+        let (entered, blocked) = tokio::sync::oneshot::channel();
+        let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
+        let exited = Arc::new(AtomicBool::new(false));
+        let supervisor =
+            api::direct::supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+                let exited = exited.clone();
+                move || {
+                    let wait = wait.lock().unwrap().take().unwrap();
+                    let entered = entered.lock().unwrap().take().unwrap();
+                    let exited = exited.clone();
+                    api::direct::mft::spawn_direct_worker(2, move |requests| {
+                        api::direct::mft::serve_direct_requests(&mut Source, requests);
+                        let _ = entered.send(());
+                        let _ = wait.recv();
+                        exited.store(true, Ordering::Release);
+                        Ok(())
+                    })
+                }
+            });
+        let mut status = supervisor.subscribe();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !matches!(
+                *status.borrow_and_update(),
+                api::direct::supervisor::DirectSupervisorStatus::Ready { .. }
+            ) {
+                status.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let (stop, mut stopped) = tokio::sync::watch::channel(false);
+        let monitor_root = root.clone();
+        let monitor_api = api.clone();
+        let monitor_walk = walk.clone();
+        let mut monitor = tokio::spawn(async move {
+            let result = super::monitor_managed_direct_with_start(
+                supervisor,
+                &monitor_root,
+                &monitor_api,
+                &mut stopped,
+                Duration::from_secs(5),
+                true,
+                Duration::from_secs(900),
+                None,
+                |_, _, _| Err(io::Error::other("injected background start failure")),
+            )
+            .await;
+            if let Some(message) = &result {
+                // The test's synthetic supervisor attaches without a managed
+                // token. Reserve a new token after it has detached, then use
+                // the real walk-admission function.
+                let token = monitor_api
+                    .begin_managed_classification(&monitor_root)
+                    .unwrap();
+                super::fallback_to_walk(
+                    &monitor_root,
+                    &monitor_api,
+                    &token,
+                    &monitor_walk,
+                    false,
+                    &stopped,
+                    message,
+                );
+            }
+            result
+        });
+        tokio::time::timeout(Duration::from_secs(5), blocked)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(api.bridge_direct_source(&root).is_some());
+        assert!(walk.roots().is_empty());
+        assert!(!exited.load(Ordering::Acquire));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut monitor)
+                .await
+                .is_err()
+        );
+        if interrupt {
+            stop.send_replace(true);
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), &mut monitor)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(walk.roots().is_empty());
+            release.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(3), &mut monitor)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                result
+                    .unwrap()
+                    .contains("injected background start failure")
+            );
+            assert_eq!(walk.roots(), vec![root]);
+        }
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !exited.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
     async fn managed_direct_waits_for_failed_worker_before_fallback() {
         use std::{sync::Arc, time::Duration};
         use zdirstat::api::{
             self,
-            direct_supervisor::{DirectSupervisor, DirectSupervisorStatus},
+            direct::supervisor::{DirectSupervisor, DirectSupervisorStatus},
         };
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk))).unwrap();
-        let (existing, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (existing, _requests) = api::direct::mft::direct_request_channel(1).unwrap();
         let instance = api.attach_direct(root.clone(), existing).unwrap();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
         let supervisor = DirectSupervisor::start(api.clone(), root.clone(), move || {
             let wait = wait.lock().unwrap().take().unwrap();
-            api::direct_mft::spawn_direct_worker(1, move |_requests| {
+            api::direct::mft::spawn_direct_worker(1, move |_requests| {
                 let _ = wait.recv();
                 Ok(())
             })
@@ -1683,6 +2097,7 @@ mod tests {
                 Duration::from_millis(30),
                 false,
                 Duration::from_secs(900),
+                None,
             )
             .await
         });
@@ -1714,7 +2129,7 @@ mod tests {
         };
         use zdirstat::api::{
             self,
-            direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
+            direct::mft::{DirectQuery, DirectoryProgress, QueryPage},
         };
 
         struct Source(Arc<AtomicBool>, bool);
@@ -1761,13 +2176,14 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("root");
             std::fs::create_dir(&root).unwrap();
+            let root = dunce::canonicalize(root).unwrap();
             let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
             let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
             let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
             let valid = Arc::new(AtomicBool::new(true));
             let attempts = Arc::new(AtomicUsize::new(0));
             let supervisor =
-                api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+                api::direct::supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
                     let valid = valid.clone();
                     let attempts = attempts.clone();
                     move || {
@@ -1775,8 +2191,8 @@ mod tests {
                             return Err(io::Error::other("device unavailable"));
                         }
                         let valid = valid.clone();
-                        api::direct_mft::spawn_direct_worker(2, move |requests| {
-                            api::direct_mft::serve_direct_requests(
+                        api::direct::mft::spawn_direct_worker(2, move |requests| {
+                            api::direct::mft::serve_direct_requests(
                                 &mut Source(valid, storage_full),
                                 requests,
                             );
@@ -1789,7 +2205,7 @@ mod tests {
                 loop {
                     if matches!(
                         *status.borrow_and_update(),
-                        api::direct_supervisor::DirectSupervisorStatus::Ready { .. }
+                        api::direct::supervisor::DirectSupervisorStatus::Ready { .. }
                     ) {
                         break;
                     }
@@ -1810,6 +2226,7 @@ mod tests {
                     Duration::from_millis(10),
                     false,
                     Duration::from_secs(900),
+                    None,
                 )
                 .await
             });
@@ -1857,7 +2274,8 @@ mod tests {
                     .is_empty()
             );
             let (_stop, stopped) = tokio::sync::watch::channel(false);
-            super::fallback_to_walk(&root, &api, &walk, false, &stopped, &message);
+            let token = api.begin_managed_classification(&root).unwrap();
+            super::fallback_to_walk(&root, &api, &token, &walk, false, &stopped, &message);
             assert_eq!(walk.roots(), vec![root]);
         }
     }
@@ -1874,7 +2292,7 @@ mod tests {
             },
             time::Duration,
         };
-        use zdirstat::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use zdirstat::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         struct Source {
             scans: Arc<AtomicUsize>,
             finish: Arc<AtomicBool>,
@@ -1921,6 +2339,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         std::fs::write(root.join("file"), b"a").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
@@ -1930,8 +2349,10 @@ mod tests {
         let starts = Arc::new(AtomicUsize::new(0));
         let finish = Arc::new(AtomicBool::new(false));
         let observed_sizes = Arc::new(Mutex::new(Vec::new()));
-        let supervisor =
-            zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+        let supervisor = zdirstat::api::direct::supervisor::DirectSupervisor::start(
+            api.clone(),
+            root.clone(),
+            {
                 let scans = scans.clone();
                 let starts = starts.clone();
                 let finish = finish.clone();
@@ -1943,8 +2364,8 @@ mod tests {
                     let finish = finish.clone();
                     let file = file.clone();
                     let observed_sizes = observed_sizes.clone();
-                    direct_mft::spawn_direct_worker(2, move |requests| {
-                        direct_mft::serve_direct_requests(
+                    mft::spawn_direct_worker(2, move |requests| {
+                        mft::serve_direct_requests(
                             &mut Source {
                                 scans,
                                 finish,
@@ -1956,7 +2377,8 @@ mod tests {
                         Ok(())
                     })
                 }
-            });
+            },
+        );
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let monitor = tokio::spawn({
             let api = api.clone();
@@ -1970,6 +2392,7 @@ mod tests {
                     Duration::from_secs(15),
                     true,
                     Duration::from_secs(1),
+                    None,
                 )
                 .await
             }
@@ -2033,25 +2456,27 @@ mod tests {
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
-    async fn background_restarts_after_refresh_subscriber_disconnects() {
+    async fn background_continues_after_refresh_subscriber_disconnects() {
         use std::{
             io,
             ops::ControlFlow,
             path::PathBuf,
             sync::{
                 Arc,
-                atomic::{AtomicUsize, Ordering},
+                atomic::{AtomicBool, AtomicUsize, Ordering},
             },
             time::Duration,
         };
         use zdirstat::api::{
             self,
-            direct_mft::{DirectQuery, DirectRestartState, DirectoryProgress, QueryPage},
+            direct::mft::{DirectQuery, DirectRestartState, DirectoryProgress, QueryPage},
         };
         struct Source {
             root: PathBuf,
             sent: bool,
             scans: Arc<AtomicUsize>,
+            hold_completion: bool,
+            release: Arc<AtomicBool>,
         }
         impl DirectQuery for Source {
             fn verify(&self) -> io::Result<()> {
@@ -2071,18 +2496,24 @@ mod tests {
                 &mut self,
                 _: usize,
                 _: usize,
-                _: &mut dyn FnMut() -> ControlFlow<()>,
+                cancelled: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<zdirstat::index::IndexedEntry>>> {
                 if self.sent {
+                    while self.hold_completion && !self.release.load(Ordering::Acquire) {
+                        if cancelled().is_break() {
+                            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                     return Ok(None);
                 }
                 self.sent = true;
                 self.scans.fetch_add(1, Ordering::AcqRel);
                 Ok(Some(vec![
-                    api::direct_mft::ObservedLink {
+                    api::direct::mft::ObservedLink {
                         id: 2,
                         parent_id: 1,
-                        link: api::direct_mft::LinkIdentity {
+                        link: api::direct::mft::LinkIdentity {
                             parent: 1,
                             reference: 2,
                             name: "fresh".into(),
@@ -2118,21 +2549,33 @@ mod tests {
         let api = api::Api::new(index.clone(), Arc::new(super::ManagedRefresh(walk))).unwrap();
         let starts = Arc::new(AtomicUsize::new(0));
         let scans = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(AtomicBool::new(false));
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _release_on_drop = ReleaseOnDrop(release.clone());
         let supervisor =
-            api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+            api::direct::supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
                 let root = root.clone();
                 let starts = starts.clone();
                 let scans = scans.clone();
+                let release = release.clone();
                 move || {
-                    starts.fetch_add(1, Ordering::AcqRel);
+                    let hold_completion = starts.fetch_add(1, Ordering::AcqRel) == 1;
                     let root = root.clone();
                     let scans = scans.clone();
-                    api::direct_mft::spawn_direct_worker(2, move |requests| {
-                        api::direct_mft::serve_direct_requests(
+                    let release = release.clone();
+                    api::direct::mft::spawn_direct_worker(2, move |requests| {
+                        api::direct::mft::serve_direct_requests(
                             &mut Source {
                                 root,
                                 sent: false,
                                 scans,
+                                hold_completion,
+                                release,
                             },
                             requests,
                         );
@@ -2152,6 +2595,7 @@ mod tests {
                 Duration::from_secs(15),
                 true,
                 Duration::from_secs(900),
+                None,
             )
             .await
         });
@@ -2197,16 +2641,17 @@ mod tests {
             .unwrap();
         assert!(matches!(
             stream.recv().await.unwrap(),
-            api::direct_live::DirectLiveEvent::Batch { .. }
+            api::direct::live::DirectLiveEvent::Batch { .. }
         ));
         drop(stream);
+        release.store(true, Ordering::Release);
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
                 let roots = client.direct_mft_roots().await.unwrap();
                 if roots
                     .first()
-                    .is_some_and(|source| source.instance != second)
-                    && scans.load(Ordering::Acquire) >= 3
+                    .is_some_and(|source| source.instance == second)
+                    && scans.load(Ordering::Acquire) >= 2
                     && client
                         .status()
                         .await
@@ -2221,8 +2666,8 @@ mod tests {
             }
         })
         .await
-        .expect("background traversal did not restart after refresh disconnect");
-        assert!(starts.load(Ordering::Acquire) >= 3);
+        .expect("background traversal did not finish after refresh disconnect");
+        assert_eq!(starts.load(Ordering::Acquire), 2);
         assert!(index.read().unwrap().roots().unwrap().is_empty());
         stop.send(true).unwrap();
         assert!(monitor.await.unwrap().is_none());
@@ -2239,10 +2684,14 @@ mod tests {
         let api =
             zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let token = api.begin_managed_classification(&root).unwrap();
         super::classify_managed_root(
             root.clone(),
+            token,
+            #[cfg(windows)]
             None,
-            api,
+            None,
+            api.clone(),
             walk.clone(),
             100,
             false,
@@ -2252,7 +2701,17 @@ mod tests {
             stopped,
         )
         .await;
-        assert_eq!(walk.roots(), vec![root]);
+        assert_eq!(walk.roots(), vec![root.clone()]);
+        let status = zdirstat::api::Client::in_process(api)
+            .status()
+            .await
+            .unwrap();
+        assert!(status.progress.iter().any(|progress| {
+            progress.root == root
+                && progress.message.as_deref().is_some_and(|message| {
+                    message.contains("Backend: walk; direct MFT unavailable")
+                })
+        }));
     }
 
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -2266,7 +2725,7 @@ mod tests {
         let api =
             zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
         let (_stop, mut stopped) = tokio::sync::watch::channel(true);
-        let supervisor = zdirstat::api::direct_supervisor::DirectSupervisor::start(
+        let supervisor = zdirstat::api::direct::supervisor::DirectSupervisor::start(
             api.clone(),
             root.clone(),
             || Err(std::io::Error::other("unavailable")),
@@ -2281,13 +2740,18 @@ mod tests {
                 std::time::Duration::ZERO,
                 false,
                 std::time::Duration::from_secs(900),
+                None,
             ),
         )
         .await
         .unwrap();
         assert!(result.is_none());
+        let token = api.begin_managed_classification(&root).unwrap();
         super::classify_managed_root(
             root,
+            token,
+            #[cfg(windows)]
+            None,
             None,
             api,
             walk.clone(),
@@ -2309,20 +2773,28 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         std::fs::write(root.join("keep"), b"keep").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         index.commit(&[scan]).unwrap();
         let expected = index.read().unwrap().root_revision(&root).unwrap();
+        #[cfg(windows)]
+        let selected =
+            Some(zdirstat::api::direct::supervisor::SelectedDirectRoot::capture(&root).unwrap());
         std::fs::rename(&root, temp.path().join("offline")).unwrap();
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api =
             zdirstat::api::Api::new(index.clone(), Arc::new(super::ManagedRefresh(walk.clone())))
                 .unwrap();
         let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let token = api.begin_managed_classification(&root).unwrap();
         super::classify_managed_root(
             root.clone(),
+            token,
+            #[cfg(windows)]
+            selected,
             Some((root.clone(), expected)),
             api,
             walk.clone(),
@@ -2345,6 +2817,21 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn configured_root_selection_rejects_ambiguous_or_missing_identity() {
+        let temp = tempfile::tempdir().unwrap();
+        let selected =
+            zdirstat::api::direct::supervisor::SelectedDirectRoot::capture(temp.path()).unwrap();
+        let root = selected.root().to_owned();
+        assert!(super::select_configured_root(&root, &[Some(selected.clone())]).is_some());
+        assert!(
+            super::select_configured_root(&root, &[Some(selected.clone()), Some(selected.clone())])
+                .is_none()
+        );
+        assert!(super::select_configured_root(&root, &[Some(selected), None]).is_none());
+    }
+
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn legacy_index_survives_failed_and_unfenced_direct_generations() {
@@ -2356,7 +2843,7 @@ mod tests {
             },
             time::Duration,
         };
-        use zdirstat::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use zdirstat::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         struct Source {
             state: Arc<AtomicU8>,
             incomplete: zdirstat::index::IndexedEntry,
@@ -2410,6 +2897,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         std::fs::write(root.join("old"), b"old").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
@@ -2441,16 +2929,18 @@ mod tests {
         )
         .unwrap();
         let states = Arc::new(Mutex::new(Vec::<Arc<AtomicU8>>::new()));
-        let supervisor =
-            zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+        let supervisor = zdirstat::api::direct::supervisor::DirectSupervisor::start(
+            api.clone(),
+            root.clone(),
+            {
                 let states = states.clone();
                 let incomplete = incomplete.clone();
                 move || {
                     let state = Arc::new(AtomicU8::new(0));
                     states.lock().unwrap().push(state.clone());
                     let incomplete = incomplete.clone();
-                    direct_mft::spawn_direct_worker(2, move |requests| {
-                        direct_mft::serve_direct_requests(
+                    mft::spawn_direct_worker(2, move |requests| {
+                        mft::serve_direct_requests(
                             &mut Source {
                                 state,
                                 incomplete,
@@ -2461,7 +2951,8 @@ mod tests {
                         Ok(())
                     })
                 }
-            });
+            },
+        );
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let monitor = tokio::spawn({
             let mut stopped = stopped.clone();
@@ -2476,6 +2967,7 @@ mod tests {
                     Duration::from_secs(15),
                     true,
                     Duration::from_secs(900),
+                    None,
                 )
                 .await
             }
@@ -2562,7 +3054,7 @@ mod tests {
                 .sender
                 .startup_status()
                 .continuity,
-            zdirstat::api::direct_mft::DirectContinuity::Fenced
+            zdirstat::api::direct::mft::DirectContinuity::Fenced
         );
         assert!(
             index
@@ -2629,7 +3121,7 @@ mod tests {
         use zdirstat::{
             api::{
                 self,
-                direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
+                direct::mft::{DirectQuery, DirectoryProgress, QueryPage},
             },
             index::{IndexedEntry, Revision},
             scan::Observation,
@@ -2705,11 +3197,11 @@ mod tests {
         .unwrap();
         let valid = Arc::new(AtomicBool::new(false));
         let checks = Arc::new(AtomicUsize::new(0));
-        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, {
+        let (sender, worker) = api::direct::mft::spawn_direct_worker(2, {
             let valid = valid.clone();
             let checks = checks.clone();
             move |requests| {
-                api::direct_mft::serve_direct_requests(&mut Source(valid, checks), requests);
+                api::direct::mft::serve_direct_requests(&mut Source(valid, checks), requests);
                 Ok(())
             }
         })

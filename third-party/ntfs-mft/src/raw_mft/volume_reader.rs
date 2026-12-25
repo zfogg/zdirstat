@@ -55,6 +55,12 @@ pub(crate) struct VolumeReader {
 }
 
 impl VolumeReader {
+    /// Discard bytes retained by this reader without moving its cursor.
+    pub(crate) fn invalidate_cache(&mut self) {
+        self.buf_pos = u64::MAX;
+        self.buf_len = 0;
+    }
+
     /// Create a reader with the requested internal buffer size.
     pub(crate) fn new(
         volume: &Volume,
@@ -311,6 +317,26 @@ impl Seek for VolumeReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalidating_device_cache_preserves_position_and_refills() {
+        let source = std::sync::Arc::new(crate::volume::sparse_fixture::SparseVolumeFixture::new(
+            vec![(0, vec![7; 512])],
+        ));
+        let volume = source.open().unwrap();
+        let mut reader = VolumeReader::new(&volume, 512, buffer_bytes(512)).unwrap();
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        reader.buf[0] = 9;
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [9]);
+        reader.invalidate_cache();
+        assert_eq!(reader.stream_position().unwrap(), 1);
+        reader.seek(SeekFrom::Start(0)).unwrap();
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [7]);
+    }
 
     #[test]
     fn short_refill_before_requested_position_returns_eof() {

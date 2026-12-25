@@ -12,10 +12,11 @@ use std::{
 
 use ntfs_mft::Volume;
 
-use super::{
-    ntfs::MftInspector,
-    ntfs_index::{DirectoryIndex, Namespace, Visit},
-    ntfs_pipeline::{Job, verify_reference},
+use super::super::{
+    FIRST_USER_RECORD, MftInspector,
+    index::{DirectoryIndex, Namespace, Visit},
+    pipeline::{Job, verify_reference},
+    record_number,
 };
 
 struct Task {
@@ -33,7 +34,7 @@ enum Message {
 }
 
 fn interrupted() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "NTFS discovery cancelled")
+    super::interrupted("NTFS discovery cancelled")
 }
 
 fn accept_name(
@@ -58,7 +59,7 @@ fn accept_name(
 /// Run workers with independent verified volume handles. Result and work
 /// queues are bounded; directory jobs are queued only after their parent job
 /// is accepted, so the returned observations remain parent-before-child.
-pub(super) fn discover<F>(
+pub(in crate::scan::ntfs) fn discover<F>(
     root: &Path,
     root_reference: u64,
     volume_id: u64,
@@ -71,7 +72,7 @@ where
 {
     let workers = workers.clamp(1, 16);
     let cancelled = AtomicBool::new(false);
-    let token = super::native::worker_token()?;
+    let token = crate::scan::native::worker_token()?;
     std::thread::scope(|scope| {
         let (messages, received) = mpsc::sync_channel::<Message>(workers * 4);
         let mut senders = Vec::with_capacity(workers);
@@ -82,16 +83,14 @@ where
             let cancelled = &cancelled;
             let token = token.clone();
             scope.spawn(move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    super::native::apply_worker_token(&token)?;
-                    worker(id, tasks, &messages, cancelled, volume_id, open_verified)
-                }));
-                let error = match result {
-                    Ok(Ok(())) => return,
-                    Ok(Err(error)) => error,
-                    Err(_) => io::Error::other("NTFS discovery worker panicked"),
-                };
-                let _ = messages.send(Message::Failed(error));
+                if let Err(error) =
+                    super::catch_worker_panic("NTFS discovery worker panicked", || {
+                        crate::scan::native::apply_worker_token(&token)?;
+                        worker(id, tasks, &messages, cancelled, volume_id, open_verified)
+                    })
+                {
+                    let _ = messages.send(Message::Failed(error));
+                }
             });
         }
         drop(messages);
@@ -183,7 +182,7 @@ where
     let volume = open_verified()?;
     let mft = volume.raw_mft().map_err(io::Error::other)?;
     const BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16 * 1024).unwrap();
-    let mut index = DirectoryIndex::new(super::ntfs_bulk::BufferedSeeker::new(
+    let mut index = DirectoryIndex::new(super::super::bulk::BufferedSeeker::new(
         16 * 1024,
         mft.volume_byte_reader(BUFFER).map_err(io::Error::other)?,
     ))?;
@@ -212,7 +211,7 @@ where
             |child| {
                 let result = (|| {
                     if child.namespace == Namespace::Dos
-                        || child.reference & 0x0000_ffff_ffff_ffff < 24
+                        || record_number(child.reference) < FIRST_USER_RECORD
                     {
                         return Ok(());
                     }
@@ -271,7 +270,12 @@ where
         match result {
             Ok(Visit::Complete) => {}
             Ok(Visit::Stopped) => return Err(interrupted()),
-            Err(error) => return Err(super::ntfs_index::directory_context(task.reference, error)),
+            Err(error) => {
+                return Err(super::super::index::directory_context(
+                    task.reference,
+                    error,
+                ));
+            }
         }
         if !batch.is_empty() {
             messages

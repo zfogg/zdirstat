@@ -45,6 +45,35 @@ fn external_object_event(root: &Path, outside: &Path, volume: u64, id: u128, lin
         .set_info(&format!("{OBJECT_HINT}{volume:x}:{id:x}:{links}"))
 }
 
+// A root reconciliation subsumes other root-reconciliation hints from the
+// same journal poll. Hold it until the poll completes so a scan cannot start
+// on an earlier hint while later records in that poll are still being read.
+fn dispatch_poll_event(
+    root: &Path,
+    event: Event,
+    root_pending: &mut bool,
+    visit: &mut impl FnMut(Event),
+) {
+    if event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        && event.paths.len() == 1
+        && event.paths[0].as_path() == root
+        && event.info().is_none()
+    {
+        *root_pending = true;
+    } else {
+        visit(event);
+    }
+}
+
+fn finish_poll_events(root: &Path, root_pending: bool, visit: &mut impl FnMut(Event)) {
+    if root_pending {
+        visit(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(root.to_owned()),
+        );
+    }
+}
+
 pub(crate) struct JournalWatch {
     journal: Journal,
     device: PathBuf,
@@ -149,7 +178,10 @@ impl Events {
                     )));
                 }
             }
-            return Ok(Self::outside_file_fallback(root, attributes));
+            if reason.contains(Reason::HARD_LINK_CHANGE) {
+                return Ok(Self::outside_file_fallback(root, attributes));
+            }
+            return Ok(None);
         }
         self.translate(reason, id, attributes, path)
     }
@@ -375,6 +407,7 @@ impl JournalWatch {
         excluded: impl Fn(&Path) -> bool,
         mut visit: impl FnMut(Event),
     ) -> io::Result<bool> {
+        let mut root_pending = false;
         for _ in 0..MAX_PAGES {
             let page = self
                 .journal
@@ -408,13 +441,15 @@ impl JournalWatch {
                     &excluded,
                     &|path, id| Self::verified_link_count(path, id, self.root_volume),
                 )? {
-                    visit(event);
+                    dispatch_poll_event(&self.root, event, &mut root_pending, &mut visit);
                 }
             }
             if page.caught_up {
+                finish_poll_events(&self.root, root_pending, &mut visit);
                 return Ok(true);
             }
         }
+        finish_poll_events(&self.root, root_pending, &mut visit);
         Ok(false)
     }
 }
@@ -458,6 +493,90 @@ fn match_root_spelling(root: &Path, mount: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_coalesces_only_plain_root_reconciliations_and_flushes_each_batch() {
+        let root = Path::new(r"C:\scope");
+        let outside = Path::new(r"C:\outside");
+        let child = root.join("child");
+        let root_event = || {
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(root.to_owned())
+        };
+        let mut emitted = Vec::new();
+        let mut pending = false;
+        dispatch_poll_event(root, root_event(), &mut pending, &mut |event| {
+            emitted.push(event)
+        });
+        dispatch_poll_event(root, root_event(), &mut pending, &mut |event| {
+            emitted.push(event)
+        });
+        dispatch_poll_event(
+            root,
+            Event::new(EventKind::Modify(ModifyKind::Any)).add_path(child.clone()),
+            &mut pending,
+            &mut |event| emitted.push(event),
+        );
+        dispatch_poll_event(
+            root,
+            external_object_event(root, outside, 1, 2, 3),
+            &mut pending,
+            &mut |event| emitted.push(event),
+        );
+        finish_poll_events(root, pending, &mut |event| emitted.push(event));
+        assert_eq!(emitted.len(), 3);
+        assert_eq!(emitted[0].paths, vec![child]);
+        assert_eq!(
+            object_hint(&emitted[1]),
+            Some((crate::snapshot::ObjectId { volume: 1, file: 2 }, 3))
+        );
+        assert_eq!(emitted[2].paths, vec![root.to_owned()]);
+        assert_eq!(emitted[2].kind, root_event().kind);
+
+        // A later poll must send another root hint even if the earlier one
+        // has already started a scan.
+        let mut next_pending = false;
+        dispatch_poll_event(root, root_event(), &mut next_pending, &mut |event| {
+            emitted.push(event)
+        });
+        finish_poll_events(root, next_pending, &mut |event| emitted.push(event));
+        assert_eq!(emitted.len(), 4);
+        assert_eq!(emitted[3].paths, vec![root.to_owned()]);
+    }
+
+    #[test]
+    fn poll_root_hint_queues_a_followup_while_a_scan_is_active() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let handle = super::super::RefreshHandle::new(vec![root.clone()]).unwrap();
+        {
+            let mut states = handle.0.roots.lock().unwrap();
+            let state = states.get_mut(&root).unwrap();
+            state.pending.clear();
+            state.active = true;
+        }
+        let mut watch = super::super::RootWatch::new(root.clone());
+        let mut pending = false;
+        for _ in 0..3 {
+            let event = Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(root.clone());
+            dispatch_poll_event(&root, event, &mut pending, &mut |event| {
+                watch.record(event, &handle.0, None);
+            });
+        }
+        assert!(handle.0.roots.lock().unwrap()[&root].pending.is_empty());
+        finish_poll_events(&root, pending, &mut |event| {
+            watch.record(event, &handle.0, None);
+        });
+        let states = handle.0.roots.lock().unwrap();
+        assert!(states[&root].active);
+        assert_eq!(
+            states[&root].pending,
+            std::collections::BTreeSet::from([root.clone()])
+        );
+    }
 
     #[test]
     fn outside_hard_link_event_schedules_the_verified_indexed_alias() {
@@ -729,27 +848,41 @@ mod tests {
         let internal = PathBuf::from(r"C:\state\index.sqlite3");
         let excluded = |path: &Path| path == internal;
         let mut events = Events::default();
+        let fallback = events
+            .translate_scoped(
+                root,
+                Reason::HARD_LINK_CHANGE,
+                1,
+                0,
+                Some(outside.clone()),
+                &excluded,
+                &|_, _| None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.paths, [root.to_owned()]);
+        assert_eq!(
+            fallback.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        );
         for reason in [
-            Reason::HARD_LINK_CHANGE,
             Reason::DATA_OVERWRITE,
+            Reason::FILE_CREATE,
             Reason::FILE_DELETE,
         ] {
-            let fallback = events
-                .translate_scoped(
-                    root,
-                    reason,
-                    1,
-                    0,
-                    Some(outside.clone()),
-                    &excluded,
-                    &|_, _| None,
-                )
-                .unwrap()
-                .unwrap();
-            assert_eq!(fallback.paths, [root.to_owned()]);
-            assert_eq!(
-                fallback.kind,
-                EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            assert!(
+                events
+                    .translate_scoped(
+                        root,
+                        reason,
+                        1,
+                        0,
+                        Some(outside.clone()),
+                        &excluded,
+                        &|_, _| None,
+                    )
+                    .unwrap()
+                    .is_none()
             );
         }
         assert!(
