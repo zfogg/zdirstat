@@ -61,6 +61,70 @@ struct LiveDirectBackend {
     shared: Arc<LiveDirectShared>,
 }
 
+fn retry_direct_stream(error: &zdirstat::api::Error) -> bool {
+    matches!(
+        error,
+        zdirstat::api::Error::DirectResnapshot
+            | zdirstat::api::Error::Disconnected
+            | zdirstat::api::Error::Timeout
+            | zdirstat::api::Error::Transport(_)
+            | zdirstat::api::Error::Response {
+                status: 409 | 429 | 503,
+                ..
+            }
+    )
+}
+
+async fn follow_direct_search(
+    client: &zdirstat::api::Client,
+    root: &Path,
+    shared: &LiveDirectShared,
+) -> Result<(), zdirstat::api::Error> {
+    let mut delay = Duration::from_millis(100);
+    loop {
+        if shared.cancelled.load(Ordering::Acquire) {
+            return Err(zdirstat::api::Error::Cancelled);
+        }
+        let result = zdirstat::api::follow_fresh_direct_pages(
+            client,
+            root,
+            shared.progress.tracker.as_ref(),
+            &mut |page| {
+                if let Ok(mut state) = shared.state.lock() {
+                    if page.is_none() {
+                        shared.invalidation.fetch_add(1, Ordering::Release);
+                    }
+                    shared.progress.active.store(
+                        page.as_ref().is_some_and(|page| !page.finished),
+                        Ordering::Release,
+                    );
+                    state.page = page;
+                    shared.generation.fetch_add(1, Ordering::Release);
+                    shared.ready.notify_all();
+                    std::ops::ControlFlow::Continue(())
+                } else {
+                    std::ops::ControlFlow::Break(())
+                }
+            },
+        )
+        .await;
+        match result {
+            Err(error) if retry_direct_stream(&error) => {}
+            result => return result,
+        }
+        shared.progress.tracker.reset();
+        shared.progress.active.store(true, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + delay;
+        while tokio::time::Instant::now() < deadline {
+            if shared.cancelled.load(Ordering::Acquire) {
+                return Err(zdirstat::api::Error::Cancelled);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        delay = (delay * 2).min(Duration::from_secs(2));
+    }
+}
+
 impl LiveDirectBackend {
     fn start(client: zdirstat::api::Client, root: PathBuf) -> io::Result<Self> {
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -86,28 +150,7 @@ impl LiveDirectBackend {
             .spawn(move || {
                 let result = crate::api_cli::runtime().and_then(|runtime| {
                     runtime
-                        .block_on(zdirstat::api::follow_fresh_direct_pages(
-                            &worker_client,
-                            &root,
-                            worker_shared.progress.tracker.as_ref(),
-                            &mut |page| {
-                                if let Ok(mut state) = worker_shared.state.lock() {
-                                    if page.is_none() {
-                                        worker_shared.invalidation.fetch_add(1, Ordering::Release);
-                                    }
-                                    worker_shared.progress.active.store(
-                                        page.as_ref().is_some_and(|page| !page.finished),
-                                        Ordering::Release,
-                                    );
-                                    state.page = page;
-                                    worker_shared.generation.fetch_add(1, Ordering::Release);
-                                    worker_shared.ready.notify_all();
-                                    std::ops::ControlFlow::Continue(())
-                                } else {
-                                    std::ops::ControlFlow::Break(())
-                                }
-                            },
-                        ))
+                        .block_on(follow_direct_search(&worker_client, &root, &worker_shared))
                         .map_err(io::Error::other)
                 });
                 if let Ok(mut state) = worker_shared.state.lock() {
@@ -747,6 +790,26 @@ fn write_paths(out: &mut impl Write, page: &Page) -> Result<(), FrameError> {
 mod tests {
     use super::*;
     use std::ops::ControlFlow;
+
+    #[test]
+    fn direct_search_retries_transient_stream_failures_only() {
+        use zdirstat::api::Error;
+        assert!(retry_direct_stream(&Error::DirectResnapshot));
+        assert!(retry_direct_stream(&Error::Disconnected));
+        assert!(retry_direct_stream(&Error::Timeout));
+        assert!(retry_direct_stream(&Error::Response {
+            status: 503,
+            code: String::new(),
+            message: String::new()
+        }));
+        assert!(!retry_direct_stream(&Error::Cancelled));
+        assert!(!retry_direct_stream(&Error::DirectUnavailable));
+        assert!(!retry_direct_stream(&Error::Response {
+            status: 403,
+            code: String::new(),
+            message: String::new()
+        }));
+    }
 
     #[test]
     fn refreshed_search_rejects_hits_from_another_root() {
