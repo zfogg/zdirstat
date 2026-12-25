@@ -118,6 +118,11 @@ pub trait Source {
 
 /// The report and map operations shared by stdout and the terminal UI.
 pub trait Backend: Send {
+    /// Optional monotonic change signal for a source that publishes new views.
+    fn changes(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
+
     fn page(
         &self,
         query: &Query,

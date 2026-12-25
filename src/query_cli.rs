@@ -3,6 +3,11 @@ use std::{
     io::{self, Write},
     num::NonZeroU16,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use clap_builder::{
@@ -33,6 +38,171 @@ struct FreshDirectBackend {
     runtime: tokio::runtime::Runtime,
     root: PathBuf,
     instance: String,
+}
+
+#[derive(Default)]
+struct LiveDirectState {
+    page: Option<zdirstat::api::FreshDirectPage>,
+    error: Option<String>,
+}
+
+struct LiveDirectShared {
+    state: Mutex<LiveDirectState>,
+    ready: Condvar,
+    generation: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+}
+
+struct LiveDirectBackend {
+    client: zdirstat::api::Client,
+    runtime: tokio::runtime::Runtime,
+    shared: Arc<LiveDirectShared>,
+}
+
+impl LiveDirectBackend {
+    fn start(client: zdirstat::api::Client, root: PathBuf) -> io::Result<Self> {
+        let shared = Arc::new(LiveDirectShared {
+            state: Mutex::new(LiveDirectState::default()),
+            ready: Condvar::new(),
+            generation: Arc::new(AtomicU64::new(0)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
+        let runtime = crate::api_cli::runtime()?;
+        let worker_shared = shared.clone();
+        let worker_client = client.clone();
+        std::thread::Builder::new()
+            .name("zdirstat-direct-search".into())
+            .spawn(move || {
+                let progress = zdirstat::loading::LoadingTracker::with_cancellation(
+                    zdirstat::loading::LoadingKind::RemoteIndex,
+                    worker_shared.cancelled.clone(),
+                );
+                let result = crate::api_cli::runtime().and_then(|runtime| {
+                    runtime
+                        .block_on(zdirstat::api::follow_fresh_direct_pages(
+                            &worker_client,
+                            &root,
+                            &progress,
+                            &mut |page| {
+                                if let Ok(mut state) = worker_shared.state.lock() {
+                                    state.page = page;
+                                    worker_shared.generation.fetch_add(1, Ordering::Release);
+                                    worker_shared.ready.notify_all();
+                                    std::ops::ControlFlow::Continue(())
+                                } else {
+                                    std::ops::ControlFlow::Break(())
+                                }
+                            },
+                        ))
+                        .map_err(io::Error::other)
+                });
+                if let Ok(mut state) = worker_shared.state.lock() {
+                    state.page = None;
+                    if !worker_shared.cancelled.load(Ordering::Acquire) {
+                        state.error = Some(result.err().map_or_else(
+                            || "direct refresh ended".into(),
+                            |error| error.to_string(),
+                        ));
+                    }
+                    worker_shared.generation.fetch_add(1, Ordering::Release);
+                    worker_shared.ready.notify_all();
+                }
+            })?;
+        Ok(Self {
+            client,
+            runtime,
+            shared,
+        })
+    }
+
+    fn publication(
+        &self,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(zdirstat::api::FreshDirectPage, u64), query::Error> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| query::Error::Source("direct preview unavailable".into()))?;
+        loop {
+            if cancel() || self.shared.cancelled.load(Ordering::Acquire) {
+                return Err(query::Error::Cancelled);
+            }
+            if let Some(error) = &state.error {
+                return Err(query::Error::Source(error.clone().into()));
+            }
+            if let Some(page) = &state.page {
+                return Ok((page.clone(), self.shared.generation.load(Ordering::Acquire)));
+            }
+            state = self
+                .shared
+                .ready
+                .wait_timeout(state, Duration::from_millis(50))
+                .map_err(|_| query::Error::Source("direct preview unavailable".into()))?
+                .0;
+        }
+    }
+
+    fn verify(
+        &self,
+        page: &zdirstat::api::FreshDirectPage,
+        generation: u64,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), query::Error> {
+        if cancel() || self.shared.cancelled.load(Ordering::Acquire) {
+            return Err(query::Error::Cancelled);
+        }
+        self.runtime
+            .block_on(
+                self.client
+                    .verify_direct_mft_root(&page.root, &page.instance),
+            )
+            .map_err(|error| query::Error::Source(Box::new(error)))?;
+        if self.shared.generation.load(Ordering::Acquire) != generation {
+            return Err(query::Error::Restart);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LiveDirectBackend {
+    fn drop(&mut self) {
+        self.shared.cancelled.store(true, Ordering::Release);
+        self.shared.ready.notify_all();
+    }
+}
+
+impl Backend for LiveDirectBackend {
+    fn changes(&self) -> Option<Arc<AtomicU64>> {
+        Some(self.shared.generation.clone())
+    }
+
+    fn page(
+        &self,
+        query: &Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Page, query::Error> {
+        let (page, generation) = self.publication(cancel)?;
+        self.verify(&page, generation, cancel)?;
+        let result = query::Preview(page.handle.clone()).page(query, limit, cursor, cancel)?;
+        self.verify(&page, generation, cancel)?;
+        Ok(result)
+    }
+
+    fn jump(
+        &self,
+        hit: &Hit,
+        revision: zdirstat::index::Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<zdirstat::snapshot::Snapshot, query::Error> {
+        let (page, generation) = self.publication(cancel)?;
+        self.verify(&page, generation, cancel)?;
+        let result = query::Preview(page.handle.clone()).jump(hit, revision, cancel)?;
+        self.verify(&page, generation, cancel)?;
+        Ok(result)
+    }
 }
 
 impl FreshDirectBackend {
@@ -81,6 +251,10 @@ impl Backend for FreshDirectBackend {
 }
 
 impl Backend for RefreshedRootBackend {
+    fn changes(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        self.inner.changes()
+    }
+
     fn page(
         &self,
         query: &Query,
@@ -251,28 +425,34 @@ pub fn run(
                     && crate::api_cli::direct_service_supports(client, &canonical))
             {
                 if interactive {
-                    return Err("interactive direct-MFT search refresh is not yet supported".into());
+                    direct_backend = Some(Box::new(LiveDirectBackend::start(
+                        client.clone(),
+                        canonical,
+                    )?));
+                    None
+                } else {
+                    let (progress, animation) =
+                        crate::api_cli::loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
+                    let runtime = crate::api_cli::runtime()?;
+                    let publication =
+                        runtime.block_on(zdirstat::api::stream_fresh_direct_pages(
+                            client,
+                            &canonical,
+                            progress.as_ref(),
+                            &mut |_| std::ops::ControlFlow::Continue(()),
+                        ))?;
+                    zdirstat::loading::LoadingReporter::finish(progress.as_ref());
+                    drop(animation);
+                    let root = publication.root.clone();
+                    direct_backend = Some(Box::new(FreshDirectBackend {
+                        inner: query::Preview(publication.handle),
+                        client: client.clone(),
+                        runtime,
+                        root: root.clone(),
+                        instance: publication.instance,
+                    }));
+                    Some(root)
                 }
-                let (progress, animation) =
-                    crate::api_cli::loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
-                let runtime = crate::api_cli::runtime()?;
-                let publication = runtime.block_on(zdirstat::api::stream_fresh_direct_pages(
-                    client,
-                    &canonical,
-                    progress.as_ref(),
-                    &mut |_| std::ops::ControlFlow::Continue(()),
-                ))?;
-                zdirstat::loading::LoadingReporter::finish(progress.as_ref());
-                drop(animation);
-                let root = publication.root.clone();
-                direct_backend = Some(Box::new(FreshDirectBackend {
-                    inner: query::Preview(publication.handle),
-                    client: client.clone(),
-                    runtime,
-                    root: root.clone(),
-                    instance: publication.instance,
-                }));
-                Some(root)
             } else {
                 Some(crate::api_cli::refresh_server_search(
                     config.as_ref().expect("managed configuration"),
