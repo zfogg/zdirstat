@@ -11301,7 +11301,7 @@ mod tests {
         );
         #[cfg(not(windows))]
         let watch = std::sync::Arc::new(
-            super::super::direct_changes::ContinuousHints::open(&root).unwrap(),
+            super::super::direct_changes::ContinuousHints::open_synthetic_test(&root).unwrap(),
         );
         let (signal, initial, _) = watch.begin_batch().unwrap();
         let baseline = std::rc::Rc::new(Cell::new(initial));

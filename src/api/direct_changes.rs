@@ -181,7 +181,7 @@ impl PendingChanges {
 pub(super) struct ContinuousHints {
     #[cfg(windows)]
     _journal: Option<JournalHints>,
-    _watch: Mutex<ProvisionalChangeWatch>,
+    _watch: Mutex<Option<ProvisionalChangeWatch>>,
     signal: ProvisionalChangeSignal,
     pending: Arc<PendingChanges>,
 }
@@ -202,7 +202,23 @@ impl ContinuousHints {
         Ok(Self {
             #[cfg(windows)]
             _journal: journal,
-            _watch: Mutex::new(watch),
+            _watch: Mutex::new(Some(watch)),
+            signal,
+            pending,
+        })
+    }
+
+    /// Exercise synthetic event delivery on non-Windows hosts without live OS
+    /// watcher startup noise (such as macOS FSEvents reporting tempdir setup).
+    #[cfg(all(test, not(windows)))]
+    pub(super) fn open_synthetic_test(root: &Path) -> io::Result<Self> {
+        let pending = Arc::new(PendingChanges::new(root));
+        let signal = ProvisionalChangeSignal(Arc::new(ProvisionalChangeState::new(
+            None,
+            Some(pending.clone()),
+        )));
+        Ok(Self {
+            _watch: Mutex::new(None),
             signal,
             pending,
         })
@@ -219,7 +235,7 @@ impl ContinuousHints {
         let signal = watch.signal();
         Ok(Self {
             _journal: None,
-            _watch: Mutex::new(watch),
+            _watch: Mutex::new(Some(watch)),
             signal,
             pending,
         })
