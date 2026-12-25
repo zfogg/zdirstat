@@ -5966,7 +5966,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
     async fn direct_root_reports_startup_progress_without_waiting_for_pages() {
-        use crate::api::direct::mft::{self, DirectStartupPhase};
+        use crate::api::direct::{self, mft::DirectStartupPhase};
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = mount.join("sample");
         let temp = tempfile::tempdir().unwrap();
@@ -6027,7 +6027,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
     async fn direct_loading_reports_progress_and_finishes_when_fixture_is_ready() {
-        use crate::api::direct::mft::{self, Checkpoint};
+        use crate::api::direct::{self, mft::Checkpoint};
         use crate::loading::{LoadingKind, LoadingSource, LoadingTracker};
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = mount.join("sample");

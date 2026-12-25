@@ -1242,9 +1242,12 @@ mod tests {
     fn snapshot_free_view_attributes_real_ntfs_image_hardlinks() {
         use crate::api::{
             self, Refresh, RefreshReply,
-            direct::mft::{
-                self, Checkpoint, DirectoryNode, Guarded, MemoryFrontier, QuerySession, Raw,
-                VerifiedObservation, WithMetadata,
+            direct::{
+                self,
+                mft::{
+                    Checkpoint, DirectoryNode, Guarded, MemoryFrontier, QuerySession, Raw,
+                    VerifiedObservation, WithMetadata,
+                },
             },
             source::{DirectMftPageSource, IncrementalDirectorySource},
         };

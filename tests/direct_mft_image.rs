@@ -6,7 +6,7 @@ use std::{cell::Cell, ops::ControlFlow, path::Path};
 use zdirstat::{
     api::direct::mft::{Checkpoint, DirectContinuity, Guarded, Raw, children},
     scan::{
-        direct::mft::{RecordSource, read_reference},
+        direct_mft::{RecordSource, read_reference},
         ntfs::index::DirectoryIndex,
     },
 };
