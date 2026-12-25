@@ -22,8 +22,8 @@ pub(in crate::index) use journal::{
 };
 use lookup::descendants_range;
 pub(in crate::index) use lookup::{
-    PathResolver, by_id, by_path, children, entry_name, join_native, root_id_for, root_revision,
-    subtree,
+    PathResolver, by_id, by_id_with, by_path, children, entry_name, join_native, root_id_for,
+    root_revision, subtree,
 };
 
 use crate::index::{

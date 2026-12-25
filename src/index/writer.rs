@@ -1429,6 +1429,7 @@ impl<'a> Writer<'a> {
             != 0
         {}
         let mut after = 0_i64;
+        let mut resolver = super::storage::PathResolver::default();
         loop {
             let page = PageCommitSubtree::builder()
                 .root(&self.root.0)
@@ -1445,7 +1446,7 @@ impl<'a> Writer<'a> {
                     u64::try_from(item.entry)
                         .map_err(|_| Error::Invalid("invalid subtree entry ID"))?,
                 );
-                let record = by_id(self.db, &self.root, id)?
+                let record = by_id_with(self.db, &self.root, id, &mut resolver)?
                     .ok_or(Error::Invalid("indexed subtree entry is missing"))?;
                 visit(self, record)?;
             }

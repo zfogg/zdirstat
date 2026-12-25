@@ -205,7 +205,15 @@ pub(in crate::index) fn by_id(
     root: &NativePath,
     id: EntryId,
 ) -> Result<Option<Record>, Error> {
-    let mut resolver = PathResolver::default();
+    by_id_with(connection, root, id, &mut PathResolver::default())
+}
+
+pub(in crate::index) fn by_id_with(
+    connection: &Connection,
+    root: &NativePath,
+    id: EntryId,
+    resolver: &mut PathResolver,
+) -> Result<Option<Record>, Error> {
     FindEntryById::builder()
         .root(&root.0)
         .id(id.0 as i64)
