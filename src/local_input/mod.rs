@@ -241,6 +241,23 @@ impl ScanProgress {
                 .update(progress.kind, progress.completed, progress.total);
         }
     }
+
+    pub(super) fn saving_index(&self) {
+        self.tracker.update(
+            zdirstat::loading::LoadingKind::SavingIndex,
+            self.counts.files().completed,
+            None,
+        );
+    }
+
+    pub(super) fn loading_index(&self, completed: u64, total: Option<u64>) {
+        self.tracker
+            .update(zdirstat::loading::LoadingKind::LocalIndex, completed, total);
+    }
+
+    pub(super) fn advance_loading(&self, count: u64) {
+        self.tracker.advance(count);
+    }
 }
 
 impl Drop for ScanProgress {
@@ -391,6 +408,22 @@ mod windows_security;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_refresh_progress_switches_from_saving_to_loading() {
+        use zdirstat::loading::{LoadingKind, LoadingSource};
+        let mut progress = ScanProgress::new(false, false);
+        progress.observe(&ScanEvent::FileFound);
+        progress.saving_index();
+        assert_eq!(progress.tracker.progress().kind, LoadingKind::SavingIndex);
+        progress.loading_index(0, Some(3));
+        progress.advance_loading(2);
+        let loading = progress.tracker.progress();
+        assert_eq!(
+            (loading.kind, loading.completed, loading.total),
+            (LoadingKind::LocalIndex, 2, Some(3))
+        );
+    }
 
     #[cfg(not(windows))]
     #[test]

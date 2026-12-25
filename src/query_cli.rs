@@ -3,6 +3,11 @@ use std::{
     io::{self, Write},
     num::NonZeroU16,
     path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use clap_builder::{
@@ -19,6 +24,378 @@ use zdirstat::{
 };
 
 use crate::config_cli;
+
+/// Do not expose entries from an overlapping root that was not refreshed.
+struct RefreshedRootBackend {
+    inner: Box<dyn Backend>,
+    root: PathBuf,
+}
+
+/// Fence the private fresh preview against the direct service generation.
+struct FreshDirectBackend {
+    inner: query::Preview,
+    client: zdirstat::api::Client,
+    runtime: tokio::runtime::Runtime,
+    root: PathBuf,
+    instance: String,
+}
+
+#[derive(Default)]
+struct LiveDirectState {
+    page: Option<zdirstat::api::FreshDirectPage>,
+    error: Option<String>,
+}
+
+struct LiveDirectShared {
+    state: Mutex<LiveDirectState>,
+    ready: Condvar,
+    generation: Arc<AtomicU64>,
+    invalidation: Arc<AtomicU64>,
+    cancelled: Arc<AtomicBool>,
+    progress: query::LiveProgress,
+}
+
+struct LiveDirectBackend {
+    client: zdirstat::api::Client,
+    runtime: tokio::runtime::Runtime,
+    shared: Arc<LiveDirectShared>,
+}
+
+fn retry_direct_stream(error: &zdirstat::api::Error) -> bool {
+    matches!(
+        error,
+        zdirstat::api::Error::DirectResnapshot
+            | zdirstat::api::Error::Disconnected
+            | zdirstat::api::Error::Timeout
+            | zdirstat::api::Error::Transport(_)
+            | zdirstat::api::Error::Response {
+                status: 409 | 429 | 503,
+                ..
+            }
+    )
+}
+
+async fn follow_direct_search(
+    client: &zdirstat::api::Client,
+    root: &Path,
+    shared: &LiveDirectShared,
+) -> Result<(), zdirstat::api::Error> {
+    let mut delay = Duration::from_millis(100);
+    loop {
+        if shared.cancelled.load(Ordering::Acquire) {
+            return Err(zdirstat::api::Error::Cancelled);
+        }
+        let result = zdirstat::api::follow_fresh_direct_pages(
+            client,
+            root,
+            shared.progress.tracker.as_ref(),
+            &mut |page| {
+                if let Ok(mut state) = shared.state.lock() {
+                    if page.is_none() {
+                        shared.invalidation.fetch_add(1, Ordering::Release);
+                    }
+                    shared.progress.active.store(
+                        page.as_ref().is_some_and(|page| !page.finished),
+                        Ordering::Release,
+                    );
+                    state.page = page;
+                    shared.generation.fetch_add(1, Ordering::Release);
+                    shared.ready.notify_all();
+                    std::ops::ControlFlow::Continue(())
+                } else {
+                    std::ops::ControlFlow::Break(())
+                }
+            },
+        )
+        .await;
+        match result {
+            Err(error) if retry_direct_stream(&error) => {}
+            result => return result,
+        }
+        shared.progress.tracker.reset();
+        shared.progress.active.store(true, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + delay;
+        while tokio::time::Instant::now() < deadline {
+            if shared.cancelled.load(Ordering::Acquire) {
+                return Err(zdirstat::api::Error::Cancelled);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        delay = (delay * 2).min(Duration::from_secs(2));
+    }
+}
+
+impl LiveDirectBackend {
+    fn start(client: zdirstat::api::Client, root: PathBuf) -> io::Result<Self> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(LiveDirectShared {
+            state: Mutex::new(LiveDirectState::default()),
+            ready: Condvar::new(),
+            generation: Arc::new(AtomicU64::new(0)),
+            invalidation: Arc::new(AtomicU64::new(0)),
+            cancelled: cancelled.clone(),
+            progress: query::LiveProgress {
+                tracker: Arc::new(zdirstat::loading::LoadingTracker::with_cancellation(
+                    zdirstat::loading::LoadingKind::RemoteIndex,
+                    cancelled,
+                )),
+                active: Arc::new(AtomicBool::new(true)),
+            },
+        });
+        let runtime = crate::api_cli::runtime()?;
+        let worker_shared = shared.clone();
+        let worker_client = client.clone();
+        std::thread::Builder::new()
+            .name("zdirstat-direct-search".into())
+            .spawn(move || {
+                let result = crate::api_cli::runtime().and_then(|runtime| {
+                    runtime
+                        .block_on(follow_direct_search(&worker_client, &root, &worker_shared))
+                        .map_err(io::Error::other)
+                });
+                if let Ok(mut state) = worker_shared.state.lock() {
+                    worker_shared
+                        .progress
+                        .active
+                        .store(false, Ordering::Release);
+                    state.page = None;
+                    worker_shared.invalidation.fetch_add(1, Ordering::Release);
+                    if !worker_shared.cancelled.load(Ordering::Acquire) {
+                        state.error = Some(result.err().map_or_else(
+                            || "direct refresh ended".into(),
+                            |error| error.to_string(),
+                        ));
+                    }
+                    worker_shared.generation.fetch_add(1, Ordering::Release);
+                    worker_shared.ready.notify_all();
+                }
+            })?;
+        Ok(Self {
+            client,
+            runtime,
+            shared,
+        })
+    }
+
+    fn publication(
+        &self,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(zdirstat::api::FreshDirectPage, u64), query::Error> {
+        let mut state = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| query::Error::Source("direct preview unavailable".into()))?;
+        loop {
+            if cancel() || self.shared.cancelled.load(Ordering::Acquire) {
+                return Err(query::Error::Cancelled);
+            }
+            if let Some(error) = &state.error {
+                return Err(query::Error::Source(error.clone().into()));
+            }
+            if let Some(page) = &state.page {
+                return Ok((
+                    page.clone(),
+                    self.shared.invalidation.load(Ordering::Acquire),
+                ));
+            }
+            state = self
+                .shared
+                .ready
+                .wait_timeout(state, Duration::from_millis(50))
+                .map_err(|_| query::Error::Source("direct preview unavailable".into()))?
+                .0;
+        }
+    }
+
+    fn verify(
+        &self,
+        page: &zdirstat::api::FreshDirectPage,
+        generation: u64,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(), query::Error> {
+        if cancel() || self.shared.cancelled.load(Ordering::Acquire) {
+            return Err(query::Error::Cancelled);
+        }
+        self.runtime
+            .block_on(
+                self.client
+                    .verify_direct_mft_root(&page.root, &page.instance),
+            )
+            .map_err(|error| query::Error::Source(Box::new(error)))?;
+        if self.shared.invalidation.load(Ordering::Acquire) != generation {
+            return Err(query::Error::Restart);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for LiveDirectBackend {
+    fn drop(&mut self) {
+        self.shared.cancelled.store(true, Ordering::Release);
+        self.shared.ready.notify_all();
+    }
+}
+
+impl Backend for LiveDirectBackend {
+    fn changes(&self) -> Option<Arc<AtomicU64>> {
+        Some(self.shared.generation.clone())
+    }
+
+    fn invalidations(&self) -> Option<Arc<AtomicU64>> {
+        Some(self.shared.invalidation.clone())
+    }
+
+    fn live_progress(&self) -> Option<query::LiveProgress> {
+        Some(self.shared.progress.clone())
+    }
+
+    fn live_snapshot(
+        &self,
+        root: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(zdirstat::index::Revision, zdirstat::snapshot::Snapshot), query::Error> {
+        let (page, epoch) = self.publication(cancel)?;
+        if dunce::simplified(root) != dunce::simplified(&page.root) {
+            return Err(query::Error::Unindexed(root.to_owned()));
+        }
+        self.verify(&page, epoch, cancel)?;
+        let result = query::Preview(page.handle.clone()).live_snapshot(root, cancel)?;
+        self.verify(&page, epoch, cancel)?;
+        Ok(result)
+    }
+
+    fn page(
+        &self,
+        query: &Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Page, query::Error> {
+        let (page, generation) = self.publication(cancel)?;
+        self.verify(&page, generation, cancel)?;
+        let result = query::Preview(page.handle.clone()).page(query, limit, cursor, cancel)?;
+        self.verify(&page, generation, cancel)?;
+        Ok(result)
+    }
+
+    fn jump(
+        &self,
+        hit: &Hit,
+        revision: zdirstat::index::Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<zdirstat::snapshot::Snapshot, query::Error> {
+        let (page, generation) = self.publication(cancel)?;
+        self.verify(&page, generation, cancel)?;
+        let result = query::Preview(page.handle.clone()).jump(hit, revision, cancel)?;
+        self.verify(&page, generation, cancel)?;
+        Ok(result)
+    }
+}
+
+impl FreshDirectBackend {
+    fn verify(&self, cancel: &dyn Fn() -> bool) -> Result<(), query::Error> {
+        if cancel() {
+            return Err(query::Error::Cancelled);
+        }
+        self.runtime
+            .block_on(
+                self.client
+                    .verify_direct_mft_root(&self.root, &self.instance),
+            )
+            .map_err(|error| query::Error::Source(Box::new(error)))?;
+        if cancel() {
+            return Err(query::Error::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+impl Backend for FreshDirectBackend {
+    fn page(
+        &self,
+        query: &Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Page, query::Error> {
+        self.verify(cancel)?;
+        let result = self.inner.page(query, limit, cursor, cancel)?;
+        self.verify(cancel)?;
+        Ok(result)
+    }
+
+    fn jump(
+        &self,
+        hit: &Hit,
+        revision: zdirstat::index::Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<zdirstat::snapshot::Snapshot, query::Error> {
+        self.verify(cancel)?;
+        let result = self.inner.jump(hit, revision, cancel)?;
+        self.verify(cancel)?;
+        Ok(result)
+    }
+}
+
+impl Backend for RefreshedRootBackend {
+    fn changes(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        self.inner.changes()
+    }
+
+    fn invalidations(&self) -> Option<Arc<AtomicU64>> {
+        self.inner.invalidations()
+    }
+
+    fn live_progress(&self) -> Option<query::LiveProgress> {
+        self.inner.live_progress()
+    }
+
+    fn live_snapshot(
+        &self,
+        root: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(zdirstat::index::Revision, zdirstat::snapshot::Snapshot), query::Error> {
+        if dunce::simplified(root) != dunce::simplified(&self.root) {
+            return Err(query::Error::Unindexed(root.to_owned()));
+        }
+        self.inner.live_snapshot(root, cancel)
+    }
+
+    fn page(
+        &self,
+        query: &Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Page, query::Error> {
+        let page = self.inner.page(query, limit, cursor, cancel)?;
+        if page
+            .hits
+            .iter()
+            .any(|hit| dunce::simplified(&hit.root) != dunce::simplified(&self.root))
+        {
+            return Err(query::Error::Source(
+                "search selected an overlapping index root that was not refreshed".into(),
+            ));
+        }
+        Ok(page)
+    }
+
+    fn jump(
+        &self,
+        hit: &Hit,
+        revision: zdirstat::index::Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<zdirstat::snapshot::Snapshot, query::Error> {
+        if dunce::simplified(&hit.root) != dunce::simplified(&self.root) {
+            return Err(query::Error::Source(
+                "search selected an overlapping index root that was not refreshed".into(),
+            ));
+        }
+        self.inner.jump(hit, revision, cancel)
+    }
+}
 
 pub fn args() -> [Arg; 7] {
     [
@@ -93,7 +470,7 @@ pub fn run(
         .map(String::as_str)
         .collect::<Vec<_>>()
         .join(" ");
-    let query = Query {
+    let mut query = Query {
         view,
         text: args
             .get_one::<OsString>("query")
@@ -116,17 +493,12 @@ pub fn run(
     if explicit == Some(false) {
         return Err("indexed search cannot run with --indexed=false".into());
     }
+    if args.get_flag("refresh-index") && explicit != Some(true) {
+        return Err("--refresh-index requires --indexed=true".into());
+    }
     let local_existing = explicit == Some(true)
         && args.get_one::<String>("server").is_none()
-        && args.get_one::<String>("endpoint").is_none()
-        && (args.get_one::<PathBuf>("index-file").is_some()
-            || !config_cli::startup(args).is_ok_and(|config| {
-                let scope = query
-                    .scope
-                    .clone()
-                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                crate::api_cli::service_is_live(&config, args, &scope)
-            }));
+        && args.get_one::<String>("endpoint").is_none();
     let default_database = if local_existing && args.get_one::<PathBuf>("index-file").is_none() {
         Some(crate::api_cli::local_database(args)?)
     } else {
@@ -142,14 +514,91 @@ pub fn run(
         .is_none()
         .then(|| crate::api_cli::client(config.as_ref().expect("managed configuration"), args))
         .transpose()?;
-    let backend: Box<dyn Backend> = if let Some(database) = database {
+    let mut direct_backend: Option<Box<dyn Backend>> = None;
+    let mut provisional_direct = false;
+    let refreshed_root = if args.get_flag("refresh-index") {
+        let requested = match &query.scope {
+            Some(scope) => scope.clone(),
+            None => std::env::current_dir()?,
+        };
+        // A refresh applies to one root. An unscoped search must not mix
+        // other roots' older committed entries into the refreshed results.
+        if query.scope.is_none() {
+            query.scope = Some(requested.clone());
+        }
+        if let Some(client) = &client {
+            let canonical = dunce::canonicalize(&requested).unwrap_or_else(|_| requested.clone());
+            if crate::api_cli::direct_service_supports(client, &requested)
+                || (canonical != requested
+                    && crate::api_cli::direct_service_supports(client, &canonical))
+            {
+                if interactive {
+                    provisional_direct = true;
+                    direct_backend = Some(Box::new(LiveDirectBackend::start(
+                        client.clone(),
+                        canonical,
+                    )?));
+                    None
+                } else {
+                    let (progress, animation) =
+                        crate::api_cli::loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
+                    let runtime = crate::api_cli::runtime()?;
+                    let publication =
+                        runtime.block_on(zdirstat::api::stream_fresh_direct_pages(
+                            client,
+                            &canonical,
+                            progress.as_ref(),
+                            &mut |_| std::ops::ControlFlow::Continue(()),
+                        ))?;
+                    zdirstat::loading::LoadingReporter::finish(progress.as_ref());
+                    drop(animation);
+                    let root = publication.root.clone();
+                    direct_backend = Some(Box::new(FreshDirectBackend {
+                        inner: query::Preview(publication.handle),
+                        client: client.clone(),
+                        runtime,
+                        root: root.clone(),
+                        instance: publication.instance,
+                    }));
+                    Some(root)
+                }
+            } else {
+                Some(crate::api_cli::refresh_server_search(
+                    config.as_ref().expect("managed configuration"),
+                    args,
+                    &requested,
+                )?)
+            }
+        } else {
+            crate::api_cli::refresh_local_search(args, &requested)?;
+            Some(crate::local_input::resolve_directory(&requested)?)
+        }
+    } else {
+        None
+    };
+    let backend: Box<dyn Backend> = if let Some(direct) = direct_backend {
+        direct
+    } else if let Some(database) = database {
         Box::new(query::Local(database.clone()))
+    } else if interactive && explicit == Some(true) {
+        tui::managed_existing_paged_search(client.clone().expect("managed client"))?
     } else if interactive {
         tui::managed_paged_search(client.clone().expect("managed client"))?
+    } else if explicit == Some(true) {
+        Box::new(query::Managed::existing(
+            client.clone().expect("managed client"),
+        )?)
     } else {
         Box::new(query::Managed::new(
             client.clone().expect("managed client"),
         )?)
+    };
+    let backend: Box<dyn Backend> = match refreshed_root {
+        Some(root) => Box::new(RefreshedRootBackend {
+            inner: backend,
+            root,
+        }),
+        None => backend,
     };
     if interactive {
         let vim = config
@@ -164,7 +613,7 @@ pub fn run(
             map_options,
             palette,
             vim,
-            client,
+            if provisional_direct { None } else { client },
             fps,
         );
     }
@@ -335,4 +784,65 @@ fn write_paths(out: &mut impl Write, page: &Page) -> Result<(), FrameError> {
         out.write_all(b"\0")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ops::ControlFlow;
+
+    #[test]
+    fn direct_search_retries_transient_stream_failures_only() {
+        use zdirstat::api::Error;
+        assert!(retry_direct_stream(&Error::DirectResnapshot));
+        assert!(retry_direct_stream(&Error::Disconnected));
+        assert!(retry_direct_stream(&Error::Timeout));
+        assert!(retry_direct_stream(&Error::Response {
+            status: 503,
+            code: String::new(),
+            message: String::new()
+        }));
+        assert!(!retry_direct_stream(&Error::Cancelled));
+        assert!(!retry_direct_stream(&Error::DirectUnavailable));
+        assert!(!retry_direct_stream(&Error::Response {
+            status: 403,
+            code: String::new(),
+            message: String::new()
+        }));
+    }
+
+    #[test]
+    fn refreshed_search_rejects_hits_from_another_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("entry"), b"data").unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = zdirstat::index::Index::open(&database).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[update]).unwrap();
+        let query = Query {
+            view: View::List,
+            text: OsString::new(),
+            scope: Some(root.clone()),
+            metric: zdirstat::snapshot::ByteMetric::Apparent,
+            filters: Filters::default(),
+        };
+        let accepted = RefreshedRootBackend {
+            inner: Box::new(query::Local(database.clone())),
+            root: root.clone(),
+        };
+        let page = accepted.page(&query, 50, None, &|| false).unwrap();
+        assert!(!page.hits.is_empty());
+        let rejected = RefreshedRootBackend {
+            inner: Box::new(query::Local(database)),
+            root: root.join("other"),
+        };
+        assert!(rejected.page(&query, 50, None, &|| false).is_err());
+        assert!(
+            rejected
+                .jump(&page.hits[0], page.revision, &|| false)
+                .is_err()
+        );
+    }
 }

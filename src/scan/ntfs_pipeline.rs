@@ -122,6 +122,8 @@ pub(super) fn run_scoped_batched<R: Read + Seek, F: Fn() -> io::Result<Volume> +
         open_verified,
         publish,
         || Ok(()),
+        #[cfg(windows)]
+        |observation| ntfs_provider::verify_windows_file_freshness(volume, observation),
     )
 }
 
@@ -140,6 +142,7 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     open_verified: &F,
     mut publish: impl FnMut(Event<ScanOutput>) -> std::ops::ControlFlow<()>,
     before_records: impl FnOnce() -> io::Result<()>,
+    #[cfg(windows)] mut verify_native: impl FnMut(&Observation) -> io::Result<()>,
 ) -> io::Result<()> {
     drop(index);
     let mut jobs = super::ntfs_parallel_discovery::discover(
@@ -153,6 +156,8 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     before_records()?;
     let mut observations: Vec<Option<ScanOutput>> =
         std::iter::repeat_with(|| None).take(jobs.len()).collect();
+    #[cfg(windows)]
+    let mut needs_native = vec![false; jobs.len()];
     let mut ordered = Vec::new();
     ordered
         .try_reserve_exact(jobs.len())
@@ -253,6 +258,10 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
                         Some(ScanOutput::Vanished(std::mem::take(&mut job.path), error));
                     continue;
                 }
+                #[cfg(windows)]
+                {
+                    needs_native[position] = !entry.is_directory;
+                }
                 observations[position] =
                     Some(ScanOutput::Observation(ntfs_provider::observation_owned(
                         std::mem::take(&mut job.path),
@@ -272,6 +281,19 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     // verified parent. Keep the directory issue and suppress its subtree;
     // the caller retains prior entries under partial coverage.
     suppress_changed_subtrees(&jobs, &mut observations)?;
+    #[cfg(windows)]
+    verify_scoped_observations(
+        &observations,
+        &needs_native,
+        &mut verify_native,
+        &mut || {
+            if publish(Event::Processed(ScanOutput::Progress)).is_break() {
+                Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"))
+            } else {
+                Ok(())
+            }
+        },
+    )?;
     for observation in &observations {
         let Some(observation) = observation.as_ref() else {
             continue;
@@ -288,6 +310,30 @@ fn run_scoped_batched_with<R: Read + Seek, F: Fn() -> io::Result<Volume> + Sync>
     for observation in observations.into_iter().flatten() {
         if publish(Event::Processed(observation)).is_break() {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+    }
+    Ok(())
+}
+
+/// Only recheck records whose selected parent chain survived verification.
+#[cfg(any(windows, test))]
+fn verify_scoped_observations(
+    observations: &[Option<ScanOutput>],
+    needs_native: &[bool],
+    verify: &mut impl FnMut(&Observation) -> io::Result<()>,
+    progress: &mut impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    if observations.len() != needs_native.len() {
+        return Err(io::Error::other(
+            "NTFS observation verification plan changed",
+        ));
+    }
+    for (position, (observation, needed)) in observations.iter().zip(needs_native).enumerate() {
+        if position % 256 == 0 {
+            progress()?;
+        }
+        if *needed && let Some(ScanOutput::Observation(observation)) = observation {
+            verify(observation)?;
         }
     }
     Ok(())
@@ -688,6 +734,70 @@ mod suppression_tests {
             output[3].as_ref(),
             Some(ScanOutput::Observation(_))
         ));
+        let mut verified = Vec::new();
+        verify_scoped_observations(
+            &output,
+            &[true, true, true, true],
+            &mut |entry| {
+                verified.push(entry.path.clone());
+                Ok(())
+            },
+            &mut || Ok(()),
+        )
+        .unwrap();
+        assert_eq!(verified, [PathBuf::from("root/keep")]);
+        assert!(
+            verify_scoped_observations(&output, &[true], &mut |_| Ok(()), &mut || Ok(())).is_err()
+        );
+        assert!(
+            verify_scoped_observations(
+                &output,
+                &[true, true, true, true],
+                &mut |_| { Err(io::Error::other("live metadata changed")) },
+                &mut || Ok(())
+            )
+            .is_err()
+        );
+        let mut checked = false;
+        let error = verify_scoped_observations(
+            &output,
+            &[true, true, true, true],
+            &mut |_| {
+                checked = true;
+                Ok(())
+            },
+            &mut || Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled")),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!checked);
+    }
+
+    #[test]
+    fn scoped_native_verification_checks_cancellation_between_batches() {
+        let output: Vec<_> = (0..300).map(|_| observed("root/file")).collect();
+        let needed = vec![true; output.len()];
+        let mut checked = 0;
+        let mut pulses = 0;
+        let error = verify_scoped_observations(
+            &output,
+            &needed,
+            &mut |_| {
+                checked += 1;
+                Ok(())
+            },
+            &mut || {
+                pulses += 1;
+                if pulses == 2 {
+                    Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(checked, 256);
     }
 }
 
@@ -764,6 +874,8 @@ mod windows_image_tests {
                     discovery.set(started.elapsed());
                     Ok(())
                 },
+                // An image has no corresponding live filesystem handles.
+                |_| Ok(()),
             )
             .unwrap();
             let elapsed = started.elapsed();

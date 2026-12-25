@@ -4227,6 +4227,95 @@ mod tests {
                 .iter()
                 .any(|issue| issue.message.contains("provisional"))
         );
+        let mut publications = Vec::new();
+        let fresh = api::stream_fresh_direct_pages(
+            &api::Client::in_process(api.clone()),
+            &root,
+            &tracker,
+            &mut |publication| {
+                publications.push(publication);
+                ControlFlow::Continue(())
+            },
+        )
+        .await
+        .unwrap();
+        use crate::query::Backend;
+        let backend = crate::query::Preview(fresh.handle);
+        let page = backend
+            .page(
+                &crate::query::Query {
+                    view: crate::query::View::List,
+                    text: Default::default(),
+                    scope: Some(root.clone()),
+                    metric: crate::snapshot::ByteMetric::Apparent,
+                    filters: Default::default(),
+                },
+                50,
+                None,
+                &|| false,
+            )
+            .unwrap();
+        assert!(
+            page.hits
+                .iter()
+                .any(|hit| hit.indexed.entry.path.ends_with("fresh"))
+        );
+        assert!(
+            !page
+                .hits
+                .iter()
+                .any(|hit| hit.indexed.entry.path.ends_with("old"))
+        );
+        assert!(publications.iter().all(Option::is_some));
+        let mut saw_initial = false;
+        let mut saw_update = false;
+        let mut saw_invalidation = false;
+        let result =
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                api::follow_fresh_direct_pages(
+                    &api::Client::in_process(api.clone()),
+                    &root,
+                    &tracker,
+                    &mut |publication| {
+                        let Some(publication) = publication else {
+                            saw_invalidation = true;
+                            return ControlFlow::Continue(());
+                        };
+                        if publication.finished && !saw_initial {
+                            saw_initial = true;
+                            follow.store(true, Ordering::Release);
+                        }
+                        let backend = crate::query::Preview(publication.handle);
+                        let page = backend
+                            .page(
+                                &crate::query::Query {
+                                    view: crate::query::View::List,
+                                    text: Default::default(),
+                                    scope: Some(root.clone()),
+                                    metric: crate::snapshot::ByteMetric::Apparent,
+                                    filters: Default::default(),
+                                },
+                                50,
+                                None,
+                                &|| false,
+                            )
+                            .unwrap();
+                        if page.hits.iter().any(|hit| {
+                            hit.indexed.entry.observed_bytes.apparent == Bytes::Known(25)
+                        }) {
+                            saw_update = true;
+                            ControlFlow::Break(())
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    },
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(result, Err(api::Error::Cancelled)));
+        assert!(saw_initial && saw_update && saw_invalidation);
         let retained = index.read().unwrap();
         assert!(
             retained

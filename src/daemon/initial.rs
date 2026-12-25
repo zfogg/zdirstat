@@ -119,8 +119,9 @@ impl IssueExamples {
 
 // Keep an unchanged stale directory stale until enumeration succeeds; a
 // failed retry should not publish a spurious fresh-then-stale transition.
-fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bool {
+fn same_directory(prior: &IndexedEntry, observed: &Observation) -> bool {
     prior.entry.kind == EntryKind::Directory
+        && observed.kind == EntryKind::Directory
         && prior.entry.object.is_some()
         && prior.entry.object == observed.object
         && prior
@@ -128,7 +129,10 @@ fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bo
             .created_at
             .zip(observed.created_at)
             .is_none_or(|(old, new)| old == new)
-        && prior.direct_coverage == Coverage::Unobserved
+}
+
+fn already_pending_directory(prior: &IndexedEntry, observed: &Observation) -> bool {
+    same_directory(prior, observed) && prior.direct_coverage == Coverage::Unobserved
 }
 
 // A retry may rediscover a directory that is already explicitly unobserved.
@@ -160,6 +164,9 @@ fn should_record_child(
         // The failed parent is marked stale after its listing, including this
         // entry, until a later complete observation can replace it safely.
         Some(_) if incomplete => false,
+        // Retain a known directory's last committed view until its listing
+        // finishes. A changed identity still replaces it immediately.
+        Some(prior) if same_directory(prior, observed) => false,
         Some(prior) => !unchanged_child(prior, observed),
         None => true,
     }
@@ -285,8 +292,28 @@ impl<F: Fn(Preview)> Drop for InitialPreview<'_, F> {
 
 pub(super) struct CommitRequest {
     pub root: PathBuf,
-    pub changes: Vec<Change>,
+    pub update: CommitUpdate,
     pub reply: SyncSender<Result<(), String>>,
+}
+
+pub(super) enum CommitUpdate {
+    Changes(Vec<Change>),
+    Completed(crate::snapshot::SnapshotTimes),
+}
+
+impl CommitUpdate {
+    pub(super) fn into_update(
+        self,
+        root: PathBuf,
+        revision: crate::index::Revision,
+    ) -> crate::index::Update {
+        match self {
+            Self::Changes(changes) => crate::index::Update::changes(root, revision, changes),
+            Self::Completed(times) => {
+                crate::index::Update::completed_initial_walk(root, revision, times)
+            }
+        }
+    }
 }
 
 fn commit(
@@ -298,10 +325,25 @@ fn commit(
     if changes.is_empty() {
         return Ok(());
     }
+    commit_update(
+        sender,
+        root,
+        CommitUpdate::Changes(std::mem::take(changes)),
+        shared,
+    )
+}
+
+fn commit_update(
+    sender: &SyncSender<CommitRequest>,
+    root: &Path,
+    update: CommitUpdate,
+    shared: &Shared,
+) -> Result<(), Error> {
+    shared.verify_root(root)?;
     let (reply, receiver) = mpsc::sync_channel(1);
     let mut request = CommitRequest {
         root: root.to_owned(),
-        changes: std::mem::take(changes),
+        update,
         reply,
     };
     loop {
@@ -640,11 +682,15 @@ fn run_with_observer(
 ) -> Result<bool, Error> {
     let (index, root, root_object) = scan;
     let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
+    shared.verify_root(root)?;
     let checkpoint = index.initial_scan(root, root_object)?;
     let completed = checkpoint.is_complete()?;
     if completed {
         return Ok(false);
     }
+    // A resumed traversal performs a full catch-up pass before completion;
+    // its start supersedes earlier, potentially stale partial work.
+    let mut scan_started_at = SystemTime::now();
     let (publish_preview, preview_enabled) = preview;
     let generation = super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let fresh = index.read()?.by_path(root, root)?.is_none();
@@ -726,7 +772,12 @@ fn run_with_observer(
     let mut changed_directories = BTreeSet::new();
     let mut retry_changed = VecDeque::<PathBuf>::new();
     let mut examples = IssueExamples::default();
+    let mut last_guard_check = Instant::now();
     loop {
+        if last_guard_check.elapsed() >= Duration::from_millis(500) {
+            shared.verify_root(root)?;
+            last_guard_check = Instant::now();
+        }
         if !completed_changes.is_empty() && last_flush.elapsed() >= FLUSH_INTERVAL {
             commit(sender, root, &mut completed_changes, shared)?;
             checkpoint.finish_directories(&completed_paths)?;
@@ -757,6 +808,10 @@ fn run_with_observer(
                 return Err(examples.failure().into());
             }
             if checkpoint.begin_catch_up()? {
+                scan_started_at = SystemTime::now();
+                status.issues = 0;
+                examples = IssueExamples::default();
+                status.issue_examples = None;
                 // Catch-up revisits the same files. Report this pass on its
                 // own rather than counting those files twice as new finds.
                 live.begin_recheck();
@@ -778,7 +833,7 @@ fn run_with_observer(
                 io::Error::new(io::ErrorKind::Interrupted, "initial scan cancelled").into(),
             );
         }
-        let (observation, errors) = match observe(&directory) {
+        let (observation, mut errors) = match observe(&directory) {
             Ok(value) => value,
             Err(error) if error.kind() == io::ErrorKind::NotFound && directory != root => {
                 live.remove(&directory);
@@ -810,6 +865,17 @@ fn run_with_observer(
                 continue;
             }
         };
+        if observation.kind == EntryKind::Directory
+            && observation.object.is_none()
+            && index
+                .read()?
+                .by_path(root, &directory)?
+                .is_some_and(|prior| {
+                    prior.entry.kind == EntryKind::Directory && prior.entry.object.is_some()
+                })
+        {
+            errors.push(io::Error::other("directory identity is unavailable"));
+        }
         if observation.kind != EntryKind::Directory || !errors.is_empty() {
             status.issues += 1;
             if let Some(issue) = errors.first() {
@@ -838,7 +904,7 @@ fn run_with_observer(
         let already_pending = index
             .read()?
             .by_path(root, &directory)?
-            .is_some_and(|prior| already_pending_directory(&prior, &observation));
+            .is_some_and(|prior| same_directory(&prior, &observation));
         let mut changes = if already_pending {
             Vec::new()
         } else {
@@ -912,7 +978,7 @@ fn run_with_observer(
             ) {
                 continue;
             }
-            let (child, issues) = match observe(&path) {
+            let (child, mut issues) = match observe(&path) {
                 Ok(child) => child,
                 Err(error) => {
                     failed = true;
@@ -926,6 +992,15 @@ fn run_with_observer(
                     continue;
                 }
             };
+            let prior = read.by_path(root, &child.path)?;
+            if child.kind == EntryKind::Directory
+                && child.object.is_none()
+                && prior.as_ref().is_some_and(|prior| {
+                    prior.entry.kind == EntryKind::Directory && prior.entry.object.is_some()
+                })
+            {
+                issues.push(io::Error::other("directory identity is unavailable"));
+            }
             observed_child = true;
             status.observed += 1;
             if child.kind == EntryKind::File {
@@ -968,7 +1043,6 @@ fn run_with_observer(
             if directory_child && same_volume {
                 children.push(path);
             }
-            let prior = read.by_path(root, &child.path)?;
             if !issues.is_empty()
                 && let Some(prior) = prior.as_ref()
                 && (prior.entry.kind == EntryKind::Directory
@@ -1148,6 +1222,25 @@ fn run_with_observer(
         mark_stale(index, sender, root, root, shared)?;
         return Err(io::Error::other("initial scan root changed before completion").into());
     }
+    if status.issues != 0 {
+        return Err(examples.failure().into());
+    }
+    let finished_at = SystemTime::now();
+    if finished_at < scan_started_at {
+        return Err(io::Error::other("system clock moved backwards during initial scan").into());
+    }
+    commit_update(
+        sender,
+        root,
+        CommitUpdate::Completed(crate::snapshot::SnapshotTimes {
+            started_at: scan_started_at,
+            finished_at,
+            reference_at: finished_at,
+        }),
+        shared,
+    )?;
+    // Publish the durable report before completing the checkpoint. A crash
+    // between them causes a safe catch-up pass instead of losing evidence.
     checkpoint.finish_root()?;
     Ok(true)
 }
@@ -1258,6 +1351,12 @@ mod tests {
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         index.commit_revision(&[scan]).unwrap();
+        let prior_scan = index
+            .read()
+            .unwrap()
+            .completed_scan(&root)
+            .unwrap()
+            .unwrap();
         std::fs::remove_file(&file).unwrap();
         let root_object = observe_file(&root).unwrap().0.object;
         let root_reads = std::cell::Cell::new(0);
@@ -1288,11 +1387,9 @@ mod tests {
                         .read()
                         .and_then(|read| read.root_revision(&request.root))
                         .and_then(|revision| {
-                            writer_index.commit_revision(&[Update::changes(
-                                request.root,
-                                revision,
-                                request.changes,
-                            )])
+                            writer_index.commit_revision(&[request
+                                .update
+                                .into_update(request.root, revision)])
                         })
                         .map(|_| ())
                         .map_err(|error| error.to_string());
@@ -1353,6 +1450,16 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        let completed = index
+            .read()
+            .unwrap()
+            .completed_scan(&root)
+            .unwrap()
+            .unwrap();
+        // The fixture delays a root read during the new traversal, so its
+        // finish time must advance even on clocks with coarse resolution.
+        assert!(completed.times.finished_at > prior_scan.times.finished_at);
+        assert!(completed.issues.is_empty());
     }
 
     #[test]
@@ -1499,11 +1606,8 @@ mod tests {
             scope.spawn(move || {
                 let request = receiver.recv().unwrap();
                 let revision = index.read().unwrap().root_revision(&request.root).unwrap();
-                let result = index.commit_revision(&[Update::changes(
-                    request.root,
-                    revision,
-                    request.changes,
-                )]);
+                let result =
+                    index.commit_revision(&[request.update.into_update(request.root, revision)]);
                 request
                     .reply
                     .send(result.map(|_| ()).map_err(|error| error.to_string()))
@@ -1582,11 +1686,9 @@ mod tests {
                         .read()
                         .and_then(|read| read.root_revision(&request.root))
                         .and_then(|revision| {
-                            writer_index.commit_revision(&[Update::changes(
-                                request.root,
-                                revision,
-                                request.changes,
-                            )])
+                            writer_index.commit_revision(&[request
+                                .update
+                                .into_update(request.root, revision)])
                         })
                         .map(|_| ())
                         .map_err(|error| error.to_string());
@@ -1669,6 +1771,110 @@ mod tests {
     }
 
     #[test]
+    fn missing_directory_identity_retains_stale_data_until_recovery() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir_all(root.join("branch")).unwrap();
+        std::fs::write(root.join("branch/file"), b"retained").unwrap();
+        let handle = super::super::RefreshHandle::new(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let branch = root.join("branch");
+        let file = branch.join("file");
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let previous = index
+            .read()
+            .unwrap()
+            .by_path(&root, &branch)
+            .unwrap()
+            .unwrap();
+        assert!(previous.entry.object.is_some());
+        let root_object = observe_file(&root).unwrap().0.object;
+        let fail = std::cell::Cell::new(true);
+        let observer = |path: &Path| {
+            let (mut observation, issues) = observe_file(path)?;
+            if path == branch && fail.get() {
+                observation.object = None;
+            }
+            Ok((observation, issues))
+        };
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: true,
+            observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+            ..Settings::default()
+        };
+        let pacer = Pacer::new(settings.observations_per_second);
+        let (sender, receiver) = mpsc::sync_channel::<CommitRequest>(2);
+        std::thread::scope(|scope| {
+            let writer_index = &index;
+            scope.spawn(move || {
+                while let Ok(request) = receiver.recv() {
+                    let result = writer_index
+                        .read()
+                        .and_then(|read| read.root_revision(&request.root))
+                        .and_then(|revision| {
+                            writer_index.commit_revision(&[request
+                                .update
+                                .into_update(request.root, revision)])
+                        })
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
+                    request.reply.send(result).unwrap();
+                }
+            });
+            let mut status = Progress {
+                root: root.clone(),
+                path: root.clone(),
+                active: true,
+                committing: false,
+                observed: 0,
+                issues: 0,
+                last_completed: None,
+                error: None,
+                issue_examples: None,
+                catch_up: false,
+                loading: None,
+                fallback_reason: None,
+                provider: None,
+            };
+            let run_once = |status: &mut Progress| {
+                run_with_observer(
+                    (&index, &root, root_object),
+                    (&handle.0, &pacer, &pacer, &sender, &settings),
+                    status,
+                    &|_| {},
+                    (&|_| {}, false),
+                    &observer,
+                )
+            };
+            assert!(run_once(&mut status).is_err());
+            assert!(
+                status
+                    .issue_examples
+                    .as_deref()
+                    .unwrap()
+                    .contains("directory identity is unavailable")
+            );
+            let read = index.read().unwrap();
+            let retained = read.by_path(&root, &branch).unwrap().unwrap();
+            assert!(retained.entry.stale);
+            assert_eq!(retained.entry.object, previous.entry.object);
+            assert!(read.by_path(&root, &file).unwrap().unwrap().entry.stale);
+            drop(read);
+            fail.set(false);
+            assert!(run_once(&mut status).unwrap());
+            let read = index.read().unwrap();
+            assert!(!read.by_path(&root, &branch).unwrap().unwrap().entry.stale);
+            assert!(!read.by_path(&root, &file).unwrap().unwrap().entry.stale);
+            drop(read);
+            drop(sender);
+        });
+    }
+
+    #[test]
     fn repeated_parent_listing_preserves_unchanged_pending_child_directory() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -1709,15 +1915,17 @@ mod tests {
         let mut modified = observed.clone();
         modified.modified_at = Some(SystemTime::UNIX_EPOCH);
         assert!(!unchanged_child(&prior, &modified));
-        assert!(should_record_child(Some(&prior), &modified, false));
+        assert!(!should_record_child(Some(&prior), &modified, false));
         let mut replaced = observed.clone();
         replaced.object = None;
         assert!(!unchanged_child(&prior, &replaced));
         assert!(!should_record_child(Some(&prior), &replaced, true));
+        assert!(should_record_child(Some(&prior), &replaced, false));
         assert!(should_record_child(None, &replaced, true));
         let mut complete = prior.clone();
         complete.direct_coverage = Coverage::Complete;
         assert!(!unchanged_child(&complete, &observed));
+        assert!(!should_record_child(Some(&complete), &observed, false));
     }
 
     #[test]

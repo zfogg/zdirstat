@@ -37,13 +37,38 @@ pub struct DirectCandidate {
     failure: Option<String>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ObservedSettings {
     max_directories: usize,
     stream_capacity: usize,
     startup_entries_per_window: usize,
     startup_window: Duration,
     estimate_initial_rate: bool,
+    #[cfg(windows)]
+    selection: Option<std::sync::Arc<crate::scan::DirectRootSelection>>,
+}
+
+/// A configured root pinned before its public path is derived.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct SelectedDirectRoot(std::sync::Arc<crate::scan::DirectRootSelection>);
+
+#[cfg(windows)]
+impl SelectedDirectRoot {
+    pub fn capture(root: &std::path::Path) -> io::Result<Self> {
+        Ok(Self(std::sync::Arc::new(
+            crate::scan::DirectRootSelection::capture(root)?,
+        )))
+    }
+
+    pub fn root(&self) -> &std::path::Path {
+        self.0.root()
+    }
+
+    /// Check that the requested root still names the selected directory.
+    pub fn verify_current(&self) -> io::Result<()> {
+        self.0.verify_current()
+    }
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -103,10 +128,61 @@ impl DirectCandidate {
         estimate_initial_rate: bool,
     ) -> io::Result<Self> {
         #[cfg(windows)]
-        let root = dunce::canonicalize(root)?;
+        return Self::observed_selected_with_policy(
+            SelectedDirectRoot::capture(&root)?,
+            max_directories,
+            stream_capacity,
+            startup_entries_per_window,
+            startup_window,
+            estimate_initial_rate,
+        );
+        #[cfg(unix)]
+        Self::observed_impl(
+            root,
+            max_directories,
+            stream_capacity,
+            startup_entries_per_window,
+            startup_window,
+            estimate_initial_rate,
+        )
+    }
+
+    #[cfg(windows)]
+    pub fn observed_selected_with_policy(
+        selected: SelectedDirectRoot,
+        max_directories: usize,
+        stream_capacity: usize,
+        startup_entries_per_window: usize,
+        startup_window: Duration,
+        estimate_initial_rate: bool,
+    ) -> io::Result<Self> {
+        Self::observed_impl(
+            selected.root().to_owned(),
+            max_directories,
+            stream_capacity,
+            startup_entries_per_window,
+            startup_window,
+            estimate_initial_rate,
+            selected.0,
+        )
+    }
+
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    fn observed_impl(
+        root: PathBuf,
+        max_directories: usize,
+        stream_capacity: usize,
+        startup_entries_per_window: usize,
+        startup_window: Duration,
+        estimate_initial_rate: bool,
+        #[cfg(windows)] selection: std::sync::Arc<crate::scan::DirectRootSelection>,
+    ) -> io::Result<Self> {
         #[cfg(unix)]
         let root = std::fs::canonicalize(root)?;
         let (sender, worker) = super::direct_mft::spawn_observed_scoped_mft_with_policy(
+            #[cfg(windows)]
+            selection.requested().to_owned(),
+            #[cfg(unix)]
             root.clone(),
             max_directories,
             stream_capacity,
@@ -116,6 +192,8 @@ impl DirectCandidate {
             None,
             None,
             None,
+            #[cfg(windows)]
+            Some(selection.clone()),
         )?;
         Ok(Self {
             root,
@@ -125,6 +203,8 @@ impl DirectCandidate {
                 startup_entries_per_window,
                 startup_window,
                 estimate_initial_rate,
+                #[cfg(windows)]
+                selection: Some(selection),
             }),
             sender: Some(sender),
             worker: Some(worker),
@@ -264,7 +344,7 @@ impl DirectCandidate {
         api: Api,
         instance: Option<String>,
     ) -> io::Result<DirectSupervisor> {
-        let settings = self.settings.ok_or_else(|| {
+        let settings = self.settings.clone().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "candidate is not an observed MFT worker",
@@ -331,6 +411,12 @@ impl DirectCandidate {
                     None => worker_hints,
                 };
                 let worker = super::direct_mft::spawn_observed_scoped_mft_with_policy(
+                    #[cfg(windows)]
+                    settings.selection.as_ref().map_or_else(
+                        || worker_root.clone(),
+                        |selection| selection.requested().to_owned(),
+                    ),
+                    #[cfg(unix)]
                     worker_root.clone(),
                     settings.max_directories,
                     settings.stream_capacity,
@@ -340,6 +426,8 @@ impl DirectCandidate {
                     hints,
                     continuous,
                     history.latest.take_retired_directories(),
+                    #[cfg(windows)]
+                    settings.selection.clone(),
                 )?;
                 history.latest = worker.0.clone();
                 Ok(worker)
@@ -1023,6 +1111,8 @@ mod tests {
                 startup_entries_per_window: 1,
                 startup_window: Duration::from_secs(1),
                 estimate_initial_rate: false,
+                #[cfg(windows)]
+                selection: None,
             }),
         };
         assert!(candidate.supervise_registered(api, instance).is_err());
@@ -1495,7 +1585,15 @@ mod tests {
         client.verify_direct_mft_root(&root, &second).await.unwrap();
         assert_eq!(count.load(Ordering::Acquire), 2);
         supervisor.shutdown().await;
-        assert_eq!(active.load(Ordering::Acquire), 0);
+        // Shutdown signals the source but does not wait for a native call to
+        // return. It must nevertheless retire this cooperative worker.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while active.load(Ordering::Acquire) != 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("direct worker did not stop after supervisor shutdown");
     }
 
     #[tokio::test]
@@ -1869,6 +1967,8 @@ mod tests {
                     startup_entries_per_window: 100,
                     startup_window: Duration::from_millis(10),
                     estimate_initial_rate: false,
+                    #[cfg(windows)]
+                    selection: None,
                 }),
                 sender: Some(sender.clone()),
                 worker: Some(worker),

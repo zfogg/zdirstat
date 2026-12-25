@@ -458,7 +458,11 @@ mod path_tests {
             false,
         );
         assert!(config.vim_bindings().unwrap());
-        assert_eq!(config.open(Scope::System).unwrap().path(), system);
+        let resolved_system = dunce::canonicalize(root.path())
+            .unwrap()
+            .join("missing-system")
+            .join("config.toml");
+        assert_eq!(config.open(Scope::System).unwrap().path(), resolved_system);
         fs::create_dir_all(system.parent().unwrap()).unwrap();
         fs::write(&system, "invalid = [\n").unwrap();
         assert!(

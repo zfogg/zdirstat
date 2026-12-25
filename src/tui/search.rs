@@ -4,7 +4,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, Sender, TryRecvError},
     },
     thread,
@@ -87,22 +87,30 @@ pub fn run_search_at(
 enum Request {
     Page(Query, u32, Option<String>),
     Jump(Box<Hit>, Revision),
+    Map(PathBuf),
 }
 
 enum Reply {
     Page(Result<Page>),
     Jump(Result<(PathBuf, Revision, EntryId, Snapshot)>),
+    Map(Result<(Revision, Snapshot)>),
 }
 
 struct Worker {
-    jobs: Option<Sender<(Request, TraceContext)>>,
-    results: Receiver<Reply>,
+    jobs: Option<Sender<(Request, TraceContext, u64, u64)>>,
+    results: Receiver<(Reply, u64, u64)>,
     cancelled: Arc<AtomicBool>,
+    changes: Option<Arc<AtomicU64>>,
+    invalidations: Option<Arc<AtomicU64>>,
+    progress: Option<query::LiveProgress>,
 }
 
 impl Worker {
     fn start(backend: Box<dyn Backend>) -> io::Result<Self> {
-        let (jobs, next) = mpsc::channel::<(Request, TraceContext)>();
+        let changes = backend.changes();
+        let invalidations = backend.invalidations();
+        let progress = backend.live_progress();
+        let (jobs, next) = mpsc::channel::<(Request, TraceContext, u64, u64)>();
         let (done, results) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
@@ -110,7 +118,7 @@ impl Worker {
             .name("zdirstat-query".into())
             .spawn(move || {
                 let cancelled = || stop.load(Ordering::Relaxed);
-                while let Ok((job, context)) = next.recv() {
+                while let Ok((job, context, generation, invalidation)) = next.recv() {
                     let _attached = context.attach();
                     let reply = match job {
                         Request::Page(query, limit, cursor) => {
@@ -123,8 +131,9 @@ impl Worker {
                                 Ok((hit.root, revision, hit.indexed.entry.id, snapshot))
                             }))
                         }
+                        Request::Map(root) => Reply::Map(backend.live_snapshot(&root, &cancelled)),
                     };
-                    if done.send(reply).is_err() {
+                    if done.send((reply, generation, invalidation)).is_err() {
                         break;
                     }
                 }
@@ -133,6 +142,9 @@ impl Worker {
             jobs: Some(jobs),
             results,
             cancelled,
+            changes,
+            invalidations,
+            progress,
         })
     }
 
@@ -141,7 +153,12 @@ impl Worker {
         self.jobs
             .as_ref()
             .expect("the search worker is open until drop")
-            .send((command, TraceContext::current()))
+            .send((
+                command,
+                TraceContext::current(),
+                self.generation(),
+                self.invalidation(),
+            ))
             .map_err(io::Error::other)
     }
 
@@ -149,7 +166,19 @@ impl Worker {
         self.cancelled.store(true, Ordering::Relaxed);
     }
 
-    fn reply(&self) -> io::Result<Option<Reply>> {
+    fn generation(&self) -> u64 {
+        self.changes
+            .as_ref()
+            .map_or(0, |changes| changes.load(Ordering::Acquire))
+    }
+
+    fn invalidation(&self) -> u64 {
+        self.invalidations
+            .as_ref()
+            .map_or_else(|| self.generation(), |value| value.load(Ordering::Acquire))
+    }
+
+    fn reply(&self) -> io::Result<Option<(Reply, u64, u64)>> {
         match self.results.try_recv() {
             Ok(reply) => Ok(Some(reply)),
             Err(TryRecvError::Empty) => Ok(None),
@@ -219,6 +248,8 @@ struct Search {
     intent: Outcome,
     flags: Vec<FilesystemMark>,
     scope_blocked: bool,
+    has_searched: bool,
+    source_active: bool,
 }
 
 pub(super) struct SearchPane {
@@ -227,6 +258,12 @@ pub(super) struct SearchPane {
     jump: Option<(PathBuf, Revision, EntryId, Snapshot)>,
     flag_pending: bool,
     flag: Option<(Revision, EntryId, Snapshot)>,
+    seen_generation: u64,
+    seen_invalidation: u64,
+    map_root: Option<PathBuf>,
+    map_visible: bool,
+    map_update: Option<(Revision, Snapshot)>,
+    map_invalidated: bool,
 }
 
 impl SearchPane {
@@ -258,6 +295,8 @@ impl SearchPane {
             );
         }
         let worker = Worker::start(backend)?;
+        let seen_generation = worker.generation();
+        let seen_invalidation = worker.invalidation();
         let mut view = Search::new(query, filters, limit, vim);
         if workspace {
             view.loading.update(LoadingKind::RemoteIndex, 0, None);
@@ -274,6 +313,12 @@ impl SearchPane {
             jump: None,
             flag_pending: false,
             flag: None,
+            seen_generation,
+            seen_invalidation,
+            map_root: None,
+            map_visible: false,
+            map_update: None,
+            map_invalidated: false,
         })
     }
 
@@ -292,6 +337,7 @@ impl SearchPane {
     pub(super) fn suspend_index(&mut self) {
         self.worker.cancel();
         self.view.scope_blocked = true;
+        self.view.source_active = false;
         self.view.pending = false;
         self.view.cancelled = true;
         self.view.page = None;
@@ -304,6 +350,8 @@ impl SearchPane {
             StyleRole::Warning,
         ));
         self.jump = None;
+        self.map_update = None;
+        self.map_invalidated = true;
         self.flag = None;
         self.flag_pending = false;
     }
@@ -320,7 +368,12 @@ impl SearchPane {
             .name("zdirstat-query-retire".into())
             .spawn(move || drop(retired));
         self.view.query.scope = Some(scope);
+        self.seen_generation = self.worker.generation();
+        self.seen_invalidation = self.worker.invalidation();
+        self.map_root = None;
+        self.map_update = None;
         self.view.scope_blocked = false;
+        self.view.source_active = false;
         self.view.pending = false;
         self.view.cancelled = false;
         self.view.message = Some((
@@ -341,9 +394,78 @@ impl SearchPane {
         if self.view.scope_blocked {
             return Ok(false);
         }
-        let Some(reply) = self.worker.reply()? else {
-            return Ok(self.view.animate_loading(Instant::now()));
+        let mut progress_changed = false;
+        if let Some(source) = &self.worker.progress {
+            let progress = source.tracker.progress();
+            let active = source.active.load(Ordering::Acquire);
+            progress_changed =
+                self.view.loading.progress() != progress || self.view.source_active != active;
+            self.view
+                .loading
+                .update(progress.kind, progress.completed, progress.total);
+            self.view.source_active = active;
+        }
+        let generation = self.worker.generation();
+        let changed = generation != self.seen_generation;
+        let invalidation = self.worker.invalidation();
+        let invalidated = invalidation != self.seen_invalidation;
+        if changed {
+            self.seen_generation = generation;
+        }
+        if invalidated {
+            self.seen_invalidation = invalidation;
+            self.view.page = None;
+            self.view.cursor = None;
+            self.view.previous.clear();
+            self.jump = None;
+            self.flag = None;
+            self.flag_pending = false;
+            self.map_update = None;
+            self.map_invalidated = self.map_root.is_some();
+            if self.view.pending {
+                self.worker.cancel();
+            }
+        }
+        if (changed || invalidated) && !self.view.pending {
+            self.request_latest();
+        }
+        let Some((reply, requested_generation, requested_invalidation)) = self.worker.reply()?
+        else {
+            return Ok(progress_changed
+                || changed
+                || invalidated
+                || self.view.animate_loading(Instant::now()));
         };
+        if requested_invalidation != self.worker.invalidation() {
+            self.view.pending = false;
+            self.request_latest();
+            return Ok(true);
+        }
+        if requested_generation != self.worker.generation() {
+            self.view.pending = false;
+            match reply {
+                Reply::Page(Ok(page)) => {
+                    self.view.receive(Reply::Page(Ok(page)));
+                }
+                Reply::Map(Ok(map)) if self.map_visible => self.map_update = Some(map),
+                _ => {}
+            }
+            self.request_latest();
+            return Ok(true);
+        }
+        if let Reply::Map(result) = reply {
+            self.view.pending = false;
+            match result {
+                Ok(map) if self.map_visible => self.map_update = Some(map),
+                Ok(_) => {}
+                Err(error) if !matches!(error, query::Error::Cancelled) => {
+                    self.view.message = Some((error.to_string(), StyleRole::Error));
+                    self.map_invalidated = true;
+                }
+                Err(_) => {}
+            }
+            return Ok(true);
+        }
         let flag = std::mem::take(&mut self.flag_pending);
         if let Some((root, revision, selected, snapshot)) = self.view.receive(reply) {
             if flag {
@@ -359,7 +481,38 @@ impl SearchPane {
         if self.view.help.is_open() {
             None
         } else {
-            self.jump.take()
+            let jump = self.jump.take();
+            if self.worker.changes.is_some()
+                && let Some((root, ..)) = &jump
+            {
+                self.map_root = Some(root.clone());
+            }
+            jump
+        }
+    }
+
+    fn request_latest(&mut self) {
+        if self.map_visible
+            && let Some(root) = self.map_root.clone()
+        {
+            self.view
+                .start(&self.worker, Request::Map(root), "Refreshing map");
+        } else if self.view.has_searched {
+            self.view.submit(&self.worker, None, false);
+        }
+    }
+
+    pub(super) fn set_map_visible(&mut self, visible: bool) {
+        self.map_visible = visible;
+    }
+    pub(super) fn take_live_map(&mut self) -> Option<(Revision, Snapshot)> {
+        self.map_update.take()
+    }
+    pub(super) fn take_map_invalidation(&mut self) -> Option<PathBuf> {
+        if std::mem::take(&mut self.map_invalidated) {
+            self.map_root.clone()
+        } else {
+            None
         }
     }
 
@@ -438,6 +591,8 @@ impl Search {
             intent: Outcome::Wait,
             flags: Vec::new(),
             scope_blocked: false,
+            has_searched: false,
+            source_active: false,
         }
     }
 
@@ -458,6 +613,7 @@ impl Search {
         if self.pending || self.scope_blocked {
             return;
         }
+        self.has_searched = true;
         if apply {
             match Filters::parse(self.filters.text()) {
                 Ok(filters) => self.query.filters = filters,
@@ -496,7 +652,8 @@ impl Search {
     }
 
     fn animate_loading(&mut self, now: Instant) -> bool {
-        if !self.pending || self.cancelled || now < self.next_loading_frame {
+        if !(self.pending || self.source_active) || self.cancelled || now < self.next_loading_frame
+        {
             return false;
         }
         self.loading_frame = self.loading_frame.wrapping_add(1);
@@ -532,7 +689,8 @@ impl Search {
                 self.input.clear();
                 return Some(jump);
             }
-            Reply::Page(Err(error)) | Reply::Jump(Err(error)) => error,
+            Reply::Page(Err(error)) | Reply::Jump(Err(error)) | Reply::Map(Err(error)) => error,
+            Reply::Map(Ok(_)) => return None,
         };
         let hint = if matches!(error, query::Error::Changed { .. } | query::Error::Restart) {
             " (/ then Enter to refresh)"
@@ -714,7 +872,7 @@ impl Search {
             }
         }
 
-        let status = if self.pending && !self.cancelled {
+        let status = if (self.pending || self.source_active) && !self.cancelled {
             (
                 crate::loading::progress_line_for_width(
                     self.loading.progress(),
@@ -996,6 +1154,251 @@ mod tests {
     }
 
     #[test]
+    fn live_preview_change_discards_inflight_search_and_reloads() {
+        struct Changing {
+            generation: Arc<AtomicU64>,
+            started: Sender<()>,
+            release: std::sync::Mutex<Receiver<()>>,
+        }
+        impl Backend for Changing {
+            fn changes(&self) -> Option<Arc<AtomicU64>> {
+                Some(self.generation.clone())
+            }
+            fn page(
+                &self,
+                _: &Query,
+                _: u32,
+                _: Option<&str>,
+                _: &dyn Fn() -> bool,
+            ) -> Result<Page> {
+                let generation = self.generation.load(Ordering::Acquire);
+                if generation == 0 {
+                    self.started.send(()).unwrap();
+                    self.release.lock().unwrap().recv().unwrap();
+                }
+                Ok(Page {
+                    revision: Revision(generation),
+                    reference_at: std::time::SystemTime::UNIX_EPOCH,
+                    hits: Vec::new(),
+                    next: None,
+                })
+            }
+            fn jump(&self, _: &Hit, _: Revision, _: &dyn Fn() -> bool) -> Result<Snapshot> {
+                unreachable!()
+            }
+        }
+        let generation = Arc::new(AtomicU64::new(0));
+        let (started, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let mut pane = SearchPane::open(
+            Box::new(Changing {
+                generation: generation.clone(),
+                started,
+                release: std::sync::Mutex::new(blocked),
+            }),
+            Query {
+                view: View::List,
+                text: Default::default(),
+                scope: None,
+                metric: ByteMetric::Apparent,
+                filters: Filters::default(),
+            },
+            String::new(),
+            10,
+            false,
+            false,
+        )
+        .unwrap();
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        generation.store(1, Ordering::Release);
+        pane.poll().unwrap();
+        assert!(pane.view.page.is_none());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pane.view.page.is_none() {
+            pane.poll().unwrap();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(pane.view.page.as_ref().unwrap().revision, Revision(1));
+    }
+
+    #[test]
+    fn live_preview_updates_do_not_starve_a_slow_query() {
+        struct Slow {
+            generation: Arc<AtomicU64>,
+            invalidation: Arc<AtomicU64>,
+            started: Sender<u64>,
+            release: std::sync::Mutex<Receiver<()>>,
+        }
+        impl Backend for Slow {
+            fn changes(&self) -> Option<Arc<AtomicU64>> {
+                Some(self.generation.clone())
+            }
+            fn invalidations(&self) -> Option<Arc<AtomicU64>> {
+                Some(self.invalidation.clone())
+            }
+            fn page(
+                &self,
+                _: &Query,
+                _: u32,
+                _: Option<&str>,
+                _: &dyn Fn() -> bool,
+            ) -> Result<Page> {
+                let generation = self.generation.load(Ordering::Acquire);
+                self.started.send(generation).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                Ok(Page {
+                    revision: Revision(generation),
+                    reference_at: std::time::SystemTime::UNIX_EPOCH,
+                    hits: Vec::new(),
+                    next: None,
+                })
+            }
+            fn jump(&self, _: &Hit, _: Revision, _: &dyn Fn() -> bool) -> Result<Snapshot> {
+                unreachable!()
+            }
+        }
+        let generation = Arc::new(AtomicU64::new(0));
+        let invalidation = Arc::new(AtomicU64::new(0));
+        let (started, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let mut pane = SearchPane::open(
+            Box::new(Slow {
+                generation: generation.clone(),
+                invalidation,
+                started,
+                release: std::sync::Mutex::new(blocked),
+            }),
+            Query {
+                view: View::List,
+                text: Default::default(),
+                scope: None,
+                metric: ByteMetric::Apparent,
+                filters: Filters::default(),
+            },
+            String::new(),
+            10,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(waiting.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+        generation.store(1, Ordering::Release);
+        pane.poll().unwrap();
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pane.view.page.is_none() {
+            pane.poll().unwrap();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(pane.view.page.as_ref().unwrap().revision, Revision(0));
+        assert_eq!(waiting.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        release.send(()).unwrap();
+        while pane.view.page.as_ref().unwrap().revision != Revision(1) {
+            pane.poll().unwrap();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn live_map_requests_new_snapshot_and_reports_invalidation() {
+        use crate::snapshot::LocalSnapshotProvider;
+        struct MapSource {
+            generation: Arc<AtomicU64>,
+            invalidation: Arc<AtomicU64>,
+            snapshot: Snapshot,
+        }
+        impl Backend for MapSource {
+            fn changes(&self) -> Option<Arc<AtomicU64>> {
+                Some(self.generation.clone())
+            }
+            fn invalidations(&self) -> Option<Arc<AtomicU64>> {
+                Some(self.invalidation.clone())
+            }
+            fn page(
+                &self,
+                _: &Query,
+                _: u32,
+                _: Option<&str>,
+                _: &dyn Fn() -> bool,
+            ) -> Result<Page> {
+                Ok(Page {
+                    revision: Revision(self.generation.load(Ordering::Acquire)),
+                    reference_at: std::time::SystemTime::UNIX_EPOCH,
+                    hits: Vec::new(),
+                    next: None,
+                })
+            }
+            fn jump(&self, _: &Hit, _: Revision, _: &dyn Fn() -> bool) -> Result<Snapshot> {
+                unreachable!()
+            }
+            fn live_snapshot(
+                &self,
+                _: &Path,
+                _: &dyn Fn() -> bool,
+            ) -> Result<(Revision, Snapshot)> {
+                Ok((
+                    Revision(self.generation.load(Ordering::Acquire)),
+                    self.snapshot.clone(),
+                ))
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        fs::write(temp.path().join("file"), b"data").unwrap();
+        let snapshot = crate::scan::NativeSnapshotProvider
+            .open(temp.path())
+            .unwrap();
+        let root = snapshot.root().path.clone();
+        let generation = Arc::new(AtomicU64::new(0));
+        let invalidation = Arc::new(AtomicU64::new(0));
+        let mut pane = SearchPane::open(
+            Box::new(MapSource {
+                generation: generation.clone(),
+                invalidation: invalidation.clone(),
+                snapshot,
+            }),
+            Query {
+                view: View::List,
+                text: Default::default(),
+                scope: Some(root.clone()),
+                metric: ByteMetric::Apparent,
+                filters: Filters::default(),
+            },
+            String::new(),
+            10,
+            false,
+            false,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pane.view.pending {
+            pane.poll().unwrap();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        pane.map_root = Some(root.clone());
+        pane.set_map_visible(true);
+        generation.store(1, Ordering::Release);
+        let update = loop {
+            pane.poll().unwrap();
+            if let Some(update) = pane.take_live_map() {
+                break update;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(update.0, Revision(1));
+        assert!(update.1.entries().any(|entry| entry.path.ends_with("file")));
+        invalidation.store(1, Ordering::Release);
+        generation.store(2, Ordering::Release);
+        pane.poll().unwrap();
+        assert_eq!(pane.take_map_invalidation(), Some(root));
+    }
+
+    #[test]
     fn gap_suspends_stale_results_but_preserves_editor_caret_and_help() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("index.sqlite");
@@ -1042,7 +1445,7 @@ mod tests {
     fn wait(worker: &Worker) -> Reply {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(reply) = worker.reply().unwrap() {
+            if let Some((reply, _, _)) = worker.reply().unwrap() {
                 return reply;
             }
             assert!(Instant::now() < deadline, "query worker did not reply");
@@ -1095,6 +1498,10 @@ mod tests {
         assert_ne!(first, second);
         let narrow = render(&mut search, 24, 12, Theme::Dark);
         assert!(narrow.contains("Loading 0/?"), "{narrow}");
+        search.pending = false;
+        search.source_active = true;
+        search.loading.update(LoadingKind::Files, 12, None);
+        assert!(render(&mut search, 80, 12, Theme::Dark).contains("Scanning files 12/?"));
         assert!(!search.animate_loading(now + Duration::from_millis(99)));
         assert!(search.animate_loading(now + Duration::from_millis(100)));
         search.cancelled = true;

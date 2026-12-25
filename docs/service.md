@@ -1,7 +1,7 @@
 # Managed indexing
 
 The managed service watches configured directories and keeps a last-known map in
-SQLite. Normal scans and `--indexed` use a live configured service when it covers the requested path. Normal scans otherwise run in process; `--indexed` falls back to an existing local index. Use `--server HOST` to select a service explicitly and `--index-file` to select a local index. During the first scan there may
+SQLite. Normal scans use a live configured service when it covers the requested path and otherwise run in process. `--indexed` reads an existing local index without probing a service or requesting a refresh; `--server HOST --indexed` reads the selected service index without requesting a refresh. Use `--server HOST` to select a service explicitly and `--index-file` to select a local index. During the first scan there may
 be no committed snapshot yet. Status reports progress and the last committed
 revision while a scan runs. Initial and reconciliation scan status includes the issue count and
 up to three affected paths and error kinds as they are encountered; if the scan
@@ -80,6 +80,9 @@ Provisional totals omit unknown identities and objects beyond the 250,000-object
 or 64 MiB path budgets; affected frames are labeled partial. If more than 64
 unavailable paths or 1 MiB of their paths need to be tracked, the provisional
 map clears while the scan and progress display continue.
+Interactive local index refreshes also show disk-backed provisional root pages
+from the new scan, clearing them when the scanner falls back to another
+provider. Large completed local indexes use a paged renderer for the final map.
 For an interactive local scan or indexed read, Ctrl+C restores the terminal and
 cooperatively cancels the work, allowing private preview state to close before
 exit. Cancellation can wait for a filesystem operation already in progress.
@@ -319,7 +322,14 @@ holds its worker slot until it exits. A journal read failure invalidates the
 provisional generation. A reader polls sooner when its bounded batch leaves
 journal pages pending; this does not raise the client rendering rate. A matching Windows USN
 journal position by itself also cannot prove an unchanged live snapshot,
-because repeated writes through an open handle may be coalesced. If the root
+because repeated writes through an open handle may be coalesced.
+On a disposable Windows NTFS fixture, a sparse file's new length was visible
+through the filesystem API after its writer was flushed and closed while two
+raw MFT reads still agreed on the older record. Comparing raw records alone
+therefore does not prove that live file metadata is current; direct results
+remain provisional and cannot authorize retirement of a walk index on that
+basis.
+If the root
 or its backing device cannot be accessed, the indexer reports the reason and
 uses walk. A running direct source retries transient failures; if recovery
 continues to fail for at least 15 seconds, it detaches the direct source and

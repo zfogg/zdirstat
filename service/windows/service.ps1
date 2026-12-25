@@ -123,13 +123,19 @@ function Get-ProgramDirectory([string] $Base, [string] $Name) {
     return Join-Path (Join-Path (Join-Path $Base 'instances') $Name) 'bin'
 }
 
+function Test-SameServicePath([string] $Left, [string] $Right) {
+    [StringComparer]::OrdinalIgnoreCase.Equals(
+        ([IO.Path]::GetFullPath($Left)).TrimEnd('\'),
+        ([IO.Path]::GetFullPath($Right)).TrimEnd('\'))
+}
+
 function Replace-InstalledExecutable([string] $Temporary, [string] $Destination, [string] $Backup) {
     [IO.File]::Replace($Temporary, $Destination, $Backup)
 }
 
 # A name collision must not delete a file this invocation did not create.
 # As with the rest of installation, the destination directory must be trusted.
-function Install-ExecutableAtomically([string] $Source, [string] $Destination, [string] $Temporary, [string] $Backup, [string] $ExpectedHash) {
+function Install-ExecutableAtomically([string] $Source, [string] $Destination, [string] $Temporary, [string] $Backup, [string] $ExpectedHash, [bool] $Protected = $false) {
     if (!$ExpectedHash) { $ExpectedHash = Get-BinaryHash $Source }
     $temporaryCreated = $false
     $backupCreated = $false
@@ -138,7 +144,7 @@ function Install-ExecutableAtomically([string] $Source, [string] $Destination, [
     try {
         $sourceStream = [IO.File]::Open($Source, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
         try {
-            $temporaryStream = [IO.File]::Open($Temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $temporaryStream = if ($Protected) { New-AdminOnlyFile $Temporary } else { [IO.File]::Open($Temporary, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) }
             $temporaryCreated = $true
             try { $sourceStream.CopyTo($temporaryStream) } finally { $temporaryStream.Dispose() }
         } finally { $sourceStream.Dispose() }
@@ -146,7 +152,7 @@ function Install-ExecutableAtomically([string] $Source, [string] $Destination, [
             throw 'The copied service executable did not match the source; the previous executable was retained.'
         }
         if (Test-Path -LiteralPath $Destination) {
-            $backupStream = [IO.File]::Open($Backup, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $backupStream = if ($Protected) { New-AdminOnlyFile $Backup } else { [IO.File]::Open($Backup, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) }
             $backupCreated = $true
             $backupStream.Dispose()
             $replacementAttempted = $true
@@ -231,6 +237,75 @@ function Get-BinaryHash([string] $Path) {
     }
 }
 
+function Copy-VerifiedConfig([string] $Source, [string] $Directory, [string] $ExpectedDigest, [bool] $Protected = $false) {
+    if ($ExpectedDigest -and $ExpectedDigest -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid generated configuration digest.' }
+    $destination = Join-Path $Directory ([IO.Path]::GetRandomFileName())
+    $created = $false
+    try {
+        $output = if ($Protected) { New-AdminOnlyFile $destination } else { [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) }
+        $created = $true
+        try {
+            $inputFile = [IO.File]::OpenRead($Source)
+            try {
+                $buffer = New-Object byte[] 65536
+                $total = 0
+                while (($count = $inputFile.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $total += $count
+                    if ($total -gt 1048576) { throw 'Generated service configuration exceeds its size limit.' }
+                    $output.Write($buffer, 0, $count)
+                }
+                $output.Flush($true)
+            } finally { $inputFile.Dispose() }
+        } finally { $output.Dispose() }
+        $actual = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $destination))).Replace('-', '')
+        if ($ExpectedDigest -and $actual -ine $ExpectedDigest) { throw 'Generated service configuration changed before installation.' }
+        return $destination
+    } catch {
+        if ($created) { Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
+function Assert-ConfigMatchesSnapshot([string] $Config, [string] $Snapshot) {
+    if ((Get-BinaryHash $Config) -cne (Get-BinaryHash $Snapshot)) {
+        throw "Service configuration at '$Config' changed during installation; retry."
+    }
+}
+
+function Copy-VerifiedExecutable([string] $Source, [string] $Directory, [string] $ExpectedDigest, [string] $ExpectedBytes, [bool] $Protected = $false) {
+    if ($ExpectedDigest -notmatch '^[0-9a-fA-F]{64}$') { throw 'Invalid running executable digest.' }
+    [long] $expectedSize = 0
+    if (![long]::TryParse($ExpectedBytes, [ref] $expectedSize) -or $expectedSize -le 0 -or $expectedSize -gt 1073741824) {
+        throw 'Invalid running executable size.'
+    }
+    $destination = Join-Path $Directory (([IO.Path]::GetRandomFileName()) + '.exe')
+    $created = $false
+    try {
+        $output = if ($Protected) { New-AdminOnlyFile $destination } else { [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None) }
+        $created = $true
+        try {
+            $inputFile = [IO.File]::OpenRead($Source)
+            try {
+                $buffer = New-Object byte[] 65536
+                [long] $total = 0
+                while (($count = $inputFile.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $total += $count
+                    if ($total -gt $expectedSize) { throw 'Running executable changed before installation.' }
+                    $output.Write($buffer, 0, $count)
+                }
+                if ($total -ne $expectedSize) { throw 'Running executable changed before installation.' }
+                $output.Flush($true)
+            } finally { $inputFile.Dispose() }
+        } finally { $output.Dispose() }
+        $actual = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $destination))).Replace('-', '')
+        if ($actual -ine $ExpectedDigest) { throw 'Running executable changed before installation.' }
+        return $destination
+    } catch {
+        if ($created) { Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+}
+
 function Find-Service {
     Get-CimInstance -ClassName Win32_Service -Filter "Name='$backendName'"
 }
@@ -282,14 +357,29 @@ function Test-TaskRunning {
 }
 
 function Get-ControlExecutable {
-    if (Test-Path -LiteralPath $executable -PathType Leaf) { return $executable }
+    if (Test-Path -LiteralPath $executable -PathType Leaf) {
+        if ($scope -eq 'system') { Assert-AdminOnlyInstallPath $executable $true }
+        return $executable
+    }
+    if ($verifiedBinary) { return $verifiedBinary }
+    $fallback = $null
     if ($options.ContainsKey('ControlBinary')) {
         $fallback = Absolute-Path $options['ControlBinary']
-        if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
-    }
-    if ($action -eq 'Install' -and $options.ContainsKey('Binary')) {
+    } elseif ($action -eq 'Install' -and $options.ContainsKey('Binary')) {
         $fallback = Absolute-Path $options['Binary']
-        if (Test-Path -LiteralPath $fallback -PathType Leaf) { return $fallback }
+    }
+    if ($fallback -and (Test-Path -LiteralPath $fallback -PathType Leaf)) {
+        if ($scope -ne 'system') { return $fallback }
+        if (!$options.ContainsKey('BinaryDigest')) {
+            Assert-AdminOnlyInstallPath $fallback $true
+            return $fallback
+        }
+        # The caller holds the verified image open while this protected copy is
+        # created. Never run a user-writable fallback from an elevated shell.
+        Assert-AdminOnlyInstallPath $systemProfile
+        $script:verifiedBinary = Copy-VerifiedExecutable $fallback $systemProfile $options['BinaryDigest'] $options['BinaryBytes'] $true
+        Assert-AdminOnlyInstallPath $script:verifiedBinary $true
+        return $script:verifiedBinary
     }
     throw "The installed executable is missing at '$executable'; provide a zdirstat executable to check the writer lease."
 }
@@ -393,16 +483,19 @@ function Stop-Instance {
 }
 
 $restoreServiceOnError = $false
+$verifiedConfig = $null
+$existingConfigSnapshot = $null
+$verifiedBinary = $null
 try {
     $options = @{}
     for ($index = 0; $index -lt $args.Count; $index++) {
         $argument = [string] $args[$index]
-        if ($argument -notmatch '^-(Help|Install|Start|Stop|Restart|Status|Remove|Scope|Name|Binary|ControlBinary|Config|Stage|InstallDir|ValidateConfig|CheckRoot|CheckMethod|CheckPort)(?:=(.*))?$') {
+        if ($argument -notmatch '^-(Help|Install|Start|Stop|Restart|Status|Remove|Scope|Name|Binary|BinaryDigest|BinaryBytes|ControlBinary|Config|ConfigDigest|Stage|InstallDir|ValidateConfig|CheckRoot|CheckMethod|CheckPort)(?:=(.*))?$') {
             throw "Unknown option '$argument'. See -Help."
         }
         $key = $Matches[1]
         if ($options.ContainsKey($key)) { throw "Option '-$key' was given twice." }
-        if ($key -in @('Install', 'Scope', 'Name', 'Binary', 'ControlBinary', 'Config', 'Stage', 'InstallDir')) {
+        if ($key -in @('Install', 'Scope', 'Name', 'Binary', 'BinaryDigest', 'BinaryBytes', 'ControlBinary', 'Config', 'ConfigDigest', 'Stage', 'InstallDir')) {
             if ($Matches.ContainsKey(2)) {
                 $value = $Matches[2]
             } else {
@@ -429,12 +522,18 @@ try {
     if ($action -eq 'Install') {
         if ($options.ContainsKey('Scope') -and $scope -ne $options['Install']) { throw '-Scope disagrees with -Install.' }
         $scope = $options['Install']
-    } elseif ($options.ContainsKey('Binary') -or $options.ContainsKey('Config') -or $options.ContainsKey('Stage') -or $options.ContainsKey('InstallDir') -or $options.ContainsKey('ValidateConfig') -or $options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) {
+    } elseif ($options.ContainsKey('Binary') -or $options.ContainsKey('Config') -or $options.ContainsKey('ConfigDigest') -or $options.ContainsKey('Stage') -or $options.ContainsKey('InstallDir') -or $options.ContainsKey('ValidateConfig') -or $options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) {
         throw 'Install options require -Install.'
     }
     if ($scope -notin @('system', 'user')) { throw "Invalid service scope '$scope'." }
     if (($options.ContainsKey('CheckRoot') -or $options.ContainsKey('CheckMethod') -or $options.ContainsKey('CheckPort')) -and !$options.ContainsKey('ValidateConfig')) { throw 'Config checks require -ValidateConfig.' }
     if ($options.ContainsKey('ValidateConfig') -and !$options.ContainsKey('Config')) { throw 'Config validation requires -Config.' }
+    if ($options.ContainsKey('ConfigDigest') -and !$options.ContainsKey('Config')) { throw 'Config digest requires -Config.' }
+    if ($options.ContainsKey('BinaryDigest') -ne $options.ContainsKey('BinaryBytes') -or
+        ($options.ContainsKey('BinaryDigest') -and !(($action -eq 'Install' -and $options.ContainsKey('Binary')) -or
+            ($action -ne 'Install' -and $options.ContainsKey('ControlBinary'))))) {
+        throw 'Binary digest and size must be supplied together with the appropriate executable.'
+    }
     $scope = $scope.ToLowerInvariant()
     $stage = $options['Stage']
     if ($scope -eq 'system' -and !$stage -and $action -ne 'Status' -and !(Test-Elevated)) {
@@ -490,11 +589,16 @@ try {
         }
     }
     $config = Join-Path $configDirectory 'config.toml'
+    $requestedConfig = $config
+    $requestedData = $data
+    $requestedLogDirectory = $logDirectory
     $approvedHash = ''
+    $registeredHash = ''
     # Preserve the registered state paths and approved config hash.
     $registration = if (!$stage -and $scope -eq 'system') { Find-Service } else { $null }
     $task = if (!$stage -and $scope -eq 'user') { Find-Task } else { $null }
     $relocateProgram = $null
+    $relocateLegacyState = $false
     if ($registration -or $task) {
         $registeredLine = if ($registration) { $registration.PathName } else { (Quote-Argument $task.Actions[0].Execute) + ' ' + $task.Actions[0].Arguments }
         $parts = Split-CommandLine $registeredLine
@@ -513,7 +617,12 @@ try {
         $configDirectory = Split-Path -Parent $config
         $data = Absolute-Path $values['--data-dir']
         $logDirectory = Absolute-Path $values['--log-dir']
-        if ($values.ContainsKey('--config-sha256')) { $approvedHash = $values['--config-sha256'] }
+        if ($values.ContainsKey('--config-sha256')) { $approvedHash = $values['--config-sha256']; $registeredHash = $approvedHash }
+        if ($action -eq 'Install' -and $scope -eq 'system' -and
+            (Test-SameServicePath $data $programDataState) -and
+            (Test-SameServicePath $config $programDataConfig)) {
+            $relocateLegacyState = $true
+        }
     }
     $log = if ($registration -or $task) {
         "$logDirectory (existing registration; filename depends on installed version)"
@@ -550,8 +659,11 @@ try {
                 Assert-AdminOnlyInstallPath $systemProfile
                 if (Test-Path -LiteralPath $data) { Assert-AdminOnlyInstallPath $data }
             }
+            $protectedInstall = $scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))
+            if ($protectedInstall) { Ensure-AdminOnlyDirectory $program }
             Assert-WritableDirectory $program
             if ($relocateProgram) {
+                Ensure-AdminOnlyDirectory $relocateProgram
                 Assert-WritableDirectory $relocateProgram
                 Assert-AdminOnlyInstallPath $relocateProgram
                 $relocatedExecutable = Join-Path $relocateProgram 'zdirstat.exe'
@@ -562,12 +674,25 @@ try {
                 Assert-AdminOnlyInstallPath $program
                 if (Test-Path -LiteralPath $executable -PathType Leaf) { Assert-AdminOnlyInstallPath $executable $true }
             }
+            if ($options.ContainsKey('BinaryDigest')) {
+                $verifiedBinary = Copy-VerifiedExecutable $source $program $options['BinaryDigest'] $options['BinaryBytes'] $protectedInstall
+                if ($scope -eq 'system' -and !$stage) { Assert-AdminOnlyInstallPath $verifiedBinary $true }
+                $source = $verifiedBinary
+                $options['Binary'] = $verifiedBinary
+            } elseif ($scope -eq 'system' -and !$stage) {
+                # Direct script invocations must supply an already protected
+                # source; the CLI supplies a digest of its held process image.
+                Assert-AdminOnlyInstallPath $source $true
+            }
+            if ($options.ContainsKey('ConfigDigest')) {
+                $verifiedConfig = Copy-VerifiedConfig (Absolute-Path $options['Config']) $program $options['ConfigDigest'] $protectedInstall
+                if ($scope -eq 'system' -and !$stage) { Assert-AdminOnlyInstallPath $verifiedConfig $true }
+                $options['Config'] = $verifiedConfig
+            }
             Ensure-Directory $configDirectory
             if (!$stage -and $scope -eq 'system') {
-                Ensure-Directory $data
+                Ensure-AdminOnlyDirectory $data
                 Assert-AdminOnlyInstallPath $data
-                $profileCandidate = if ($name -eq 'zdirstat') { $profileData } else { '' }
-                if (!$registration) { Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $config $legacyData (Join-Path $legacyConfigDirectory 'config.toml') }
             } elseif (!$stage -and !$registration -and !$task -and (Test-LegacyStateMigration $legacyData $data)) {
                 if (($scope -eq 'system' -and (Find-Service)) -or ($scope -eq 'user' -and (Find-Task))) {
                     throw 'Uninstall the existing service before migrating its state to the new locations.'
@@ -581,44 +706,138 @@ try {
             # parent. Do it only after checking for old state to migrate.
             if ($scope -eq 'system' -and !$stage) {
                 Assert-AdminOnlyInstallPath $data
-                Ensure-Directory $logDirectory
+                Ensure-AdminOnlyDirectory $logDirectory
                 Assert-AdminOnlyInstallPath $logDirectory
             }
+            $seedConfigHash = $null
             if (!$stage -and !(Test-Path -LiteralPath $config)) {
                 if ($scope -eq 'system' -and (Test-Path -LiteralPath $programDataConfig -PathType Leaf)) {
                     Assert-RegularFile $programDataConfig
                     Assert-AdminOnlyInstallPath $programDataConfig $true
+                    $seedConfigHash = Get-BinaryHash $programDataConfig
                     [IO.File]::Copy($programDataConfig, $config)
                 } elseif (Test-Path -LiteralPath (Join-Path $legacyConfigDirectory 'config.toml') -PathType Leaf) {
-                    [IO.File]::Copy((Join-Path $legacyConfigDirectory 'config.toml'), $config)
+                    $legacyConfig = Join-Path $legacyConfigDirectory 'config.toml'
+                    $seedConfigHash = Get-BinaryHash $legacyConfig
+                    [IO.File]::Copy($legacyConfig, $config)
                 }
             }
             Assert-RegularFile $config
             Assert-RegularFile $executable
+            if ($relocateLegacyState) { Assert-AdminOnlyInstallPath $config $true }
+            $configForValidation = $config
+            if ($scope -eq 'system' -and (Test-Path -LiteralPath $config -PathType Leaf)) {
+                $existingConfigSnapshot = Copy-VerifiedConfig $config $program '' $protectedInstall
+                if (!$stage) { Assert-AdminOnlyInstallPath $existingConfigSnapshot $true }
+                if ($seedConfigHash -and (Get-BinaryHash $existingConfigSnapshot) -cne $seedConfigHash) {
+                    throw "Service configuration at '$config' changed during installation; retry."
+                }
+                $configForValidation = $existingConfigSnapshot
+            }
             if ((Test-Path -LiteralPath $config) -and $options.ContainsKey('Config')) {
                 if ($options.ContainsKey('ValidateConfig')) {
-                    $validationArgs = @('service', '__validate-install-config', '--existing', $config, '--candidate', (Absolute-Path $options['Config']), '--scope', $scope)
+                    $validationArgs = @('service', '__validate-install-config', '--existing', $configForValidation, '--candidate', (Absolute-Path $options['Config']), '--scope', $scope)
                     if ($options.ContainsKey('CheckRoot')) { $validationArgs += '--check-root' }
                     if ($options.ContainsKey('CheckMethod')) { $validationArgs += '--check-method' }
                     if ($options.ContainsKey('CheckPort')) { $validationArgs += '--check-port' }
                     & $source @validationArgs
                     if ($LASTEXITCODE -ne 0) { throw "Existing configuration at '$config' cannot be used for this install." }
-                } elseif ((Get-BinaryHash (Absolute-Path $options['Config'])) -cne (Get-BinaryHash $config)) {
+                } elseif ((Get-BinaryHash (Absolute-Path $options['Config'])) -cne (Get-BinaryHash $configForValidation)) {
                     throw "Existing configuration at '$config' differs from the requested root. Preserve it and update it explicitly before reinstalling."
                 }
             }
             if (!(Test-Path -LiteralPath $config)) {
                 if ($options.ContainsKey('Config')) {
+                    $seedConfigHash = Get-BinaryHash (Absolute-Path $options['Config'])
                     [IO.File]::Copy((Absolute-Path $options['Config']), $config)
                 } else {
-                    [IO.File]::WriteAllText($config, "[daemon]`nroots = []`n`n[api]`nport = 8118`n")
+                    $defaultConfig = "[daemon]`nroots = []`n`n[api]`nport = 8118`n"
+                    $algorithm = [Security.Cryptography.SHA256]::Create()
+                    try { $seedConfigHash = [Convert]::ToBase64String($algorithm.ComputeHash([Text.Encoding]::UTF8.GetBytes($defaultConfig))) }
+                    finally { $algorithm.Dispose() }
+                    [IO.File]::WriteAllText($config, $defaultConfig)
                 }
             }
-            if ($relocateProgram -and $registration) {
+            if ($scope -eq 'system') {
+                if (!$existingConfigSnapshot) {
+                    Assert-RegularFile $config
+                    $existingConfigSnapshot = Copy-VerifiedConfig $config $program '' $protectedInstall
+                    if (!$stage) { Assert-AdminOnlyInstallPath $existingConfigSnapshot $true }
+                    if ($seedConfigHash -and (Get-BinaryHash $existingConfigSnapshot) -cne $seedConfigHash) {
+                        throw "Service configuration at '$config' changed during installation; retry."
+                    }
+                }
+                Assert-ConfigMatchesSnapshot $config $existingConfigSnapshot
+                $approvedHash = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $existingConfigSnapshot))).Replace('-', '')
+            }
+            if (!$stage -and $scope -eq 'system' -and !$registration) {
+                # Match any profile index against the same validated snapshot
+                # whose digest will be registered with the system service.
+                $profileCandidate = if ($name -eq 'zdirstat') { $profileData } else { '' }
+                Copy-SystemIndexIfNeeded $source $data $programDataState $programDataConfig $profileCandidate $existingConfigSnapshot $legacyData (Join-Path $legacyConfigDirectory 'config.toml')
+                Assert-ConfigMatchesSnapshot $config $existingConfigSnapshot
+            }
+            if ($relocateLegacyState) {
+                if (Test-Path -LiteralPath (Join-Path $configDirectory '.env')) {
+                    throw 'The registered configuration has an adjacent .env file; migrate its settings explicitly before moving the service.'
+                }
+                if (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $requestedConfig) '.env')) {
+                    throw 'The destination configuration has an adjacent .env file; review its settings before moving the service.'
+                }
+                if ($registeredHash -and $registeredHash -ine
+                    ([BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $existingConfigSnapshot))).Replace('-', ''))) {
+                    throw 'The registered legacy configuration changed; reinstall only after reviewing it.'
+                }
+                & $source service __validate-install-config --existing $existingConfigSnapshot --candidate $existingConfigSnapshot --scope system --check-relocation
+                if ($LASTEXITCODE -ne 0) { throw 'The registered configuration cannot be moved without changing its meaning.' }
+                if (Test-Path -LiteralPath $requestedConfig) {
+                    Assert-RegularFile $requestedConfig
+                    Assert-ConfigMatchesSnapshot $requestedConfig $existingConfigSnapshot
+                }
+                if (Test-Path -LiteralPath (Join-Path $requestedData 'index.sqlite3')) {
+                    throw "The new state directory '$requestedData' already has an index; both indexes were retained."
+                }
+            }
+            if (($relocateProgram -or $relocateLegacyState) -and $registration) {
                 $previousState = (Get-Service -Name $backendName).Status
                 $restoreServiceOnError = $previousState -in @('Running', 'StartPending')
             }
             if ($registration -or $task) { Stop-Instance }
+            if ($relocateLegacyState) {
+                # The old service is stopped and its writer lease is released.
+                # Keep the original files and registration until the new copy
+                # and executable are ready and the SCM update succeeds.
+                Assert-ConfigMatchesSnapshot $config $existingConfigSnapshot
+                if ($registeredHash -and $registeredHash -ine
+                    ([BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $existingConfigSnapshot))).Replace('-', ''))) {
+                    throw 'The registered legacy configuration changed; reinstall only after reviewing it.'
+                }
+                Ensure-Directory (Split-Path -Parent $requestedConfig)
+                if (Test-Path -LiteralPath $requestedConfig) {
+                    Assert-RegularFile $requestedConfig
+                    Assert-ConfigMatchesSnapshot $requestedConfig $existingConfigSnapshot
+                } else {
+                    [IO.File]::Copy($existingConfigSnapshot, $requestedConfig, $false)
+                    Assert-ConfigMatchesSnapshot $requestedConfig $existingConfigSnapshot
+                }
+                Ensure-AdminOnlyDirectory $requestedData
+                Ensure-AdminOnlyDirectory $requestedLogDirectory
+                if (Test-Path -LiteralPath (Join-Path $requestedData 'index.sqlite3')) {
+                    throw "The new state directory '$requestedData' already has an index; both indexes were retained."
+                }
+                if (Test-Path -LiteralPath (Join-Path $data 'index.sqlite3') -PathType Leaf) {
+                    & $source service __migrate-index --source-data $data --target-data $requestedData --source-config $existingConfigSnapshot --expected-config $existingConfigSnapshot
+                    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $requestedData 'index.sqlite3') -PathType Leaf)) {
+                        throw 'Could not migrate the registered system index; the original was retained.'
+                    }
+                }
+                Assert-ConfigMatchesSnapshot $config $existingConfigSnapshot
+                Assert-ConfigMatchesSnapshot $requestedConfig $existingConfigSnapshot
+                $config = $requestedConfig
+                $configDirectory = Split-Path -Parent $config
+                $data = $requestedData
+                $logDirectory = $requestedLogDirectory
+            }
             if ($relocateProgram) {
                 # Keep the original executable and registration intact until
                 # the replacement is copied and the SCM update is fenced.
@@ -626,8 +845,6 @@ try {
                 $executable = Join-Path $program 'zdirstat.exe'
             }
             if ($scope -eq 'system') {
-                $hash = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $config))).Replace('-', '')
-                $approvedHash = $hash
                 Set-CommandLine
             }
             $sourceHash = Get-BinaryHash $source
@@ -638,7 +855,7 @@ try {
                 }
                 $temporary = Join-Path $program ([IO.Path]::GetRandomFileName())
                 $backup = Join-Path $program ([IO.Path]::GetRandomFileName())
-                Install-ExecutableAtomically $source $executable $temporary $backup $sourceHash
+                Install-ExecutableAtomically $source $executable $temporary $backup $sourceHash $protectedInstall
             }
             if ($scope -eq 'system' -and (!$stage -or $options.ContainsKey('InstallDir'))) {
                 Assert-AdminOnlyInstallPath $executable $true
@@ -721,4 +938,14 @@ try {
     }
     [Console]::Error.WriteLine($failure)
     exit 1
+} finally {
+    if ($verifiedBinary) {
+        Remove-Item -LiteralPath $verifiedBinary -Force -ErrorAction SilentlyContinue
+    }
+    if ($existingConfigSnapshot) {
+        Remove-Item -LiteralPath $existingConfigSnapshot -Force -ErrorAction SilentlyContinue
+    }
+    if ($verifiedConfig) {
+        Remove-Item -LiteralPath $verifiedConfig -Force -ErrorAction SilentlyContinue
+    }
 }

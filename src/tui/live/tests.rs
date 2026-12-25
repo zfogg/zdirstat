@@ -48,6 +48,62 @@ fn committing_status_animates_without_claiming_scan_progress() {
 }
 
 #[tokio::test]
+async fn live_snapshot_download_reports_progress_before_response_finishes() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(temp.path()).unwrap();
+    let routes = Router::new().route(
+        "/v1/snapshot",
+        post(|| async {
+            let body = serde_json::to_vec(&SnapshotResponse {
+                watermark: Revision(0),
+                snapshot: None,
+            })
+            .unwrap();
+            let stream = futures_util::stream::unfold((body, 0), |(body, part)| async move {
+                if part == 8 {
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let start = body.len() * part / 8;
+                let end = body.len() * (part + 1) / 8;
+                Some((
+                    Ok::<_, std::io::Error>(body[start..end].to_vec()),
+                    (body, part + 1),
+                ))
+            });
+            axum::body::Body::from_stream(stream)
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let client = Client::new(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        None,
+        None,
+    )
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    let mut feed = LiveFeed::start(client, root.clone(), root, Duration::from_millis(50)).unwrap();
+    let loading = until(&mut feed, |view| {
+        view.loading.is_some_and(|progress| progress.completed > 0)
+    })
+    .await;
+    assert!(loading.snapshot.is_none());
+    assert!(
+        loading
+            .status_with_loading(None, 0, true)
+            .contains("Downloading index bytes")
+    );
+    assert_ne!(
+        loading.status_with_loading(None, 0, true),
+        loading.status_with_loading(None, 1, true)
+    );
+    drop(feed);
+    server.abort();
+}
+
+#[tokio::test]
 async fn slow_extra_preview_page_keeps_verified_first_page() {
     check_extra_preview_page(0).await;
 }
@@ -2014,6 +2070,101 @@ fn paged_commit_rejects_gaps_and_duplicate_root_deltas() {
     assert!(crate::tui::paged_live::validate_paged_commit(Revision(0), &root, &commit).is_err());
 }
 
+#[test]
+fn full_live_commit_rejects_duplicate_entry_deltas_without_advancing() {
+    let (_temp, root, _index, snapshot) = indexed_tree();
+    let file = snapshot
+        .entries()
+        .find(|entry| entry.kind == EntryKind::File)
+        .unwrap()
+        .clone();
+    for changes in [
+        vec![EntryDelta::Remove(file.id), EntryDelta::Remove(file.id)],
+        vec![upsert(file.clone()), EntryDelta::Remove(file.id)],
+        vec![EntryDelta::Remove(file.id), upsert(file.clone())],
+    ] {
+        let mut replica = Replica::default();
+        replica.reset(&root, response(&snapshot, 1)).unwrap();
+        assert!(replica.apply(&root, commit(&root, 2, changes)).is_err());
+        assert_eq!(replica.revision, Revision(1));
+        assert_eq!(replica.entries.get(&file.id), Some(&file));
+        replica
+            .apply(&root, commit(&root, 2, vec![EntryDelta::Remove(file.id)]))
+            .unwrap();
+        assert_eq!(replica.revision, Revision(2));
+        assert!(!replica.entries.contains_key(&file.id));
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn equivalent_windows_roots_apply_live_changes_and_reject_ambiguous_deltas() {
+    let (_temp, root, index, snapshot) = indexed_tree();
+    let alias = dunce::simplified(&root).to_owned();
+    assert_ne!(root, alias);
+    let read = index.read().unwrap();
+    let directory = read.by_path(&root, &root).unwrap().unwrap();
+    let branch = read.by_path(&root, &root.join("branch")).unwrap().unwrap();
+    let file = read
+        .by_path(&root, &root.join("branch/file"))
+        .unwrap()
+        .unwrap();
+
+    let mut replica = Replica::default();
+    replica.reset(&alias, response(&snapshot, 1)).unwrap();
+    replica
+        .apply(
+            &alias,
+            commit(&root, 2, vec![EntryDelta::Remove(file.entry.id)]),
+        )
+        .unwrap();
+    assert!(!replica.entries.contains_key(&file.entry.id));
+
+    let mut duplicate = commit(&root, 3, Vec::new());
+    let mut second = duplicate.roots[0].clone();
+    second.root = alias.clone();
+    duplicate.roots.push(second);
+    assert!(replica.apply(&alias, duplicate.clone()).is_err());
+    assert!(
+        crate::tui::paged_live::validate_paged_commit(Revision(2), &alias, &duplicate).is_err()
+    );
+
+    let mut projection = crate::tui::paged_projection::PagedProjection::new(
+        root.clone(),
+        Revision(1),
+        branch.entry.id,
+        vec![file.clone()],
+        vec![directory, branch],
+    )
+    .unwrap();
+    let mut transaction = projection.begin(Revision(2)).unwrap();
+    transaction.begin_root(&alias).unwrap();
+    let mut alias_file = file.clone();
+    alias_file.entry.path = alias.join("branch/file");
+    transaction
+        .push(&EntryDelta::Upsert(Box::new(alias_file)))
+        .unwrap();
+    transaction.end_root().unwrap();
+    transaction.finish().unwrap();
+    assert!(projection.identity_changes().is_empty());
+
+    let mut transaction = projection.begin(Revision(3)).unwrap();
+    transaction.begin_root(&alias).unwrap();
+    transaction
+        .push(&EntryDelta::Remove(file.entry.id))
+        .unwrap();
+    transaction.end_root().unwrap();
+    transaction.finish().unwrap();
+    assert!(projection.entry(file.entry.id).is_none());
+    assert!(projection.page_dirty());
+
+    let mut transaction = projection.begin(Revision(4)).unwrap();
+    transaction.begin_root(&root).unwrap();
+    transaction.end_root().unwrap();
+    assert!(transaction.begin_root(&alias).is_err());
+    assert!(transaction.finish().is_err());
+}
+
 fn indexed_tree() -> (tempfile::TempDir, PathBuf, Index, Snapshot) {
     let temp = tempfile::tempdir().unwrap();
     fs::create_dir_all(temp.path().join("root/branch")).unwrap();
@@ -3701,6 +3852,15 @@ async fn until(feed: &mut LiveFeed, predicate: impl Fn(&LiveView) -> bool) -> Li
 
 #[tokio::test]
 async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
+    check_invalid_batch_recovery(false).await;
+}
+
+#[tokio::test]
+async fn duplicate_live_entry_reopens_snapshot_and_keeps_map_history() {
+    check_invalid_batch_recovery(true).await;
+}
+
+async fn check_invalid_batch_recovery(duplicate: bool) {
     let (_temp, root, _, snapshot) = indexed_tree();
     let first = response(&snapshot, 1);
     let last = response(&snapshot, 2);
@@ -3710,9 +3870,14 @@ async fn acknowledged_invalid_batch_reopens_snapshot_and_keeps_map_history() {
         .unwrap()
         .clone();
     let selected = broken.id;
-    broken.parent = Some(EntryId(999));
+    let entries = if duplicate {
+        vec![upsert(broken.clone()), upsert(broken)]
+    } else {
+        broken.parent = Some(EntryId(999));
+        vec![upsert(broken)]
+    };
     let invalid = serde_json::to_string(&StreamEvent::Commit {
-        commit: commit(&root, 2, vec![upsert(broken)]),
+        commit: commit(&root, 2, entries),
     })
     .unwrap();
     let (observe, mut seen) = mpsc::unbounded_channel();

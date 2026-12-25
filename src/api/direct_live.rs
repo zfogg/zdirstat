@@ -299,7 +299,10 @@ async fn run(
                     if !entries.is_empty() || !directories.is_empty() =>
                 {
                     tokio::time::sleep_until(next_publication).await;
-                    if request_when_ready(|| source.verify()).await.is_err() {
+                    if let Err(error) = request_when_ready(|| source.verify()).await {
+                        eprintln!(
+                            "direct MFT live verification failed; invalidating provisional results: {error}"
+                        );
                         break;
                     }
                     let Some(next) = sequence.checked_add(1) else {
@@ -321,7 +324,16 @@ async fn run(
                 }
                 Ok(Ok(None)) => delay = Duration::from_millis(10),
                 Ok(Ok(Some(_))) => delay = INTERVAL,
-                _ => break,
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "direct MFT live follow failed; invalidating provisional results: {error}"
+                    );
+                    break;
+                }
+                Err(_) => {
+                    eprintln!("direct MFT live follow timed out; invalidating provisional results");
+                    break;
+                }
             }
         }
     }
@@ -684,6 +696,7 @@ mod tests {
             sent: bool,
             pending: bool,
             update_busy: bool,
+            allow_follow: Arc<AtomicBool>,
         }
         impl DirectQuery for Following {
             fn verify(&self) -> io::Result<()> {
@@ -727,7 +740,9 @@ mod tests {
                 _: usize,
                 _: &mut dyn FnMut() -> ControlFlow<()>,
             ) -> io::Result<Option<Vec<IndexedEntry>>> {
-                if !std::mem::replace(&mut self.pending, true) {
+                if !self.allow_follow.load(Ordering::Acquire)
+                    || !std::mem::replace(&mut self.pending, true)
+                {
                     return Err(io::ErrorKind::WouldBlock.into());
                 }
                 if std::mem::replace(&mut self.sent, true) {
@@ -757,6 +772,8 @@ mod tests {
                 self.source.take_directory_updates(limit)
             }
         }
+        let allow_follow = Arc::new(AtomicBool::new(false));
+        let worker_allow_follow = allow_follow.clone();
         let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
             direct_mft::serve_direct_requests(
                 &mut Following {
@@ -768,6 +785,7 @@ mod tests {
                     sent: false,
                     pending: false,
                     update_busy: false,
+                    allow_follow: worker_allow_follow,
                 },
                 requests,
             );
@@ -795,6 +813,7 @@ mod tests {
         source.mark_test_fenced();
         let retirement_guard = source.retirement_guard().unwrap();
         assert!(!retirement_guard());
+        allow_follow.store(true, Ordering::Release);
         let next = tokio::time::timeout(Duration::from_secs(3), receiver.recv())
             .await
             .unwrap()

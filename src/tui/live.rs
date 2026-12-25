@@ -113,6 +113,7 @@ pub(super) struct LiveView {
     pub snapshot_limit: bool,
     pub revision: Option<Revision>,
     pub progress: Option<Progress>,
+    pub loading: Option<crate::loading::LoadingProgress>,
     pub connected: bool,
     pub catching_up: bool,
     pub problem: Option<String>,
@@ -209,7 +210,19 @@ async fn follow(
     'connect: loop {
         if needs_snapshot {
             let operation = telemetry::operation("tui.live.snapshot");
-            let mut response = fetch_snapshot(&client, &mut root, &canonical)
+            let prior = state.clone();
+            let report = |completed, total| {
+                let mut loading = prior.clone();
+                loading.problem = None;
+                loading.loading = Some(crate::loading::LoadingProgress {
+                    kind: crate::loading::LoadingKind::RemoteIndexBytes,
+                    completed,
+                    total,
+                });
+                updates.send_replace(loading);
+            };
+            report(0, None);
+            let mut response = fetch_snapshot(&client, &mut root, &canonical, &report)
                 .with_context(operation.context().clone())
                 .await;
             if matches!(&response, Err(Error::Response { code, .. }) if code == "index_limit") {
@@ -581,7 +594,9 @@ async fn follow(
                         let entries = commit
                             .roots
                             .iter()
-                            .find(|delta| delta.root == root)
+                            .find(|delta| {
+                                dunce::simplified(&delta.root) == dunce::simplified(&root)
+                            })
                             .map(|delta| delta.entries.len());
                         (time::Instant::now(), entries)
                     });
@@ -711,12 +726,13 @@ async fn fetch_snapshot(
     client: &Client,
     root: &mut PathBuf,
     canonical: &Path,
+    progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
 ) -> Result<SnapshotResponse, Error> {
-    match client.snapshot(root).await {
+    match client.snapshot_with_progress(root, progress).await {
         Err(Error::Response { status, code, .. })
             if canonical != root.as_path() && (status == 404 || code == "invalid_request") =>
         {
-            let response = client.snapshot(canonical).await?;
+            let response = client.snapshot_with_progress(canonical, progress).await?;
             canonical.clone_into(root);
             Ok(response)
         }
@@ -749,6 +765,7 @@ fn disconnected(
         state.revision = None;
     }
     state.progress = None;
+    state.loading = None;
     state.refresh_problem = None;
     state.problem = Some(problem);
     updates.send_replace(state.clone());
@@ -787,6 +804,9 @@ impl LiveView {
         }
         if let Some(problem) = &self.refresh_problem {
             return format!("{} | {problem}", caption("Refresh unavailable"));
+        }
+        if let Some(loading) = self.loading {
+            return crate::loading::progress_line(loading, frame, unicode);
         }
         let preview_page_limited = self.preview.as_ref().is_some_and(|(_, snapshot)| {
             snapshot
@@ -920,6 +940,9 @@ impl LiveView {
 
 impl crate::loading::LoadingSource for LiveView {
     fn progress(&self) -> crate::loading::LoadingProgress {
+        if let Some(loading) = self.loading {
+            return loading;
+        }
         if let Some(progress) = self.progress.as_ref().and_then(Progress::display_loading) {
             return progress;
         }
@@ -1002,7 +1025,9 @@ impl Replica {
                 .map(|scan| (scan.entry, scan))
                 .collect();
             let snapshot = data.into_snapshot()?;
-            if snapshot.root().path != root || snapshot.root().kind != EntryKind::Directory {
+            if dunce::simplified(&snapshot.root().path) != dunce::simplified(root)
+                || snapshot.root().kind != EntryKind::Directory
+            {
                 return Err("Snapshot does not match the requested index root".into());
             }
             initialized.root = Some(snapshot.root().id);
@@ -1020,7 +1045,10 @@ impl Replica {
         if self.revision.0.checked_add(1) != Some(commit.revision.0) {
             return Err("Nonconsecutive index revision".into());
         }
-        let mut deltas = commit.roots.into_iter().filter(|delta| delta.root == root);
+        let mut deltas = commit
+            .roots
+            .into_iter()
+            .filter(|delta| dunce::simplified(&delta.root) == dunce::simplified(root));
         if let Some(delta) = deltas.next() {
             if deltas.next().is_some() {
                 return Err("Duplicate root delta in index revision".into());
@@ -1034,13 +1062,12 @@ impl Replica {
     fn apply_root(&mut self, delta: RootDelta) -> Result<(), FrameError> {
         let mut edits = BTreeMap::new();
         for change in delta.entries {
-            match change {
-                EntryDelta::Remove(id) => {
-                    edits.insert(id, None);
-                }
-                EntryDelta::Upsert(indexed) => {
-                    edits.insert(indexed.entry.id, Some(indexed.entry));
-                }
+            let (id, entry) = match change {
+                EntryDelta::Remove(id) => (id, None),
+                EntryDelta::Upsert(indexed) => (indexed.entry.id, Some(indexed.entry)),
+            };
+            if edits.insert(id, entry).is_some() {
+                return Err("Duplicate entry delta in index revision".into());
             }
         }
         let root = self.validate(&delta.root, &edits)?;

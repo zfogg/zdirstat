@@ -98,27 +98,46 @@ pub struct ServiceInternalPaths {
 }
 
 impl ServiceInternalPaths {
+    /// Exclude a foreground writer's exact files without excluding their
+    /// containing directory, which may itself be the requested scan root.
+    pub fn register_index_files(database: &Path, lock_directory: &Path) -> io::Result<Self> {
+        let mut paths = Vec::new();
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut path = database.as_os_str().to_owned();
+            path.push(suffix);
+            paths.push(
+                crate::scan::internal_paths::InternalDirectory::register_file(Path::new(&path))?,
+            );
+        }
+        paths.push(
+            crate::scan::internal_paths::InternalDirectory::register_file(
+                &lock_directory.join("writer.lock"),
+            )?,
+        );
+        Ok(Self { _paths: paths })
+    }
+
     pub fn register(
         data_dir: &Path,
         log_dir: &Path,
         database: &Path,
         roots: &[PathBuf],
     ) -> io::Result<Option<Self>> {
-        let data_dir = dunce::canonicalize(data_dir)?;
-        let log_dir = dunce::canonicalize(log_dir)?;
+        let resolved_data = dunce::canonicalize(data_dir)?;
+        let resolved_logs = dunce::canonicalize(log_dir)?;
         for root in roots {
             // An unresolved alias could point inside an excluded directory.
             // Leave it to the walk backend instead of hiding requested data.
             let Ok(root) = dunce::canonicalize(root) else {
                 return Ok(None);
             };
-            if root.starts_with(&data_dir) || root.starts_with(&log_dir) {
+            if root.starts_with(&resolved_data) || root.starts_with(&resolved_logs) {
                 return Ok(None);
             }
         }
         let mut paths = vec![
-            crate::scan::internal_paths::InternalDirectory::register(&data_dir)?,
-            crate::scan::internal_paths::InternalDirectory::register(&log_dir)?,
+            crate::scan::internal_paths::InternalDirectory::register(data_dir)?,
+            crate::scan::internal_paths::InternalDirectory::register(log_dir)?,
         ];
         for suffix in ["", "-wal", "-shm", "-journal"] {
             let mut path = database.as_os_str().to_owned();
@@ -229,8 +248,35 @@ pub enum Preview {
     },
 }
 
+/// Revalidate an admitted scan root against its retained identity.
+pub trait ScanRootGuard: Send + Sync {
+    fn verify(&self) -> io::Result<()>;
+}
+
+impl<F: Fn() -> io::Result<()> + Send + Sync> ScanRootGuard for F {
+    fn verify(&self) -> io::Result<()> {
+        self()
+    }
+}
+
+#[derive(Debug)]
+struct RootGuardFailure(io::Error);
+
+impl std::fmt::Display for RootGuardFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "scan root identity check failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for RootGuardFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 struct RootState {
     configured: bool,
+    guard: Option<Arc<dyn ScanRootGuard>>,
     seed_chain: Vec<(Revision, Revision)>,
     pending: BTreeSet<PathBuf>,
     initial_file_hints: BTreeMap<PathBuf, u64>,
@@ -387,6 +433,8 @@ struct Shared {
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<Thread>>,
     managed_walk: AtomicBool,
+    #[cfg(test)]
+    test_forced_scan_locks: std::sync::atomic::AtomicUsize,
 }
 
 struct Retirement {
@@ -405,6 +453,21 @@ struct Retirements {
 }
 
 impl Shared {
+    fn verify_root(&self, path: &Path) -> io::Result<()> {
+        let guards: Vec<_> = self
+            .roots
+            .lock()
+            .map_err(|_| io::Error::other("refresh roots lock unavailable"))?
+            .iter()
+            .filter(|(root, _)| dunce::simplified(path).starts_with(dunce::simplified(root)))
+            .filter_map(|(_, state)| state.guard.clone())
+            .collect();
+        for guard in guards {
+            guard.verify()?;
+        }
+        Ok(())
+    }
+
     fn wake(&self) {
         if let Some(worker) = &*self.worker.lock().unwrap() {
             worker.unpark();
@@ -487,6 +550,7 @@ impl RefreshHandle {
             .map(|root| {
                 let state = RootState {
                     configured: true,
+                    guard: None,
                     seed_chain: Vec::new(),
                     pending: BTreeSet::new(),
                     initial_file_hints: BTreeMap::new(),
@@ -521,6 +585,8 @@ impl RefreshHandle {
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
             managed_walk: AtomicBool::new(false),
+            #[cfg(test)]
+            test_forced_scan_locks: std::sync::atomic::AtomicUsize::new(0),
         })))
     }
 
@@ -643,15 +709,30 @@ impl RefreshHandle {
     /// Add a newly classified walk root to the running writer. Existing roots
     /// are unchanged and a new root starts with a full reconciliation.
     pub fn add_root(&self, root: PathBuf) -> io::Result<bool> {
-        self.add_root_with_mode(root, false)
+        self.add_root_with_mode(root, false, None)
     }
 
     /// Admit a foreground root without scheduling its first walk until asked.
     pub fn add_root_on_demand(&self, root: PathBuf) -> io::Result<bool> {
-        self.add_root_with_mode(root, true)
+        self.add_root_with_mode(root, true, None)
     }
 
-    fn add_root_with_mode(&self, root: PathBuf, on_demand: bool) -> io::Result<bool> {
+    /// Admit a root only while its retained identity remains valid.
+    pub fn add_guarded_root(
+        &self,
+        root: PathBuf,
+        on_demand: bool,
+        guard: Arc<dyn ScanRootGuard>,
+    ) -> io::Result<bool> {
+        self.add_root_with_mode(root, on_demand, Some(guard))
+    }
+
+    fn add_root_with_mode(
+        &self,
+        root: PathBuf,
+        on_demand: bool,
+        guard: Option<Arc<dyn ScanRootGuard>>,
+    ) -> io::Result<bool> {
         if !root.is_absolute() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -708,13 +789,26 @@ impl RefreshHandle {
                 "root retirement is in progress",
             ));
         }
-        if roots.contains_key(&root) {
+        if let Some(guard) = &guard {
+            guard.verify()?;
+        }
+        if let Some(state) = roots.get_mut(&root) {
+            if guard.is_some() && state.active {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "cannot guard a root while its scan is active",
+                ));
+            }
+            if state.guard.is_none() {
+                state.guard = guard;
+            }
             return Ok(false);
         }
         roots.insert(
             root,
             RootState {
                 configured: true,
+                guard,
                 seed_chain: Vec::new(),
                 pending: BTreeSet::new(),
                 initial_file_hints: BTreeMap::new(),
@@ -834,6 +928,7 @@ impl RefreshHandle {
                 root.to_path_buf(),
                 RootState {
                     configured: false,
+                    guard: None,
                     seed_chain: Vec::new(),
                     pending: BTreeSet::new(),
                     initial_file_hints: BTreeMap::new(),
@@ -1763,13 +1858,14 @@ impl RuntimeWriter {
         publication: &Publication,
         cancelled: Option<Arc<AtomicBool>>,
         activity: Option<Arc<std::sync::atomic::AtomicU64>>,
+        guard: Option<&dyn Fn() -> io::Result<()>>,
     ) -> crate::index::WriterResult<service::RunError> {
         match (self, publication) {
             (Self::Full(writer), Publication::Full(publish)) => {
-                writer.drive_with_activity(Instant::now, publish, cancelled, activity)
+                writer.drive_with_guard(Instant::now, publish, cancelled, activity, guard)
             }
             (Self::Revisions(writer), Publication::Revisions(publish)) => {
-                writer.drive_with_activity(Instant::now, publish, cancelled, activity)
+                writer.drive_with_guard(Instant::now, publish, cancelled, activity, guard)
             }
             _ => unreachable!("writer and publication modes match"),
         }
@@ -1846,10 +1942,12 @@ fn work(
         loop {
             while let Ok(request) = initial_commits.try_recv() {
                 let status = last_progress.lock().unwrap().get(&request.root).cloned();
-                let result = index
-                    .read()
+                let result = shared
+                    .verify_root(&request.root)
+                    .map_err(Error::from)
+                    .and_then(|_| index.read())
                     .and_then(|read| read.root_revision(&request.root))
-                    .map(|revision| Update::changes(request.root, revision, request.changes))
+                    .map(|revision| request.update.into_update(request.root, revision))
                     .map_err(|error| error.to_string())
                     .and_then(|update| {
                         if let Some(mut status) = status {
@@ -2030,23 +2128,59 @@ fn work(
                             .map(|revision| {
                                 Update::changes(status.root.clone(), revision, Vec::new())
                             }),
-                        Ok(false) => refresh(
-                            index,
-                            pacer,
-                            shared,
-                            &mut status,
-                            &mut retries,
-                            progress,
-                            preview,
-                            defer_unindexed_branch,
-                            (
-                                inspect_root,
-                                settings.ntfs_mft,
-                                preview_enabled,
-                                generation,
-                                PREVIEW_ENTRY_LIMIT,
-                            ),
-                        ),
+                        Ok(false) => {
+                            let initial_status = status.clone();
+                            let preview_touched = std::cell::Cell::new(false);
+                            let guarded_preview = |event| {
+                                preview_touched.set(true);
+                                preview(event);
+                            };
+                            retry_transient_scan(shared, |retry| {
+                                if retry {
+                                    // A published attempt clears or fails its
+                                    // provisional generation. Keep the last
+                                    // committed view rather than republish it.
+                                    status = initial_status.clone();
+                                    retries.clear();
+                                    progress(status.clone());
+                                }
+                                let result = refresh(
+                                    index,
+                                    pacer,
+                                    shared,
+                                    &mut status,
+                                    &mut retries,
+                                    progress,
+                                    &guarded_preview,
+                                    defer_unindexed_branch,
+                                    (
+                                        inspect_root,
+                                        settings.ntfs_mft,
+                                        preview_enabled && !preview_touched.get(),
+                                        generation,
+                                        PREVIEW_ENTRY_LIMIT,
+                                    ),
+                                );
+                                #[cfg(test)]
+                                if result.is_ok()
+                                    && generation.is_some()
+                                    && shared
+                                        .test_forced_scan_locks
+                                        .try_update(
+                                            Ordering::AcqRel,
+                                            Ordering::Acquire,
+                                            |remaining| remaining.checked_sub(1),
+                                        )
+                                        .is_ok()
+                                {
+                                    return Err(Error::Database(rusqlite::Error::SqliteFailure(
+                                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                                        None,
+                                    )));
+                                }
+                                result
+                            })
+                        }
                         Err(error) => Err(error),
                     };
                     shared.wake();
@@ -2134,7 +2268,7 @@ fn process_retirement(
 fn drain_writer(writer: &mut RuntimeWriter, publish: &Publication) -> RunResult {
     writer.close();
     while !writer.is_finished() {
-        drive(writer, publish, None, None)?;
+        drive(writer, publish, None, None, None)?;
     }
     Ok(())
 }
@@ -2177,6 +2311,43 @@ fn sample_state(shared: &Shared, now: Instant) {
     }
 }
 
+fn transient_index_lock(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Database(rusqlite::Error::SqliteFailure(code, _))
+            if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+    )
+}
+
+/// Retry a transient SQLite lock before resolving a waiting refresh request.
+/// Each attempt owns and discards its own staged scan; the caller is told when
+/// a prior preview generation must no longer be published.
+fn retry_transient_scan<T>(
+    shared: &Shared,
+    mut attempt: impl FnMut(bool) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let mut deadline = None;
+    let mut retry = false;
+    loop {
+        if shared.stopping() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "refresh cancelled").into());
+        }
+        match attempt(retry) {
+            Err(error) if transient_index_lock(&error) => {
+                let until =
+                    *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(5));
+                if Instant::now() >= until {
+                    return Err(error);
+                }
+                retry = true;
+                let remaining = until.saturating_duration_since(Instant::now());
+                thread::park_timeout(remaining.min(Duration::from_millis(50)));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn finish_scan(
     outcome: ScanOutcome,
     index: &Index,
@@ -2193,7 +2364,9 @@ fn finish_scan(
     } = outcome;
     let cancelled = matches!(&update, Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
         && shared.stopping();
+    let transient_lock = update.as_ref().err().is_some_and(transient_index_lock);
     let result = update.map_err(service::RunError::from).and_then(|update| {
+        shared.verify_root(&status.root)?;
         status.committing = true;
         progress(status.clone());
         submit_reporting(writer, update, shared, publish, progress, &status)
@@ -2227,7 +2400,11 @@ fn finish_scan(
         {
             state.finish_managed(status.path == status.root, now);
         }
-        let base_retry = settings.reconcile_interval.min(Duration::from_secs(30));
+        let base_retry = settings.reconcile_interval.min(if transient_lock {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(30)
+        });
         let initial_failure = settings.resumable_initial_walk
             && !settings.ntfs_mft
             && state.managed_initial_pending
@@ -2658,6 +2835,7 @@ fn refresh(
     ),
 ) -> Result<Update, Error> {
     let (inspect, ntfs_mft, preview_enabled, forced_generation, preview_limit) = options;
+    shared.verify_root(&status.root)?;
     let read = index.read()?;
     let previous = read.by_path(&status.root, &status.root)?;
     let first_scan = previous.is_none();
@@ -2722,6 +2900,7 @@ fn refresh(
     drop(read);
     status.path = scanned_path;
     let mut last_report = Instant::now();
+    let mut last_guard_check = Instant::now();
     let mut scan_counts = crate::loading::ScanCounts::default();
     let mut issue_examples = initial::IssueExamples::default();
     let root = status.root.clone();
@@ -2805,6 +2984,13 @@ fn refresh(
     let update = index.prepare_scan_mode_with_seed_rebase(&root, subtree, 1, ntfs_mft, |start, latest| shared.permits_seed_rebase(&root, start, latest), |event| {
         if shared.stopping() {
             return ControlFlow::Break(());
+        }
+        if last_guard_check.elapsed() >= Duration::from_millis(500) {
+            if shared.verify_root(&root).is_err() {
+                changed = true;
+                return ControlFlow::Break(());
+            }
+            last_guard_check = Instant::now();
         }
         if let Some(loading) = scan_counts.observe(&event) {
             status.loading = Some(loading);
@@ -2953,7 +3139,10 @@ fn refresh(
     if !preview_failed || paged_published {
         preview(Preview::Clear { generation });
     }
-    if changed || (!shared.stopping() && inspect(&root).ok() != Some(current)) {
+    if changed
+        || (!shared.stopping()
+            && (inspect(&root).ok() != Some(current) || shared.verify_root(&root).is_err()))
+    {
         return Err(io::Error::other(
             "configured root changed during refresh; retaining the committed snapshot",
         )
@@ -3070,11 +3259,12 @@ fn drive(
     publish: &Publication,
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<std::sync::atomic::AtomicU64>>,
+    guard: Option<&dyn Fn() -> io::Result<()>>,
 ) -> RunResult {
     if let Some(deadline) = writer.next_deadline() {
         thread::sleep(deadline.saturating_duration_since(Instant::now()));
     }
-    let result = writer.drive(publish, cancelled, activity);
+    let result = writer.drive(publish, cancelled, activity, guard);
     if let Some(result) = result.stages.commit {
         result?;
     }
@@ -3095,6 +3285,13 @@ fn submit(
     activity: Option<Arc<std::sync::atomic::AtomicU64>>,
     retry: Option<&dyn Fn(&service::RunError)>,
 ) -> RunResult {
+    let root = update.root_path().to_owned();
+    let guard = || {
+        shared
+            .verify_root(&root)
+            .map_err(|error| io::Error::new(error.kind(), RootGuardFailure(error)))
+    };
+    guard()?;
     if writer
         .try_push(Submission { ticket: 0, update }, Instant::now())
         .is_err()
@@ -3110,8 +3307,14 @@ fn submit(
             publish,
             Some(Arc::clone(&shared.stop)),
             activity.clone(),
+            Some(&guard),
         ) {
             Ok(()) => {}
+            Err(error) if matches!(error.downcast_ref::<Error>(), Some(Error::Scan(cause)) if cause.get_ref().is_some_and(|source| source.is::<RootGuardFailure>())) =>
+            {
+                writer.discard_uncommitted();
+                return Err(error);
+            }
             Err(error) if writer.next_deadline().is_some() && !shared.stopping() => {
                 eprintln!("index commit failed, retrying: {error}");
                 if let Some(retry) = retry {
@@ -3128,9 +3331,7 @@ fn submit(
                 delay = (delay * 2).min(Duration::from_secs(5));
             }
             Err(error) => {
-                if shared.stopping()
-                    && matches!(error.downcast_ref::<crate::index::Error>(), Some(crate::index::Error::Scan(cause)) if cause.kind() == io::ErrorKind::Interrupted)
-                {
+                if shared.stopping() {
                     writer.discard_uncommitted();
                 }
                 return Err(error);
@@ -3204,6 +3405,381 @@ fn submit_reporting(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guarded_root_rejects_admission_and_checks_descendant_scopes() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let valid = Arc::new(AtomicBool::new(false));
+        let guard: Arc<dyn ScanRootGuard> = {
+            let valid = valid.clone();
+            Arc::new(move || {
+                if valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("selected root changed"))
+                }
+            })
+        };
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        assert!(
+            handle
+                .add_guarded_root(root.clone(), false, guard.clone())
+                .is_err()
+        );
+        assert!(handle.roots().is_empty());
+        valid.store(true, Ordering::Release);
+        assert!(handle.add_guarded_root(root.clone(), false, guard).unwrap());
+        assert!(handle.0.verify_root(&root.join("child")).is_ok());
+        // A path may already exist as a transient subtree when it is guarded.
+        // Its guard must apply even before it is promoted to a configured root.
+        handle
+            .0
+            .roots
+            .lock()
+            .unwrap()
+            .get_mut(&root)
+            .unwrap()
+            .configured = false;
+        valid.store(false, Ordering::Release);
+        assert!(handle.0.verify_root(&root).is_err());
+        assert!(handle.0.verify_root(&root.join("child")).is_err());
+        assert!(
+            handle
+                .0
+                .verify_root(&temp.path().with_extension("other"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn guard_failure_during_refresh_clears_preview_without_committing() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        for number in 0..8 {
+            std::fs::write(root.join(format!("file-{number}")), b"data").unwrap();
+        }
+        let valid = Arc::new(AtomicBool::new(true));
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        let guard: Arc<dyn ScanRootGuard> = {
+            let valid = valid.clone();
+            Arc::new(move || {
+                if valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("selected root changed"))
+                }
+            })
+        };
+        handle.add_guarded_root(root, false, guard).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let watermark = index.read().unwrap().watermark();
+        let mut status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 0,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            catch_up: false,
+            loading: None,
+            fallback_reason: None,
+            provider: None,
+        };
+        let events = Mutex::new(Vec::new());
+        let preview = |event: Preview| {
+            if matches!(event, Preview::Paged(_)) {
+                valid.store(false, Ordering::Release);
+            }
+            events.lock().unwrap().push(event);
+        };
+        let result = refresh(
+            &index,
+            &Pacer::new(NonZeroU32::new(100_000).unwrap()),
+            &handle.0,
+            &mut status,
+            &mut BTreeSet::new(),
+            &|_| {},
+            &preview,
+            false,
+            (inspect_root, false, true, Some(42), PREVIEW_ENTRY_LIMIT),
+        );
+        assert!(result.is_err());
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Preview::Paged(_)))
+        );
+        assert!(matches!(events.last(), Some(Preview::Clear { .. })));
+        assert_eq!(index.read().unwrap().watermark(), watermark);
+    }
+
+    #[test]
+    fn changed_guard_before_submission_keeps_previous_revision() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        let guard: Arc<dyn ScanRootGuard> = {
+            let valid = valid.clone();
+            Arc::new(move || {
+                if valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("selected root changed"))
+                }
+            })
+        };
+        handle.add_guarded_root(root, false, guard).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let watermark = index.read().unwrap().watermark();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        valid.store(false, Ordering::Release);
+        let publication = Publication::Revisions(Box::new(|_| Ok(())));
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
+        let status = Progress {
+            root: root.clone(),
+            path: root.clone(),
+            active: true,
+            committing: false,
+            observed: 1,
+            issues: 0,
+            last_completed: None,
+            error: None,
+            issue_examples: None,
+            catch_up: false,
+            loading: None,
+            fallback_reason: None,
+            provider: None,
+        };
+        let reports = Mutex::new(Vec::new());
+        finish_scan(
+            ScanOutcome {
+                status,
+                retries: BTreeSet::new(),
+                update: Ok(update),
+            },
+            &index,
+            &Settings::default(),
+            &handle.0,
+            &mut writer,
+            &publication,
+            &|status| reports.lock().unwrap().push(status),
+        );
+        assert_eq!(index.read().unwrap().watermark(), watermark);
+        assert!(reports.lock().unwrap().iter().any(|status| {
+            status
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("selected root changed"))
+        }));
+    }
+
+    #[test]
+    fn changed_guard_inside_transaction_rolls_back_and_releases_writer() {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let allow = Arc::new(AtomicBool::new(false));
+        let guard: Arc<dyn ScanRootGuard> = {
+            let calls = calls.clone();
+            let allow = allow.clone();
+            Arc::new(move || {
+                let call = calls.fetch_add(1, Ordering::AcqRel);
+                if call < 2 || allow.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("selected root changed"))
+                }
+            })
+        };
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        handle.add_guarded_root(root, false, guard).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let publication = Publication::Revisions(Box::new(|_| Ok(())));
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
+        let error = submit(&mut writer, update, &handle.0, &publication, None, None).unwrap_err();
+        assert!(error.to_string().contains("selected root changed"));
+        assert_eq!(index.read().unwrap().watermark(), Revision(0));
+        assert!(index.read().unwrap().snapshot(&root).unwrap().is_none());
+
+        allow.store(true, Ordering::Release);
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        submit(&mut writer, update, &handle.0, &publication, None, None).unwrap();
+        assert_eq!(index.read().unwrap().watermark(), Revision(1));
+    }
+
+    #[test]
+    fn changed_guard_does_not_drop_already_committed_publication() {
+        use super::*;
+        use std::sync::atomic::AtomicUsize;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("file"), b"data").unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        let handle = RefreshHandle::new(Vec::new()).unwrap();
+        let guard: Arc<dyn ScanRootGuard> = {
+            let valid = valid.clone();
+            Arc::new(move || {
+                if valid.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("selected root changed"))
+                }
+            })
+        };
+        handle.add_guarded_root(root, false, guard).unwrap();
+        let root = handle.roots()[0].clone();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let update = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let publication = Publication::Revisions(Box::new({
+            let attempts = attempts.clone();
+            let valid = valid.clone();
+            move |_| {
+                if attempts.fetch_add(1, Ordering::AcqRel) == 0 {
+                    valid.store(false, Ordering::Release);
+                    Err(io::Error::other("temporary publication failure").into())
+                } else {
+                    Ok(())
+                }
+            }
+        }));
+        let mut writer = RuntimeWriter::new(index.clone(), &publication);
+        submit(&mut writer, update, &handle.0, &publication, None, None).unwrap();
+        assert_eq!(index.read().unwrap().watermark(), Revision(1));
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
+        assert!(!valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn transient_scan_lock_retries_with_a_terminal_preview_and_stops_on_shutdown() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let handle = RefreshHandle::new(vec![temp.path().to_owned()]).unwrap();
+        let busy = || {
+            Error::Database(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                None,
+            ))
+        };
+        let mut attempts = Vec::new();
+        let result = retry_transient_scan(&handle.0, |retry| {
+            attempts.push(retry);
+            if retry { Ok(7) } else { Err(busy()) }
+        })
+        .unwrap();
+        assert_eq!(result, 7);
+        assert_eq!(attempts, [false, true]);
+
+        let mut attempts = 0;
+        assert!(
+            retry_transient_scan::<()>(&handle.0, |_| {
+                attempts += 1;
+                Err(Error::Invalid("nontransient fixture"))
+            })
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
+
+        let result = retry_transient_scan::<()>(&handle.0, |_| {
+            handle.0.stop.store(true, Ordering::Release);
+            Err(busy())
+        });
+        assert!(
+            matches!(result, Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
+        );
+    }
+
+    #[test]
+    fn transient_sqlite_lock_retries_promptly_without_accelerating_other_failures() {
+        use super::*;
+        for (code, expected) in [
+            (Some(rusqlite::ffi::SQLITE_BUSY), Duration::from_secs(2)),
+            (Some(rusqlite::ffi::SQLITE_LOCKED), Duration::from_secs(2)),
+            (
+                Some(rusqlite::ffi::SQLITE_BUSY | (2 << 8)),
+                Duration::from_secs(2),
+            ),
+            (None, Duration::from_secs(30)),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("root");
+            std::fs::create_dir(&root).unwrap();
+            let handle = RefreshHandle::new(vec![root]).unwrap();
+            let root = handle.roots()[0].clone();
+            let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+            let publication = Publication::Revisions(Box::new(|_| Ok(())));
+            let mut writer = RuntimeWriter::new(index.clone(), &publication);
+            let settings = Settings {
+                resumable_initial_walk: false,
+                reconcile_interval: Duration::from_secs(300),
+                ..Settings::default()
+            };
+            let status = Progress {
+                root: root.clone(),
+                path: root.clone(),
+                active: true,
+                committing: false,
+                observed: 0,
+                issues: 0,
+                last_completed: None,
+                error: None,
+                issue_examples: None,
+                catch_up: false,
+                loading: None,
+                fallback_reason: None,
+                provider: None,
+            };
+            let error = if let Some(code) = code {
+                Error::Database(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(code),
+                    None,
+                ))
+            } else {
+                Error::Invalid("nontransient fixture")
+            };
+            let before = Instant::now();
+            finish_scan(
+                ScanOutcome {
+                    status,
+                    retries: BTreeSet::new(),
+                    update: Err(error),
+                },
+                &index,
+                &settings,
+                &handle.0,
+                &mut writer,
+                &publication,
+                &|_| {},
+            );
+            let after = Instant::now();
+            let states = handle.0.roots.lock().unwrap();
+            let retry = *states.get(&root).unwrap().retries.get(&root).unwrap();
+            assert!(retry >= before + expected && retry <= after + expected);
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn mft_fallback_is_reported_in_daemon_progress() {
@@ -4492,6 +5068,107 @@ mod tests {
                 );
             }
         }
+        drop(runtime);
+    }
+
+    #[test]
+    fn forced_refresh_retries_a_lock_after_preview_without_committing_failed_attempt() {
+        use super::*;
+        use std::ops::ControlFlow;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("old.txt"), b"old").unwrap();
+        let handle = RefreshHandle::new_on_demand(vec![root]).unwrap();
+        let root = handle.roots()[0].clone();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        let baseline = index.read().unwrap().watermark();
+        std::fs::write(root.join("new.txt"), b"new").unwrap();
+        let (preview_tx, preview_rx) = mpsc::channel();
+        let runtime = Runtime::start_revisions_with_preview(
+            index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                ntfs_mft: false,
+                resumable_initial_walk: false,
+                index_file: Some(database),
+                reconcile_interval: Duration::from_secs(3600),
+                observations_per_second: NonZeroU32::new(100_000).unwrap(),
+                ..Settings::default()
+            },
+            handle.clone(),
+            |_| Ok(()),
+            |_| {},
+            move |event| {
+                let _ = preview_tx.send(event);
+            },
+        )
+        .unwrap();
+        handle.0.test_forced_scan_locks.store(1, Ordering::Release);
+        let (completion, mut result) = tokio::sync::oneshot::channel();
+        let generation = handle.force_refresh(&root, completion).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            match result.try_recv() {
+                Ok(result) => {
+                    assert!(result.is_ok(), "{result:?}");
+                    break;
+                }
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("forced refresh did not finish: {error}"),
+            }
+        }
+        assert_eq!(handle.0.test_forced_scan_locks.load(Ordering::Acquire), 0);
+        let read = index.read().unwrap();
+        assert_eq!(
+            read.watermark().0,
+            baseline.0 + 1,
+            "failed attempt was committed"
+        );
+        assert!(
+            read.by_path(&root, &root.join("new.txt"))
+                .unwrap()
+                .is_some()
+        );
+        drop(read);
+        let mut published = false;
+        let mut terminal = false;
+        for event in preview_rx.try_iter() {
+            match event {
+                Preview::Paged(page) if page.generation == generation => {
+                    assert!(!terminal, "terminal generation was republished");
+                    published = true;
+                }
+                Preview::Snapshot {
+                    generation: current,
+                    ..
+                } if current == generation => {
+                    assert!(!terminal, "terminal generation was republished");
+                    published = true;
+                }
+                Preview::Clear {
+                    generation: current,
+                }
+                | Preview::Failed {
+                    generation: current,
+                    ..
+                } if current == generation => {
+                    terminal = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            published && terminal,
+            "first generation was not published and cleared"
+        );
         drop(runtime);
     }
 

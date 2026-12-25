@@ -109,7 +109,7 @@ fn command() -> Command {
                 .long("refresh-index")
                 .action(ArgAction::SetTrue)
                 .requires("indexed")
-                .conflicts_with_all(["view", "volumes"])
+                .conflicts_with("volumes")
                 .help("Force a full refresh before using indexed data"),
             Arg::new("local-file-actions")
                 .long("local-file-actions")
@@ -1146,13 +1146,8 @@ fn select_scan_mode(
         (Some(false), true, _) => Err("--indexed=false conflicts with --server"),
         (Some(false), false, true) => Ok(ScanMode::LocalRefresh),
         (Some(false), false, false) => Ok(ScanMode::LocalScan),
-        (Some(true), true, _) => Ok(ScanMode::ServerLive),
-        (Some(true), false, true) => Ok(ScanMode::LocalExisting),
-        (Some(true), false, false) => Ok(if probe() {
-            ScanMode::ServerLive
-        } else {
-            ScanMode::LocalExisting
-        }),
+        (Some(true), true, _) => Ok(ScanMode::ServerExisting),
+        (Some(true), false, _) => Ok(ScanMode::LocalExisting),
         (None, false, true) => Ok(ScanMode::LocalRefresh),
         (None, true, _) => Ok(ScanMode::ServerLive),
         (None, false, false) => Ok(if probe() {
@@ -1533,7 +1528,10 @@ fn dispatch(
     } else {
         None
     };
-    let config = if matches!(mode, ScanMode::ServerLive | ScanMode::ServerRefresh) {
+    let config = if matches!(
+        mode,
+        ScanMode::ServerLive | ScanMode::ServerExisting | ScanMode::ServerRefresh
+    ) {
         match config_cli::startup(options) {
             Ok(config) => Some(config),
             Err(error) => return finish(Err(error), appearance),
@@ -1547,6 +1545,7 @@ fn dispatch(
             ScanMode::ServerLive
                 | ScanMode::ServerExisting
                 | ScanMode::LocalExisting
+                | ScanMode::LocalRefresh
                 | ScanMode::ServerRefresh
                 | ScanMode::LocalScan
         )
@@ -1679,12 +1678,14 @@ fn dispatch(
         ScanMode::ServerLive
         | ScanMode::ServerExisting
         | ScanMode::LocalExisting
+        | ScanMode::LocalRefresh
         | ScanMode::ServerRefresh
         | ScanMode::LocalScan => {
             let cooperative_cancel = show_cli_preview
                 && (matches!(
                     mode,
                     ScanMode::LocalExisting
+                        | ScanMode::LocalRefresh
                         | ScanMode::ServerExisting
                         | ScanMode::ServerRefresh
                         | ScanMode::ServerLive
@@ -1697,7 +1698,10 @@ fn dispatch(
                         age_source,
                         glyphs,
                         appearance,
-                        if matches!(mode, ScanMode::LocalScan | ScanMode::ServerRefresh) {
+                        if matches!(
+                            mode,
+                            ScanMode::LocalScan | ScanMode::LocalRefresh | ScanMode::ServerRefresh
+                        ) {
                             zdirstat::loading::LoadingKind::Files
                         } else {
                             zdirstat::loading::LoadingKind::RemoteIndex
@@ -1744,6 +1748,13 @@ fn dispatch(
                             Some(&mut publish),
                             Some(cancellation.clone()),
                         )
+                    } else if mode == ScanMode::LocalRefresh {
+                        api_cli::open_local_refreshed_with_preview(
+                            options,
+                            root,
+                            &mut publish,
+                            cancellation.clone(),
+                        )
                     } else {
                         local_input::open_with_preview(
                             root,
@@ -1786,6 +1797,8 @@ fn dispatch(
                     )
                 } else if mode == ScanMode::LocalExisting {
                     api_cli::open_local_existing_with_preview(options, root, None, None)
+                } else if mode == ScanMode::LocalRefresh {
+                    api_cli::open_local_refreshed(options, root)
                 } else {
                     local_input::open_with_options(
                         root,
@@ -1798,9 +1811,6 @@ fn dispatch(
                 }
             };
             result.map(|snapshot| (snapshot, None))
-        }
-        ScanMode::LocalRefresh => {
-            api_cli::open_local_refreshed(options, root).map(|snapshot| (snapshot, None))
         }
     };
     if ((show_cli_preview
@@ -1849,14 +1859,27 @@ fn dispatch(
             Err(error) => finish(Err(error), appearance),
         };
     }
-    if show_cli_preview
-        && mode == ScanMode::LocalExisting
+    if ((show_cli_preview && mode == ScanMode::LocalExisting) || mode == ScanMode::LocalRefresh)
         && snapshot
             .as_ref()
             .err()
             .is_some_and(|error| local_index_snapshot_limit(error.as_ref()))
-        && matches!(output, Some(Output::Stdout))
+        && output.is_some()
     {
+        if mode == ScanMode::LocalRefresh {
+            return finish(
+                render_local_index_streamed(
+                    options,
+                    root,
+                    output.take().expect("output selected"),
+                    metric,
+                    age_source,
+                    glyphs,
+                    appearance,
+                ),
+                appearance,
+            );
+        }
         match api_cli::use_local_mft(options, root) {
             Ok(false) => {
                 return finish(
@@ -2052,7 +2075,7 @@ mod automatic_index_tests {
         let probes = Cell::new(0);
         for (flag, server, expected) in [
             (Some(false), false, ScanMode::LocalScan),
-            (Some(true), true, ScanMode::ServerLive),
+            (Some(true), true, ScanMode::ServerExisting),
             (None, true, ScanMode::ServerLive),
         ] {
             assert_eq!(
@@ -2066,8 +2089,11 @@ mod automatic_index_tests {
         }
         assert_eq!(probes.get(), 0);
         assert_eq!(
-            select_scan_mode(Some(true), false, false, false, || true).unwrap(),
-            ScanMode::ServerLive
+            select_scan_mode(Some(true), false, false, false, || panic!(
+                "explicit indexed must not probe"
+            ))
+            .unwrap(),
+            ScanMode::LocalExisting
         );
         assert_eq!(
             select_scan_mode(Some(true), false, false, false, || false).unwrap(),

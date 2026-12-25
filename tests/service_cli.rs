@@ -378,6 +378,58 @@ fn foreground_indexers_reject_unreadable_root_before_creating_state() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn reinstall_from_installed_executable_attempts_start() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    if zdirstat::util::elevation::is_elevated().unwrap() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let commands = temp.path().join("commands");
+    let data = temp.path().join("data");
+    let binary = data.join("zdirstat/zdirstat/bin/zdirstat");
+    let calls = temp.path().join("calls");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&commands).unwrap();
+    fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_zdirstat"), &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let systemctl = commands.join("systemctl");
+    fs::write(
+        &systemctl,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$ZDIRSTAT_TEST_CALLS\"\n[ \"$2\" != start ]\n",
+    )
+    .unwrap();
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(commands).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let output = Command::new(&binary)
+        .args(["service", "install", "--user", "--root"])
+        .arg(&root)
+        .env("XDG_CONFIG_HOME", temp.path().join("config"))
+        .env("XDG_DATA_HOME", data)
+        .env("XDG_STATE_HOME", temp.path().join("state"))
+        .env("ZDIRSTAT_TEST_CALLS", &calls)
+        .env("PATH", path)
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success()); // The fake systemctl rejects start deliberately.
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("service installed, but start failed")
+    );
+    assert!(
+        fs::read_to_string(calls)
+            .unwrap()
+            .lines()
+            .any(|line| line == "--user start zdirstat.service")
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn user_install_without_start_registers_and_preserves_existing_config() {
     use std::{
         fs,

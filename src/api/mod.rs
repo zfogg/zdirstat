@@ -51,7 +51,10 @@ pub use candidate_sessions::{
 pub use client::{
     Client, DirectDirectoryHandle, DirectDirectoryPager, DirectSubscription, Error, Subscription,
 };
-pub use direct_preview::{load_fresh_direct, load_fresh_direct_with_preview};
+pub use direct_preview::{
+    FreshDirectPage, follow_fresh_direct_pages, load_fresh_direct, load_fresh_direct_with_preview,
+    stream_fresh_direct_pages,
+};
 pub(crate) use forced_refresh::stream_initial_scan_browsing;
 pub use forced_refresh::{
     ForcedRefreshResult, ForcedRefreshUpdate, PreviewBrowse, stream_forced_refresh,
@@ -61,7 +64,9 @@ pub use foreground::Foreground;
 pub use listener::{BoundApi, ListenerConfig, TlsFiles, TlsPassword, WriterLease};
 pub use local_direct::{LocalDirectMft, LocalDirectMftSource};
 pub use local_index::{LocalDirectory, LocalIndex};
-pub use server::{Api, BridgeDirectReservation, PublishError};
+pub use server::{
+    Api, BridgeDirectReservation, ManagedBackendToken, PublishError, StaleManagedBackend,
+};
 
 use std::{
     path::{Path, PathBuf},

@@ -916,7 +916,10 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
         value["progress"]
             .as_array()?
             .iter()
-            .any(|progress| progress["phase"] == "scanning")
+            .any(|progress| {
+                progress["phase"] == "scanning"
+                    && progress["observed"].as_u64().is_some_and(|count| count > 0)
+            })
             .then_some(())
     });
     let unmatched = localhost_request(
@@ -1005,7 +1008,9 @@ fn daemon_adapters_keep_private_input_out_of_exports_and_record_cancelled_scan()
                 .all(|field| field.key != "db.query.text")
     }));
     assert!(spans.iter().any(|span| {
-        span.name == "zdirstat.scan"
+        // The staged initial walk does not use the foreground Dust scanner;
+        // the daemon refresh span covers both staged and ordinary scans.
+        span.name == "zdirstat.daemon.refresh"
             && attribute(&span.attributes, "operation.outcome") == Some("cancelled")
     }));
 
@@ -1397,6 +1402,9 @@ async fn candidate_sessions_export_correlated_bounded_redacted_telemetry() {
     let watermark = loop {
         if let Ok(status) = client.status().await
             && status.watermark.0 > 0
+            && status.progress.iter().any(|progress| {
+                progress.root == root && progress.phase == zdirstat::api::RefreshPhase::Complete
+            })
         {
             break status.watermark;
         }

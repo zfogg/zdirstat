@@ -68,7 +68,7 @@ pub(super) fn validate_paged_commit(
     if commit
         .roots
         .iter()
-        .filter(|delta| delta.root == root)
+        .filter(|delta| dunce::simplified(&delta.root) == dunce::simplified(root))
         .count()
         > 1
     {

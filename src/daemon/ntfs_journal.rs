@@ -2,7 +2,7 @@
 use std::{
     collections::HashMap,
     ffi::OsString,
-    io,
+    fmt, io,
     os::windows::{
         ffi::{OsStrExt, OsStringExt},
         fs::{MetadataExt, OpenOptionsExt},
@@ -24,7 +24,20 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 const MAX_RENAMES: usize = 4096;
 const MAX_PAGES: usize = 4;
+const MAX_BATCH_EVENTS: usize = 4096;
+const MAX_BATCH_PATH_BYTES: usize = 4 * 1024 * 1024;
 const OBJECT_HINT: &str = "zdirstat-usn-object-v1:";
+
+#[derive(Debug)]
+struct UnresolvedJournalEntry;
+
+impl fmt::Display for UnresolvedJournalEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("cannot resolve journal entry")
+    }
+}
+
+impl std::error::Error for UnresolvedJournalEntry {}
 
 pub(super) fn object_hint(event: &Event) -> Option<(crate::snapshot::ObjectId, u64)> {
     let value = event.info()?.strip_prefix(OBJECT_HINT)?;
@@ -59,7 +72,91 @@ struct Events {
     old_names: HashMap<u128, PathBuf>,
 }
 
+/// All records in a poll have been read before any event is delivered. A root
+/// invalidation therefore covers the whole poll, including earlier events.
+struct JournalBatch<'a> {
+    root: &'a Path,
+    events: Vec<Event>,
+    path_bytes: usize,
+    invalidate_root: bool,
+}
+
+impl<'a> JournalBatch<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            events: Vec::new(),
+            path_bytes: 0,
+            invalidate_root: false,
+        }
+    }
+
+    fn push(&mut self, event: Event) {
+        if self.invalidate_root {
+            return;
+        }
+        let root_invalidated = event.kind == EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            && event.paths.len() == 1
+            && event.paths[0] == self.root;
+        let path_bytes = event.paths.iter().try_fold(0usize, |total, path| {
+            total.checked_add(path.as_os_str().len().checked_mul(2)?)
+        });
+        if root_invalidated
+            || self.events.len() >= MAX_BATCH_EVENTS
+            || path_bytes
+                .is_none_or(|bytes| bytes > MAX_BATCH_PATH_BYTES.saturating_sub(self.path_bytes))
+        {
+            self.events.clear();
+            self.invalidate_root = true;
+            return;
+        }
+        self.path_bytes += path_bytes.unwrap();
+        self.events.push(event);
+    }
+
+    fn publish(self, mut visit: impl FnMut(Event)) -> bool {
+        if self.invalidate_root {
+            visit(
+                Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                    .add_path(self.root.to_owned()),
+            );
+        } else {
+            for event in self.events {
+                visit(event);
+            }
+        }
+        self.invalidate_root
+    }
+}
+
 impl Events {
+    /// A single unresolvable path loses scope and rename evidence, but the
+    /// journal itself remains usable. Invalidate the whole root before
+    /// processing subsequent records and discard any unmatched rename halves.
+    fn recover_unresolved(
+        &mut self,
+        root: &Path,
+        error: io::Error,
+        page_invalidated: &mut bool,
+    ) -> io::Result<Option<Event>> {
+        if !error
+            .get_ref()
+            .is_some_and(|source| source.is::<UnresolvedJournalEntry>())
+        {
+            return Err(error);
+        }
+        self.old_names.clear();
+        // All records in a page precede this signal. The next page may
+        // include later changes, so it gets its own root invalidation.
+        if std::mem::replace(page_invalidated, true) {
+            return Ok(None);
+        }
+        Ok(Some(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(root.to_owned()),
+        ))
+    }
+
     fn outside_scope(&self, root: &Path, path: Option<&Path>, reason: Reason, id: u128) -> bool {
         path.is_some_and(|path| !path.starts_with(root))
             && !(reason.contains(Reason::RENAME_NEW_NAME) && self.old_names.contains_key(&id))
@@ -88,7 +185,11 @@ impl Events {
             | Reason::NAMED_DATA_OVERWRITE
             | Reason::NAMED_DATA_EXTEND
             | Reason::NAMED_DATA_TRUNCATION;
-        reason.intersects(data) && reason.bits() & !(data | Reason::CLOSE).bits() == 0
+        // A newly created outside file with a verified single link cannot
+        // already have another name inside the watched root. Later hard-link
+        // and rename records still take the conservative reconciliation path.
+        let probeable = data | Reason::FILE_CREATE;
+        reason.intersects(probeable) && reason.bits() & !(probeable | Reason::CLOSE).bits() == 0
     }
 
     #[expect(
@@ -197,7 +298,7 @@ impl Events {
         if reason.bits() & !(relevant | Reason::CLOSE).bits() != 0 {
             return Err(io::Error::other("unsupported journal change reason"));
         }
-        let path = path.ok_or_else(|| io::Error::other("cannot resolve journal entry"))?;
+        let path = path.ok_or_else(|| io::Error::other(UnresolvedJournalEntry))?;
         // CLOSE repeats reasons accumulated over the lifetime of a handle. A
         // rename in that summary is not another half of a rename pair. Its
         // earlier records may predate this watcher, so reconcile the root.
@@ -375,17 +476,21 @@ impl JournalWatch {
         excluded: impl Fn(&Path) -> bool,
         mut visit: impl FnMut(Event),
     ) -> io::Result<bool> {
+        let mut batch = JournalBatch::new(&self.root);
+        let mut caught_up = false;
         for _ in 0..MAX_PAGES {
             let page = self
                 .journal
                 .read_sized(64 * 1024)
                 .map_err(io::Error::other)?;
+            let mut page_invalidated = false;
             for record in &page.records {
                 let reason = record.reason;
                 if !Events::relevant(reason) {
                     continue;
                 }
                 let path = self.path(record);
+                let resolved = path.is_some();
                 if reason.contains(Reason::RENAME_NEW_NAME)
                     && !path.as_deref().is_some_and(&excluded)
                     && !self.events.outside_scope(
@@ -399,7 +504,7 @@ impl JournalWatch {
                     // retains its old parent, needed for directory moves.
                     let _old_name = self.journal.match_rename(record);
                 }
-                if let Some(event) = self.events.translate_scoped(
+                let translated = self.events.translate_scoped(
                     &self.root,
                     reason,
                     record.file_id.as_u128(),
@@ -407,15 +512,33 @@ impl JournalWatch {
                     path,
                     &excluded,
                     &|path, id| Self::verified_link_count(path, id, self.root_volume),
-                )? {
-                    visit(event);
+                );
+                let event = match translated {
+                    Ok(event) => event,
+                    Err(error) => self.events.recover_unresolved(&self.root, error, &mut page_invalidated).inspect_err(|_| {
+                        // Do not log filenames or identifiers. The reason and
+                        // attributes distinguish unresolvable deletion, rename,
+                        // and metadata records without weakening invalidation.
+                        eprintln!(
+                            "zdirstat: NTFS journal record rejected (reason={:#x}, attributes={:#x}, path_resolved={resolved})",
+                            reason.bits(), record.file_attributes
+                        );
+                    })?,
+                };
+                if let Some(event) = event {
+                    batch.push(event);
                 }
             }
             if page.caught_up {
-                return Ok(true);
+                caught_up = true;
+                break;
             }
         }
-        Ok(false)
+        if batch.publish(&mut visit) {
+            // A collapsed or overflowed batch cannot preserve rename pairing.
+            self.events.old_names.clear();
+        }
+        Ok(caught_up)
     }
 }
 
@@ -723,6 +846,132 @@ mod tests {
     }
 
     #[test]
+    fn journal_batch_preserves_order_or_invalidates_the_entire_poll() {
+        let root = Path::new(r"C:\watched");
+        let first = Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("first"));
+        let second = Event::new(EventKind::Remove(RemoveKind::File)).add_path(root.join("second"));
+        let mut ordered = JournalBatch::new(root);
+        ordered.push(first.clone());
+        ordered.push(second.clone());
+        let mut published = Vec::new();
+        assert!(!ordered.publish(|event| published.push(event)));
+        assert_eq!(published.len(), 2);
+        assert_eq!(published[0].kind, first.kind);
+        assert_eq!(published[0].paths, first.paths);
+        assert_eq!(published[1].kind, second.kind);
+        assert_eq!(published[1].paths, second.paths);
+
+        let mut invalidated = JournalBatch::new(root);
+        invalidated.push(first);
+        invalidated.push(
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Any)))
+                .add_path(root.to_owned()),
+        );
+        invalidated.push(second);
+        let mut published = Vec::new();
+        assert!(invalidated.publish(|event| published.push(event)));
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].paths, [root.to_owned()]);
+        assert_eq!(
+            published[0].kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        );
+
+        let mut overflow = JournalBatch::new(root);
+        for _ in 0..=MAX_BATCH_EVENTS {
+            overflow
+                .push(Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("item")));
+        }
+        let mut published = Vec::new();
+        assert!(overflow.publish(|event| published.push(event)));
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].paths, [root.to_owned()]);
+
+        let mut path_overflow = JournalBatch::new(root);
+        path_overflow.path_bytes = MAX_BATCH_PATH_BYTES - 1;
+        path_overflow
+            .push(Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("item")));
+        let mut published = Vec::new();
+        assert!(path_overflow.publish(|event| published.push(event)));
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[0].paths, [root.to_owned()]);
+    }
+
+    #[test]
+    fn unresolvable_record_invalidates_root_without_losing_the_watcher() {
+        let root = Path::new(r"C:\watched");
+        let mut events = Events::default();
+        events.old_names.insert(42, root.join("old"));
+        let error = events
+            .translate_scoped(
+                root,
+                Reason::FILE_DELETE,
+                1,
+                0,
+                None,
+                &|_| false,
+                &|_, _| None,
+            )
+            .unwrap_err();
+        let mut page_invalidated = false;
+        let event = events
+            .recover_unresolved(root, error, &mut page_invalidated)
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.paths, [root.to_owned()]);
+        assert_eq!(
+            event.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        );
+        assert!(events.old_names.is_empty());
+        events.old_names.insert(43, root.join("other-old"));
+        assert!(
+            events
+                .recover_unresolved(
+                    root,
+                    io::Error::other(UnresolvedJournalEntry),
+                    &mut page_invalidated
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert!(events.old_names.is_empty());
+        assert!(
+            events
+                .recover_unresolved(
+                    root,
+                    io::Error::other("journal failure"),
+                    &mut page_invalidated
+                )
+                .is_err()
+        );
+        page_invalidated = false;
+        assert!(
+            events
+                .recover_unresolved(
+                    root,
+                    io::Error::other(UnresolvedJournalEntry),
+                    &mut page_invalidated
+                )
+                .unwrap()
+                .is_some()
+        );
+        let next = events
+            .translate_scoped(
+                root,
+                Reason::FILE_CREATE,
+                2,
+                0,
+                Some(root.join("new")),
+                &|_| false,
+                &|_, _| None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.paths, [root.join("new")]);
+    }
+
+    #[test]
     fn outside_file_changes_reconcile_root_for_possible_hard_links() {
         let root = Path::new(r"C:\watched");
         let outside = PathBuf::from(r"C:\other\file");
@@ -730,9 +979,46 @@ mod tests {
         let excluded = |path: &Path| path == internal;
         let mut events = Events::default();
         for reason in [
+            Reason::FILE_CREATE,
+            Reason::FILE_CREATE | Reason::DATA_EXTEND,
+        ] {
+            assert!(
+                events
+                    .translate_scoped(
+                        root,
+                        reason,
+                        1,
+                        0,
+                        Some(outside.clone()),
+                        &excluded,
+                        &|_, _| Some((7, 1)),
+                    )
+                    .unwrap()
+                    .is_none()
+            );
+            let event = events
+                .translate_scoped(
+                    root,
+                    reason,
+                    1,
+                    0,
+                    Some(outside.clone()),
+                    &excluded,
+                    &|_, _| Some((7, 2)),
+                )
+                .unwrap()
+                .unwrap();
+            assert_eq!(event.paths, [root.to_owned(), outside.clone()]);
+            assert_eq!(
+                object_hint(&event),
+                Some((crate::snapshot::ObjectId { volume: 7, file: 1 }, 2))
+            );
+        }
+        for reason in [
             Reason::HARD_LINK_CHANGE,
             Reason::DATA_OVERWRITE,
             Reason::FILE_DELETE,
+            Reason::FILE_CREATE,
         ] {
             let fallback = events
                 .translate_scoped(
@@ -821,20 +1107,25 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(
-            events
-                .translate_scoped(
-                    root,
-                    Reason::HARD_LINK_CHANGE | Reason::DATA_OVERWRITE,
-                    1,
-                    0,
-                    Some(outside.clone()),
-                    &excluded,
-                    &|_, _| Some((7, 1))
-                )
-                .unwrap()
-                .is_some()
-        );
+        for reason in [
+            Reason::HARD_LINK_CHANGE | Reason::DATA_OVERWRITE,
+            Reason::HARD_LINK_CHANGE | Reason::FILE_CREATE,
+        ] {
+            assert!(
+                events
+                    .translate_scoped(
+                        root,
+                        reason,
+                        1,
+                        0,
+                        Some(outside.clone()),
+                        &excluded,
+                        &|_, _| Some((7, 1))
+                    )
+                    .unwrap()
+                    .is_some()
+            );
+        }
         let event = events
             .translate_scoped(
                 root,

@@ -34,6 +34,7 @@ pub(super) enum Changes {
     Incremental(Vec<Change>),
     Seed(Box<Seed>),
     Refresh(Box<Refresh>),
+    CompletedScan(Box<Scan>),
 }
 
 /// A bounded-memory, parent-first copy of a committed requested subtree.
@@ -517,6 +518,24 @@ pub(super) fn commit_with_activity<'a>(
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<AtomicU64>>,
 ) -> CommitResult {
+    commit_with_guard(
+        database,
+        updates,
+        isolate_rejections,
+        cancelled,
+        activity,
+        None,
+    )
+}
+
+pub(super) fn commit_with_guard<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+    cancelled: Option<Arc<AtomicBool>>,
+    activity: Option<Arc<AtomicU64>>,
+    guard: Option<&dyn Fn() -> std::io::Result<()>>,
+) -> CommitResult {
     let result = commit_inner(
         database,
         updates,
@@ -524,6 +543,7 @@ pub(super) fn commit_with_activity<'a>(
         true,
         cancelled.clone(),
         activity,
+        guard,
     );
     if result.is_err() {
         check_cancelled(cancelled.as_deref())?;
@@ -563,6 +583,24 @@ pub(super) fn commit_revision_with_activity<'a>(
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<AtomicU64>>,
 ) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
+    commit_revision_with_guard(
+        database,
+        updates,
+        isolate_rejections,
+        cancelled,
+        activity,
+        None,
+    )
+}
+
+pub(super) fn commit_revision_with_guard<'a>(
+    database: &Path,
+    updates: impl IntoIterator<Item = (u64, &'a Update)>,
+    isolate_rejections: bool,
+    cancelled: Option<Arc<AtomicBool>>,
+    activity: Option<Arc<AtomicU64>>,
+    guard: Option<&dyn Fn() -> std::io::Result<()>>,
+) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
     let result = commit_inner(
         database,
         updates,
@@ -570,6 +608,7 @@ pub(super) fn commit_revision_with_activity<'a>(
         false,
         cancelled.clone(),
         activity,
+        guard,
     );
     if result.is_err() {
         check_cancelled(cancelled.as_deref())?;
@@ -590,6 +629,7 @@ pub(super) fn commit_revision_cancellable<'a>(
         false,
         Some(Arc::clone(&cancelled)),
         None,
+        None,
     );
     if result.is_err() && cancelled.load(Ordering::Acquire) {
         check_cancelled(Some(&cancelled))?;
@@ -604,6 +644,7 @@ fn commit_inner<'a>(
     materialize: bool,
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<AtomicU64>>,
+    guard: Option<&dyn Fn() -> std::io::Result<()>>,
 ) -> InternalCommitResult {
     measured("sqlite.commit", || {
         check_cancelled(cancelled.as_deref())?;
@@ -652,6 +693,7 @@ fn commit_inner<'a>(
                 isolate_rejections,
                 materialize,
                 cancelled.as_deref(),
+                guard,
             );
         }
         let mut count = 0;
@@ -661,6 +703,7 @@ fn commit_inner<'a>(
             isolate_rejections,
             materialize,
             cancelled.as_deref(),
+            guard,
         );
         BATCH_SIZE.record(count, &[]);
         match &result {
@@ -705,6 +748,7 @@ fn commit_transaction<'a>(
     isolate_rejections: bool,
     materialize: bool,
     cancelled: Option<&AtomicBool>,
+    guard: Option<&dyn Fn() -> std::io::Result<()>>,
 ) -> InternalCommitResult {
     check_cancelled(cancelled)?;
     queries::batch(
@@ -771,6 +815,9 @@ fn commit_transaction<'a>(
     }
     if journal.is_empty() {
         check_cancelled(cancelled)?;
+        if let Some(guard) = guard {
+            guard()?;
+        }
         tx.commit()?;
         return Ok((None, rejected));
     }
@@ -803,6 +850,9 @@ fn commit_transaction<'a>(
         None
     };
     check_cancelled(cancelled)?;
+    if let Some(guard) = guard {
+        guard()?;
+    }
     tx.commit()?;
     Ok((Some(Committed { revision, full }), rejected))
 }
@@ -831,6 +881,32 @@ fn prepare_update<'a>(
                 writer.apply(&path, change)?;
             }
             writer.incremental = !changes.is_empty();
+        }
+        Changes::CompletedScan(scan) => {
+            if writers.get(&writer.root).is_some_and(|prior| {
+                prior.incremental || !prior.refresh_paths.is_empty() || prior.scan.is_some()
+            }) {
+                return Err(Error::Invalid(
+                    "a completed scan report requires its own root revision",
+                ));
+            }
+            let complete = by_path(tx, &writer.root, &writer.root)?.is_some_and(|entry| {
+                entry.parent.is_none()
+                    && entry.data.metadata.kind == EntryKind::Directory
+                    && !entry.data.metadata.stale
+                    && entry.data.rollup.coverage == Coverage::Complete
+            });
+            if !complete {
+                return Err(Error::Invalid(
+                    "cannot publish complete scan evidence for an incomplete root",
+                ));
+            }
+            UpdateRootScan::builder()
+                .path(&writer.root.0)
+                .scan(Some(&encode_payload("scan report", scan)?))
+                .build()
+                .execute(tx)?;
+            writer.scan = Some((**scan).clone());
         }
         Changes::Seed(seed) => {
             let mut input = BufReader::new(seed.entries.reopen()?);
@@ -901,6 +977,9 @@ impl<'a> Writer<'a> {
     }
 
     fn absorb(&mut self, next: Self) {
+        if next.scan.is_some() {
+            self.scan = next.scan;
+        }
         self.subtree_scans.extend(next.subtree_scans);
         self.refresh_paths.extend(next.refresh_paths);
         self.incremental |= next.incremental;
@@ -1002,7 +1081,7 @@ impl<'a> Writer<'a> {
     }
 
     fn note_replacement(
-        &self,
+        &mut self,
         path: &NativePath,
         previous: Option<&Record>,
         metadata: &Metadata,
@@ -1015,6 +1094,10 @@ impl<'a> Writer<'a> {
                     || old
                         .object
                         .zip(metadata.object)
+                        .is_some_and(|(old, new)| old != new)
+                    || old
+                        .created
+                        .zip(metadata.created)
                         .is_some_and(|(old, new)| old != new))
         });
         let recreated = old.is_none()
@@ -1025,6 +1108,38 @@ impl<'a> Writer<'a> {
         }
         if replacement && let Some(previous) = previous {
             self.forget_subtree_scan(previous.id)?;
+        }
+        if replacement && *path == self.root {
+            let existing = ReadRootScan::builder()
+                .path(&self.root.0)
+                .max_bytes(MAX_PAYLOAD_BYTES.into())
+                .build()
+                .optional(self.db)?;
+            if let Some(row) = existing.filter(|row| row.size >= 0) {
+                if row.size > i64::from(MAX_PAYLOAD_BYTES) {
+                    return Err(Error::limit(
+                        "root scan report",
+                        MAX_PAYLOAD_BYTES,
+                        "encoded bytes",
+                    ));
+                }
+                let old: Scan = bincode::deserialize(&row.scan)?;
+                let invalidated = Scan::new(
+                    old.decode()?.times,
+                    &[crate::snapshot::ScanIssue {
+                        path: path.decode()?,
+                        kind: std::io::ErrorKind::Other,
+                        message: "root identity changed; the previous scan no longer applies"
+                            .into(),
+                    }],
+                );
+                UpdateRootScan::builder()
+                    .path(&self.root.0)
+                    .scan(Some(&encode_payload("scan report", &invalidated)?))
+                    .build()
+                    .execute(self.db)?;
+                self.scan = Some(invalidated);
+            }
         }
         Ok(replacement && old.is_some_and(|old| old.kind == EntryKind::Directory))
     }

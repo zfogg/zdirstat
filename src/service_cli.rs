@@ -3,6 +3,195 @@ use std::{io::Write, path::PathBuf, process::Command as ProcessCommand};
 use clap_builder::{Arg, ArgAction, ArgMatches, Command, builder::PathBufValueParser};
 use zdirstat::daemon::service::{RunError, RunResult};
 
+#[cfg(windows)]
+fn powershell_input(source: &str, arguments: &[std::ffi::OsString]) -> String {
+    use std::fmt::Write as _;
+    use std::os::windows::ffi::OsStrExt;
+
+    // The helper and arguments travel over the child's private stdin pipe,
+    // rather than through a script in a user-writable temporary directory.
+    // Numeric UTF-16 code units preserve Windows paths and cannot inject code.
+    let encoded = hex::encode(source.as_bytes());
+    let mut input = format!(
+        "$ErrorActionPreference='Stop';$h='{encoded}';$b=New-Object byte[] ($h.Length / 2);for($i=0;$i -lt $b.Length;$i++){{$b[$i]=[Convert]::ToByte($h.Substring(2*$i,2),16)}};& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b)))"
+    );
+    for argument in arguments {
+        input.push_str(" ([string]::new([char[]]@(");
+        for (index, unit) in argument.encode_wide().enumerate() {
+            if index != 0 {
+                input.push(',');
+            }
+            write!(&mut input, "{unit}").expect("writing to a string cannot fail");
+        }
+        input.push_str(")))");
+    }
+    input.push('\n');
+    input
+}
+
+#[cfg(windows)]
+fn powershell_path() -> std::io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // The OS supplies the path; do not search a user-controlled PATH or
+        // current directory for the privileged helper executable.
+        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+        if length == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let length = length as usize;
+        if length < buffer.len() {
+            buffer.truncate(length);
+            return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer))
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe"));
+        }
+        if length >= 32_768 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Windows system directory path is too long",
+            ));
+        }
+        buffer.resize(length + 1, 0);
+    }
+}
+
+#[cfg(windows)]
+fn is_current_process_image(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::{ffi::c_void, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        System::{
+            LibraryLoader::{GetModuleHandleW, GetProcAddress},
+            Threading::GetCurrentProcess,
+        },
+    };
+
+    type Query = unsafe extern "system" fn(HANDLE, i32, *mut c_void, u32, *mut u32) -> i32;
+    let library: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+    // SAFETY: ntdll is loaded in every Windows process; the name is terminated.
+    let module = unsafe { GetModuleHandleW(library.as_ptr()) };
+    if module.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the exported name is terminated and the module handle is valid.
+    let address = unsafe { GetProcAddress(module, c"NtQueryInformationProcess".as_ptr().cast()) }
+        .ok_or_else(std::io::Error::last_os_error)?;
+    // ProcessImageFileMapping (44) reads a HANDLE and compares it with the
+    // process image's file object. This native information class is not a
+    // documented Win32 compatibility contract; unsupported systems fail closed.
+    // SAFETY: NtQueryInformationProcess has the signature declared above.
+    let query: Query = unsafe { std::mem::transmute(address) };
+    let mut handle = file.as_raw_handle() as HANDLE;
+    // SAFETY: the buffer points to one live HANDLE for the duration of the call.
+    let status = unsafe {
+        query(
+            GetCurrentProcess(),
+            44,
+            (&mut handle as *mut HANDLE).cast(),
+            std::mem::size_of::<HANDLE>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    match status as u32 {
+        0 => Ok(true),
+        0xc0000001 => Ok(false), // STATUS_UNSUCCESSFUL: a different file.
+        value => Err(std::io::Error::other(format!(
+            "Windows could not verify the running image (NTSTATUS 0x{value:08x})"
+        ))),
+    }
+}
+
+#[cfg(windows)]
+fn open_verified_running_image() -> std::io::Result<(std::fs::File, String, u64)> {
+    use sha2::{Digest, Sha256};
+    use std::{io::Read, os::windows::fs::OpenOptionsExt};
+    use windows_sys::Win32::{
+        Foundation::GENERIC_READ,
+        Storage::FileSystem::{FILE_EXECUTE, FILE_SHARE_READ, SYNCHRONIZE},
+    };
+
+    // Do not share writes or deletes while hashing and copying. A later path
+    // lookup is still untrusted; the receiving copy must verify this digest.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .access_mode(GENERIC_READ | FILE_EXECUTE | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ)
+        .open(std::env::current_exe()?)?;
+    if !is_current_process_image(&file)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the executable path no longer refers to the running process image",
+        ));
+    }
+    let size = file.metadata()?.len();
+    if size == 0 || size > 1_073_741_824 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "running executable has an unsupported size",
+        ));
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    let mut observed = 0u64;
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        observed = observed
+            .checked_add(count as u64)
+            .ok_or_else(|| std::io::Error::other("running executable size overflow"))?;
+        if observed > size {
+            return Err(std::io::Error::other(
+                "running executable changed while reading",
+            ));
+        }
+        hash.update(&buffer[..count]);
+    }
+    if observed != size {
+        return Err(std::io::Error::other(
+            "running executable changed while reading",
+        ));
+    }
+    Ok((file, hex::encode(hash.finalize()), size))
+}
+
+#[cfg(windows)]
+fn run_powershell(
+    source: &str,
+    arguments: &[std::ffi::OsString],
+) -> std::io::Result<std::process::ExitStatus> {
+    use std::process::Stdio;
+
+    let input = powershell_input(source, arguments);
+    let mut child = ProcessCommand::new(powershell_path()?)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let written = child
+        .stdin
+        .take()
+        .expect("piped PowerShell stdin")
+        .write_all(input.as_bytes());
+    let status = child.wait()?;
+    if status.success() {
+        written?;
+    }
+    Ok(status)
+}
+
 fn boolean(name: &'static str) -> Arg {
     Arg::new(name)
         .long(name)
@@ -117,6 +306,11 @@ pub fn command() -> Command {
                 Arg::new("check-port")
                     .long("check-port")
                     .action(ArgAction::SetTrue),
+            )
+            .arg(
+                Arg::new("check-relocation")
+                    .long("check-relocation")
+                    .action(ArgAction::SetTrue),
             ),
     );
     command = command.subcommand(
@@ -169,6 +363,11 @@ struct InstallConfig {
 #[serde(default)]
 struct InstallApi {
     port: Option<u16>,
+    ca_file: Option<PathBuf>,
+    token_file: Option<PathBuf>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    tls_key_password_file: Option<PathBuf>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -364,6 +563,26 @@ fn validate_install_config(options: &ArgMatches) -> RunResult {
     crate::daemon_cli::validate_managed_config(existing_path)?;
     let existing = load(existing_path)?;
     let candidate = load(options.get_one::<PathBuf>("candidate").unwrap())?;
+    if options.get_flag("check-relocation") {
+        if existing.daemon.index_file.is_some() {
+            return Err("Existing service uses a custom index_file; migrate it explicitly before moving the service.".into());
+        }
+        let paths = existing.daemon.roots.iter().chain(
+            [
+                &existing.daemon.index_file,
+                &existing.api.ca_file,
+                &existing.api.token_file,
+                &existing.api.tls_cert,
+                &existing.api.tls_key,
+                &existing.api.tls_key_password_file,
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        if paths.into_iter().any(|path| path.is_relative()) {
+            return Err("Existing service configuration contains relative paths; make them absolute before moving the configuration.".into());
+        }
+    }
     let user = options
         .get_one::<String>("scope")
         .is_some_and(|scope| scope == "user");
@@ -424,6 +643,13 @@ pub fn run(matches: &ArgMatches) -> RunResult {
     let name = options
         .get_one::<String>("name")
         .expect("service name has a default");
+    // Installing from the already-installed Unix executable replaces its
+    // pathname. Resolve it before the installer unlinks the running image.
+    let start_executable = if verb == "install" && *options.get_one::<bool>("start").unwrap() {
+        Some(std::env::current_exe()?)
+    } else {
+        None
+    };
     if scope == "system" && !crate::local_input::is_elevated()? {
         #[cfg(windows)]
         return Err("System service operations require elevation. Press Windows+X, then A, approve the prompt, and rerun this command in the Administrator terminal. Sudo for Windows may also be used if enabled.".into());
@@ -440,6 +666,8 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         return Err("--system-install-dir applies only to system scope".into());
     }
     let mut config = None;
+    #[cfg(windows)]
+    let mut config_digest = None;
     if verb == "install" && scope == "user" && crate::local_input::is_elevated()? {
         return Err("Install a user service from the intended unelevated user account so its root can be checked with the same permissions.".into());
     }
@@ -485,13 +713,16 @@ pub fn run(matches: &ArgMatches) -> RunResult {
             .get_one::<std::num::NonZeroU16>("port")
             .map_or(zdirstat::api::DEFAULT_PORT, |port| port.get());
         document["api"]["port"] = toml_edit::value(i64::from(port));
-        write!(file, "{document}")?;
+        let contents = document.to_string();
+        file.write_all(contents.as_bytes())?;
+        #[cfg(windows)]
+        {
+            use sha2::{Digest, Sha256};
+            config_digest = Some(hex::encode(Sha256::digest(contents.as_bytes())));
+        }
         file.flush()?;
         config = Some(file.into_temp_path());
     }
-    let mut script = tempfile::Builder::new()
-        .suffix(if cfg!(windows) { ".ps1" } else { ".sh" })
-        .tempfile()?;
     #[cfg(windows)]
     let source = concat!(
         include_str!("../service/windows/permissions.ps1"),
@@ -499,58 +730,83 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         include_str!("../service/windows/service.ps1"),
     );
     #[cfg(not(windows))]
-    let source = include_str!("../scripts/service.sh");
-    script.write_all(source.as_bytes())?;
-    script.flush()?;
-    let script = script.into_temp_path();
+    let script = {
+        let mut file = tempfile::Builder::new().suffix(".sh").tempfile()?;
+        file.write_all(include_str!("../scripts/service.sh").as_bytes())?;
+        file.flush()?;
+        file.into_temp_path()
+    };
     #[cfg(windows)]
-    let mut child = {
-        let mut child = ProcessCommand::new("powershell.exe");
-        child
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-            ])
-            .arg(&*script);
-        child.arg("-Name").arg(name);
+    let status = {
+        let image = if scope == "system"
+            && matches!(verb, "install" | "stop" | "restart" | "uninstall")
+        {
+            Some(open_verified_running_image().map_err(|error| {
+                format!("cannot verify the running executable for system service control: {error}")
+            })?)
+        } else {
+            None
+        };
+        let mut arguments: Vec<std::ffi::OsString> = vec!["-Name".into(), name.into()];
         if verb == "install" {
-            child
-                .arg("-Install")
-                .arg(scope)
-                .arg("-Binary")
-                .arg(std::env::current_exe()?)
-                .arg("-Config")
-                .arg(&**config.as_ref().unwrap())
-                .arg("-ValidateConfig");
+            arguments.extend([
+                "-Install".into(),
+                scope.into(),
+                "-Binary".into(),
+                std::env::current_exe()?.into_os_string(),
+                "-Config".into(),
+                config.as_ref().unwrap().as_os_str().to_owned(),
+                "-ConfigDigest".into(),
+                config_digest.as_deref().unwrap().into(),
+                "-ValidateConfig".into(),
+            ]);
+            if let Some((_, digest, size)) = &image {
+                arguments.extend([
+                    "-BinaryDigest".into(),
+                    digest.as_str().into(),
+                    "-BinaryBytes".into(),
+                    size.to_string().into(),
+                ]);
+            }
             if options.get_one::<PathBuf>("root").is_some() {
-                child.arg("-CheckRoot");
+                arguments.push("-CheckRoot".into());
             }
             if options.get_one::<String>("scan-method").is_some() {
-                child.arg("-CheckMethod");
+                arguments.push("-CheckMethod".into());
             }
             if options.get_one::<std::num::NonZeroU16>("port").is_some() {
-                child.arg("-CheckPort");
+                arguments.push("-CheckPort".into());
             }
             if let Some(directory) = options.get_one::<PathBuf>("system-install-dir") {
-                child.arg("-InstallDir").arg(directory);
+                arguments.push("-InstallDir".into());
+                arguments.push(directory.as_os_str().to_owned());
             }
         } else {
-            child
-                .arg(match verb {
+            arguments.extend([
+                match verb {
                     "start" => "-Start",
                     "stop" => "-Stop",
                     "restart" => "-Restart",
                     _ => "-Remove",
-                })
-                .arg("-Scope")
-                .arg(scope)
-                .arg("-ControlBinary")
-                .arg(std::env::current_exe()?);
+                }
+                .into(),
+                "-Scope".into(),
+                scope.into(),
+                "-ControlBinary".into(),
+                std::env::current_exe()?.into_os_string(),
+            ]);
+            if let Some((_, digest, size)) = &image {
+                arguments.extend([
+                    "-BinaryDigest".into(),
+                    digest.as_str().into(),
+                    "-BinaryBytes".into(),
+                    size.to_string().into(),
+                ]);
+            }
         }
-        child
+        let result = run_powershell(source, &arguments);
+        drop(image);
+        result?
     };
     #[cfg(not(windows))]
     let mut child = {
@@ -586,19 +842,20 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         }
         child
     };
+    #[cfg(not(windows))]
     let status = child.status()?;
     if !status.success() {
         return Err(format!("service {verb} failed ({status})").into());
     }
-    if verb == "install" && *options.get_one::<bool>("start").unwrap() {
+    if let Some(executable) = start_executable {
         // Invoke the same implementation so status and failure handling are identical.
-        return execute_start(scope, name);
+        return execute_start(scope, name, &executable);
     }
     Ok(())
 }
 
-fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
-    let status = ProcessCommand::new(std::env::current_exe()?)
+fn execute_start(scope: &str, name: &str, executable: &std::path::Path) -> Result<(), RunError> {
+    let status = ProcessCommand::new(executable)
         .args([
             "service",
             "start",
@@ -609,7 +866,13 @@ fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
             },
         ])
         .args(["--name", name])
-        .status()?;
+        .status()
+        .map_err(|error| {
+            format!(
+                "service installed, but could not launch start using {}: {error}",
+                executable.display()
+            )
+        })?;
     if status.success() {
         Ok(())
     } else {
@@ -619,7 +882,270 @@ fn execute_start(scope: &str, name: &str) -> Result<(), RunError> {
 
 #[cfg(test)]
 mod scope_tests {
-    use super::{command, migrate_index, migrate_index_after_check, scope};
+    use super::{command, execute_start, migrate_index, migrate_index_after_check, scope};
+
+    #[test]
+    fn install_start_launch_failure_reports_installed_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let missing = temp.path().join("missing-zdirstat-executable");
+        let error = execute_start("user", "fixture", &missing)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("service installed, but could not launch start"),
+            "{error}"
+        );
+        assert!(error.contains("missing-zdirstat-executable"), "{error}");
+    }
+
+    #[test]
+    fn config_relocation_rejects_relative_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let path = temp.path().join("config.toml");
+        let root = serde_json::to_string(&root).unwrap();
+        let run = |extra: &str| {
+            std::fs::write(&path, format!("[daemon]\nroots = [{root}]\n{extra}")).unwrap();
+            let matches = command()
+                .try_get_matches_from([
+                    std::ffi::OsString::from("service"),
+                    "__validate-install-config".into(),
+                    "--existing".into(),
+                    path.as_os_str().to_owned(),
+                    "--candidate".into(),
+                    path.as_os_str().to_owned(),
+                    "--scope".into(),
+                    "system".into(),
+                    "--check-relocation".into(),
+                ])
+                .unwrap();
+            super::validate_install_config(matches.subcommand().unwrap().1)
+        };
+        assert!(run("").is_ok());
+        assert!(run("index_file = 'relative.sqlite'\n").is_err());
+        assert!(run(&format!("index_file = {root}\n")).is_err());
+        assert!(run("[api]\ntoken_file = 'relative.token'\n").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verified_image_handle_matches_this_process_and_rejects_another_image() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::{
+            Foundation::GENERIC_READ,
+            Storage::FileSystem::{FILE_EXECUTE, FILE_SHARE_READ, SYNCHRONIZE},
+        };
+
+        let (file, digest, size) = super::open_verified_running_image().unwrap();
+        assert!(super::is_current_process_image(&file).unwrap());
+        assert_eq!(digest.len(), 64);
+        assert_eq!(size, file.metadata().unwrap().len());
+        let other = std::fs::OpenOptions::new()
+            .read(true)
+            .access_mode(GENERIC_READ | FILE_EXECUTE | SYNCHRONIZE)
+            .share_mode(FILE_SHARE_READ)
+            .open(super::powershell_path().unwrap())
+            .unwrap();
+        assert!(!super::is_current_process_image(&other).unwrap());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_pipe_preserves_native_arguments_and_runs_embedded_installer() {
+        use sha2::{Digest, Sha256};
+        use std::os::windows::ffi::OsStringExt;
+
+        let powershell = super::powershell_path().unwrap();
+        assert!(powershell.is_absolute());
+        assert!(powershell.is_file());
+        let argument = std::ffi::OsString::from_wide(&[65, 39, 36, 40, 0xd800, 41]);
+        let check = "if ($args.Count -ne 1 -or $args[0].Length -ne 6) { exit 2 }; $want=@(65,39,36,40,55296,41); for ($i=0; $i -lt 6; $i++) { if ([int][char]$args[0][$i] -ne $want[$i]) { exit 3 } }; exit 0";
+        assert!(super::run_powershell(check, &[argument]).unwrap().success());
+        assert_eq!(
+            super::run_powershell("exit 7", &[]).unwrap().code(),
+            Some(7)
+        );
+        assert!(!super::run_powershell("if (", &[]).unwrap().success());
+
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = temp.path().join("fixture ' $(not-code)");
+        std::fs::create_dir(&fixture).unwrap();
+        let binary = fixture.join("source.exe");
+        let stage = fixture.join("stage");
+        let candidate = fixture.join("candidate.toml");
+        let contents = b"[daemon]\nroots = []\n";
+        let digest = hex::encode(Sha256::digest(contents));
+        let binary_contents = b"fixture binary";
+        let binary_digest = hex::encode(Sha256::digest(binary_contents));
+        std::fs::write(&binary, binary_contents).unwrap();
+        std::fs::write(&candidate, contents).unwrap();
+        let arguments = vec![
+            "-Install".into(),
+            "user".into(),
+            "-Name".into(),
+            "probe".into(),
+            "-Binary".into(),
+            binary.as_os_str().to_owned(),
+            "-BinaryDigest".into(),
+            binary_digest.clone().into(),
+            "-BinaryBytes".into(),
+            binary_contents.len().to_string().into(),
+            "-Config".into(),
+            candidate.as_os_str().to_owned(),
+            "-ConfigDigest".into(),
+            digest.clone().into(),
+            "-Stage".into(),
+            stage.as_os_str().to_owned(),
+        ];
+        let source = concat!(
+            include_str!("../service/windows/permissions.ps1"),
+            "\n",
+            include_str!("../service/windows/service.ps1")
+        );
+        assert!(super::run_powershell(source, &arguments).unwrap().success());
+        let bytes = std::fs::read(stage.join("service.json")).unwrap();
+        let definition: serde_json::Value =
+            serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes))
+                .unwrap();
+        assert!(
+            definition["Name"]
+                .as_str()
+                .is_some_and(|name| name.starts_with("probe-"))
+        );
+        assert!(stage.join("bin/zdirstat.exe").is_file());
+        assert_eq!(
+            std::fs::read(stage.join("config/config.toml")).unwrap(),
+            contents
+        );
+        assert_eq!(std::fs::read_dir(stage.join("bin")).unwrap().count(), 1);
+
+        let system_stage = fixture.join("system-stage");
+        let system_arguments = vec![
+            "-Install".into(),
+            "system".into(),
+            "-Name".into(),
+            "probe".into(),
+            "-Binary".into(),
+            binary.as_os_str().to_owned(),
+            "-BinaryDigest".into(),
+            binary_digest.into(),
+            "-BinaryBytes".into(),
+            binary_contents.len().to_string().into(),
+            "-Config".into(),
+            candidate.as_os_str().to_owned(),
+            "-ConfigDigest".into(),
+            digest.clone().into(),
+            "-Stage".into(),
+            system_stage.as_os_str().to_owned(),
+        ];
+        assert!(
+            super::run_powershell(source, &system_arguments)
+                .unwrap()
+                .success()
+        );
+        let system_json = std::fs::read(system_stage.join("service.json")).unwrap();
+        let system_definition: serde_json::Value = serde_json::from_slice(
+            system_json
+                .strip_prefix(&[0xef, 0xbb, 0xbf])
+                .unwrap_or(&system_json),
+        )
+        .unwrap();
+        assert!(
+            system_definition["Arguments"]
+                .as_str()
+                .unwrap()
+                .contains(&digest.to_uppercase())
+        );
+        assert_eq!(
+            std::fs::read_dir(system_stage.join("bin")).unwrap().count(),
+            1
+        );
+        assert_eq!(
+            std::fs::read(system_stage.join("bin/zdirstat.exe")).unwrap(),
+            binary_contents
+        );
+
+        let bad_binary_stage = fixture.join("bad-binary-stage");
+        let bad_binary_arguments = vec![
+            "-Install".into(),
+            "system".into(),
+            "-Name".into(),
+            "probe".into(),
+            "-Binary".into(),
+            binary.as_os_str().to_owned(),
+            "-BinaryDigest".into(),
+            "0".repeat(64).into(),
+            "-BinaryBytes".into(),
+            binary_contents.len().to_string().into(),
+            "-Stage".into(),
+            bad_binary_stage.as_os_str().to_owned(),
+        ];
+        assert!(
+            !super::run_powershell(source, &bad_binary_arguments)
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            std::fs::read_dir(bad_binary_stage.join("bin"))
+                .unwrap()
+                .count(),
+            0
+        );
+
+        std::fs::write(&candidate, b"[daemon]\nroots = ['/changed']\n").unwrap();
+        let bad_stage = fixture.join("bad-stage");
+        let bad_arguments = vec![
+            "-Install".into(),
+            "user".into(),
+            "-Name".into(),
+            "probe".into(),
+            "-Binary".into(),
+            binary.as_os_str().to_owned(),
+            "-Config".into(),
+            candidate.as_os_str().to_owned(),
+            "-ConfigDigest".into(),
+            digest.into(),
+            "-Stage".into(),
+            bad_stage.as_os_str().to_owned(),
+        ];
+        assert!(
+            !super::run_powershell(source, &bad_arguments)
+                .unwrap()
+                .success()
+        );
+        assert!(!bad_stage.join("config/config.toml").exists());
+        assert_eq!(std::fs::read_dir(bad_stage.join("bin")).unwrap().count(), 0);
+
+        let oversized = vec![b'x'; 1_048_577];
+        std::fs::write(&candidate, &oversized).unwrap();
+        let oversized_stage = fixture.join("oversized-stage");
+        let oversized_arguments = vec![
+            "-Install".into(),
+            "user".into(),
+            "-Name".into(),
+            "probe".into(),
+            "-Binary".into(),
+            binary.as_os_str().to_owned(),
+            "-Config".into(),
+            candidate.as_os_str().to_owned(),
+            "-ConfigDigest".into(),
+            hex::encode(Sha256::digest(&oversized)).into(),
+            "-Stage".into(),
+            oversized_stage.as_os_str().to_owned(),
+        ];
+        assert!(
+            !super::run_powershell(source, &oversized_arguments)
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            std::fs::read_dir(oversized_stage.join("bin"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 
     #[test]
     fn profile_index_migration_requires_matching_roots_and_preserves_source() {

@@ -485,6 +485,26 @@ impl PreviewRegistry {
 }
 
 impl PreviewHandle {
+    /// Run a query against this publication's pinned transaction. Keeping
+    /// the lock for the whole query prevents mixing preview revisions.
+    pub(crate) fn with_query_read<T>(
+        &self,
+        query: impl FnOnce(&crate::index::Read) -> Result<T, crate::query::Error>,
+    ) -> Result<T, crate::query::Error> {
+        let read = self
+            .read
+            .lock()
+            .map_err(|_| crate::query::Error::Source("preview reader unavailable".into()))?;
+        let actual = read.watermark();
+        if actual != self.revision {
+            return Err(crate::query::Error::Changed {
+                expected: self.revision,
+                actual,
+            });
+        }
+        query(&read)
+    }
+
     /// Resolve an identity at this pinned preview revision.
     pub(crate) fn directory_for_path(
         &self,
@@ -668,6 +688,34 @@ impl PreviewDirectory {
 
 pub const ROOT_PAGE_LIMIT_MESSAGE: &str =
     "Scan preview shows only the first page of this directory";
+
+/// Disk-backed, non-authoritative root pages for a foreground scan.
+#[doc(hidden)]
+pub struct ScanPreview {
+    root: PathBuf,
+    inner: PreviewIndex,
+}
+
+impl ScanPreview {
+    pub fn new(root: PathBuf) -> io::Result<Self> {
+        let inner = PreviewIndex::new(root.clone())?;
+        Ok(Self { root, inner })
+    }
+
+    /// Returns true when a provider fallback discards the previous preview.
+    pub fn accept(&mut self, event: ScanEvent<'_>) -> io::Result<bool> {
+        if matches!(event, ScanEvent::Fallback) {
+            self.inner = PreviewIndex::new(self.root.clone())?;
+            return Ok(true);
+        }
+        self.inner.accept(event)?;
+        Ok(false)
+    }
+
+    pub fn snapshot(&mut self) -> io::Result<Option<crate::snapshot::Snapshot>> {
+        self.inner.root_snapshot(1)
+    }
+}
 
 impl PreviewIndex {
     /// Parent selected for a new private foreground preview.
@@ -1254,6 +1302,88 @@ mod tests {
     }
 
     #[test]
+    fn search_uses_pinned_preview_revision_and_honors_cancellation() {
+        use crate::query::{Backend, Filters, Preview, Query, View};
+        use crate::snapshot::ByteMetric;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let mut preview = PreviewIndex::new(root.clone()).unwrap();
+        for observation in [
+            observed(root.clone(), EntryKind::Directory),
+            observed(root.join("first"), EntryKind::File),
+        ] {
+            preview.accept(ScanEvent::Observed(&observation)).unwrap();
+        }
+        let old = Preview(preview.publish(1, Revision(0)).unwrap());
+        preview
+            .accept(ScanEvent::Observed(&observed(
+                root.join("second"),
+                EntryKind::File,
+            )))
+            .unwrap();
+        let new = Preview(preview.publish(1, Revision(0)).unwrap());
+        let query = Query {
+            view: View::List,
+            text: Default::default(),
+            scope: Some(root.clone()),
+            metric: ByteMetric::Apparent,
+            filters: Filters::default(),
+        };
+        let old_page = old.page(&query, 10, None, &|| false).unwrap();
+        let new_page = new.page(&query, 10, None, &|| false).unwrap();
+        assert!(
+            old_page
+                .hits
+                .iter()
+                .any(|hit| hit.indexed.entry.path == root.join("first"))
+        );
+        assert!(
+            !old_page
+                .hits
+                .iter()
+                .any(|hit| hit.indexed.entry.path == root.join("second"))
+        );
+        assert!(
+            new_page
+                .hits
+                .iter()
+                .any(|hit| hit.indexed.entry.path == root.join("second"))
+        );
+        assert!(matches!(
+            new.page(&query, 10, None, &|| true),
+            Err(crate::query::Error::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn foreground_scan_preview_discards_the_previous_provider_on_fallback() {
+        let fixture = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(fixture.path()).unwrap();
+        let mut preview = ScanPreview::new(root.clone()).unwrap();
+        let directory = observed(root.clone(), EntryKind::Directory);
+        let old = observed(root.join("old"), EntryKind::File);
+        assert!(!preview.accept(ScanEvent::Observed(&directory)).unwrap());
+        assert!(!preview.accept(ScanEvent::Observed(&old)).unwrap());
+        assert!(
+            preview
+                .snapshot()
+                .unwrap()
+                .unwrap()
+                .entries()
+                .any(|entry| entry.path == old.path)
+        );
+        assert!(preview.accept(ScanEvent::Fallback).unwrap());
+        assert!(preview.snapshot().unwrap().is_none());
+        let new = observed(root.join("new"), EntryKind::File);
+        preview.accept(ScanEvent::Observed(&directory)).unwrap();
+        preview.accept(ScanEvent::Observed(&new)).unwrap();
+        let snapshot = preview.snapshot().unwrap().unwrap();
+        assert!(snapshot.entries().any(|entry| entry.path == new.path));
+        assert!(!snapshot.entries().any(|entry| entry.path == old.path));
+    }
+
+    #[test]
     fn root_snapshot_labels_truncated_directory_page() {
         let fixture = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(fixture.path()).unwrap();
@@ -1397,13 +1527,15 @@ mod tests {
             private_windows::PrivateDirectory::create(&private_windows::default_parent().unwrap())
                 .unwrap();
         #[cfg(windows)]
-        let fixture = tempfile::tempdir_in(private_parent.path()).unwrap();
+        let root = dunce::canonicalize(private_parent.path()).unwrap();
         #[cfg(not(windows))]
         let fixture = tempfile::tempdir().unwrap();
+        #[cfg(not(windows))]
         let root = dunce::canonicalize(fixture.path()).unwrap();
+        drop(PreviewDirectory::create(Some(&root)).expect("create preview in preferred parent"));
         let preview = PreviewIndex::new_in(root.clone(), &root).unwrap();
         let database = preview.database();
-        assert!(database.starts_with(&root));
+        assert!(dunce::canonicalize(&database).unwrap().starts_with(&root));
         assert!(crate::scan::internal_paths::contains(&database));
         #[cfg(unix)]
         {

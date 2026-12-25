@@ -4523,7 +4523,7 @@ async fn indexed_cleanup_evidence_collects_a_real_staged_session() {
 }
 
 #[tokio::test]
-async fn explicit_server_indexed_reads_snapshot_and_requests_catch_up() {
+async fn explicit_server_indexed_reads_snapshot_without_catch_up() {
     use axum::{
         Json, Router,
         routing::{get, post},
@@ -4596,7 +4596,7 @@ async fn explicit_server_indexed_reads_snapshot_and_requests_catch_up() {
     .unwrap();
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stdout).contains("Apparent: 7 B"));
-    assert_eq!(unexpected.load(Ordering::SeqCst), 1);
+    assert_eq!(unexpected.load(Ordering::SeqCst), 0);
     server.abort();
 }
 
@@ -4636,8 +4636,7 @@ async fn indexed_client_prioritizes_a_directory_during_the_first_root_scan() {
     let cwd = fixture.path().to_owned();
     let output = tokio::task::spawn_blocking(move || {
         binary(&cwd)
-            .env("ZDIRSTAT_ENDPOINT", endpoint)
-            .args(["--indexed", "--metric", "apparent"])
+            .args(["--server", &endpoint, "--metric", "apparent"])
             .arg(cli_root)
             .output()
             .unwrap()
@@ -4726,7 +4725,7 @@ async fn separate_indexer_bridge_prioritizes_a_directory_before_the_first_commit
     let cli_root = requested.clone();
     let output = tokio::task::spawn_blocking(move || {
         binary(&cwd)
-            .args(["--server", &endpoint, "--indexed", "--metric", "apparent"])
+            .args(["--server", &endpoint, "--metric", "apparent"])
             .arg(cli_root)
             .output()
             .unwrap()
@@ -4791,7 +4790,7 @@ async fn indexed_scoped_search_waits_for_its_demand_scan() {
     let cwd = fixture.path().to_owned();
     let output = tokio::task::spawn_blocking(move || {
         binary(&cwd)
-            .args(["--server", &endpoint, "--indexed", "--view", "list"])
+            .args(["--server", &endpoint, "--view", "list"])
             .arg(requested)
             .output()
             .unwrap()
@@ -4945,14 +4944,17 @@ async fn requested_directory_cache_reopens_and_catches_up_after_restart() {
     );
     tokio::time::timeout(WAIT, async {
         loop {
-            let latest = client
-                .snapshot(&requested)
-                .await
-                .unwrap()
-                .snapshot
-                .unwrap()
-                .into_snapshot()
-                .unwrap();
+            let response = client.snapshot(&requested).await.unwrap();
+            if response.snapshot.is_none() {
+                let status = client.status().await.unwrap();
+                let read = Index::read_existing(data.join("index.sqlite3")).unwrap();
+                let roots = read.roots().unwrap();
+                let evidence: Vec<_> = roots.iter().map(|root| {
+                    (root.clone(), read.by_path(root, &requested).unwrap(), read.completed_scan(root).unwrap())
+                }).collect();
+                panic!("cached subtree disappeared during refresh: status={status:?}; evidence={evidence:?}");
+            }
+            let latest = response.snapshot.unwrap().into_snapshot().unwrap();
             if latest.root().subtree_bytes.apparent == zdirstat::snapshot::Bytes::Known(16) {
                 break;
             }
@@ -5050,6 +5052,25 @@ async fn automatic_index_detection_uses_service_but_explicit_false_never_probes(
     assert!(auto.status.success(), "{auto:?}");
     assert!(String::from_utf8_lossy(&auto.stdout).contains("Apparent: 7 B"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let indexed_cwd = current.clone();
+    let indexed_root = root.clone();
+    let indexed_endpoint = endpoint.clone();
+    let local_indexed = tokio::task::spawn_blocking(move || {
+        binary(&indexed_cwd)
+            .env("ZDIRSTAT_ENDPOINT", indexed_endpoint)
+            .args(["--indexed", "--scan-method", "walk", "--metric", "apparent"])
+            .arg(indexed_root)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(!local_indexed.status.success(), "{local_indexed:?}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "explicit local indexed mode must not probe the service"
+    );
     let direct = tokio::task::spawn_blocking(move || {
         binary(&current)
             .env("ZDIRSTAT_ENDPOINT", endpoint)
@@ -5111,6 +5132,7 @@ async fn explicit_server_refresh_waits_for_new_committed_data() {
     fs::write(root.join("file"), b"new content").unwrap();
     let cwd = temp.path().to_owned();
     let target = root.clone();
+    let search_endpoint = endpoint.clone();
     let output = tokio::task::spawn_blocking(move || {
         binary(&cwd)
             .args([
@@ -5133,20 +5155,48 @@ async fn explicit_server_refresh_waits_for_new_committed_data() {
         "{output:?}"
     );
     assert!(client.status().await.unwrap().watermark > first);
+    fs::write(root.join("new-search-entry"), b"search result").unwrap();
+    let cwd = temp.path().to_owned();
+    let target = root.clone();
+    let search = tokio::task::spawn_blocking(move || {
+        binary(&cwd)
+            .args([
+                "--server",
+                &search_endpoint,
+                "--indexed",
+                "--refresh-index",
+                "--view",
+                "list",
+            ])
+            .arg(target)
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(search.status.success(), "{search:?}");
+    assert!(
+        String::from_utf8_lossy(&search.stdout).contains("new-search-entry"),
+        "{search:?}"
+    );
 }
 
 #[tokio::test]
-async fn explicit_server_indexed_search_requests_catch_up() {
+async fn explicit_server_indexed_search_does_not_request_catch_up() {
     use axum::{Json, Router, routing::post};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let catch_up = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
     let routes = Router::new().route(
         "/v1/search",
         post({
             let catch_up = catch_up.clone();
+            let calls = calls.clone();
             move |Json(request): Json<zdirstat::api::SearchRequest>| {
                 let catch_up = catch_up.clone();
+                let calls = calls.clone();
                 async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
                     catch_up.store(request.catch_up, Ordering::SeqCst);
                     Json(zdirstat::query::Page {
                         revision: Revision(1),
@@ -5174,6 +5224,7 @@ async fn explicit_server_indexed_search_requests_catch_up() {
     .await
     .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(catch_up.load(Ordering::SeqCst));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(!catch_up.load(Ordering::SeqCst));
     server.abort();
 }

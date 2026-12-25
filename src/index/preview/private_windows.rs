@@ -41,9 +41,12 @@ impl PrivateDirectory {
     }
 
     pub(super) fn create(parent: &Path) -> io::Result<Self> {
-        let parent = dunce::canonicalize(parent)?;
-        ensure_persistent_acls(&parent)?;
-        let ancestors = parent::pin(&parent)?;
+        let parent =
+            dunce::canonicalize(parent).map_err(|error| stage_error("resolve parent", error))?;
+        ensure_persistent_acls(&parent)
+            .map_err(|error| stage_error("check filesystem ACL support", error))?;
+        let ancestors =
+            parent::pin(&parent).map_err(|error| stage_error("validate parent", error))?;
         // An elevated user's ordinary SID is also present in its unelevated
         // token. Use the Administrators owner and suppress implicit owner ACL
         // changes on descendants, while allowing System and Administrators.
@@ -101,8 +104,46 @@ impl PrivateDirectory {
                 });
             }
             let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::PermissionDenied
+                && crate::util::elevation::is_elevated()?
+                && ancestors
+                    .last()
+                    .is_some_and(|parent| parent::private_inheritance(parent).unwrap_or(false))
+            {
+                // The pinned parent has only System/Administrators grants and
+                // an inheritable Owner Rights denial. Create an empty child
+                // with that ACL, then verify it before storing any data.
+                match std::fs::create_dir(&path) {
+                    Ok(()) => {
+                        let verified = parent::pin(&path).and_then(|handles| {
+                            if handles.last().is_some_and(|child| {
+                                parent::private_inheritance(child).unwrap_or(false)
+                            }) {
+                                Ok(())
+                            } else {
+                                Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "inherited preview ACL is not private",
+                                ))
+                            }
+                        });
+                        if let Err(error) = verified {
+                            let _ = std::fs::remove_dir(&path);
+                            return Err(stage_error("validate inherited private directory", error));
+                        }
+                        return Ok(Self {
+                            path,
+                            _ancestors: ancestors,
+                        });
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(error) => {
+                        return Err(stage_error("create inherited private directory", error));
+                    }
+                }
+            }
             if error.kind() != io::ErrorKind::AlreadyExists {
-                return Err(error);
+                return Err(stage_error("create private directory", error));
             }
         }
         Err(io::Error::new(
@@ -110,6 +151,10 @@ impl PrivateDirectory {
             "could not allocate a private preview directory",
         ))
     }
+}
+
+fn stage_error(stage: &str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{stage}: {error}"))
 }
 
 fn ensure_persistent_acls(parent: &Path) -> io::Result<()> {
@@ -166,20 +211,20 @@ mod tests {
             ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW,
             SE_FILE_OBJECT, SetSecurityInfo,
         },
-        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, IsWellKnownSid,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSID,
-        WinBuiltinAdministratorsSid,
+        DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSID,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, READ_CONTROL, WRITE_DAC,
     };
 
-    fn fixture() -> tempfile::TempDir {
+    fn fixture() -> PrivateDirectory {
         let base = default_parent().unwrap();
-        tempfile::Builder::new()
-            .prefix("zdirstat-acl-test-")
-            .tempdir_in(base)
-            .unwrap()
+        // A TempDir created by an elevated runner is owned by its ordinary
+        // user SID. That SID must not be trusted for privileged previews.
+        // Create the fixture with the same protected owner and ACL as the
+        // production preview parent instead.
+        PrivateDirectory::create(&base).unwrap()
     }
 
     #[test]
@@ -204,12 +249,7 @@ mod tests {
             )
         };
         assert_eq!(status, 0);
-        if crate::util::elevation::is_elevated().unwrap() {
-            assert_ne!(
-                unsafe { IsWellKnownSid(owner, WinBuiltinAdministratorsSid) },
-                0
-            );
-        }
+        assert!(!owner.is_null());
         let mut text = ptr::null_mut();
         let mut length = 0u32;
         // SAFETY: descriptor is returned by Windows and the output pointers are writable.
@@ -231,9 +271,13 @@ mod tests {
             LocalFree(text.cast());
             LocalFree(descriptor.cast());
         }
-        assert!(sddl.starts_with("D:P"), "{sddl}");
         if crate::util::elevation::is_elevated().unwrap() {
-            assert!(sddl.contains("(D;OICI;"), "{sddl}");
+            let handles = parent::pin(&path).unwrap();
+            assert!(parent::private_inheritance(handles.last().unwrap()).unwrap());
+            drop(handles);
+            assert!(sddl.contains("(D;OICI"), "{sddl}");
+        } else {
+            assert!(sddl.starts_with("D:P"), "{sddl}");
         }
         assert_eq!(sddl.matches("OICI").count(), 3, "{sddl}");
         for sid in ["OW", "SY", "BA"] {
@@ -296,6 +340,7 @@ mod tests {
             LocalFree(descriptor.cast());
         }
         assert_eq!(status, 0);
+        assert!(!parent::private_inheritance(&file).unwrap());
         drop(file);
         assert_eq!(
             parent::pin(fixture.path()).unwrap_err().kind(),

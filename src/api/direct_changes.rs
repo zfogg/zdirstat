@@ -104,6 +104,7 @@ impl PendingChanges {
             || (matches!(event.kind, EventKind::Modify(ModifyKind::Name(_)))
                 && event.paths.len() != 2)
         {
+            eprintln!("zdirstat: direct MFT change hints discarded: ambiguous notification");
             *state = None;
             return;
         }
@@ -126,6 +127,9 @@ impl PendingChanges {
                     .components()
                     .any(|part| matches!(part, std::path::Component::ParentDir))
             {
+                eprintln!(
+                    "zdirstat: direct MFT change hints discarded: notification path outside the watched scope"
+                );
                 *state = None;
                 return;
             }
@@ -134,6 +138,7 @@ impl PendingChanges {
                 if hints.paths.len().saturating_add(hints.directories.len()) >= MAX_PRIORITY_PATHS
                     || size > MAX_PRIORITY_BYTES.saturating_sub(*bytes)
                 {
+                    eprintln!("zdirstat: direct MFT change hints discarded: path limit exceeded");
                     *state = None;
                     return;
                 }
@@ -148,6 +153,9 @@ impl PendingChanges {
                 if hints.paths.len().saturating_add(hints.directories.len()) >= MAX_PRIORITY_PATHS
                     || size > MAX_PRIORITY_BYTES.saturating_sub(*bytes)
                 {
+                    eprintln!(
+                        "zdirstat: direct MFT change hints discarded: ancestor limit exceeded"
+                    );
                     *state = None;
                     return;
                 }
@@ -202,6 +210,23 @@ impl ContinuousHints {
         Ok(Self {
             #[cfg(windows)]
             _journal: journal,
+            _watch: Mutex::new(watch),
+            signal,
+            pending,
+        })
+    }
+
+    /// Exercise the real scoped notification watcher without unrelated
+    /// volume-wide journal activity invalidating deterministic tests. Journal
+    /// delivery and failure handling are tested separately.
+    #[cfg(all(test, windows))]
+    pub(super) fn open_notification_test(root: &Path) -> io::Result<Self> {
+        let pending = Arc::new(PendingChanges::new(root));
+        let watch =
+            ProvisionalChangeWatch::open_with_change_flag(root, None, Some(pending.clone()))?;
+        let signal = watch.signal();
+        Ok(Self {
+            _journal: None,
             _watch: Mutex::new(watch),
             signal,
             pending,
@@ -341,8 +366,18 @@ fn journal_poll_once(
         }
     }) {
         Ok(caught_up) => caught_up,
-        Err(_) => {
+        Err(error) => {
             if !stopped.load(Ordering::Acquire) {
+                let detail = match error.to_string().as_str() {
+                    "cannot resolve journal entry" => "unresolved journal entry",
+                    "unsupported journal change reason" => "unsupported journal change reason",
+                    _ => "journal read or translation error",
+                };
+                eprintln!(
+                    "zdirstat: NTFS journal hint polling failed ({detail}; kind: {:?}, OS code: {:?}); invalidating the provisional view",
+                    error.kind(),
+                    error.raw_os_error()
+                );
                 state.record(Err(notify::Error::generic(
                     "NTFS journal hints unavailable",
                 )));
@@ -392,7 +427,15 @@ impl State {
         };
         let event = match event {
             Ok(event) if !event.need_rescan() => event,
-            _ => {
+            other => {
+                if !self.failed.load(Ordering::Acquire) {
+                    let reason = if other.is_ok() {
+                        "notification requested a rescan"
+                    } else {
+                        "notification source reported an error"
+                    };
+                    eprintln!("zdirstat: direct MFT {reason}; invalidating the provisional view");
+                }
                 if let Some(pending) = &self.pending {
                     pending.invalidate();
                 }
@@ -569,6 +612,28 @@ impl ProvisionalChangeWatch {
 mod tests {
     use super::*;
     use notify::event::CreateKind;
+
+    #[test]
+    fn whole_root_reconciliation_invalidates_hints_but_keeps_watcher_usable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        let pending = Arc::new(PendingChanges::new(&root));
+        let state = State {
+            pending: Some(pending.clone()),
+            ..State::default()
+        };
+        state.record(Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Any,
+        )))
+        .add_path(root.to_owned())));
+        assert_eq!(state.generation().unwrap(), 1);
+        assert!(pending.drain().is_none());
+        state.record(Ok(
+            Event::new(EventKind::Create(CreateKind::File)).add_path(root.join("later"))
+        ));
+        assert_eq!(state.generation().unwrap(), 2);
+        assert!(pending.drain().unwrap().paths.contains(&root.join("later")));
+    }
 
     #[cfg(windows)]
     #[test]

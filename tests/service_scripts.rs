@@ -1,5 +1,143 @@
 use std::{fs, process::Command};
 
+#[cfg(unix)]
+#[test]
+fn system_lease_check_runs_as_the_state_owner() {
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("prepare_lease_control() {").unwrap();
+    let end = script[start..].find("wait_stopped() {").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+die() {{ echo "$*" >&2; exit 1; }}
+stat() {{ printf '%s\n' "$fake_owner"; }}
+sudo() {{ printf '%s\n' "$*"; }}
+control_fixture() {{ printf 'direct %s\n' "$*"; }}
+{}
+control=control_fixture; data='/test/state with spaces'; backend=systemd
+scope=system; fake_owner=12345
+prepare_lease_control
+[ "$(lease_stopped)" = '-n -u #12345 -- control_fixture daemon stopped --data-dir /test/state with spaces' ]
+scope=system; fake_owner=0
+prepare_lease_control
+[ "$(lease_stopped)" = 'direct daemon stopped --data-dir /test/state with spaces' ]
+scope=user
+prepare_lease_control
+[ "$(lease_stopped)" = 'direct daemon stopped --data-dir /test/state with spaces' ]
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh").args(["-c", &check]).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inaccessible_legacy_lock_is_reported_without_replacement() {
+    let temp = tempfile::tempdir().unwrap();
+    let lock = temp.path().join("writer.lock");
+    fs::write(&lock, b"existing lock").unwrap();
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("prepare_lease_control() {").unwrap();
+    let end = script[start..].find("wait_stopped() {").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+die() {{ echo "$*" >&2; exit 1; }}
+stat() {{ printf '12345\n'; }}
+sudo() {{ return 1; }}
+{}
+scope=system; backend=systemd; data=$ZDIRSTAT_TEST_STATE
+prepare_lease_control
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh")
+        .args(["-c", &check])
+        .env("ZDIRSTAT_TEST_STATE", temp.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot access"));
+    assert_eq!(fs::read(lock).unwrap(), b"existing lock");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_lease_preflight_does_not_stop_system_service() {
+    let temp = tempfile::tempdir().unwrap();
+    let marker = temp.path().join("stopped");
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("\nstop() {").unwrap();
+    let end = script[start..].find("\ncase \"$action\" in").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+select_control() {{ :; }}
+prepare_lease_control() {{ exit 1; }}
+systemctl_for_scope() {{ touch "$ZDIRSTAT_STOP_MARKER"; }}
+wait_stopped() {{ :; }}
+{}
+backend=systemd; unit=fixture.service
+if (stop); then exit 1; fi
+[ ! -e "$ZDIRSTAT_STOP_MARKER" ]
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh")
+        .args(["-c", &check])
+        .env("ZDIRSTAT_STOP_MARKER", marker)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_reinstall_stop_does_not_change_state_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let definition = temp.path().join("existing.service");
+    fs::write(&definition, b"existing").unwrap();
+    let script = include_str!("../scripts/service.sh");
+    let start = script.find("install_files() {").unwrap();
+    let end = script[start..].find("require_install() {").unwrap() + start;
+    let check = format!(
+        r#"
+set -eu
+die() {{ echo "$*" >&2; exit 1; }}
+absolute() {{ :; }}
+mkdir() {{ :; }}
+chown() {{ echo ownership-changed; }}
+chmod() {{ echo mode-changed; }}
+stop() {{ echo stop-attempted; return 1; }}
+{}
+binary=/bin/sh; source_config=; validate_config=; check_root=; check_method=; check_port=
+scope=system; stage=; identity=fixture; group=fixture
+program=/unused; config_dir=/unused; data=/unused; config=/unused/config
+definition=$ZDIRSTAT_TEST_DEFINITION
+install_files
+"#,
+        &script[start..end]
+    );
+    let output = Command::new("sh")
+        .args(["-c", &check])
+        .env("ZDIRSTAT_TEST_DEFINITION", definition)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("stop-attempted"));
+    assert!(!stdout.contains("ownership-changed") && !stdout.contains("mode-changed"));
+}
+
 fn script() -> Command {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     if cfg!(windows) {
@@ -415,6 +553,20 @@ fn windows_system_migration_prefers_registered_programdata_and_preserves_source(
     fs::write(target.join("logs/existing.log"), b"keep log").unwrap();
     fs::write(root.join("from-programdata"), b"data").unwrap();
     let root = dunce::canonicalize(root).unwrap();
+    let other_root = temp.path().join("other-root");
+    fs::create_dir(&other_root).unwrap();
+    let expected_config = temp.path().join("validated.toml");
+    let mismatched_config = temp.path().join("mismatched.toml");
+    fs::write(
+        &expected_config,
+        format!("[daemon]\nroots = [{:?}]\n", root.to_string_lossy()),
+    )
+    .unwrap();
+    fs::write(
+        &mismatched_config,
+        format!("[daemon]\nroots = [{:?}]\n", other_root.to_string_lossy()),
+    )
+    .unwrap();
     let old_index = Index::open(old.join("index.sqlite3")).unwrap();
     old_index
         .commit(&[old_index
@@ -437,6 +589,7 @@ foreach ($name in @('Assert-RegularFile', 'Copy-SystemIndexIfNeeded')) {
     Invoke-Expression $definition.Extent.Text
 }
 function Assert-AdminOnlyInstallPath([string] $Path, [bool] $IsFile = $false) { }
+$options = @{}
 $missingConfig = Join-Path $env:ZDIRSTAT_FIXTURE 'missing.toml'
 Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $env:ZDIRSTAT_TARGET $env:ZDIRSTAT_OLD $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
 Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $env:ZDIRSTAT_TARGET $env:ZDIRSTAT_OLD $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
@@ -448,7 +601,11 @@ if (Test-Path -LiteralPath (Join-Path $namedTarget 'index.sqlite3')) { throw 'Na
 $profileTarget = Join-Path $env:ZDIRSTAT_FIXTURE 'profile-target'
 New-Item -ItemType Directory -Path $profileTarget | Out-Null
 Copy-Item -LiteralPath (Join-Path $env:ZDIRSTAT_OLD 'index.sqlite3') -Destination (Join-Path $env:ZDIRSTAT_PROFILE 'index.sqlite3') -Force
-Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $profileTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
+$mismatchTarget = Join-Path $env:ZDIRSTAT_FIXTURE 'mismatch-target'
+New-Item -ItemType Directory -Path $mismatchTarget | Out-Null
+Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $mismatchTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $env:ZDIRSTAT_MISMATCH_CONFIG $env:ZDIRSTAT_LEGACY $missingConfig
+if (Test-Path -LiteralPath (Join-Path $mismatchTarget 'index.sqlite3')) { throw 'Profile index with different roots was imported' }
+Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $profileTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $env:ZDIRSTAT_EXPECTED_CONFIG $env:ZDIRSTAT_LEGACY $missingConfig
 if (!(Test-Path -LiteralPath (Join-Path $profileTarget 'index.sqlite3'))) { throw 'Default profile index was not migrated' }
 "#;
     let result = Command::new("powershell.exe")
@@ -460,6 +617,8 @@ if (!(Test-Path -LiteralPath (Join-Path $profileTarget 'index.sqlite3'))) { thro
         .env("ZDIRSTAT_OLD", &old)
         .env("ZDIRSTAT_PROFILE", &profile)
         .env("ZDIRSTAT_LEGACY", &legacy)
+        .env("ZDIRSTAT_EXPECTED_CONFIG", expected_config)
+        .env("ZDIRSTAT_MISMATCH_CONFIG", mismatched_config)
         .env("OTEL_SDK_DISABLED", "true")
         .output()
         .unwrap();
@@ -567,6 +726,305 @@ fn system_service_rejects_user_writable_executable_directory() {
     );
     assert!(!install_dir.join("zdirstat.exe").exists());
     assert!(!stage.join("service.json").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_config_snapshot_detects_changes_after_validation() {
+    let temporary = tempfile::tempdir().unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+foreach ($name in @('Get-BinaryHash', 'Copy-VerifiedConfig', 'Assert-ConfigMatchesSnapshot')) {
+    $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    if (!$function) { throw "Missing function: $name" }
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$config = Join-Path $env:ZDIRSTAT_TEST_ROOT 'config.toml'
+[IO.File]::WriteAllText($config, 'validated')
+$snapshot = Copy-VerifiedConfig $config $env:ZDIRSTAT_TEST_ROOT ''
+Assert-ConfigMatchesSnapshot $config $snapshot
+[IO.File]::WriteAllText($config, 'changed')
+$failed = $false
+try { Assert-ConfigMatchesSnapshot $config $snapshot } catch { $failed = $true }
+if (!$failed -or [IO.File]::ReadAllText($snapshot) -ne 'validated') { throw 'Changed config was not rejected or snapshot changed' }
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", check])
+        .env("ZDIRSTAT_SERVICE_SCRIPT", script)
+        .env("ZDIRSTAT_TEST_ROOT", temporary.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_registered_legacy_state_moves_without_removing_original() {
+    use std::ops::ControlFlow;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    let old = temp.path().join("old");
+    let target = temp.path().join("target");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&old).unwrap();
+    fs::write(root.join("file"), b"data").unwrap();
+    let root = dunce::canonicalize(root).unwrap();
+    let index = zdirstat::index::Index::open(old.join("index.sqlite3")).unwrap();
+    index
+        .commit(&[index.scan(&root, |_| ControlFlow::Continue(())).unwrap()])
+        .unwrap();
+    drop(index);
+    let config = temp.path().join("old.toml");
+    fs::write(
+        &config,
+        format!(
+            "[daemon]\nroots = [{}]\n",
+            serde_json::to_string(&root).unwrap()
+        ),
+    )
+    .unwrap();
+    let snapshot = temp.path().join("snapshot.toml");
+    fs::copy(&config, &snapshot).unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+foreach ($name in @('Get-BinaryHash', 'Assert-ConfigMatchesSnapshot', 'Assert-RegularFile')) {
+    $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$block = $ast.Find({ param($node) $node -is [Management.Automation.Language.IfStatementAst] -and $node.Extent.Text -like '*__migrate-index*' -and $node.Extent.Text -like '*$relocateLegacyState*' }, $true)
+if (!$block) { throw 'Legacy state migration block missing' }
+function Ensure-Directory([string] $Path) { [void] [IO.Directory]::CreateDirectory($Path) }
+function Ensure-AdminOnlyDirectory([string] $Path) { [void] [IO.Directory]::CreateDirectory($Path) }
+$relocateLegacyState = $true; $registeredHash = ''
+$config = $env:ZDIRSTAT_OLD_CONFIG; $existingConfigSnapshot = $env:ZDIRSTAT_SNAPSHOT
+$requestedConfig = Join-Path $env:ZDIRSTAT_FIXTURE 'new/config.toml'
+$data = $env:ZDIRSTAT_OLD_STATE; $requestedData = $env:ZDIRSTAT_TARGET
+$requestedLogDirectory = Join-Path $requestedData 'logs'; $source = $env:ZDIRSTAT_BINARY
+. ([scriptblock]::Create($block.Extent.Text))
+if ($data -ne $requestedData -or $config -ne $requestedConfig -or !(Test-Path -LiteralPath (Join-Path $data 'index.sqlite3'))) { throw 'New registration paths or index missing' }
+if (!(Test-Path -LiteralPath (Join-Path $env:ZDIRSTAT_OLD_STATE 'index.sqlite3'))) { throw 'Old index was removed' }
+$data = $env:ZDIRSTAT_OLD_STATE; $config = $env:ZDIRSTAT_OLD_CONFIG
+$failed = $false
+try { . ([scriptblock]::Create($block.Extent.Text)) } catch { $failed = $true }
+if (!$failed -or !(Test-Path -LiteralPath (Join-Path $data 'index.sqlite3'))) { throw 'Existing destination index was overwritten or old index removed' }
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", check])
+        .env("ZDIRSTAT_SERVICE_SCRIPT", script)
+        .env("ZDIRSTAT_FIXTURE", temp.path())
+        .env("ZDIRSTAT_OLD_CONFIG", &config)
+        .env("ZDIRSTAT_SNAPSHOT", snapshot)
+        .env("ZDIRSTAT_OLD_STATE", &old)
+        .env("ZDIRSTAT_TARGET", &target)
+        .env("ZDIRSTAT_BINARY", env!("CARGO_BIN_EXE_zdirstat"))
+        .env("OTEL_SDK_DISABLED", "true")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let migrated = zdirstat::index::Index::open_existing(target.join("index.sqlite3")).unwrap();
+    assert!(
+        migrated
+            .read()
+            .unwrap()
+            .by_path(&root, &root.join("file"))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_legacy_service_path_matching_is_exact() {
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+$function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-SameServicePath' }, $true)
+. ([scriptblock]::Create($function.Extent.Text))
+if (!(Test-SameServicePath 'C:\ProgramData\zdirstat\service\zdirstat\state' 'c:\programdata\zdirstat\service\zdirstat\state\')) { throw 'Equivalent paths did not match' }
+if (Test-SameServicePath 'C:\ProgramData\zdirstat\service\other\state' 'C:\ProgramData\zdirstat\service\zdirstat\state') { throw 'Different instances matched' }
+if (Test-SameServicePath 'C:\ProgramData\zdirstat\service\zdirstat\state-old' 'C:\ProgramData\zdirstat\service\zdirstat\state') { throw 'Prefix paths matched' }
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", check])
+        .env("ZDIRSTAT_SERVICE_SCRIPT", script)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_system_control_fallback_uses_verified_copy() {
+    let temporary = tempfile::tempdir().unwrap();
+    let script =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+foreach ($name in @('Absolute-Path', 'Get-BinaryHash', 'Copy-VerifiedExecutable', 'Get-ControlExecutable')) {
+    $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    if (!$function) { throw "Missing function: $name" }
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$script:checked = @()
+function Assert-AdminOnlyInstallPath([string] $Path, [bool] $File = $false) {
+    $script:checked += $Path
+    if ($Path -eq $script:untrusted) { throw 'untrusted file' }
+}
+function New-AdminOnlyFile([string] $Path) {
+    [IO.File]::Open($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+}
+$systemProfile = Join-Path $env:ZDIRSTAT_TEST_ROOT 'protected'
+[IO.Directory]::CreateDirectory($systemProfile) | Out-Null
+$fallback = Join-Path $env:ZDIRSTAT_TEST_ROOT 'fallback.exe'
+[IO.File]::WriteAllText($fallback, 'control executable')
+$untrusted = $fallback
+$executable = Join-Path $env:ZDIRSTAT_TEST_ROOT 'missing.exe'
+$scope = 'system'; $action = 'Remove'; $verifiedBinary = $null
+$digest = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $fallback))).Replace('-', '')
+$options = @{ ControlBinary = $fallback; BinaryDigest = $digest; BinaryBytes = (Get-Item $fallback).Length.ToString() }
+$copy = Get-ControlExecutable
+if ($copy -eq $fallback -or [IO.File]::ReadAllText($copy) -ne 'control executable' -or
+    $checked -notcontains $systemProfile -or $checked -notcontains $copy) { throw 'Fallback was not verified in protected storage' }
+if ((Get-ControlExecutable) -ne $copy) { throw 'Fallback copy was not reused' }
+Remove-Item -LiteralPath $copy
+$verifiedBinary = $null
+$options.BinaryDigest = '0' * 64
+$failed = $false
+try { Get-ControlExecutable } catch { $failed = $true }
+if (!$failed -or @(Get-ChildItem -LiteralPath $systemProfile).Count -ne 0) { throw 'Invalid fallback digest was accepted or left a file' }
+$options = @{ ControlBinary = $fallback }
+$failed = $false
+try { Get-ControlExecutable } catch { $failed = $true }
+if (!$failed) { throw 'Untrusted direct fallback was accepted' }
+$scope = 'user'
+if ((Get-ControlExecutable) -ne $fallback) { throw 'User fallback changed' }
+"#;
+    let result = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", check])
+        .env("ZDIRSTAT_SERVICE_SCRIPT", script)
+        .env("ZDIRSTAT_TEST_ROOT", temporary.path())
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_protected_installer_creates_objects_with_explicit_security() {
+    let temporary = tempfile::tempdir().unwrap();
+    let permissions =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/permissions.ps1");
+    let check = r#"
+$ErrorActionPreference = 'Stop'
+. $env:ZDIRSTAT_PERMISSIONS_SCRIPT
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile($env:ZDIRSTAT_SERVICE_SCRIPT, [ref] $tokens, [ref] $errors)
+if ($errors.Count) { throw 'Could not parse service script' }
+foreach ($name in @('Get-BinaryHash', 'Copy-VerifiedConfig', 'Copy-VerifiedExecutable', 'Install-ExecutableAtomically', 'Replace-InstalledExecutable')) {
+    $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $true)
+    if (!$function) { throw "Missing function: $name" }
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+foreach ($directory in @($true, $false)) {
+    $acl = New-AdminOnlySecurity $directory
+    Assert-AdminOnlyInstallAcl $acl 'fixture' $true
+    if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544') { throw 'Wrong owner' }
+}
+# The test is unelevated: exercise the real creation methods with the current
+# user standing in for Administrators, without relaxing production security.
+function New-AdminOnlySecurity([bool] $Directory) {
+    $acl = if ($Directory) { [Security.AccessControl.DirectorySecurity]::new() } else { [Security.AccessControl.FileSecurity]::new() }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    $acl.SetOwner($sid)
+    $acl.SetAccessRuleProtection($true, $false)
+    $inheritance = if ($Directory) { [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit' } else { [Security.AccessControl.InheritanceFlags]::None }
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::FullControl, $inheritance, [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
+    return $acl
+}
+function Assert-AdminOnlyInstallPath([string] $Path, [bool] $File = $false) {
+    if ([IO.Path]::GetFileName($Path) -eq 'untrusted') { throw 'Untrusted fixture path' }
+    if (!(Test-Path -LiteralPath $Path)) { throw 'Missing fixture path' }
+}
+$nested = Join-Path $env:ZDIRSTAT_TEST_ROOT 'nested\child'
+Ensure-AdminOnlyDirectory $nested
+if (!(Test-Path -LiteralPath $nested -PathType Container)) { throw 'Directory was not created' }
+$destination = Join-Path $nested 'service.exe'
+$file = New-AdminOnlyFile $destination
+try { $file.WriteByte(42) } finally { $file.Dispose() }
+$failed = $false
+try { $file = New-AdminOnlyFile $destination; $file.Dispose() } catch { $failed = $true }
+if (!$failed -or [IO.File]::ReadAllBytes($destination)[0] -ne 42) { throw 'Existing file was overwritten' }
+$source = Join-Path $env:ZDIRSTAT_TEST_ROOT 'source'
+[IO.File]::WriteAllText($source, 'verified data')
+$digest = [BitConverter]::ToString([Convert]::FromBase64String((Get-BinaryHash $source))).Replace('-', '')
+$binaryCopy = Copy-VerifiedExecutable $source $nested $digest (Get-Item $source).Length $true
+$configCopy = Copy-VerifiedConfig $source $nested $digest $true
+if ([IO.File]::ReadAllText($binaryCopy) -ne 'verified data' -or [IO.File]::ReadAllText($configCopy) -ne 'verified data') { throw 'Protected copies differ' }
+$installed = Join-Path $nested 'installed.exe'
+Install-ExecutableAtomically $source $installed (Join-Path $nested 'temporary') (Join-Path $nested 'backup') (Get-BinaryHash $source) $true
+if ([IO.File]::ReadAllText($installed) -ne 'verified data') { throw 'Protected installation differs' }
+[IO.File]::WriteAllText($source, 'replacement')
+Install-ExecutableAtomically $source $installed (Join-Path $nested 'temporary') (Join-Path $nested 'backup') (Get-BinaryHash $source) $true
+if ([IO.File]::ReadAllText($installed) -ne 'replacement') { throw 'Protected replacement differs' }
+$untrusted = Join-Path $env:ZDIRSTAT_TEST_ROOT 'untrusted'
+[void] [IO.Directory]::CreateDirectory($untrusted)
+$failed = $false
+try { Ensure-AdminOnlyDirectory (Join-Path $untrusted 'child') } catch { $failed = $true }
+if (!$failed -or (Test-Path -LiteralPath (Join-Path $untrusted 'child'))) { throw 'Created below an untrusted parent' }
+"#;
+    for shell in ["powershell.exe", "pwsh.exe"] {
+        let root = temporary.path().join(shell);
+        fs::create_dir(&root).unwrap();
+        let result = Command::new(shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", check])
+            .env("ZDIRSTAT_PERMISSIONS_SCRIPT", &permissions)
+            .env(
+                "ZDIRSTAT_SERVICE_SCRIPT",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("service/windows/service.ps1"),
+            )
+            .env("ZDIRSTAT_TEST_ROOT", root)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -968,23 +1426,38 @@ mod extensive {
     struct Instance {
         name: String,
         config: PathBuf,
+        root: PathBuf,
+        port: u16,
         cleanup: bool,
     }
 
     impl Instance {
         fn invoke(&self, verb: &str) -> Output {
-            let mut command = system_script();
             let binary = env!("CARGO_BIN_EXE_zdirstat");
             if cfg!(windows) {
+                if verb == "status" {
+                    return system_script()
+                        .args(["-Status", "-Scope", "system", "-Name", &self.name])
+                        .output()
+                        .unwrap();
+                }
+                let mut command = Command::new(binary);
+                command.args([
+                    "service",
+                    if verb == "remove" { "uninstall" } else { verb },
+                    "--system",
+                    "--name",
+                    &self.name,
+                ]);
                 if verb == "install" {
                     command
-                        .args(["-Install=system", "-Binary", binary, "-Config"])
-                        .arg(&self.config);
-                } else {
-                    command.args([format!("-{verb}"), "-Scope".into(), "system".into()]);
+                        .args(["--start=false", "--root"])
+                        .arg(&self.root)
+                        .args(["--port", &self.port.to_string(), "--scan-method", "walk"]);
                 }
-                command.args(["-Name", &self.name]);
+                command.output().unwrap()
             } else {
+                let mut command = system_script();
                 if verb == "install" {
                     command
                         .args(["--install=system", &format!("--binary={binary}")])
@@ -993,17 +1466,38 @@ mod extensive {
                     command.args([format!("--{verb}"), "--scope=system".into()]);
                 }
                 command.arg(format!("--name={}", self.name));
+                command.output().unwrap()
             }
-            command.output().unwrap()
         }
 
         fn run(&self, verb: &str) -> String {
             let output = self.invoke(verb);
             let stdout = String::from_utf8_lossy(&output.stdout);
+            let diagnostics = if !output.status.success() && cfg!(target_os = "linux") {
+                let journal = Command::new("sudo")
+                    .args(["-n", "journalctl", "--no-pager", "-n", "80", "-u"])
+                    .arg(format!("{}.service", self.name))
+                    .output()
+                    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                    .unwrap_or_else(|error| format!("Could not read service journal: {error}"));
+                let logs = Command::new("sudo")
+                    .args([
+                        "-n", "sh", "-c",
+                        "for f in \"$1\"/service.*.log; do [ -f \"$f\" ] && tail -n 80 -- \"$f\"; done",
+                        "sh",
+                    ])
+                    .arg(format!("/var/lib/zdirstat/{}/logs", self.name))
+                    .output()
+                    .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+                    .unwrap_or_else(|error| format!("Could not read service logs: {error}"));
+                format!("{journal}\n{logs}")
+            } else {
+                String::new()
+            };
             assert!(
                 output.status.success(),
-                "{verb} failed:\n{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
+                "{verb} failed:\n{stdout}\n{}\n{diagnostics}",
+                String::from_utf8_lossy(&output.stderr),
             );
             stdout.into_owned()
         }
@@ -1097,6 +1591,8 @@ mod extensive {
         let mut service = Instance {
             name: format!("zdirstat-test-{when}-{}", std::process::id()),
             config,
+            root: root.clone(),
+            port,
             cleanup: true,
         };
         assert!(service.run("install").contains("State installed"));

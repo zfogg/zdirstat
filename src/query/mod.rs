@@ -118,6 +118,32 @@ pub trait Source {
 
 /// The report and map operations shared by stdout and the terminal UI.
 pub trait Backend: Send {
+    /// Optional monotonic change signal for a source that publishes new views.
+    fn changes(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
+
+    /// Advances only when previously published views are no longer usable.
+    fn invalidations(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
+
+    /// Optional progress for a source still producing queryable results.
+    fn live_progress(&self) -> Option<LiveProgress> {
+        None
+    }
+
+    /// Materialize a bounded map for a live query source, when supported.
+    fn live_snapshot(
+        &self,
+        _root: &Path,
+        _cancel: &dyn Fn() -> bool,
+    ) -> Result<(Revision, Snapshot), Error> {
+        Err(Error::Invalid(
+            "live map updates are unavailable for this source",
+        ))
+    }
+
     fn page(
         &self,
         query: &Query,
@@ -132,6 +158,82 @@ pub trait Backend: Send {
         revision: Revision,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Snapshot, Error>;
+}
+
+#[derive(Clone)]
+pub struct LiveProgress {
+    pub tracker: std::sync::Arc<crate::loading::LoadingTracker>,
+    pub active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Query a pinned, non-authoritative refresh publication without reading the
+/// older committed index. The owner must discard it when its stream is invalidated.
+pub struct Preview(pub crate::index::preview::PreviewHandle);
+
+impl Backend for Preview {
+    fn live_snapshot(
+        &self,
+        root: &Path,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<(Revision, Snapshot), Error> {
+        self.0.with_query_read(|read| {
+            cancelled(cancel)?;
+            let revision = read.watermark();
+            let snapshot = read
+                .snapshot_with(root, |_| {
+                    if cancel() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "map refresh cancelled",
+                        )
+                        .into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(index_error)?
+                .ok_or_else(|| Error::Unindexed(root.to_owned()))?;
+            cancelled(cancel)?;
+            Ok((revision, snapshot))
+        })
+    }
+    fn page(
+        &self,
+        query: &Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Page, Error> {
+        self.0
+            .with_query_read(|read| rank_page(read, query, limit, cursor, cancel))
+    }
+
+    fn jump(
+        &self,
+        hit: &Hit,
+        revision: Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Snapshot, Error> {
+        self.0.with_query_read(|read| {
+            cancelled(cancel)?;
+            check_revision(read, revision)?;
+            let snapshot = read
+                .snapshot_with(&hit.root, |_| {
+                    if cancel() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "map jump cancelled",
+                        )
+                        .into())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .map_err(index_error)?;
+            cancelled(cancel)?;
+            hit.check_snapshot(snapshot)
+        })
+    }
 }
 
 /// Each call opens a fresh, pinned, read-only SQLite transaction.

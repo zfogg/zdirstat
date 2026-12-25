@@ -202,8 +202,25 @@ impl Update {
         }
     }
 
+    /// Record a fully verified initial walk without rebuilding its entries.
+    pub(crate) fn completed_initial_walk(
+        root: PathBuf,
+        expected: Revision,
+        times: crate::snapshot::SnapshotTimes,
+    ) -> Self {
+        Self {
+            root,
+            expected,
+            changes: writer::Changes::CompletedScan(Box::new(storage::Scan::new(times, &[]))),
+        }
+    }
+
     pub(crate) fn expected_revision(&self) -> Revision {
         self.expected
+    }
+
+    pub(crate) fn root_path(&self) -> &Path {
+        &self.root
     }
 }
 
@@ -334,17 +351,29 @@ impl IndexWriter {
         cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> WriterResult<PublishError> {
+        self.drive_with_guard(clock, publish, cancelled, activity, None)
+    }
+
+    pub(crate) fn drive_with_guard<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Commit]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        guard: Option<&dyn Fn() -> io::Result<()>>,
+    ) -> WriterResult<PublishError> {
         let mut rejected = Vec::new();
         let stages = self.pipeline.drive(
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit_with_activity(
+                match writer::commit_with_guard(
                     &self.index.database,
                     updates,
                     true,
                     cancelled,
                     activity,
+                    guard,
                 ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
@@ -441,17 +470,29 @@ impl RevisionIndexWriter {
         cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
         activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> WriterResult<PublishError> {
+        self.drive_with_guard(clock, publish, cancelled, activity, None)
+    }
+
+    pub(crate) fn drive_with_guard<PublishError>(
+        &mut self,
+        clock: impl Fn() -> Instant,
+        publish: impl FnOnce(&[Revision]) -> Result<(), PublishError>,
+        cancelled: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        activity: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+        guard: Option<&dyn Fn() -> io::Result<()>>,
+    ) -> WriterResult<PublishError> {
         let mut rejected = Vec::new();
         let stages = self.pipeline.drive(
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit_revision_with_activity(
+                match writer::commit_revision_with_guard(
                     &self.index.database,
                     updates,
                     true,
                     cancelled,
                     activity,
+                    guard,
                 ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
@@ -652,7 +693,8 @@ impl Index {
     }
 
     /// Like `scan_with_method`, but also stop while reconciling staged data.
-    pub(crate) fn scan_with_method_cancellable(
+    #[doc(hidden)]
+    pub fn scan_with_method_cancellable(
         &self,
         root: &Path,
         ntfs_mft: bool,
@@ -894,7 +936,9 @@ impl Index {
         Ok(revision)
     }
 
-    pub(crate) fn commit_revision_cancellable(
+    /// Commit a revision, rolling back if cancellation is observed in the transaction.
+    #[doc(hidden)]
+    pub fn commit_revision_cancellable(
         &self,
         updates: &[Update],
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -964,6 +1008,217 @@ impl Read {
 
 #[cfg(test)]
 mod staged_scan_tests {
+    #[test]
+    fn reused_root_object_with_changed_creation_invalidates_scan_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = super::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let (mut observation, issues) = crate::scan::observe_file(&root).unwrap();
+        assert!(issues.is_empty());
+        assert!(observation.object.is_some());
+        let created = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(10);
+        observation.created_at = Some(created);
+        index
+            .commit_revision(&[super::Update::changes(
+                root.clone(),
+                super::Revision(0),
+                vec![super::Change::Put {
+                    observation: observation.clone(),
+                    coverage: crate::snapshot::Coverage::Complete,
+                }],
+            )])
+            .unwrap();
+        let now = std::time::SystemTime::now();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        index
+            .commit_revision(&[super::Update::completed_initial_walk(
+                root.clone(),
+                revision,
+                crate::snapshot::SnapshotTimes {
+                    started_at: now,
+                    finished_at: now,
+                    reference_at: now,
+                },
+            )])
+            .unwrap();
+        observation.created_at = Some(created + std::time::Duration::from_secs(1));
+        observation.observed_at += std::time::Duration::from_secs(2);
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let commit = index
+            .commit(&[super::Update::changes(
+                root.clone(),
+                revision,
+                vec![super::Change::Put {
+                    observation,
+                    coverage: crate::snapshot::Coverage::Unobserved,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_some_and(|scan| !scan.issues.is_empty())
+        );
+        assert!(
+            commit.roots[0]
+                .completed_scan
+                .as_ref()
+                .is_some_and(|scan| !scan.issues.is_empty())
+        );
+    }
+
+    #[test]
+    fn replaced_root_does_not_retain_clean_scan_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = super::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let scan = index
+            .scan(&root, |_| std::ops::ControlFlow::Continue(()))
+            .unwrap();
+        index.commit_revision(&[scan]).unwrap();
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_some()
+        );
+        let (mut replacement, issues) = crate::scan::observe_file(&root).unwrap();
+        assert!(issues.is_empty());
+        let old = replacement.object.expect("root identity");
+        replacement.object = Some(crate::snapshot::ObjectId {
+            volume: old.volume,
+            file: old.file ^ 1,
+        });
+        replacement.observed_at += std::time::Duration::from_secs(1);
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        let commit = index
+            .commit(&[super::Update::changes(
+                root.clone(),
+                revision,
+                vec![super::Change::Put {
+                    observation: replacement,
+                    coverage: crate::snapshot::Coverage::Unobserved,
+                }],
+            )])
+            .unwrap()
+            .unwrap();
+        let evidence = index.read().unwrap().completed_scan(&root).unwrap();
+        assert!(
+            evidence.is_none_or(|scan| !scan.issues.is_empty()),
+            "old clean evidence survived root replacement"
+        );
+        assert!(
+            commit.roots[0]
+                .completed_scan
+                .as_ref()
+                .is_some_and(|scan| !scan.issues.is_empty()),
+            "live consumers did not receive the invalidation"
+        );
+    }
+
+    #[test]
+    fn completed_initial_walk_publishes_only_complete_root_evidence() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = super::Index::open(temp.path().join("index.sqlite")).unwrap();
+        let (observation, issues) = crate::scan::observe_file(&root).unwrap();
+        assert!(issues.is_empty());
+        let first = super::Update::changes(
+            root.clone(),
+            super::Revision(0),
+            vec![super::Change::Put {
+                observation: observation.clone(),
+                coverage: crate::snapshot::Coverage::Unobserved,
+            }],
+        );
+        index.commit_revision(&[first]).unwrap();
+        let now = std::time::SystemTime::now();
+        let times = crate::snapshot::SnapshotTimes {
+            started_at: now,
+            finished_at: now,
+            reference_at: now,
+        };
+        let incomplete_revision = index.read().unwrap().root_revision(&root).unwrap();
+        assert!(
+            index
+                .commit(&[super::Update::completed_initial_walk(
+                    root.clone(),
+                    incomplete_revision,
+                    times
+                )])
+                .is_err()
+        );
+        assert!(
+            index
+                .read()
+                .unwrap()
+                .completed_scan(&root)
+                .unwrap()
+                .is_none()
+        );
+        index
+            .commit_revision(&[super::Update::changes(
+                root.clone(),
+                incomplete_revision,
+                vec![super::Change::Put {
+                    observation,
+                    coverage: crate::snapshot::Coverage::Complete,
+                }],
+            )])
+            .unwrap();
+        let revision = index.read().unwrap().root_revision(&root).unwrap();
+        assert!(
+            index
+                .commit(&[super::Update::completed_initial_walk(
+                    root.clone(),
+                    incomplete_revision,
+                    times
+                )])
+                .is_err()
+        );
+        let commit = index
+            .commit(&[super::Update::completed_initial_walk(
+                root.clone(),
+                revision,
+                times,
+            )])
+            .unwrap()
+            .unwrap();
+        assert!(commit.revision > revision);
+        assert_eq!(
+            commit.roots[0].completed_scan.as_ref().unwrap().times,
+            times
+        );
+        let read = index.read().unwrap();
+        assert_eq!(read.completed_scan(&root).unwrap().unwrap().times, times);
+        drop(read);
+        // An earlier no-op update for the same root must not discard the
+        // report from the journal when the writer combines the batch.
+        let batched = index
+            .commit(&[
+                super::Update::changes(root.clone(), commit.revision, Vec::new()),
+                super::Update::completed_initial_walk(root, commit.revision, times),
+            ])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            batched.roots[0].completed_scan.as_ref().unwrap().times,
+            times
+        );
+    }
+
     #[test]
     fn pinned_existing_index_rejects_replacement() {
         let temp = tempfile::tempdir().unwrap();
@@ -1430,7 +1685,54 @@ mod staged_scan_tests {
             let read = index.read().unwrap();
             assert_eq!(read.watermark(), Revision(0));
             assert!(read.snapshot(&root).unwrap().is_none());
+            let stopped = AtomicBool::new(true);
+            assert!(
+                matches!(read.snapshot_cancellable(&root, &stopped), Err(Error::Scan(error)) if error.kind() == io::ErrorKind::Interrupted)
+            );
         }
+    }
+
+    #[test]
+    fn failed_precommit_guard_rolls_back_full_and_revision_transactions() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("file"), b"data").unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let database = temp.path().join("index.sqlite");
+        let index = Index::open(&database).unwrap();
+        let update = index
+            .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let calls = std::cell::Cell::new(0);
+        let guard = || {
+            calls.set(calls.get() + 1);
+            Err(io::Error::other("root identity changed"))
+        };
+        for mode in 0..2 {
+            let result = if mode == 0 {
+                writer::commit_with_guard(&database, [(0, &update)], true, None, None, Some(&guard))
+                    .map(|_| ())
+            } else {
+                writer::commit_revision_with_guard(
+                    &database,
+                    [(0, &update)],
+                    true,
+                    None,
+                    None,
+                    Some(&guard),
+                )
+                .map(|_| ())
+            };
+            assert!(
+                matches!(result, Err(Error::Scan(error)) if error.to_string().contains("root identity changed"))
+            );
+            let read = index.read().unwrap();
+            assert_eq!(read.watermark(), Revision(0));
+            assert!(read.snapshot(&root).unwrap().is_none());
+        }
+        assert_eq!(calls.get(), 2);
+        assert!(index.commit_revision(&[update]).unwrap().is_some());
     }
 
     #[test]

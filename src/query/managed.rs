@@ -10,6 +10,53 @@ use crate::{
     snapshot::Snapshot,
 };
 
+// Match the first-snapshot inactivity allowance: a demand scan can spend
+// several seconds in an individual filesystem operation before it reports
+// another progress update, especially on a loaded or remote volume.
+const FIRST_SCAN_IDLE: Duration = Duration::from_secs(60);
+
+struct FirstScanWait {
+    deadline: tokio::time::Instant,
+    previous: Option<Vec<api::Progress>>,
+}
+
+impl FirstScanWait {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            deadline: now + FIRST_SCAN_IDLE,
+            previous: None,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        now: tokio::time::Instant,
+        scope: Option<&std::path::Path>,
+        progress: Vec<api::Progress>,
+    ) {
+        let progress = progress
+            .into_iter()
+            .filter(|progress| {
+                scope.is_none_or(|scope| {
+                    dunce::simplified(scope).starts_with(dunce::simplified(&progress.root))
+                        || dunce::simplified(&progress.root).starts_with(dunce::simplified(scope))
+                }) && matches!(
+                    progress.phase,
+                    api::RefreshPhase::Scanning | api::RefreshPhase::Committing
+                )
+            })
+            .collect::<Vec<_>>();
+        if !progress.is_empty() && self.previous.as_ref() != Some(&progress) {
+            self.deadline = now + FIRST_SCAN_IDLE;
+            self.previous = Some(progress);
+        }
+    }
+
+    fn expired(&self, now: tokio::time::Instant) -> bool {
+        now >= self.deadline
+    }
+}
+
 /// A dedicated runtime belongs to the foreground CLI or the TUI query worker.
 pub struct Managed {
     client: Client,
@@ -86,26 +133,16 @@ impl Backend for Managed {
             };
             let result = self.run(cancel, async {
                 let mut polling = request.clone();
-                let mut deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                let mut previous = None;
+                let mut waiting = FirstScanWait::new(tokio::time::Instant::now());
                 loop {
                     match self.client.search(&polling).await {
                         Err(error @ api::Error::Response { .. })
                             if matches!(&error, api::Error::Response { code, .. } if code == "first_scan") && request.catch_up => {
                             polling.catch_up = false;
                             if let Ok(status) = self.client.status().await {
-                                let progress = status.progress.into_iter().filter(|progress| {
-                                    query.scope.as_ref().is_none_or(|scope| {
-                                        dunce::simplified(scope).starts_with(dunce::simplified(&progress.root))
-                                            || dunce::simplified(&progress.root).starts_with(dunce::simplified(scope))
-                                    }) && matches!(progress.phase, api::RefreshPhase::Scanning | api::RefreshPhase::Committing)
-                                }).collect::<Vec<_>>();
-                                if !progress.is_empty() && previous.as_ref() != Some(&progress) {
-                                    deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                                    previous = Some(progress);
-                                }
+                                waiting.observe(tokio::time::Instant::now(), query.scope.as_deref(), status.progress);
                             }
-                            if tokio::time::Instant::now() >= deadline { break Err(error); }
+                            if waiting.expired(tokio::time::Instant::now()) { break Err(error); }
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                         result => break result,
@@ -151,5 +188,40 @@ impl Backend for Managed {
 async fn wait_for_cancel(cancel: &dyn Fn() -> bool) {
     while !cancel() {
         tokio::time::sleep(Duration::from_millis(12)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_initial_scope_waits_for_progress_but_times_out_when_idle() {
+        let start = tokio::time::Instant::now();
+        let root = std::env::temp_dir().join("zdirstat-query-test");
+        let scope = root.join("wanted");
+        let progress = api::Progress {
+            root: root.clone(),
+            phase: api::RefreshPhase::Scanning,
+            observed: 1,
+            issues: 0,
+            message: None,
+            loading: None,
+        };
+        let mut wait = FirstScanWait::new(start);
+        assert!(!wait.expired(start + Duration::from_secs(6)));
+        wait.observe(
+            start + Duration::from_secs(50),
+            Some(&scope),
+            vec![progress.clone()],
+        );
+        assert!(!wait.expired(start + Duration::from_secs(61)));
+        // Repeated identical progress must not keep a stuck scan alive.
+        wait.observe(
+            start + Duration::from_secs(100),
+            Some(&scope),
+            vec![progress],
+        );
+        assert!(wait.expired(start + Duration::from_secs(110)));
     }
 }

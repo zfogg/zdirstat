@@ -98,7 +98,7 @@ pub(super) fn indexed_args() -> [Arg; 6] {
             .require_equals(true)
             .default_missing_value("true")
             .conflicts_with("volumes")
-            .help("Use the service index and request catch-up; false forces an in-process scan"),
+            .help("Read an existing local index, or a service index with --server; false forces an in-process scan"),
         Arg::new("server")
             .long("server")
             .value_name("HOST_OR_URL")
@@ -156,16 +156,32 @@ pub(super) fn server(
     } else {
         None
     };
-    let roots = match matches.get_many::<PathBuf>("root") {
-        Some(roots) => roots
-            .map(PathBuf::as_path)
-            .map(crate::local_input::resolve_directory)
-            .collect::<Result<Vec<_>, _>>()?,
-        None if runs_indexer => vec![crate::local_input::resolve_directory(
-            &crate::index_cli::default_root()?,
-        )?],
+    let requested_roots: Vec<PathBuf> = match matches.get_many::<PathBuf>("root") {
+        Some(roots) => roots.cloned().collect(),
+        None if runs_indexer => vec![crate::index_cli::default_root()?],
         None => Vec::new(),
     };
+    #[cfg(windows)]
+    let selections: Vec<_> = requested_roots
+        .iter()
+        .map(|root| {
+            if runs_indexer
+                && matches
+                    .get_one::<String>("scan-method")
+                    .is_some_and(|v| v == "mft")
+            {
+                crate::local_input::expand_home(root).ok().and_then(|root| {
+                    api::direct_supervisor::SelectedDirectRoot::capture(&root).ok()
+                })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let roots = requested_roots
+        .iter()
+        .map(|root| crate::local_input::resolve_directory(root))
+        .collect::<Result<Vec<_>, _>>()?;
     if runs_indexer {
         for root in &roots {
             crate::local_input::check_scan_root(root)?;
@@ -256,7 +272,14 @@ pub(super) fn server(
                     let legacy = legacy
                         .map(|path| read.root_revision(&path).map(|revision| (path, revision)))
                         .transpose()?;
-                    candidates.push((root.clone(), legacy));
+                    candidates.push((
+                        root.clone(),
+                        legacy,
+                        #[cfg(windows)]
+                        crate::daemon_cli::select_configured_root(root, &selections),
+                        #[cfg(not(windows))]
+                        (),
+                    ));
                 }
                 None => walk_roots.push(root.clone()),
             }
@@ -264,6 +287,8 @@ pub(super) fn server(
     } else {
         walk_roots.clone_from(&roots);
     }
+    #[cfg(windows)]
+    drop(selections);
     let refresh = if runs_indexer {
         Some(RefreshHandle::new(walk_roots)?)
     } else {
@@ -384,9 +409,12 @@ pub(super) fn server(
             )?;
             #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             if classify {
-                for (root, legacy) in candidates {
+                for candidate in candidates {
+                    #[cfg(windows)] let (root, legacy, selected) = candidate;
+                    #[cfg(not(windows))] let (root, legacy, ()) = candidate;
+                    let token = api.begin_managed_classification(&root)?;
                     classifications.push(tokio::spawn(crate::daemon_cli::classify_managed_root(
-                        root, legacy, api.clone(), refresh.clone(), rate, true, false, true, reconcile_interval, stopped.clone(),
+                        root, token, #[cfg(windows)] selected, legacy, api.clone(), refresh.clone(), rate, true, false, true, reconcile_interval, stopped.clone(),
                     )));
                 }
             }
@@ -1061,6 +1089,32 @@ pub(super) fn open_local_refreshed(
     args: &ArgMatches,
     requested: &Path,
 ) -> Result<Snapshot, FrameError> {
+    refresh_local_index(args, requested, true, None, None)?
+        .ok_or_else(|| "refresh produced no committed snapshot".into())
+}
+
+pub(super) fn open_local_refreshed_with_preview(
+    args: &ArgMatches,
+    requested: &Path,
+    preview: &mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>,
+    cancellation: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Snapshot, FrameError> {
+    refresh_local_index(args, requested, true, Some(preview), Some(cancellation))?
+        .ok_or_else(|| "refresh produced no committed snapshot".into())
+}
+
+/// Refresh for a paged search without materializing the whole snapshot.
+pub(super) fn refresh_local_search(args: &ArgMatches, requested: &Path) -> Result<(), FrameError> {
+    refresh_local_index(args, requested, false, None, None).map(|_| ())
+}
+
+fn refresh_local_index(
+    args: &ArgMatches,
+    requested: &Path,
+    snapshot: bool,
+    mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Result<Option<Snapshot>, FrameError> {
     let root = crate::local_input::resolve_directory(requested)?;
     let database = local_database(args)?;
     let parent = database
@@ -1069,6 +1123,12 @@ pub(super) fn open_local_refreshed(
         .unwrap_or_else(|| Path::new("."));
     let (_lease, database) = WriterLease::acquire_for_index(parent, &database)?;
     let index = Index::open(&database)?;
+    let _requested_internal =
+        zdirstat::daemon::ServiceInternalPaths::register_index_files(&database, parent)?;
+    let _internal = zdirstat::daemon::ServiceInternalPaths::register_index_files(
+        &database,
+        database.parent().ok_or("index has no parent directory")?,
+    )?;
     let unicode = args
         .get_one::<String>("glyphs")
         .is_none_or(|glyphs| glyphs != "ascii");
@@ -1076,26 +1136,141 @@ pub(super) fn open_local_refreshed(
     let ntfs_mft = args
         .get_one::<String>("scan-method")
         .is_some_and(|value| value == "mft");
-    let update = index.scan_with_method(&root, ntfs_mft, |event| {
+    let cancellation =
+        cancellation.unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let mut preview_index = if preview.is_some() {
+        Some(zdirstat::index::preview::ScanPreview::new(root.clone())?)
+    } else {
+        None
+    };
+    let mut preview_error = None;
+    let mut next_preview = std::time::Instant::now();
+    let update = index.scan_with_method_cancellable(&root, ntfs_mft, || cancellation.load(std::sync::atomic::Ordering::Acquire), |event| {
+        if cancellation.load(std::sync::atomic::Ordering::Acquire) {
+            return std::ops::ControlFlow::Break(());
+        }
         progress.observe(&event);
+        let root_observed = matches!(&event, zdirstat::scan::ScanEvent::Observed(observation) if observation.path == root);
+        if let (Some(index), Some(publish)) = (preview_index.as_mut(), preview.as_deref_mut()) {
+            match index.accept(event) {
+                Ok(true) => {
+                    if publish(None).is_break() { return std::ops::ControlFlow::Break(()); }
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    preview_error = Some(error);
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+            let now = std::time::Instant::now();
+            if root_observed || now >= next_preview {
+                match index.snapshot() {
+                    Ok(Some(snapshot)) => {
+                        if publish(Some(snapshot)).is_break() { return std::ops::ControlFlow::Break(()); }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        preview_error = Some(error);
+                        return std::ops::ControlFlow::Break(());
+                    }
+                }
+                next_preview = now + std::time::Duration::from_millis(500);
+            }
+        }
         std::ops::ControlFlow::Continue(())
-    })?;
-    index.commit_revision(&[update])?;
-    let snapshot = index
-        .read()?
-        .snapshot(&root)?
-        .ok_or("refresh produced no committed snapshot")?;
-    require_refreshed_entries(snapshot)
+    });
+    if let Some(error) = preview_error {
+        return Err(error.into());
+    }
+    if cancellation.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+    }
+    let update = update?;
+    progress.saving_index();
+    index.commit_revision_cancellable(&[update], Arc::clone(&cancellation))?;
+    let read = index.read()?;
+    let mut after = None;
+    let mut loaded = 0_u64;
+    progress.loading_index(0, None);
+    loop {
+        if cancellation.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+        }
+        let page = read.entries_after(&root, after, 512)?;
+        if page.is_empty() {
+            break;
+        }
+        loaded = loaded.saturating_add(page.len() as u64);
+        progress.loading_index(loaded, None);
+        if page.iter().any(|entry| entry.entry.stale) {
+            return Err(
+                "refresh retained stale entries; a refreshed-only view is unavailable".into(),
+            );
+        }
+        after = page.last().map(|entry| entry.entry.id);
+    }
+    if loaded == 0 {
+        return Err("refresh produced no committed snapshot".into());
+    }
+    if snapshot {
+        progress.loading_index(0, Some(loaded));
+        let mut pending_progress = 0_u64;
+        let snapshot = read
+            .snapshot_cancellable_with_progress(&root, &cancellation, || {
+                pending_progress += 1;
+                if pending_progress == 256 {
+                    progress.advance_loading(pending_progress);
+                    pending_progress = 0;
+                }
+            })?
+            .ok_or("refresh produced no committed snapshot")?;
+        if pending_progress != 0 {
+            progress.advance_loading(pending_progress);
+        }
+        return require_refreshed_entries(snapshot).map(Some);
+    }
+    Ok(None)
 }
 
 pub(super) fn open_server_refreshed(
     config: &Config,
     args: &ArgMatches,
     requested: &Path,
-    mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
     cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
     skip_direct: bool,
 ) -> Result<Snapshot, FrameError> {
+    refresh_server_index(
+        config,
+        args,
+        requested,
+        preview,
+        cancellation,
+        skip_direct,
+        false,
+    )?
+    .0
+    .ok_or_else(|| "refreshed index requires a paged view".into())
+}
+
+/// Refresh a walk-backed search without requiring a materialized snapshot.
+pub(super) fn refresh_server_search(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+) -> Result<PathBuf, FrameError> {
+    refresh_server_index(config, args, requested, None, None, true, true).map(|(_, root)| root)
+}
+
+fn refresh_server_index(
+    config: &Config,
+    args: &ArgMatches,
+    requested: &Path,
+    mut preview: Option<&mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>>,
+    cancellation: Option<Arc<std::sync::atomic::AtomicBool>>,
+    skip_direct: bool,
+    allow_paged: bool,
+) -> Result<(Option<Snapshot>, PathBuf), FrameError> {
     let root = std::path::absolute(crate::local_input::expand_home(requested)?)?;
     let canonical = fs::canonicalize(&root).unwrap_or(root);
     let client = client(config, args)?;
@@ -1117,7 +1292,10 @@ pub(super) fn open_server_refreshed(
             ))?
         };
         match direct {
-            Ok(snapshot) => return require_refreshed_entries(snapshot),
+            Ok(snapshot) => {
+                return require_refreshed_entries(snapshot)
+                    .map(|snapshot| (Some(snapshot), canonical));
+            }
             Err(api::Error::DirectSnapshotLimit) => {
                 return Err(Box::new(api::Error::DirectSnapshotLimit));
             }
@@ -1220,6 +1398,7 @@ pub(super) fn open_server_refreshed(
         .map_err(|error| format!("indexed API {}: {error}", client.endpoint()))?;
     let snapshot = match snapshot {
         api::ForcedRefreshResult::Snapshot { snapshot, .. } => snapshot,
+        api::ForcedRefreshResult::Paged { root, .. } if allow_paged => return Ok((None, root)),
         api::ForcedRefreshResult::Paged { .. } => {
             return Err("refreshed index requires a paged view".into());
         }
@@ -1235,7 +1414,7 @@ pub(super) fn open_server_refreshed(
             .subtree(entry.id)
             .ok_or("requested directory is not a refreshable subtree")?
     };
-    require_refreshed_entries(snapshot)
+    require_refreshed_entries(snapshot).map(|snapshot| (Some(snapshot), refresh_root))
 }
 
 #[cfg(test)]
@@ -1394,7 +1573,9 @@ async fn first_snapshot(
                         }
                     }
                     Ok(StreamEvent::Commit { commit })
-                        if commit.roots.iter().any(|delta| delta.root == root) =>
+                        if commit.roots.iter().any(|delta| {
+                            dunce::simplified(&delta.root) == dunce::simplified(root)
+                        }) =>
                     {
                         break;
                     }
@@ -1413,22 +1594,20 @@ async fn first_snapshot(
         // otherwise a successful, still-empty probe immediately times out.
         let active_past_deadline = std::sync::atomic::AtomicBool::new(false);
         let fetch = async {
-            if let Some(tracker) = tracker {
-                let report = |completed, total| {
-                    activity.send_replace(completed);
-                    if completed > 0 && Instant::now() >= deadline {
-                        active_past_deadline.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
+            let report = |completed, total| {
+                activity.send_replace(completed);
+                if completed > 0 && Instant::now() >= deadline {
+                    active_past_deadline.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(tracker) = tracker {
                     tracker.update(
                         zdirstat::loading::LoadingKind::RemoteIndexBytes,
                         completed,
                         total,
                     );
-                };
-                client.snapshot_with_progress(root, &report).await
-            } else {
-                client.snapshot(root).await
-            }
+                }
+            };
+            client.snapshot_with_progress(root, &report).await
         };
         let remaining = deadline.saturating_duration_since(Instant::now());
         match zdirstat::loading::timeout_on_inactivity(remaining, idle_timeout, activity_rx, fetch)
@@ -1495,6 +1674,85 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use zdirstat::api::{Progress, SnapshotResponse};
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn first_snapshot_recognizes_commit_with_equivalent_windows_root_spelling() {
+        use zdirstat::index::{Commit, RootDelta};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let event_root = dunce::simplified(&root).to_owned();
+        assert_ne!(root, event_root);
+        let connections = Arc::new(AtomicUsize::new(0));
+        let routes = Router::new()
+            .route(
+                "/v1/snapshot",
+                post(|| async {
+                    Json(SnapshotResponse {
+                        watermark: Revision(1),
+                        snapshot: None,
+                    })
+                }),
+            )
+            .route(
+                "/v1/stream",
+                get(move |ws: WebSocketUpgrade| {
+                    let root = event_root.clone();
+                    let connections = connections.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            let event = if connections.fetch_add(1, Ordering::Relaxed) == 0 {
+                                StreamEvent::Commit {
+                                    commit: Commit {
+                                        revision: Revision(1),
+                                        roots: vec![RootDelta {
+                                            root,
+                                            entries: Vec::new(),
+                                            reference_at: std::time::SystemTime::UNIX_EPOCH,
+                                            completed_scan: None,
+                                            subtree_scans: Vec::new(),
+                                        }],
+                                    },
+                                }
+                            } else {
+                                StreamEvent::Progress {
+                                    roots: vec![Progress {
+                                        root,
+                                        phase: RefreshPhase::Failed,
+                                        observed: 0,
+                                        issues: 1,
+                                        message: Some("deliberate failure".into()),
+                                        loading: None,
+                                    }],
+                                }
+                            };
+                            let _ = socket
+                                .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
+                                .await;
+                            // The client must act on the commit without waiting for
+                            // this connection to close.
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        })
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let client = Client::new(
+            &format!("http://{}", listener.local_addr().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let error = first_snapshot(&client, &root, Revision(0), Duration::from_secs(1), None)
+            .await
+            .unwrap_err();
+        assert!(error.contains("deliberate failure"), "{error}");
+        server.abort();
+    }
 
     #[test]
     fn direct_preview_limit_keeps_its_type_for_handoff() {
@@ -1719,6 +1977,12 @@ mod tests {
 
     #[tokio::test]
     async fn active_empty_snapshot_download_preserves_time_for_next_stream() {
+        for show_progress in [true, false] {
+            check_active_empty_snapshot_download(show_progress).await;
+        }
+    }
+
+    async fn check_active_empty_snapshot_download(show_progress: bool) {
         let temp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(temp.path()).unwrap();
         let connections = Arc::new(AtomicUsize::new(0));
@@ -1795,7 +2059,7 @@ mod tests {
                 &root,
                 Revision(0),
                 Duration::from_millis(900),
-                Some(&tracker),
+                show_progress.then_some(&tracker),
             ),
         )
         .await
@@ -1834,6 +2098,8 @@ mod automatic_service_tests {
                 std::ffi::OsStr::new("--indexed"),
                 std::ffi::OsStr::new("--index-file"),
                 database.as_os_str(),
+                std::ffi::OsStr::new("--scan-method"),
+                std::ffi::OsStr::new("walk"),
             ])
             .unwrap();
         let existing = open_local_existing(&args, &root).unwrap();
@@ -1875,7 +2141,29 @@ mod automatic_service_tests {
             original.subtree_bytes.apparent,
             zdirstat::snapshot::Bytes::Known(3)
         );
-        let refreshed = open_local_refreshed(&args, &root).unwrap();
+        let mut refresh_frames = 0;
+        let refreshed = open_local_refreshed_with_preview(
+            &args,
+            &root,
+            &mut |snapshot| {
+                if let Some(snapshot) = snapshot {
+                    refresh_frames += 1;
+                    if let Some(file) = snapshot
+                        .entries()
+                        .find(|entry| entry.path == root.join("file"))
+                    {
+                        assert_eq!(
+                            file.observed_bytes.apparent,
+                            zdirstat::snapshot::Bytes::Known(11)
+                        );
+                    }
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(refresh_frames > 0);
         let latest = refreshed
             .entries()
             .find(|entry| entry.path == root.join("file"))
@@ -1884,6 +2172,97 @@ mod automatic_service_tests {
             latest.subtree_bytes.apparent,
             zdirstat::snapshot::Bytes::Known(11)
         );
+        fs::write(root.join("file"), b"changed again").unwrap();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        assert!(
+            open_local_refreshed_with_preview(
+                &args,
+                &root,
+                &mut |_| std::ops::ControlFlow::Continue(()),
+                stopped,
+            )
+            .is_err()
+        );
+        let retained = open_local_existing(&args, &root).unwrap();
+        assert_eq!(
+            retained
+                .entries()
+                .find(|entry| entry.path == root.join("file"))
+                .unwrap()
+                .observed_bytes
+                .apparent,
+            zdirstat::snapshot::Bytes::Known(11)
+        );
+        let mut saw_frame = false;
+        let interrupted = open_local_refreshed_with_preview(
+            &args,
+            &root,
+            &mut |snapshot| {
+                if snapshot.is_some() {
+                    saw_frame = true;
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            },
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        assert!(saw_frame);
+        assert!(interrupted.is_err());
+        let retained = open_local_existing(&args, &root).unwrap();
+        assert_eq!(
+            retained
+                .entries()
+                .find(|entry| entry.path == root.join("file"))
+                .unwrap()
+                .observed_bytes
+                .apparent,
+            zdirstat::snapshot::Bytes::Known(11)
+        );
+    }
+
+    #[test]
+    fn local_refresh_excludes_its_index_and_lock_inside_the_scan_root() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temporary.path()).unwrap();
+        let database = root.join("chosen.sqlite3");
+        fs::write(root.join("user-file"), b"data").unwrap();
+        let args = crate::command()
+            .try_get_matches_from([
+                std::ffi::OsStr::new("zdirstat"),
+                std::ffi::OsStr::new("--indexed"),
+                std::ffi::OsStr::new("--index-file"),
+                database.as_os_str(),
+                std::ffi::OsStr::new("--scan-method"),
+                std::ffi::OsStr::new("walk"),
+            ])
+            .unwrap();
+        let snapshot = open_local_refreshed_with_preview(
+            &args,
+            &root,
+            &mut |_| std::ops::ControlFlow::Continue(()),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        )
+        .unwrap();
+        assert!(
+            snapshot
+                .entries()
+                .any(|entry| entry.path == root.join("user-file"))
+        );
+        for name in [
+            "chosen.sqlite3",
+            "chosen.sqlite3-wal",
+            "chosen.sqlite3-shm",
+            "chosen.sqlite3-journal",
+            "writer.lock",
+        ] {
+            assert!(
+                !snapshot
+                    .entries()
+                    .any(|entry| entry.path == root.join(name)),
+                "{name} was indexed"
+            );
+        }
     }
 
     #[test]

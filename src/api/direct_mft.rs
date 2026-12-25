@@ -272,6 +272,15 @@ where
                 "MFT metadata changed during observation",
             ));
         }
+        #[cfg(windows)]
+        if observation.kind == crate::snapshot::EntryKind::File {
+            // The parent and exact link have already been authorized and
+            // verified. Raw NTFS records can still lag filesystem metadata,
+            // including ordinary files, and repeated raw reads do not prove
+            // freshness. Keep this check until a stronger continuity proof
+            // can safely avoid the native metadata lookup.
+            verify_native_observation(&observation, false)?;
+        }
         (self.verify_volume)()?;
         Ok(observation)
     }
@@ -1292,6 +1301,15 @@ pub trait MetadataSource: FencedMft {
         parent_path: &Path,
         link: &LinkIdentity,
     ) -> io::Result<crate::scan::Observation>;
+
+    /// Validate a changed file before publishing a live fast-path update.
+    /// Sources without an independent live view retain provisional semantics.
+    fn validate_follow_observation(
+        &self,
+        _observation: &crate::scan::Observation,
+    ) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Add verified per-link metadata reads to an existing fenced directory source.
@@ -1299,6 +1317,8 @@ pub struct WithMetadata<S, M, A> {
     source: S,
     read: M,
     authorize_path: A,
+    #[cfg(windows)]
+    native_follow_verification: bool,
 }
 
 impl<S, M, A> WithMetadata<S, M, A> {
@@ -1307,7 +1327,15 @@ impl<S, M, A> WithMetadata<S, M, A> {
             source,
             read,
             authorize_path,
+            #[cfg(windows)]
+            native_follow_verification: false,
         }
+    }
+
+    #[cfg(windows)]
+    fn with_native_follow_verification(mut self) -> Self {
+        self.native_follow_verification = true;
+        self
     }
 }
 
@@ -1357,6 +1385,64 @@ where
     ) -> io::Result<crate::scan::Observation> {
         (self.read)(parent_path, link)
     }
+
+    fn validate_follow_observation(
+        &self,
+        observation: &crate::scan::Observation,
+    ) -> io::Result<()> {
+        #[cfg(windows)]
+        if self.native_follow_verification {
+            return verify_native_follow_observation(observation);
+        }
+        let _ = observation;
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn verify_native_follow_observation(raw: &crate::scan::Observation) -> io::Result<()> {
+    verify_native_observation(raw, true)
+}
+
+#[cfg(windows)]
+fn verify_native_observation(
+    raw: &crate::scan::Observation,
+    require_single_link: bool,
+) -> io::Result<()> {
+    use crate::snapshot::{Bytes, EntryKind};
+    let (native, issues) = crate::scan::observe_file(&raw.path)?;
+    let matching_size = matches!(
+        (raw.bytes.apparent, native.bytes.apparent),
+        (Bytes::Known(a), Bytes::Known(b)) if a == b
+    );
+    let conflicting_allocation = matches!(
+        (raw.bytes.allocated, native.bytes.allocated),
+        (Bytes::Known(a), Bytes::Known(b)) if a != b
+    );
+    let conflicting_creation = matches!(
+        (raw.created_at, native.created_at),
+        (Some(a), Some(b)) if a != b
+    );
+    if !issues.is_empty()
+        || raw.kind != EntryKind::File
+        || native.kind != EntryKind::File
+        || raw.object.is_none()
+        || raw.object != native.object
+        || raw.links.is_none()
+        || raw.links != native.links
+        || (require_single_link && raw.links != Some(1))
+        || raw.modified_at.is_none()
+        || raw.modified_at != native.modified_at
+        || !matching_size
+        || conflicting_allocation
+        || conflicting_creation
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "MFT live metadata does not match the filesystem; a full traversal is required",
+        ));
+    }
+    Ok(())
 }
 
 /// Obtain one link's metadata without using a persistent per-file index.
@@ -3438,6 +3524,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                     "MFT update needs a full traversal",
                 ));
             }
+            source.validate_follow_observation(&item)?;
             updates.push(ObservedLink {
                 id,
                 parent_id: parent.id,
@@ -5657,6 +5744,8 @@ pub fn spawn_observed_scoped_mft(
     startup_entries_per_window: usize,
     startup_window: std::time::Duration,
 ) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
+    #[cfg(windows)]
+    let selection = std::sync::Arc::new(crate::scan::DirectRootSelection::capture(&root)?);
     spawn_observed_scoped_mft_with_policy(
         root,
         max_directories,
@@ -5667,6 +5756,8 @@ pub fn spawn_observed_scoped_mft(
         None,
         None,
         None,
+        #[cfg(windows)]
+        Some(selection),
     )
 }
 
@@ -5685,6 +5776,7 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
     priority_hints: Option<super::direct_changes::ChangeHints>,
     continuous_hints: Option<std::sync::Arc<super::direct_changes::ContinuousHints>>,
     retired_directories: Option<RetiredDirectories>,
+    #[cfg(windows)] selection: Option<std::sync::Arc<crate::scan::DirectRootSelection>>,
 ) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
     StartupRootFlow::new(
         &std::sync::atomic::AtomicBool::new(false),
@@ -5743,9 +5835,16 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
                 let mut flow =
                     StartupRootFlow::new(&stopped, startup_entries_per_window, startup_window)?;
                 flow.progress = Some(&startup.entries_inspected);
-                let source = std::sync::Arc::new(crate::scan::PinnedScopedIndex::open_with_flow(
-                    &root, &flow,
-                )?);
+                let source = crate::scan::PinnedScopedIndex::open_with_flow(&root, &flow)?;
+                #[cfg(windows)]
+                let source = {
+                    let mut source = source;
+                    if let Some(selection) = &selection {
+                        source.bind_selection(selection.clone())?;
+                    }
+                    source
+                };
+                let source = std::sync::Arc::new(source);
                 if stopped.load(std::sync::atomic::Ordering::Acquire) {
                     return Err(io::Error::from(io::ErrorKind::Interrupted));
                 }
@@ -5935,6 +6034,8 @@ where
         |parent: &Path, link: &LinkIdentity| metadata.read(parent, link),
         |reference, path: &Path| scope.authorize(reference, path),
     );
+    #[cfg(windows)]
+    let source = source.with_native_follow_verification();
     let retired = requests
         .startup
         .retired_directories
@@ -6225,6 +6326,83 @@ mod tests {
     use super::*;
     use crate::scan::direct_mft::{Link, Record, Slot};
     use std::cell::Cell;
+
+    #[cfg(windows)]
+    #[test]
+    fn live_follow_rejects_metadata_that_disagrees_with_filesystem() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        std::fs::write(&path, b"fresh contents").unwrap();
+        let (observation, issues) = crate::scan::observe_file(&path).unwrap();
+        assert!(issues.is_empty());
+        verify_native_follow_observation(&observation).unwrap();
+        let mut stale = observation.clone();
+        stale.bytes.apparent = crate::snapshot::Bytes::Known(0);
+        assert_eq!(
+            verify_native_follow_observation(&stale).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        if let crate::snapshot::Bytes::Known(allocation) = observation.bytes.allocated {
+            let mut stale = observation.clone();
+            stale.bytes.allocated = crate::snapshot::Bytes::Known(allocation ^ 1);
+            assert_eq!(
+                verify_native_follow_observation(&stale).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        if let Some(created) = observation.created_at {
+            let mut stale = observation;
+            stale.created_at = Some(created + std::time::Duration::from_secs(1));
+            assert_eq!(
+                verify_native_follow_observation(&stale).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_metadata_comparison_preserves_verified_hard_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let alias = temp.path().join("alias");
+        std::fs::write(&first, b"contents").unwrap();
+        std::fs::hard_link(&first, &alias).unwrap();
+        let (mut observation, issues) = crate::scan::observe_file(&first).unwrap();
+        assert!(issues.is_empty());
+        assert_eq!(observation.links, Some(2));
+        verify_native_observation(&observation, false).unwrap();
+        assert!(verify_native_follow_observation(&observation).is_err());
+        observation.bytes.apparent = crate::snapshot::Bytes::Known(0);
+        assert_eq!(
+            verify_native_observation(&observation, false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_metadata_comparison_rejects_changed_ordinary_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("ordinary");
+        std::fs::write(&path, b"before").unwrap();
+        let (old, issues) = crate::scan::observe_file(&path).unwrap();
+        assert!(issues.is_empty());
+        verify_native_observation(&old, false).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(4097).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(
+            verify_native_observation(&old, false).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let (current, issues) = crate::scan::observe_file(&path).unwrap();
+        assert!(issues.is_empty());
+        verify_native_observation(&current, false).unwrap();
+    }
 
     #[test]
     fn retirement_guard_detects_observed_changes_and_shutdown() {
@@ -7800,6 +7978,61 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn stale_live_metadata_rejects_file_batch_before_publication() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(temp.path()).unwrap();
+        for name in ["file-1", "file-2"] {
+            std::fs::write(root.join(name), b"actual content").unwrap();
+        }
+        let stale = std::rc::Rc::new(Cell::new(false));
+        let stale_read = stale.clone();
+        let source = WithMetadata::new(
+            source(),
+            move |parent: &Path, link: &LinkIdentity| {
+                let (mut observation, issues) =
+                    crate::scan::observe_file(&parent.join(&link.name))?;
+                assert!(issues.is_empty());
+                if stale_read.get() {
+                    observation.bytes.apparent = crate::snapshot::Bytes::Known(0);
+                }
+                Ok(observation)
+            },
+            |_, _: &Path| Ok(()),
+        )
+        .with_native_follow_verification();
+        let mut session = QuerySession::new(
+            source,
+            DirectoryNode {
+                reference: 1_u64 << 48,
+                id: 1,
+                path: root.clone(),
+            },
+            MemoryFrontier::new(4).unwrap(),
+            4,
+        )
+        .unwrap();
+        while session
+            .scan_next(3, 1, || ControlFlow::Continue(()))
+            .unwrap()
+            .is_some()
+        {}
+        stale.set(true);
+        let hints = super::super::direct_changes::ChangeHints {
+            directories: HashSet::new(),
+            paths: [root.join("file-1")].into_iter().collect(),
+            file_updates_only: true,
+        };
+        let error = session
+            .begin_fenced_file_batch(&root, &hints, Box::new(|| Ok(())))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("full traversal"));
+        assert!(session.file_batch.is_none());
+        assert!(session.ready_file_updates.is_empty());
+    }
+
     #[test]
     fn cancellation_before_empty_settlement_completion_invalidates_session() {
         let source = WithMetadata::new(
@@ -8068,24 +8301,33 @@ mod tests {
     #[test]
     fn observed_worker_advertises_weak_evidence_and_fails_missing_root() {
         let temp = tempfile::tempdir().unwrap();
-        let (sender, worker) = spawn_observed_scoped_mft(
+        let result = spawn_observed_scoped_mft(
             temp.path().join("missing"),
             64,
             1,
             100,
             std::time::Duration::from_millis(10),
-        )
-        .unwrap();
-        assert_eq!(
-            sender.startup_status().continuity,
-            DirectContinuity::Observed
         );
-        assert!(worker.join().unwrap().is_err());
-        assert_eq!(sender.startup_status().phase, DirectStartupPhase::Failed);
-        assert_eq!(
-            sender.startup_status().continuity,
-            DirectContinuity::Observed
-        );
+        // Windows captures the root identity before admitting a worker. Other
+        // platforms can discover the missing root in the worker itself.
+        #[cfg(windows)]
+        {
+            assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound));
+        }
+        #[cfg(not(windows))]
+        {
+            let (sender, worker) = result.unwrap();
+            assert_eq!(
+                sender.startup_status().continuity,
+                DirectContinuity::Observed
+            );
+            assert!(worker.join().unwrap().is_err());
+            assert_eq!(sender.startup_status().phase, DirectStartupPhase::Failed);
+            assert_eq!(
+                sender.startup_status().continuity,
+                DirectContinuity::Observed
+            );
+        }
     }
 
     #[test]
@@ -11264,6 +11506,11 @@ mod tests {
         let root = temporary.path().to_path_buf();
         #[cfg(windows)]
         std::fs::write(root.join("file-1"), b"before").unwrap();
+        #[cfg(windows)]
+        let watch = std::sync::Arc::new(
+            super::super::direct_changes::ContinuousHints::open_notification_test(&root).unwrap(),
+        );
+        #[cfg(not(windows))]
         let watch = std::sync::Arc::new(
             super::super::direct_changes::ContinuousHints::open(&root).unwrap(),
         );
@@ -11460,9 +11707,11 @@ mod tests {
         let worker_changed = changed.clone();
         let worker_root = root.clone();
         let (sender, worker) = spawn_direct_worker(4, move |requests| {
-            let watch = std::sync::Arc::new(super::super::direct_changes::ContinuousHints::open(
-                &worker_root,
-            )?);
+            let watch = std::sync::Arc::new(
+                super::super::direct_changes::ContinuousHints::open_notification_test(
+                    &worker_root,
+                )?,
+            );
             let (signal, initial, _) = watch.begin_batch()?;
             let baseline = std::rc::Rc::new(Cell::new(initial));
             let source_signal = signal.clone();

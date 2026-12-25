@@ -1984,6 +1984,34 @@ pub(super) fn run_query(
     )
 }
 
+fn invalidated_search_map(
+    snapshot: &Snapshot,
+) -> Result<Snapshot, crate::snapshot::InvalidSnapshot> {
+    use crate::snapshot::{ByteSizes, Bytes, Counts, Coverage, ScanIssue};
+    let mut root = snapshot.root().clone();
+    root.object = None;
+    root.observed_bytes = ByteSizes {
+        apparent: Bytes::Unknown,
+        allocated: Bytes::Unknown,
+    };
+    root.subtree_bytes = root.observed_bytes;
+    root.descendants = Counts::default();
+    root.coverage = Coverage::Unobserved;
+    root.stale = true;
+    let issue = ScanIssue {
+        path: root.path.clone(),
+        kind: io::ErrorKind::Other,
+        message: "Fresh direct preview was invalidated".into(),
+    };
+    Snapshot::new(
+        root.id,
+        [root],
+        snapshot.times(),
+        snapshot.attribution(),
+        vec![issue],
+    )
+}
+
 /// Open an interactive terminal over an existing immutable snapshot.
 pub fn run(
     snapshot: &Snapshot,
@@ -5682,15 +5710,16 @@ where
                 }
             }
         }
-        let remote_loading = live_state.progress.as_ref().is_some_and(|progress| {
-            progress.loading.is_some()
-                && matches!(
-                    progress.phase,
-                    crate::api::RefreshPhase::Queued
-                        | crate::api::RefreshPhase::Scanning
-                        | crate::api::RefreshPhase::Committing
-                )
-        });
+        let remote_loading = live_state.loading.is_some()
+            || live_state.progress.as_ref().is_some_and(|progress| {
+                progress.loading.is_some()
+                    && matches!(
+                        progress.phase,
+                        crate::api::RefreshPhase::Queued
+                            | crate::api::RefreshPhase::Scanning
+                            | crate::api::RefreshPhase::Committing
+                    )
+            });
         if (local_scan_state.as_ref().is_some_and(|state| state.active) || remote_loading)
             && Instant::now() >= next_scan_animation
         {
@@ -6920,7 +6949,30 @@ where
         if let Some(workspace) = &mut workspace
             && let Some(search) = &mut workspace.search
         {
+            search.set_map_visible(!workspace.search_open);
             dirty |= search.poll()?;
+            if let Some(root) = search.take_map_invalidation()
+                && let Some(map) = &mut app
+                && dunce::simplified(&map.snapshot.root().path) == dunce::simplified(&root)
+            {
+                let cleared = invalidated_search_map(&map.snapshot)?;
+                map.replace_snapshot(Arc::new(cleared));
+                map.revision = None;
+                workspace.file_message =
+                    Some("Fresh preview invalidated; waiting for a new scan".into());
+                dirty = true;
+            }
+            if !workspace.search_open
+                && let Some((revision, snapshot)) = search.take_live_map()
+                && let Some(map) = &mut app
+                && dunce::simplified(&map.snapshot.root().path)
+                    == dunce::simplified(&snapshot.root().path)
+            {
+                map.replace_snapshot(Arc::new(snapshot));
+                map.revision = Some(revision);
+                workspace.file_message = None;
+                dirty = true;
+            }
             if workspace.search_open
                 && workspace.review.is_none()
                 && workspace.indexed_capture.is_none()

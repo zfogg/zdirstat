@@ -242,10 +242,6 @@ install_files() {
     umask 022
     mkdir -p "$program" "$config_dir" "$(dirname -- "$definition")"
     mkdir -m 700 -p "$data"
-    if [ "$scope" = system ] && [ -z "$stage" ]; then
-        chown "$identity:$group" "$data"
-        chmod 700 "$data"
-    fi
     if [ -e "$config" ] && [ -n "$source_config" ]; then
         if [ -n "$validate_config" ]; then
             set -- service __validate-install-config --existing "$config" --candidate "$source_config" --scope "$scope"
@@ -262,6 +258,12 @@ install_files() {
     # subsequent start runs the new binary, and --start=false leaves it down.
     if [ -z "$stage" ] && [ -e "$definition" ]; then
         stop
+    fi
+    # Do not change ownership underneath a running old service, and do not
+    # change it if the stop or writer-lease preflight fails.
+    if [ "$scope" = system ] && [ -z "$stage" ]; then
+        chown "$identity:$group" "$data"
+        chmod 700 "$data"
     fi
     tmp=$(mktemp "$program/.install.XXXXXXXX")
     trap 'rm -f -- "$tmp"' EXIT
@@ -310,12 +312,43 @@ select_control() {
     fi
 }
 
+prepare_lease_control() {
+    lease_user=
+    if [ "$scope" = system ]; then
+        if [ "$backend" = systemd ]; then
+            state_owner=$(stat -c '%u' -- "$data") || die "Cannot determine the owner of service state directory $data."
+        else
+            state_owner=$(stat -f '%u' "$data") || die "Cannot determine the owner of service state directory $data."
+        fi
+        case "$state_owner" in ''|*[!0-9]*) die "Invalid owner for service state directory $data." ;; esac
+        if [ "$state_owner" != 0 ]; then
+            command -v sudo >/dev/null 2>&1 || die 'sudo is required to check the writer lease as the service state owner.'
+            lease_user=#$state_owner
+            lock_path=$data/writer.lock
+            if [ -e "$lock_path" ] &&
+                { ! sudo -n -u "$lease_user" -- test -r "$lock_path" ||
+                  ! sudo -n -u "$lease_user" -- test -w "$lock_path"; }; then
+                die "The service state owner (UID $state_owner) cannot access $lock_path. Inspect its ownership and permissions before retrying; the existing lock was retained."
+            fi
+        fi
+    fi
+}
+
+lease_stopped() {
+    if [ -n "$lease_user" ]; then
+        sudo -n -u "$lease_user" -- "$control" daemon stopped --data-dir "$data"
+    else
+        "$control" daemon stopped --data-dir "$data"
+    fi
+}
+
 wait_stopped() {
+    prepare_lease_control
     attempt=0
     # launchd can still list the old job while bootout is finishing. Wait for
     # the job to disappear as well as for the daemon to release its index.
     while { [ "$backend" = launchctl ] && launchctl print "$domain/$label" >/dev/null 2>&1; } ||
-        ! "$control" daemon stopped --data-dir "$data" 2>/dev/null; do
+        ! lease_stopped 2>/dev/null; do
         attempt=$((attempt + 1))
         [ "$attempt" -lt 45 ] || die "Timed out waiting for $scope instance $name to stop and release its index. See $logs."
         sleep 1
@@ -351,6 +384,9 @@ start() {
 
 stop() {
     select_control
+    # Do not stop a running service if its state owner cannot perform the
+    # subsequent writer-lease check (for example, a legacy root-owned lock).
+    prepare_lease_control
     if [ "$backend" = systemd ]; then
         systemctl_for_scope stop "$unit"
     else

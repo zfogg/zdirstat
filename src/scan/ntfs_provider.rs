@@ -51,11 +51,10 @@ fn windows_device_path(file: &std::fs::File) -> io::Result<Vec<u16>> {
 }
 
 #[cfg(windows)]
-fn verify_windows_root_volume(
+fn open_windows_file_by_id(
     volume: &impl std::os::windows::io::AsHandle,
-    root: &std::fs::File,
-    expected: ObjectId,
-) -> io::Result<()> {
+    reference: u64,
+) -> io::Result<std::fs::File> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle};
     use windows_sys::Win32::{
         Foundation::INVALID_HANDLE_VALUE,
@@ -65,11 +64,12 @@ fn verify_windows_root_volume(
             OpenFileById,
         },
     };
-    let id = u64::try_from(expected.file).map_err(io::Error::other)?;
     let descriptor = FILE_ID_DESCRIPTOR {
         dwSize: std::mem::size_of::<FILE_ID_DESCRIPTOR>() as u32,
         Type: FileIdType,
-        Anonymous: FILE_ID_DESCRIPTOR_0 { FileId: id as i64 },
+        Anonymous: FILE_ID_DESCRIPTOR_0 {
+            FileId: reference as i64,
+        },
     };
     let hint = volume.as_handle();
     // SAFETY: hint and descriptor remain live for the call; a successful
@@ -88,7 +88,17 @@ fn verify_windows_root_volume(
         return Err(io::Error::last_os_error());
     }
     // SAFETY: OpenFileById returned a uniquely owned, valid handle.
-    let opened = unsafe { std::fs::File::from_raw_handle(raw) };
+    Ok(unsafe { std::fs::File::from_raw_handle(raw) })
+}
+
+#[cfg(windows)]
+fn verify_windows_root_volume(
+    volume: &impl std::os::windows::io::AsHandle,
+    root: &std::fs::File,
+    expected: ObjectId,
+) -> io::Result<()> {
+    let id = u64::try_from(expected.file).map_err(io::Error::other)?;
+    let opened = open_windows_file_by_id(volume, id)?;
     if native::file_identity(root)? != Some(expected)
         || native::file_identity(&opened)? != Some(expected)
         || !opened.metadata()?.is_dir()
@@ -97,6 +107,79 @@ fn verify_windows_root_volume(
         return Err(io::Error::other("NTFS root and volume identities disagree"));
     }
     Ok(())
+}
+
+/// Recheck a selected record using the filesystem's handle-based metadata.
+/// Callers must first prove that the record belongs to the requested scope and
+/// that the volume handle is bound to the selected root. This detects stale
+/// raw metadata but does not establish journal continuity.
+#[cfg(windows)]
+pub(super) fn verify_windows_file_freshness(
+    volume: &impl std::os::windows::io::AsHandle,
+    observation: &Observation,
+) -> io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
+
+    let expected = observation
+        .object
+        .ok_or_else(|| io::Error::other("NTFS file identity is unavailable"))?;
+    let reference = u64::try_from(expected.file).map_err(io::Error::other)?;
+    let file = open_windows_file_by_id(volume, reference)?;
+    let metadata = file.metadata()?;
+    let matches_size = match observation.bytes.apparent {
+        Bytes::Known(size) => metadata.len() == size,
+        _ => false,
+    };
+    let matches_links = observation.links.is_some()
+        && observation.links == metadata.number_of_links().map(u64::from);
+    let matches_modified =
+        observation.modified_at.is_some() && observation.modified_at == metadata.modified().ok();
+    let matches_created = observation
+        .created_at
+        .is_none_or(|created| metadata.created().ok() == Some(created));
+    let matches_allocation = match observation.bytes.allocated {
+        Bytes::Known(expected) => native::mft_file_allocation(&file, &metadata)? == expected,
+        Bytes::Partial(minimum) => native::mft_file_allocation(&file, &metadata)? >= minimum,
+        Bytes::Unknown => true,
+    };
+    if observation.kind != EntryKind::File
+        || !metadata.is_file()
+        || metadata.file_attributes() & 0x400 != 0
+        || native::file_identity(&file)? != Some(expected)
+        || !matches_size
+        || !matches_links
+        || !matches_modified
+        || !matches_created
+        || !matches_allocation
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NTFS live metadata differs from the raw record",
+        ));
+    }
+    Ok(())
+}
+
+/// Exercise the production root/volume binding proof on explicitly supplied
+/// disposable volumes. Available only for the opt-in integration fixture.
+#[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
+#[doc(hidden)]
+pub fn probe_windows_root_volume_binding(root: &Path, volume_root: &Path) -> io::Result<ObjectId> {
+    let retained_root = native::open_mft_root(root)?;
+    let (observation, issues) = native::observe_mft_root(root, &retained_root)?;
+    if !issues.is_empty() || observation.kind != EntryKind::Directory {
+        return Err(io::Error::other("NTFS root observation is incomplete"));
+    }
+    let object = observation
+        .object
+        .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+    let volume = volume_for(volume_root).map_err(io::Error::other)?;
+    let pinned = volume
+        .pinned_source()
+        .and_then(|source| source.open())
+        .map_err(io::Error::other)?;
+    verify_windows_root_volume(&pinned, &retained_root, object)?;
+    Ok(object)
 }
 
 #[cfg(windows)]
@@ -113,6 +196,26 @@ fn verify_windows_root_path(
         return Err(io::Error::other("NTFS scan root changed"));
     }
     Ok(())
+}
+
+/// Exercise the production retained-root path check across a test-controlled
+/// change. The callback must only manipulate a disposable fixture.
+#[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
+#[doc(hidden)]
+pub fn probe_windows_retained_root_path(
+    root: &Path,
+    change: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let retained = native::open_mft_root(root)?;
+    let (observation, issues) = native::observe_mft_root(root, &retained)?;
+    if !issues.is_empty() || observation.kind != EntryKind::Directory {
+        return Err(io::Error::other("NTFS root observation is incomplete"));
+    }
+    let object = observation
+        .object
+        .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+    change()?;
+    verify_windows_root_path(&retained, root, object)
 }
 
 #[cfg(windows)]
@@ -501,10 +604,62 @@ impl PinnedScopedIndex {
 #[allow(dead_code)]
 pub(crate) struct PinnedScopedIndex {
     root: PathBuf,
+    requested_root: PathBuf,
+    retained_root: std::fs::File,
+    selection: Option<std::sync::Arc<DirectRootSelection>>,
     object: ObjectId,
     reference: u64,
     record_capacity: u64,
     pinned: ntfs_mft::volume::PinnedVolumeSource,
+}
+
+#[cfg(windows)]
+pub(crate) struct DirectRootSelection {
+    requested: PathBuf,
+    root: PathBuf,
+    retained: std::fs::File,
+    object: ObjectId,
+}
+
+#[cfg(windows)]
+impl DirectRootSelection {
+    pub(crate) fn capture(path: &Path) -> io::Result<Self> {
+        let requested = std::path::absolute(path)?;
+        let root = dunce::canonicalize(&requested)?;
+        let retained = native::open_mft_root(&root)?;
+        let (observation, _) = native::observe_mft_root(&root, &retained)?;
+        let object = observation
+            .object
+            .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
+        let current = dunce::canonicalize(&requested)?;
+        verify_windows_root_path(&retained, &current, object)?;
+        Ok(Self {
+            requested,
+            root,
+            retained,
+            object,
+        })
+    }
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn requested(&self) -> &Path {
+        &self.requested
+    }
+
+    pub(crate) fn verify_current(&self) -> io::Result<()> {
+        let current = dunce::canonicalize(&self.requested)?;
+        verify_windows_root_path(&self.retained, &current, self.object)?;
+        verify_windows_root_path(&self.retained, &self.root, self.object)
+    }
+
+    pub(crate) fn verify_scope(&self, source: &PinnedScopedIndex) -> io::Result<()> {
+        self.verify_current()?;
+        verify_windows_root_path(&self.retained, &source.root, self.object)?;
+        verify_windows_root_path(&source.retained_root, &self.root, self.object)
+    }
 }
 
 #[cfg(windows)]
@@ -540,8 +695,10 @@ impl PinnedScopedIndex {
         if flow.cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
-        let root = dunce::canonicalize(root)?;
-        let (observation, _) = native::observe(&root)?;
+        let requested_root = std::path::absolute(root)?;
+        let root = dunce::canonicalize(&requested_root)?;
+        let retained_root = native::open_mft_root(&root)?;
+        let (observation, _) = native::observe_mft_root(&root, &retained_root)?;
         if observation.kind != EntryKind::Directory {
             return Err(io::Error::other("NTFS scan root is not a directory"));
         }
@@ -549,6 +706,8 @@ impl PinnedScopedIndex {
             .object
             .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
         let volume = volume_for(&root).map_err(io::Error::other)?;
+        verify_windows_root_volume(&volume, &retained_root, object)?;
+        verify_windows_root_path(&retained_root, &root, object)?;
         let pinned = volume.pinned_source().map_err(io::Error::other)?;
         let raw = volume.raw_mft().map_err(io::Error::other)?;
         let record = (object.file as u64) & 0x0000_ffff_ffff_ffff;
@@ -560,6 +719,9 @@ impl PinnedScopedIndex {
             .get();
         let source = Self {
             root,
+            requested_root,
+            retained_root,
+            selection: None,
             object,
             reference,
             record_capacity: raw.record_count(),
@@ -573,6 +735,15 @@ impl PinnedScopedIndex {
     pub(crate) fn root_reference(&self) -> u64 {
         self.reference
     }
+
+    pub(crate) fn bind_selection(
+        &mut self,
+        selection: std::sync::Arc<DirectRootSelection>,
+    ) -> io::Result<()> {
+        selection.verify_scope(self)?;
+        self.selection = Some(selection);
+        Ok(())
+    }
     pub(crate) fn root_path(&self) -> &Path {
         &self.root
     }
@@ -585,6 +756,8 @@ impl PinnedScopedIndex {
 
     pub(crate) fn open_verified_volume(&self) -> io::Result<Volume> {
         let volume = self.pinned.open().map_err(io::Error::other)?;
+        verify_windows_root_volume(&volume, &self.retained_root, self.object)?;
+        verify_windows_root_path(&self.retained_root, &self.root, self.object)?;
         let raw = volume.raw_mft().map_err(io::Error::other)?;
         self.verify_pinned_root(&raw)?;
         drop(raw);
@@ -593,6 +766,12 @@ impl PinnedScopedIndex {
 
     /// `raw` must be created from this source's pinned volume.
     pub(crate) fn verify_pinned_root(&self, raw: &ntfs_mft::RawMft<'_>) -> io::Result<()> {
+        if let Some(selection) = &self.selection {
+            selection.verify_scope(self)?;
+        }
+        verify_windows_root_path(&self.retained_root, &self.root, self.object)?;
+        let requested = dunce::canonicalize(&self.requested_root)?;
+        verify_windows_root_path(&self.retained_root, &requested, self.object)?;
         let record = (self.object.file as u64) & 0x0000_ffff_ffff_ffff;
         let entry = raw
             .read_record(record)
@@ -887,6 +1066,38 @@ impl<T: io::Read + io::Seek + Send> ScopedReader for T {}
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handle_freshness_rejects_stale_hard_link_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let alias = temp.path().join("alias");
+        std::fs::write(&first, b"old").unwrap();
+        std::fs::hard_link(&first, &alias).unwrap();
+        let volume_hint = native::open_mft_root(temp.path()).unwrap();
+        let (old, issues) = native::observe(&first).unwrap();
+        assert!(issues.is_empty());
+        assert_eq!(old.links, Some(2));
+        verify_windows_file_freshness(&volume_hint, &old).unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&alias)
+            .unwrap();
+        file.set_len(4097).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(std::fs::metadata(&first).unwrap().len(), 4097);
+        assert_eq!(
+            verify_windows_file_freshness(&volume_hint, &old)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let (fresh, issues) = native::observe(&first).unwrap();
+        assert!(issues.is_empty());
+        verify_windows_file_freshness(&volume_hint, &fresh).unwrap();
+    }
 
     fn query_dos_device(name: &[u16]) -> io::Result<Option<Vec<u16>>> {
         use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
@@ -1334,9 +1545,9 @@ mod tests {
                 .any(|issue| issue.message == UNFENCED_NTFS_ISSUE)
         );
 
-        // Change the shared sparse object after its initial MFT read. The
-        // common evidence helper must reject the stale record shared by both
-        // hard-link paths; collectors propagate this error as scan failure.
+        // Change the shared sparse object after its initial MFT read. Raw
+        // reads may both lag the filesystem, so the selected-record guard
+        // must reject stale metadata even when raw verification agrees.
         let sparse_path = accounting.join("sparse.bin");
         let sparse_alias = accounting.join("sparse-alias.bin");
         let sparse_object = native::observe(&sparse_path).unwrap().0.object.unwrap();
@@ -1356,17 +1567,139 @@ mod tests {
             .unwrap();
         assert_eq!(old.entry.file_reference.get(), reference);
         assert!(old.entry.is_sparse);
+        let old_evidence =
+            super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut None).unwrap();
+        let old_observation =
+            observation(&sparse_path, &old.entry, &old_evidence, first_object.volume);
+        verify_windows_file_freshness(&first_pinned, &old_observation).unwrap();
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&sparse_alias)
             .unwrap();
         file.set_len(4 * 1024 * 1024 + 1).unwrap();
         file.sync_all().unwrap();
+        // NTFS can defer publishing file metadata while a writer remains
+        // open. Close the writer before comparing a new raw record and prove
+        // that the fixture mutation is visible through the filesystem API.
+        drop(file);
+        assert_eq!(
+            std::fs::metadata(&sparse_path).unwrap().len(),
+            4 * 1024 * 1024 + 1
+        );
+        assert_eq!(
+            verify_windows_file_freshness(&first_pinned, &old_observation)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
         let mut inspector = None;
-        let error =
+        if let Err(error) =
             super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector)
-                .unwrap_err();
-        assert!(error.to_string().contains("changed during verification"));
+        {
+            assert!(error.to_string().contains("changed during verification"));
+        }
+
+        let expected_size = Bytes::Known(4 * 1024 * 1024 + 1);
+        for selected_root in [volume_root, accounting.as_path()] {
+            let mut published_stale_file = false;
+            let result = scan_verified(selected_root, None, 1, |event| {
+                if let ScanEvent::Observed(observation) = event
+                    && (observation.path == sparse_path || observation.path == sparse_alias)
+                    && observation.bytes.apparent != expected_size
+                {
+                    published_stale_file = true;
+                }
+                ControlFlow::Continue(())
+            });
+            assert!(!published_stale_file);
+            match result {
+                Ok(tree) => {
+                    for path in [&sparse_path, &sparse_alias] {
+                        assert_eq!(
+                            tree.snapshot
+                                .entries()
+                                .find(|entry| &entry.path == path)
+                                .unwrap()
+                                .observed_bytes
+                                .apparent,
+                            expected_size
+                        );
+                    }
+                }
+                Err(error) => {
+                    assert!(
+                        error.to_string().contains("changed during verification")
+                            || error.to_string().contains("differs from the raw record"),
+                        "unexpected scan error: {error}"
+                    );
+                }
+            }
+        }
+        let stage_directory = tempfile::tempdir().unwrap();
+        let mut published_stale_file = false;
+        let staged = scan_staged_verified(&accounting, 1, stage_directory.path(), |event| {
+            if let ScanEvent::Observed(observation) = event
+                && (observation.path == sparse_path || observation.path == sparse_alias)
+                && observation.bytes.apparent != expected_size
+            {
+                published_stale_file = true;
+            }
+            ControlFlow::Continue(())
+        });
+        assert!(!published_stale_file);
+        match staged {
+            Ok(scan) => {
+                let mut actual = Vec::new();
+                scan.stage
+                    .visit_nodes(|node| {
+                        if node.entry.path == sparse_path || node.entry.path == sparse_alias {
+                            actual.push(node.entry.observed_bytes.apparent);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(actual, [expected_size, expected_size]);
+            }
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("changed during verification")
+                        || error.to_string().contains("differs from the raw record"),
+                    "unexpected staged scan error: {error}"
+                );
+            }
+        }
+
+        // Ordinary files need the same freshness evidence: agreement between
+        // two raw reads alone cannot establish that either read is current.
+        let ordinary = first_path.join("file.txt");
+        let ordinary_object = native::observe(&ordinary).unwrap().0.object.unwrap();
+        let ordinary_reference = u64::try_from(ordinary_object.file).unwrap();
+        let before = stream
+            .read_record(ordinary_reference & 0x0000_ffff_ffff_ffff)
+            .unwrap();
+        assert_eq!(before.entry.file_reference.get(), ordinary_reference);
+        assert!(!before.entry.is_sparse && !before.entry.is_compressed);
+        let evidence =
+            super::ntfs::batched_evidence(&raw_mft, &before.entry, before.metadata, &mut None)
+                .unwrap();
+        let before_observation =
+            observation(&ordinary, &before.entry, &evidence, first_object.volume);
+        verify_windows_file_freshness(&first_pinned, &before_observation).unwrap();
+        let new_length = before.entry.real_size.checked_add(37).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&ordinary)
+            .unwrap();
+        file.set_len(new_length).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        assert_eq!(std::fs::metadata(&ordinary).unwrap().len(), new_length);
+        assert_eq!(
+            verify_windows_file_freshness(&first_pinned, &before_observation)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
 
         let first_device = device_for_immediate_child(&first_root).unwrap();
         let second_device = device_for_immediate_child(&second_root).unwrap();
@@ -1378,6 +1711,10 @@ mod tests {
             alias.push(first_device.clone()).unwrap();
             assert_eq!(query_dos_device(&name).unwrap(), Some(first_device));
             verify_windows_root_path(&first_root, &alias_path, first_object).unwrap();
+            let selection = std::sync::Arc::new(DirectRootSelection::capture(&alias_path).unwrap());
+            let mut scoped = PinnedScopedIndex::open(&alias_path).unwrap();
+            scoped.bind_selection(selection.clone()).unwrap();
+            scoped.open_verified_volume().unwrap();
             alias.remove_last().unwrap();
             assert!(query_dos_device(&name).unwrap().is_none());
             alias.push(second_device.clone()).unwrap();
@@ -1387,6 +1724,9 @@ mod tests {
                 native::file_identity(&remapped).unwrap(),
                 Some(first_object)
             );
+            assert!(scoped.open_verified_volume().is_err());
+            let second_scope = PinnedScopedIndex::open(&alias_path).unwrap();
+            assert!(selection.verify_scope(&second_scope).is_err());
             assert_eq!(
                 verify_windows_root_path(&first_root, &alias_path, first_object)
                     .unwrap_err()
@@ -1728,6 +2068,19 @@ fn scan_bulk_compact(
     let current_root = native::observe(root)?.0;
     if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root changed during the scan"));
+    }
+    // Full-volume collection sees records outside a selected subtree. Only
+    // query live metadata after paths_under has selected the requested root.
+    // Do this before publishing observations so a mismatch can fall back.
+    for (position, path) in paths.iter().enumerate().skip(1) {
+        if position % 256 == 0 && on_event(ScanEvent::Discovering).is_break() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+        }
+        let base = bases[path.record_index];
+        if base.needs_native_check() {
+            let observation = base.observation_owned(path.path.clone(), root_object.volume);
+            verify_windows_file_freshness(volume, &observation)?;
+        }
     }
     let incomplete_evidence = unaccounted != 0
         || unknown_bitmap != 0
@@ -2446,6 +2799,7 @@ fn stage_scoped(
                             if previous.reference != entry.file_reference.get()
                                 || previous.directory != entry.is_directory
                                 || previous.reparse != entry.is_reparse_point
+                                || previous.needs_native_check == entry.is_directory
                                 || old.kind != value.kind
                                 || old.object != value.object
                                 || old.links != value.links
@@ -2458,11 +2812,12 @@ fn stage_scoped(
                                 ));
                             }
                         } else {
-                            staged.insert_record(
+                            staged.insert_record_with_native_check(
                                 entry.record_number,
                                 entry.file_reference.get(),
                                 entry.is_directory,
                                 entry.is_reparse_point,
+                                !entry.is_directory,
                                 &value,
                             )?;
                             stage_expected_names(staged, &entry)?;
@@ -2610,11 +2965,12 @@ fn scan_staged_verified(
                         .metadata
                         .is_none_or(|metadata| !present_complete(metadata.file_names));
                 let value = observation(Path::new(""), entry, evidence, root_object.volume);
-                staged.insert_record(
+                staged.insert_record_with_native_check(
                     entry.record_number,
                     entry.file_reference.get(),
                     entry.is_directory,
                     entry.is_reparse_point,
+                    !entry.is_directory,
                     &value,
                 )?;
                 if entry.record_number >= 24 {
@@ -2701,11 +3057,12 @@ fn scan_staged_verified(
                             incomplete |= uncertain;
                             let value =
                                 observation(Path::new(""), entry, &evidence, root_object.volume);
-                            staged.insert_record(
+                            staged.insert_record_with_native_check(
                                 entry.record_number,
                                 entry.file_reference.get(),
                                 entry.is_used && entry.is_directory,
                                 entry.is_reparse_point,
+                                !entry.is_directory,
                                 &value,
                             )?;
                             if entry.is_used
@@ -2804,6 +3161,43 @@ fn scan_staged_verified(
     let current_root = native::observe(&root)?.0;
     if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {
         return Err(io::Error::other("NTFS scan root changed during the scan"));
+    }
+    #[cfg(windows)]
+    {
+        // The staging database contains volume-wide records. Resolve the
+        // selected paths first, then verify only their file references before
+        // emitting observations or committing any staged metadata.
+        let total = volume.raw_mft().map_err(io::Error::other)?.record_count();
+        let mut after = -1;
+        loop {
+            let page = staged.paths(after)?;
+            if page.is_empty() {
+                break;
+            }
+            if on_event(ScanEvent::MftProgress {
+                processed: total,
+                total,
+                verifying: true,
+            })
+            .is_break()
+            {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+            }
+            for item in page {
+                after = item.position;
+                if item.parent.is_none() {
+                    continue;
+                }
+                let record = staged
+                    .record(item.record)?
+                    .ok_or_else(|| io::Error::other("missing staged MFT record"))?;
+                if !record.directory && record.needs_native_check {
+                    let mut observation = record.observation;
+                    observation.path = item.path;
+                    verify_windows_file_freshness(&volume, &observation)?;
+                }
+            }
+        }
     }
     let mut scan = Scan::new(&mut on_event);
     scan.stage = Some(DiskTree::new(staging_directory)?);
