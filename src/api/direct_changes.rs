@@ -213,10 +213,10 @@ impl ContinuousHints {
     #[cfg(all(test, not(windows)))]
     pub(super) fn open_synthetic_test(root: &Path) -> io::Result<Self> {
         let pending = Arc::new(PendingChanges::new(root));
-        let signal = ProvisionalChangeSignal(Arc::new(ProvisionalChangeState::new(
-            None,
-            Some(pending.clone()),
-        )));
+        let signal = ProvisionalChangeSignal(Arc::new(State {
+            pending: Some(pending.clone()),
+            ..State::default()
+        }));
         Ok(Self {
             _watch: Mutex::new(None),
             signal,
