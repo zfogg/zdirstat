@@ -368,6 +368,23 @@ impl Names {
         Ok(())
     }
 
+    #[cfg(any(windows, all(test, target_os = "linux")))]
+    pub fn merge_from(&mut self, mut other: Names) -> io::Result<()> {
+        let unit_base = self.units.len();
+        self.units
+            .try_reserve(other.units.len())
+            .map_err(io::Error::other)?;
+        self.units.extend_from_slice(&other.units);
+        self.links
+            .try_reserve(other.links.len())
+            .map_err(io::Error::other)?;
+        for link in &mut other.links {
+            link.offset += unit_base;
+        }
+        self.links.extend(other.links);
+        Ok(())
+    }
+
     /// Group links by parent for traversal and discard exact duplicate names
     /// introduced when the same link appears in a base and extension record.
     pub fn finish(&mut self) {
@@ -662,10 +679,8 @@ impl Records {
                 .names
                 .links
                 .partition_point(|link| link.parent < reference);
-            let last = self
-                .names
-                .links
-                .partition_point(|link| link.parent <= reference);
+            let last =
+                first + self.names.links[first..].partition_point(|link| link.parent <= reference);
             for link in &self.names.links[first..last] {
                 if inspected.is_multiple_of(1024) && progress(inspected, total).is_break() {
                     return Err(cancelled());
@@ -678,6 +693,15 @@ impl Records {
                     continue;
                 };
                 let units = &self.names.units[link.offset..link.offset + link.len];
+                if units.is_empty()
+                    || units == [b'.' as u16]
+                    || units == [b'.' as u16, b'.' as u16]
+                    || units
+                        .iter()
+                        .any(|&unit| unit == 0 || unit == b'/' as u16 || unit == b'\\' as u16)
+                {
+                    return Err(io::Error::other("invalid NTFS path component"));
+                }
                 #[cfg(windows)]
                 let name = {
                     use std::os::windows::ffi::OsStringExt;
@@ -686,11 +710,13 @@ impl Records {
                 #[cfg(not(windows))]
                 let name =
                     std::ffi::OsString::from(String::from_utf16(units).map_err(io::Error::other)?);
-                let mut components = Path::new(&name).components();
-                if !matches!(components.next(), Some(Component::Normal(component)) if component == name)
-                    || components.next().is_some()
-                {
-                    return Err(io::Error::other("invalid NTFS path component"));
+                if units.contains(&(b':' as u16)) {
+                    let mut components = Path::new(&name).components();
+                    if !matches!(components.next(), Some(Component::Normal(component)) if component == name)
+                        || components.next().is_some()
+                    {
+                        return Err(io::Error::other("invalid NTFS path component"));
+                    }
                 }
                 seen_names.try_reserve(1).map_err(io::Error::other)?;
                 if !seen_names.insert(units) {
@@ -768,6 +794,8 @@ pub(super) fn collect(
     #[cfg(windows)]
     let mut expensive_checks = 0;
     let mut processed = 0u64;
+    let allow_sparse_compressed = !super::has_batch_inspection_hook();
+    let cluster_size = mft.cluster_size();
     let ranges = ranges.unwrap_or_else(|| std::iter::once(0..total).collect());
     for number in ranges.into_iter().flatten() {
         if processed % 4096 == 0 && progress(processed, total).is_break() {
@@ -813,14 +841,29 @@ pub(super) fn collect(
             }
             reserve_growth(&mut records.bases, 1)?;
             *position = records.bases.len();
-            #[cfg(windows)]
-            super::poll_expensive_verification(
-                &mut expensive_checks,
-                entry.is_sparse || entry.is_compressed,
-                || progress(processed - 1, total),
-            )?;
-            let evidence =
-                super::batched_evidence(mft, &entry, record.metadata, &mut allocation_inspector)?;
+            let evidence = match super::in_memory_evidence(
+                &stream,
+                &entry,
+                record.metadata,
+                cluster_size,
+                allow_sparse_compressed,
+            ) {
+                Some(evidence) => evidence,
+                None => {
+                    #[cfg(windows)]
+                    super::poll_expensive_verification(
+                        &mut expensive_checks,
+                        entry.is_sparse || entry.is_compressed,
+                        || progress(processed - 1, total),
+                    )?;
+                    super::batched_evidence(
+                        mft,
+                        &entry,
+                        record.metadata,
+                        &mut allocation_inspector,
+                    )?
+                }
+            };
             records.bases.push(Base::from_record(&entry, &evidence));
             records.names.add_base(&entry)?;
         }
@@ -853,8 +896,7 @@ pub(super) fn collect(
     Ok(records)
 }
 
-/// Experimental parallel whole-MFT collector; kept test-only until the
-/// assembled snapshot and source identity are verified on Windows.
+/// Parallel whole-MFT collector using sharded per-worker record assembly.
 #[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) fn collect_parallel<F>(
     mft: &ntfs_mft::RawMft<'_>,
@@ -866,6 +908,18 @@ pub(super) fn collect_parallel<F>(
 where
     F: Fn() -> io::Result<ntfs_mft::Volume> + Sync,
 {
+    #[derive(Default)]
+    struct CompactShard {
+        bases: Vec<Base>,
+        slots: Vec<usize>,
+        names: Names,
+        extensions: Vec<u64>,
+        fallback_sparse_compressed: Vec<(usize, RawMftEntry, ntfs_mft::MftMetadata)>,
+        unaccounted: u64,
+        unknown_bitmap: u64,
+        processed: u64,
+    }
+
     let size = mft.file_record_size();
     let bytes = mft.byte_reader().map_err(io::Error::other)?.len();
     if bytes % size as u64 != 0 || bytes / size as u64 > 1u64 << 48 {
@@ -885,75 +939,115 @@ where
         unaccounted: 0,
         unknown_bitmap: mft.record_count().saturating_sub(total),
     };
-    let mut extensions = Vec::new();
-    let mut allocation_inspector = None;
-    #[cfg(windows)]
-    let mut expensive_checks = 0;
-    let mut processed = 0u64;
-    super::parallel::full::visit(
+    let allow_sparse_compressed = !super::has_batch_inspection_hook();
+    let shards = super::parallel::full::collect_shards(
         total,
         size,
         serial,
         workers,
+        allow_sparse_compressed,
         open_verified,
-        |number, record| {
-            if processed % 4096 == 0 && progress(processed, total).is_break() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "NTFS scan cancelled",
-                ));
-            }
-            processed += 1;
-            let used = mft.bitmap_usage(number);
+        &mut progress,
+        &|_start, _end| Ok(CompactShard::default()),
+        &move |shard, worker_mft, number, record, evidence| {
+            shard.processed += 1;
+            let used = worker_mft.bitmap_usage(number);
             if used.is_none() {
-                records.unknown_bitmap += 1;
+                shard.unknown_bitmap += 1;
             }
             let Some(record) = record else {
                 if used == Some(true) {
-                    records.unaccounted += 1;
+                    shard.unaccounted += 1;
                 }
                 return Ok(());
             };
             let entry = record.entry;
             if !entry.is_used || used == Some(false) {
                 if entry.is_used != (used == Some(true)) && used.is_some() {
-                    records.unaccounted += 1;
+                    shard.unaccounted += 1;
                 }
                 return Ok(());
             }
             if let Some(base) = entry.base_reference() {
-                extensions.try_reserve(1).map_err(io::Error::other)?;
-                extensions.push(base.get());
-                records.names.add_extension(base.get(), &entry)?;
+                shard.extensions.try_reserve(1).map_err(io::Error::other)?;
+                shard.extensions.push(base.get());
+                shard.names.add_extension(base.get(), &entry)?;
             } else {
                 let slot = usize::try_from(entry.record_number).map_err(io::Error::other)?;
-                let position = records
-                    .positions
-                    .get_mut(slot)
-                    .ok_or_else(|| io::Error::other("MFT record is out of range"))?;
-                if *position != usize::MAX {
-                    return Err(io::Error::other("duplicate MFT record"));
+                if slot >= count {
+                    return Err(io::Error::other("MFT record is out of range"));
                 }
-                reserve_growth(&mut records.bases, 1)?;
-                *position = records.bases.len();
-                #[cfg(windows)]
-                super::poll_expensive_verification(
-                    &mut expensive_checks,
-                    entry.is_sparse || entry.is_compressed,
-                    || progress(processed - 1, total),
-                )?;
-                let evidence = super::batched_evidence(
-                    mft,
-                    &entry,
-                    record.metadata,
-                    &mut allocation_inspector,
-                )?;
-                records.bases.push(Base::from_record(&entry, &evidence));
-                records.names.add_base(&entry)?;
+                reserve_growth(&mut shard.bases, 1)?;
+                reserve_growth(&mut shard.slots, 1)?;
+                let local_index = shard.bases.len();
+                shard.slots.push(slot);
+                match evidence {
+                    Some(evidence) => {
+                        shard.bases.push(Base::from_record(&entry, &evidence));
+                    }
+                    None => {
+                        let placeholder = super::MftEvidence {
+                            metadata: Some(record.metadata),
+                            changed_or_unreadable: false,
+                            physical_allocation: None,
+                        };
+                        shard.bases.push(Base::from_record(&entry, &placeholder));
+                        shard
+                            .fallback_sparse_compressed
+                            .try_reserve(1)
+                            .map_err(io::Error::other)?;
+                        shard.fallback_sparse_compressed.push((
+                            local_index,
+                            entry.clone(),
+                            record.metadata,
+                        ));
+                    }
+                }
+                shard.names.add_base(&entry)?;
             }
             Ok(())
         },
     )?;
+
+    let mut processed = 0u64;
+    let mut extensions = Vec::new();
+    let mut allocation_inspector = None;
+    #[cfg(windows)]
+    let mut expensive_checks = 0;
+    for shard in shards {
+        processed += shard.processed;
+        records.unaccounted += shard.unaccounted;
+        records.unknown_bitmap += shard.unknown_bitmap;
+        let base_offset = records.bases.len();
+        records
+            .bases
+            .try_reserve(shard.bases.len())
+            .map_err(io::Error::other)?;
+        records.bases.extend(shard.bases);
+        for (local_index, slot) in shard.slots.into_iter().enumerate() {
+            let position = &mut records.positions[slot];
+            if *position != usize::MAX {
+                return Err(io::Error::other("duplicate MFT record"));
+            }
+            *position = base_offset + local_index;
+        }
+        records.names.merge_from(shard.names)?;
+        extensions
+            .try_reserve(shard.extensions.len())
+            .map_err(io::Error::other)?;
+        extensions.extend(shard.extensions);
+        for (local_index, entry, metadata) in shard.fallback_sparse_compressed {
+            #[cfg(windows)]
+            super::poll_expensive_verification(
+                &mut expensive_checks,
+                entry.is_sparse || entry.is_compressed,
+                || progress(processed, total),
+            )?;
+            let evidence =
+                super::batched_evidence(mft, &entry, metadata, &mut allocation_inspector)?;
+            records.bases[base_offset + local_index] = Base::from_record(&entry, &evidence);
+        }
+    }
     if processed != total {
         return Err(io::Error::other("missing MFT records"));
     }
@@ -1433,5 +1527,59 @@ mod tests {
         }
         let (bases, _, _) = compact.into_bases();
         assert!(!bases.is_empty());
+    }
+
+    #[test]
+    fn compact_paths_support_arbitrary_subdirectory_root() {
+        let volume_root = (1u64 << 48) | 5;
+        let users = (2u64 << 48) | 24;
+        let zach = (3u64 << 48) | 25;
+        let target_file = (4u64 << 48) | 26;
+        let windows = (5u64 << 48) | 27;
+        let other_file = (6u64 << 48) | 28;
+        let mut names = Names::default();
+        let utf16 = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        names
+            .push(volume_root, users, &utf16("Users"), Win32, false)
+            .unwrap();
+        names
+            .push(users, zach, &utf16("zach"), Win32, false)
+            .unwrap();
+        names
+            .push(zach, target_file, &utf16("notes.txt"), Win32, false)
+            .unwrap();
+        names
+            .push(volume_root, windows, &utf16("Windows"), Win32, false)
+            .unwrap();
+        names
+            .push(windows, other_file, &utf16("other.bin"), Win32, false)
+            .unwrap();
+        names.finish();
+        let mut positions = vec![usize::MAX; 29];
+        positions[5] = 0;
+        positions[24] = 1;
+        positions[25] = 2;
+        positions[26] = 3;
+        positions[27] = 4;
+        positions[28] = 5;
+        let records = Records {
+            bases: vec![
+                base(volume_root, DIRECTORY),
+                base(users, DIRECTORY),
+                base(zach, DIRECTORY),
+                base(target_file, 0),
+                base(windows, DIRECTORY),
+                base(other_file, 0),
+            ],
+            positions,
+            names,
+            unaccounted: 0,
+            unknown_bitmap: 0,
+        };
+        let scoped_root = Path::new("C:\\Users\\zach");
+        let paths = records.paths_under(zach, scoped_root).unwrap();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[0].path, scoped_root);
+        assert_eq!(paths[1].path, scoped_root.join("notes.txt"));
     }
 }

@@ -278,6 +278,56 @@ pub(crate) fn with_test_batch_inspection<T>(
     run()
 }
 
+pub(super) fn has_batch_inspection_hook() -> bool {
+    #[cfg(all(test, windows))]
+    {
+        BEFORE_BATCH_INSPECTION.with(|slot| slot.borrow().is_some())
+    }
+    #[cfg(not(all(test, windows)))]
+    {
+        false
+    }
+}
+
+/// Compute allocation evidence from the in-memory fixed-up base record when
+/// `MftStream::read_record` already holds the complete unnamed `$DATA` runlist.
+pub(super) fn in_memory_evidence<R: std::io::Read + std::io::Seek>(
+    stream: &ntfs_mft::MftStream<R>,
+    entry: &RawMftEntry,
+    metadata: ntfs_mft::MftMetadata,
+    cluster_size: u64,
+    allow_sparse_compressed: bool,
+) -> Option<MftEvidence> {
+    if !(entry.is_sparse || entry.is_compressed) {
+        return Some(MftEvidence {
+            metadata: Some(metadata),
+            changed_or_unreadable: false,
+            physical_allocation: None,
+        });
+    }
+    if !allow_sparse_compressed {
+        return None;
+    }
+    if !matches!(
+        metadata.unnamed_data,
+        ntfs_mft::MftFieldState::Present { complete: true }
+    ) {
+        return None;
+    }
+    let record = stream.last_base_record_bytes()?;
+    let physical_allocation = alloc::physical_allocation_fixed(
+        record,
+        entry.sequence_number,
+        entry.real_size,
+        cluster_size,
+    )?;
+    Some(MftEvidence {
+        metadata: Some(metadata),
+        changed_or_unreadable: false,
+        physical_allocation: Some(physical_allocation),
+    })
+}
+
 /// Preserve allocation evidence when a fast batched reader did not retain the
 /// raw runlist. Ordinary records remain on the single-read fast path.
 pub(crate) fn batched_evidence(

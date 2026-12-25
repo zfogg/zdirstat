@@ -2665,6 +2665,9 @@ fn scan_bulk_compact(
             .iter()
             .any(|entry| entry.reference & 0x0000_ffff_ffff_ffff >= 24 && !entry.names_complete());
     let mut scan = Scan::new(on_event);
+    scan.nodes
+        .try_reserve(paths.len())
+        .map_err(io::Error::other)?;
     scan.add(None, root_observation, root_issues);
     for path in paths.iter().skip(1) {
         if bases[path.record_index].kind() == EntryKind::File {
@@ -2819,14 +2822,7 @@ fn scan_verified(
     let mft_volume = &volume;
     let mft = mft_volume.raw_mft().map_err(mft_io_error)?;
     #[cfg(windows)]
-    let mut scoped_reader = if scoped {
-        Some(
-            mft.volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
-                .map_err(io::Error::other)?,
-        )
-    } else {
-        None
-    };
+    let mut scoped_reader: Option<ntfs_mft::raw_mft::VolumeByteReader> = None;
     #[cfg(windows)]
     if mft.volume_serial() != root_object.volume {
         return Err(io::Error::other("NTFS MFT volume does not match scan root"));
@@ -2838,11 +2834,12 @@ fn scan_verified(
             .min(worker_limit.max(1)),
     )
     .unwrap();
-    // The volume root benefits from the parallel whole-MFT path. For a
-    // subtree, enumerate its directory indexes so unrelated volume records do
-    // not dominate latency or memory. Any unsafe observation falls back to
-    // native traversal before snapshot observations have been emitted.
-    let use_bulk = cfg!(windows) && !scoped;
+    // On Windows, both volume roots and arbitrary subdirectories use the
+    // parallel whole-MFT path (`scan_bulk_compact`) so directory scans do not
+    // pay per-directory B-tree and random-access MFT seeks. Any unsafe
+    // observation falls back to native traversal before snapshot observations
+    // have been emitted.
+    let use_bulk = cfg!(windows);
     let (records, evidence) = if use_bulk {
         if on_event(ScanEvent::Started(&root)).is_break() {
             return Err(io::Error::new(
