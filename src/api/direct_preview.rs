@@ -243,7 +243,7 @@ async fn stream_fresh_direct_pages_inner(
         }
         let event = tokio::select! {
             result = stream.recv() => result?,
-            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => continue,
+            _ = wait_for_loading_cancellation(progress) => return Err(super::Error::Cancelled),
         };
         match event {
             DirectLiveEvent::Batch {
@@ -296,6 +296,12 @@ async fn stream_fresh_direct_pages_inner(
             }
             DirectLiveEvent::Invalidated { .. } => return Err(super::Error::DirectResnapshot),
         }
+    }
+}
+
+async fn wait_for_loading_cancellation(progress: &dyn crate::loading::LoadingProgressReporter) {
+    while !progress.is_cancelled() {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 }
 
@@ -774,6 +780,28 @@ mod tests {
     use super::*;
     use crate::api::direct_mft::{LinkIdentity, ObservedLink};
     use crate::api::direct_snapshot::DirectReadObserver;
+
+    #[tokio::test]
+    async fn cancellation_wait_does_not_restart_a_pending_receive() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let progress = crate::loading::LoadingTracker::with_cancellation(
+            crate::loading::LoadingKind::RemoteIndex,
+            cancelled.clone(),
+        );
+        let received = tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => true,
+            _ = wait_for_loading_cancellation(&progress) => false,
+        };
+        assert!(received);
+        cancelled.store(true, Ordering::Release);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            wait_for_loading_cancellation(&progress),
+        )
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn read_preview_advances_and_invalidates_its_generation() {
