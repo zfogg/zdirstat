@@ -1487,8 +1487,8 @@ mod tests {
         })
         .await
         .unwrap();
-        let (_stop, mut stopped) = watch::channel(false);
-        let drain = supervisor.shutdown_for_fallback(&mut stopped);
+        let (_stop, stopped) = watch::channel(false);
+        let drain = supervisor.shutdown_for_fallback(&stopped);
         tokio::pin!(drain);
         tokio::select! {
             result = &mut drain => panic!("drain returned while worker was blocked: {result:?}"),
@@ -1554,8 +1554,8 @@ mod tests {
         })
         .await
         .unwrap();
-        let (stop, mut stopped) = watch::channel(false);
-        let drain = supervisor.shutdown_for_fallback(&mut stopped);
+        let (stop, stopped) = watch::channel(false);
+        let drain = supervisor.shutdown_for_fallback(&stopped);
         tokio::pin!(drain);
         tokio::select! {
             result = &mut drain => panic!("drain returned while worker was blocked: {result:?}"),
