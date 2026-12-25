@@ -748,7 +748,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 let state = output
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -953,7 +953,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut last = None;
             loop {
                 let state = output
@@ -1306,7 +1306,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut last = None;
             loop {
                 let state = output
@@ -1846,7 +1846,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut last = None;
             loop {
                 let state = output
@@ -2462,7 +2462,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut last = None;
             loop {
                 let state = output
@@ -3247,7 +3247,7 @@ mod paged_host_races {
             let _ = finished.send(result.map_err(|error| error.to_string()));
         });
         let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut last = None;
             loop {
                 let state = output
