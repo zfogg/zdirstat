@@ -1532,8 +1532,8 @@ fn extension_index_tracks_native_names_paging_and_mutations() {
     let sql = rusqlite::Connection::open(&f.database).unwrap();
     let plan: String = sql
         .query_row(
-            "EXPLAIN QUERY PLAN SELECT id,path,parent,data FROM entries
-         WHERE root=? AND extension=? AND id>? ORDER BY id LIMIT ?",
+            "EXPLAIN QUERY PLAN SELECT id,name,parent,data FROM entries
+         WHERE root_id=(SELECT id FROM roots WHERE path=?) AND extension=? AND id>? ORDER BY id LIMIT ?",
             rusqlite::params![b"root", b"pdf", 0, 100],
             |row| row.get(3),
         )

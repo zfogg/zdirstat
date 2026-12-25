@@ -1978,6 +1978,7 @@ fn visit_object_aliases(
 ) -> Result<(), Error> {
     const PAGE_SIZE: u32 = 256;
     let mut after = 0_i64;
+    let mut resolver = PathResolver::default();
     loop {
         let page = PageCommitObjectAliases::builder()
             .root(&root.0)
@@ -1987,7 +1988,7 @@ fn visit_object_aliases(
             .build()
             .map_bounded(connection, PAGE_SIZE, |item| {
                 u64::try_from(item.id).map_err(|_| Error::Invalid("invalid alias entry ID"))?;
-                record(item.id, item.path, item.parent, &item.data)
+                resolver.record(connection, item.id, item.path, item.parent, &item.data)
             })?;
         if page.is_empty() {
             return Ok(());
