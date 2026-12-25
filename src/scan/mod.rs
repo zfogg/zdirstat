@@ -721,8 +721,8 @@ impl NativeSnapshotProvider {
                         on_event(event)
                     };
                     let workers = thread::available_parallelism()
-                        .map_or(1, |value| value.get())
-                        .min(MAX_WORKERS);
+                        .map_or(1, |value| value.get().saturating_mul(2))
+                        .min(32);
                     let fast = if workers > 1 {
                         windows_dirscan_parallel::scan(root, previous, workers, &mut callback)
                     } else {
@@ -1544,7 +1544,7 @@ fn order_new_entries(nodes: &[Node], new_entries: &mut Vec<usize>) {
         new_entries.sort_unstable_by(|&a, &b| nodes[a].entry.path.cmp(&nodes[b].entry.path));
         return;
     }
-    let mut children = HashMap::<usize, Vec<(usize, &std::ffi::OsStr)>>::new();
+    let mut children = vec![Vec::<(usize, &std::ffi::OsStr)>::new(); nodes.len()];
     let mut valid_tree = true;
     for (index, node) in nodes.iter().enumerate() {
         if index == 0 && node.parent.is_none() {
@@ -1564,14 +1564,16 @@ fn order_new_entries(nodes: &[Node], new_entries: &mut Vec<usize>) {
             valid_tree = false;
             break;
         }
-        children.entry(parent).or_default().push((index, name));
+        children[parent].push((index, name));
     }
     if !valid_tree {
         new_entries.sort_unstable_by(|&a, &b| nodes[a].entry.path.cmp(&nodes[b].entry.path));
         return;
     }
-    for siblings in children.values_mut() {
-        siblings.sort_unstable_by(|a, b| a.1.cmp(b.1));
+    for siblings in &mut children {
+        if siblings.len() > 1 {
+            siblings.sort_unstable_by(|a, b| a.1.cmp(b.1));
+        }
     }
     let mut is_new = vec![false; nodes.len()];
     for &index in new_entries.iter() {
@@ -1583,16 +1585,16 @@ fn order_new_entries(nodes: &[Node], new_entries: &mut Vec<usize>) {
         if is_new[index] {
             new_entries.push(index);
         }
-        if nodes[index].entry.kind == EntryKind::Directory
-            && let Some(siblings) = children.get(&index)
-        {
+        if nodes[index].entry.kind == EntryKind::Directory {
+            let siblings = &children[index];
             stack.extend(siblings.iter().rev().map(|&(child, _)| child));
         }
     }
 }
 
 fn account(nodes: &mut [Node]) {
-    let mut owners: HashMap<ObjectId, usize> = HashMap::new();
+    let mut owners: rustc_hash::FxHashMap<ObjectId, usize> =
+        rustc_hash::FxHashMap::with_capacity_and_hasher(nodes.len(), rustc_hash::FxBuildHasher);
     for (index, node) in nodes.iter().enumerate() {
         let entry = &node.entry;
         if let (EntryKind::File, Some(object)) = (entry.kind, entry.object) {

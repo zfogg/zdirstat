@@ -8,22 +8,19 @@ use std::{
     fs::{self, OpenOptions},
     io,
     mem::{offset_of, size_of},
-    os::windows::{
-        ffi::OsStringExt,
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
+    os::windows::{ffi::OsStringExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     ptr,
     time::SystemTime,
 };
 
+use std::os::windows::fs::MetadataExt;
+use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_TAG_INFO, FileAttributeTagInfo};
 use windows_sys::Win32::{
     Foundation::ERROR_NO_MORE_FILES,
     Storage::FileSystem::{
-        FILE_ATTRIBUTE_TAG_INFO, FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo,
-        FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
+        FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, GetFileInformationByHandleEx,
     },
 };
 
@@ -38,12 +35,13 @@ const SPARSE_OR_COMPRESSED: u32 = 0x200 | 0x800;
 const SYMLINK_TAG: u32 = 0xa000_000c;
 // Each worker reuses this buffer across directories; large listings are read
 // in multiple calls rather than retaining several MiB per worker.
-const DIRECTORY_BUFFER_BYTES: usize = 64 * 1024;
+const DIRECTORY_BUFFER_BYTES: usize = 256 * 1024;
 
 pub(super) struct DirectoryReader {
     file: fs::File,
     volume: u64,
     buffer: Box<[u64]>,
+    name_buf: String,
     offset: Option<usize>,
     batch_observed_at: SystemTime,
     finished: bool,
@@ -109,6 +107,7 @@ impl DirectoryReader {
             buffer: buffer.unwrap_or_else(|| {
                 vec![0; DIRECTORY_BUFFER_BYTES / size_of::<u64>()].into_boxed_slice()
             }),
+            name_buf: String::with_capacity(256),
             offset: None,
             batch_observed_at: SystemTime::now(),
             finished: false,
@@ -177,14 +176,14 @@ impl DirectoryReader {
             let name = unsafe {
                 std::slice::from_raw_parts(base.add(name_offset).cast::<u16>(), name_len / 2)
             };
-            let name = OsString::from_wide(name);
             self.offset = (next != 0).then_some(offset + next);
-            if name == "." || name == ".." {
+            if name == [b'.' as u16] || name == [b'.' as u16, b'.' as u16] {
                 continue;
             }
-            let mut components = Path::new(&name).components();
-            if !matches!(components.next(), Some(std::path::Component::Normal(_)))
-                || components.next().is_some()
+            if name.is_empty()
+                || name
+                    .iter()
+                    .any(|&unit| unit == 0 || unit == b'/' as u16 || unit == b'\\' as u16)
             {
                 self.finished = true;
                 return Some(Err(io::Error::new(
@@ -192,6 +191,50 @@ impl DirectoryReader {
                     "invalid directory name",
                 )));
             }
+            self.name_buf.clear();
+            let wide_fallback = if name.iter().all(|&unit| unit < 0x80) {
+                for &unit in name {
+                    self.name_buf.push(unit as u8 as char);
+                }
+                None
+            } else if let Ok(utf8) = String::from_utf16(name) {
+                self.name_buf.push_str(&utf8);
+                None
+            } else {
+                Some(OsString::from_wide(name))
+            };
+            let child_path = match wide_fallback.as_deref() {
+                Some(wide) => {
+                    if name.contains(&(b':' as u16)) {
+                        let mut components = Path::new(wide).components();
+                        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                            || components.next().is_some()
+                        {
+                            self.finished = true;
+                            return Some(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid directory name",
+                            )));
+                        }
+                    }
+                    parent.join(wide)
+                }
+                None => {
+                    if self.name_buf.as_bytes().contains(&b':') {
+                        let mut components = Path::new(&self.name_buf).components();
+                        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+                            || components.next().is_some()
+                        {
+                            self.finished = true;
+                            return Some(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid directory name",
+                            )));
+                        }
+                    }
+                    parent.join(&self.name_buf)
+                }
+            };
             let attributes = read_u32(offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes));
             let tag = read_u32(offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag));
             let is_directory = attributes & DIRECTORY != 0;
@@ -218,7 +261,7 @@ impl DirectoryReader {
                     .and_then(|value| ntfs_mft::Filetime::new(value).to_system_time())
             };
             return Some(Ok(Observation {
-                path: parent.join(name),
+                path: child_path,
                 kind,
                 object: (file != 0).then_some(ObjectId {
                     volume: self.volume,

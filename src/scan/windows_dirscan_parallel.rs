@@ -24,6 +24,7 @@ struct DirectoryResult {
     worker: usize,
     job: Job,
     children: Vec<Observation>,
+    duplicate: bool,
     listing_error: Option<io::Error>,
     failure: Option<io::Error>,
 }
@@ -83,14 +84,12 @@ fn worker(
         let path = &job.node.entry.path;
         let mut children = Vec::new();
         let mut listing_error = None;
-        let failure;
-        let reader = job
-            .node
-            .entry
-            .object
+        let expected_object = job.node.entry.object;
+        let reader = expected_object
             .ok_or_else(|| io::Error::other("directory identity unavailable"))
             .and_then(|object| DirectoryReader::open_reusing(path, object, reusable_buffer.take()));
-        match reader {
+        let mut duplicate = false;
+        let failure = match reader {
             Ok(mut reader) => {
                 while let Some(result) = reader.next(path) {
                     if cancelled.load(Ordering::Acquire) {
@@ -114,17 +113,24 @@ fn worker(
                     }
                 }
                 reusable_buffer = Some(reader.into_buffer());
-                // Validate in the worker so directory reopens can overlap.
-                // The coordinator checks again after publishing children.
-                failure = verify_directory(&job.node.entry).err();
+                if children.len() > 1 {
+                    children.sort_unstable_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
+                    children.dedup_by(|a, b| {
+                        let same = a.path.file_name() == b.path.file_name();
+                        duplicate |= same;
+                        same
+                    });
+                }
+                None
             }
-            Err(error) => failure = Some(error),
-        }
+            Err(error) => Some(error),
+        };
         messages
             .send(Message::Finished(DirectoryResult {
                 worker: id,
                 job,
                 children,
+                duplicate,
                 listing_error,
                 failure,
             }))
@@ -139,14 +145,15 @@ fn publish_directory<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
 ) -> io::Result<Option<PendingDirectory>> {
     let DirectoryResult {
         job,
-        mut children,
+        children,
+        duplicate,
         listing_error,
         failure,
         ..
     } = result;
     let Job { parent, mut node } = job;
-    let path = node.entry.path.clone();
     if let Some(error) = failure {
+        let path = node.entry.path.clone();
         node.entry.stale = error.kind() != io::ErrorKind::PermissionDenied;
         node.entry.coverage = Coverage::Unobserved;
         node.retain_missing = true;
@@ -161,21 +168,17 @@ fn publish_directory<F: FnMut(ScanEvent<'_>) -> ControlFlow<()>>(
     let first_child = scan.nodes.len();
     let queued = scan.directories.len();
     if let Some(error) = listing_error {
-        scan.issue(&path, &error);
+        scan.issue(&node.entry.path, &error);
     }
-    children.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    let mut duplicate = false;
-    children.dedup_by(|a, b| {
-        let same = a.path == b.path;
-        duplicate |= same;
-        same
-    });
     if duplicate {
         scan.issue(
-            &path,
+            &node.entry.path,
             &io::Error::other("directory changed during enumeration"),
         );
     }
+    scan.nodes
+        .try_reserve(children.len())
+        .map_err(io::Error::other)?;
     for mut child in children {
         if scan.cancelled {
             break;
@@ -317,7 +320,7 @@ pub(super) fn scan(
     let _ = probe.next(&root).transpose()?;
     drop(probe);
     let token = native::worker_token()?;
-    let workers = workers.clamp(1, MAX_WORKERS);
+    let workers = workers.clamp(1, 32);
     let cancelled = AtomicBool::new(false);
     let mut scan = Scan::new(&mut on_event);
     scan.emit(ScanEvent::Started(&root));

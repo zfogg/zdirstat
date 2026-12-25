@@ -1,7 +1,7 @@
 //! Read-only observations shared by local scan producers and consumers.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     fmt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -201,8 +201,8 @@ impl std::error::Error for InvalidSnapshot {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Snapshot {
     root: EntryId,
-    entries: BTreeMap<EntryId, Entry>,
-    children: BTreeMap<EntryId, Vec<EntryId>>,
+    entries: Vec<Entry>,
+    children: Vec<Vec<usize>>,
     times: SnapshotTimes,
     attribution: ByteAttribution,
     issues: Vec<ScanIssue>,
@@ -255,45 +255,77 @@ impl Snapshot {
         if let Some(duplicate) = ordered.windows(2).find(|pair| pair[0].id == pair[1].id) {
             return Err(InvalidSnapshot::DuplicateId(duplicate[0].id));
         }
-        if ordered
-            .binary_search_by_key(&root, |entry| entry.id)
-            .is_err()
-        {
+        let index_of_id = |id: EntryId| -> Option<usize> {
+            if let Some(candidate) = id.0.checked_sub(1).and_then(|v| usize::try_from(v).ok())
+                && let Some(entry) = ordered.get(candidate)
+                && entry.id == id
+            {
+                return Some(candidate);
+            }
+            ordered.binary_search_by_key(&id, |entry| entry.id).ok()
+        };
+        if index_of_id(root).is_none() {
             return Err(InvalidSnapshot::MissingRoot(root));
         }
 
-        let mut paths = HashSet::with_capacity(ordered.len());
-        let mut children = BTreeMap::<_, Vec<_>>::new();
-        for entry in &ordered {
-            if !paths.insert(entry.path.as_path()) {
-                return Err(InvalidSnapshot::DuplicatePath(entry.path.clone()));
-            }
-
-            let valid_parent = if entry.id == root {
-                entry.parent.is_none()
+        let mut children = vec![Vec::new(); ordered.len()];
+        let mut root_count = 0usize;
+        for (child_idx, entry) in ordered.iter().enumerate() {
+            if entry.id == root {
+                if entry.parent.is_some() {
+                    return Err(InvalidSnapshot::InvalidParent(entry.id));
+                }
+                root_count += 1;
+                if root_count > 1 {
+                    return Err(InvalidSnapshot::DuplicatePath(entry.path.clone()));
+                }
             } else {
-                entry
-                    .parent
-                    .and_then(|id| ordered.binary_search_by_key(&id, |entry| entry.id).ok())
-                    .map(|index| &ordered[index])
-                    .is_some_and(|parent| {
-                        parent.kind == EntryKind::Directory
-                            && entry.path.parent() == Some(parent.path.as_path())
-                    })
-            };
-            if !valid_parent {
-                return Err(InvalidSnapshot::InvalidParent(entry.id));
-            }
-            if let Some(parent) = entry.parent {
-                children.entry(parent).or_default().push(entry.id);
+                let Some(parent_id) = entry.parent else {
+                    return Err(InvalidSnapshot::InvalidParent(entry.id));
+                };
+                let Some(parent_idx) = index_of_id(parent_id) else {
+                    return Err(InvalidSnapshot::InvalidParent(entry.id));
+                };
+                let parent = &ordered[parent_idx];
+                if parent.kind != EntryKind::Directory
+                    || entry.path.parent() != Some(parent.path.as_path())
+                {
+                    return Err(InvalidSnapshot::InvalidParent(entry.id));
+                }
+                if entry.path == ordered[index_of_id(root).unwrap()].path {
+                    return Err(InvalidSnapshot::DuplicatePath(entry.path.clone()));
+                }
+                children[parent_idx].push(child_idx);
             }
         }
-        drop(paths);
-        let by_id: BTreeMap<_, _> = ordered.into_iter().map(|entry| (entry.id, entry)).collect();
+        for siblings in &children {
+            if siblings.len() <= 1 {
+                continue;
+            }
+            if siblings.len() <= 16 {
+                for (i, &a) in siblings.iter().enumerate() {
+                    for &b in &siblings[i + 1..] {
+                        if ordered[a].path == ordered[b].path {
+                            return Err(InvalidSnapshot::DuplicatePath(ordered[b].path.clone()));
+                        }
+                    }
+                }
+            } else {
+                let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(
+                    siblings.len(),
+                    rustc_hash::FxBuildHasher,
+                );
+                for &idx in siblings {
+                    if !seen.insert(ordered[idx].path.as_path()) {
+                        return Err(InvalidSnapshot::DuplicatePath(ordered[idx].path.clone()));
+                    }
+                }
+            }
+        }
 
         Ok(Self {
             root,
-            entries: by_id,
+            entries: ordered,
             children,
             times,
             attribution,
@@ -340,22 +372,34 @@ impl Snapshot {
         &entry.path
     }
 
+    fn index_of(&self, id: EntryId) -> Option<usize> {
+        if let Some(candidate) = id.0.checked_sub(1).and_then(|v| usize::try_from(v).ok())
+            && let Some(entry) = self.entries.get(candidate)
+            && entry.id == id
+        {
+            return Some(candidate);
+        }
+        self.entries
+            .binary_search_by_key(&id, |entry| entry.id)
+            .ok()
+    }
+
     pub fn root(&self) -> &Entry {
-        &self.entries[&self.root]
+        self.entry(self.root).expect("snapshot root missing")
     }
 
     /// Retain a previously displayed view without treating any of its
     /// observations as current after its source generation is invalidated.
     pub(crate) fn stale_copy(&self) -> Self {
         let mut snapshot = self.clone();
-        for entry in snapshot.entries.values_mut() {
+        for entry in &mut snapshot.entries {
             entry.stale = true;
         }
         snapshot
     }
 
     pub fn entry(&self, id: EntryId) -> Option<&Entry> {
-        self.entries.get(&id)
+        self.index_of(id).map(|index| &self.entries[index])
     }
 
     /// Copy an already-accounted indexed subtree and retain its age evidence.
@@ -403,19 +447,18 @@ impl Snapshot {
     }
 
     pub fn entries(&self) -> impl ExactSizeIterator<Item = &Entry> {
-        self.entries.values()
+        self.entries.iter()
     }
 
     pub(crate) fn children(&self, parent: EntryId) -> impl ExactSizeIterator<Item = &Entry> {
-        self.children
-            .get(&parent)
-            .map_or(&[][..], Vec::as_slice)
+        self.index_of(parent)
+            .map_or(&[][..], |index| self.children[index].as_slice())
             .iter()
-            .map(|id| &self.entries[id])
+            .map(|&child_idx| &self.entries[child_idx])
     }
 
     pub(crate) fn into_entries(self) -> impl ExactSizeIterator<Item = Entry> {
-        self.entries.into_values()
+        self.entries.into_iter()
     }
 
     pub fn times(&self) -> SnapshotTimes {
