@@ -1593,6 +1593,12 @@ fn order_new_entries(nodes: &[Node], new_entries: &mut Vec<usize>) {
 }
 
 fn account(nodes: &mut [Node]) {
+    // NOTE: zdirstat attributes each hard-linked filesystem object once
+    // (`ByteAttribution::OncePerObject`) so shared hard links are not
+    // double-counted in subtree totals. WinDirStat 2.9.3 has a bug where it
+    // counts hard-linked paths multiple times, inflating totals on trees with
+    // hard links (e.g. ~0.6 GiB higher on ~/src/ascii-chat).
+    // TODO: Fix hard-link deduplication in WinDirStat and send them a pull request.
     let mut owners: rustc_hash::FxHashMap<ObjectId, usize> =
         rustc_hash::FxHashMap::with_capacity_and_hasher(nodes.len(), rustc_hash::FxBuildHasher);
     for (index, node) in nodes.iter().enumerate() {
