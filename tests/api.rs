@@ -1600,7 +1600,7 @@ async fn foreground_mft_server_selects_direct_or_walk_without_duplicate_indexing
         loop {
             let direct = client.direct_mft_roots().await.unwrap();
             if direct.iter().any(|item| {
-                item.startup.phase == zdirstat::api::direct_mft::DirectStartupPhase::Ready
+                item.startup.phase == zdirstat::api::direct::mft::DirectStartupPhase::Ready
             }) {
                 break true;
             }

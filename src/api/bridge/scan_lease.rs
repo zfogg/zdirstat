@@ -53,7 +53,7 @@ impl ScanLeases {
     pub fn claim(&self, owner: u64, root: &Path, instance: &str) -> io::Result<ScanToken> {
         if owner == 0
             || !root.is_absolute()
-            || root.as_os_str().len() > super::super::direct_mft::MAX_DIRECT_ROOT_BYTES
+            || root.as_os_str().len() > super::super::direct::mft::MAX_DIRECT_ROOT_BYTES
             || root
                 .components()
                 .any(|part| matches!(part, std::path::Component::ParentDir))
@@ -84,7 +84,7 @@ impl ScanLeases {
                 ))
             };
         }
-        if !roots.contains_key(root) && roots.len() >= super::super::direct_mft::MAX_DIRECT_ROOTS {
+        if !roots.contains_key(root) && roots.len() >= super::super::direct::mft::MAX_DIRECT_ROOTS {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "direct scan lease limit reached",

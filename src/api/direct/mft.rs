@@ -1867,7 +1867,7 @@ impl TemporaryFrontier {
         Self::with_hints(None)
     }
 
-    fn with_hints(hints: Option<super::direct_changes::ChangeHints>) -> io::Result<Self> {
+    fn with_hints(hints: Option<super::changes::ChangeHints>) -> io::Result<Self> {
         let directory = crate::index::preview::PreviewDirectory::create(None)?;
         require_temporary_space(directory.path())?;
         let connection = rusqlite::Connection::open(directory.path().join("frontier.sqlite"))
@@ -2618,7 +2618,7 @@ impl ProvisionalTotals {
     fn settle_hardlinks(
         &mut self,
         source: &impl FencedMft,
-        charges: &[super::direct_traversal_stage::LinkCharge],
+        charges: &[super::traversal_stage::LinkCharge],
         allow_observed: bool,
         cancelled: &mut dyn FnMut() -> ControlFlow<()>,
     ) -> io::Result<()> {
@@ -3340,7 +3340,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
         source: &S,
         identities: &IdentityCache,
         root: &Path,
-        hints: &super::direct_changes::ChangeHints,
+        hints: &super::changes::ChangeHints,
         paths: &[PathBuf],
         cancelled: impl FnMut() -> ControlFlow<()>,
     ) -> io::Result<Vec<ObservedLink>> {
@@ -3355,7 +3355,7 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
         source: &S,
         identities: &IdentityCache,
         root: &Path,
-        hints: &super::direct_changes::ChangeHints,
+        hints: &super::changes::ChangeHints,
         paths: &[PathBuf],
         allow_observed: bool,
         mut cancelled: impl FnMut() -> ControlFlow<()>,
@@ -3891,7 +3891,7 @@ pub struct QuerySession<S: MetadataSource, Q: DirectoryFrontier> {
     traversal: Traversal<S::Position, Q>,
     identities: IdentityCache,
     totals: ProvisionalTotals,
-    hardlinks: super::direct_traversal_stage::DirectTraversalStage,
+    hardlinks: super::traversal_stage::DirectTraversalStage,
     _hardlink_directory: crate::index::preview::PreviewDirectory,
     scan_exhausted: bool,
     cursors: CursorStore<S::Position>,
@@ -3904,9 +3904,9 @@ pub struct QuerySession<S: MetadataSource, Q: DirectoryFrontier> {
     storage_failure: Option<String>,
 }
 
-fn hardlink_stage_error(error: super::Error) -> io::Error {
+fn hardlink_stage_error(error: crate::api::Error) -> io::Error {
     match error {
-        super::Error::Transport(error) => error,
+        crate::api::Error::Transport(error) => error,
         other => io::Error::other(other.to_string()),
     }
 }
@@ -4024,7 +4024,7 @@ pub struct DirectStartupStatus {
 }
 
 impl DirectStartupStatus {
-    pub(super) fn restart_admissible(&self) -> bool {
+    pub(in crate::api) fn restart_admissible(&self) -> bool {
         (self.phase == DirectStartupPhase::Ready && !self.waiting_for_changes)
             || (self.phase == DirectStartupPhase::Starting && self.waiting_for_changes)
     }
@@ -4068,19 +4068,16 @@ struct DirectStartupState {
     // supplied a complete, identity-verified root observation yet.
     migration_root_complete: std::sync::atomic::AtomicBool,
     change_observed: std::sync::Arc<std::sync::atomic::AtomicU8>,
-    pending_changes:
-        std::sync::Mutex<Option<std::sync::Arc<super::direct_changes::PendingChanges>>>,
-    priority_hints: std::sync::Mutex<Option<super::direct_changes::ChangeHints>>,
-    continuous_hints:
-        std::sync::Mutex<Option<std::sync::Arc<super::direct_changes::ContinuousHints>>>,
-    retirement_fence:
-        std::sync::Mutex<Option<(super::direct_changes::ProvisionalChangeSignal, u64)>>,
+    pending_changes: std::sync::Mutex<Option<std::sync::Arc<super::changes::PendingChanges>>>,
+    priority_hints: std::sync::Mutex<Option<super::changes::ChangeHints>>,
+    continuous_hints: std::sync::Mutex<Option<std::sync::Arc<super::changes::ContinuousHints>>>,
+    retirement_fence: std::sync::Mutex<Option<(super::changes::ProvisionalChangeSignal, u64)>>,
     retired_directories: std::sync::Mutex<Option<RetiredDirectories>>,
 }
 
 /// Temporary directory identities only. Entry IDs belong to the retired
 /// generation and must never be published by a replacement worker.
-pub(super) struct RetiredDirectories {
+pub(in crate::api) struct RetiredDirectories {
     checkpoint: Checkpoint,
     frontier: TemporaryFrontier,
 }
@@ -4249,7 +4246,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
         );
         update_gate.changed();
         let hardlink_directory = crate::index::preview::PreviewDirectory::create(None)?;
-        let hardlinks = super::direct_traversal_stage::DirectTraversalStage::new(
+        let hardlinks = super::traversal_stage::DirectTraversalStage::new(
             crate::snapshot::EntryId(root.id),
             &root.path,
             hardlink_directory.path(),
@@ -4351,7 +4348,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 .collect::<Vec<_>>()
         });
         if let Some(entries) = &batch {
-            for chunk in entries.chunks(super::MAX_QUERY_PAGE as usize) {
+            for chunk in entries.chunks(crate::api::MAX_QUERY_PAGE as usize) {
                 if cancelled().is_break() {
                     self.totals.failed = true;
                     self.traversal.failed = true;
@@ -4415,7 +4412,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                 if self.traversal_complete
                     && let Err(error) = self.hardlinks.verify_previous_hardlink(&entry.entry)
                 {
-                    hardlink_mismatch = matches!(error, super::Error::DirectResnapshot);
+                    hardlink_mismatch = matches!(error, crate::api::Error::DirectResnapshot);
                     return Err(hardlink_stage_error(error));
                 }
                 if entry.entry.kind == crate::snapshot::EntryKind::Directory
@@ -4431,7 +4428,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
                         .map_err(hardlink_stage_error)?
                 {
                     if let Err(error) = self.hardlinks.verify_link_entry(&entry.entry) {
-                        hardlink_mismatch = matches!(error, super::Error::DirectResnapshot);
+                        hardlink_mismatch = matches!(error, crate::api::Error::DirectResnapshot);
                         return Err(hardlink_stage_error(error));
                     }
                     if entry.links == Some(1)
@@ -4574,7 +4571,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
     fn begin_fenced_file_batch(
         &mut self,
         root: &Path,
-        hints: &super::direct_changes::ChangeHints,
+        hints: &super::changes::ChangeHints,
         proof: Box<dyn Fn() -> io::Result<()>>,
     ) -> io::Result<()> {
         self.begin_file_batch_checked(root, hints, proof, false)
@@ -4583,7 +4580,7 @@ impl<S: MetadataSource, Q: DirectoryFrontier> QuerySession<S, Q> {
     fn begin_file_batch_checked(
         &mut self,
         root: &Path,
-        hints: &super::direct_changes::ChangeHints,
+        hints: &super::changes::ChangeHints,
         proof: Box<dyn Fn() -> io::Result<()>>,
         allow_observed: bool,
     ) -> io::Result<()> {
@@ -4885,8 +4882,8 @@ impl<S: MetadataSource, Q: DirectoryFrontier> DirectQuery for QuerySession<S, Q>
 /// required because notifications do not establish journal continuity.
 struct ObservedFollow<S: MetadataSource, Q: DirectoryFrontier> {
     query: QuerySession<S, Q>,
-    watch: std::sync::Arc<super::direct_changes::ContinuousHints>,
-    signal: super::direct_changes::ProvisionalChangeSignal,
+    watch: std::sync::Arc<super::changes::ContinuousHints>,
+    signal: super::changes::ProvisionalChangeSignal,
     baseline: std::rc::Rc<Cell<u64>>,
     changed: std::sync::Arc<std::sync::atomic::AtomicU8>,
     root: PathBuf,
@@ -5115,13 +5112,13 @@ impl DirectRequestSender {
     }
 
     #[cfg(test)]
-    pub(super) fn mark_test_root_metadata_complete(&self) {
+    pub(in crate::api) fn mark_test_root_metadata_complete(&self) {
         self.startup
             .migration_root_complete
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub(super) fn mark_migration_incomplete(&self) {
+    pub(in crate::api) fn mark_migration_incomplete(&self) {
         self.startup
             .migration_incomplete
             .store(true, std::sync::atomic::Ordering::Release);
@@ -5159,9 +5156,9 @@ impl DirectRequestSender {
         }))
     }
 
-    pub(super) fn continuous_hints(
+    pub(in crate::api) fn continuous_hints(
         &self,
-    ) -> io::Result<Option<std::sync::Arc<super::direct_changes::ContinuousHints>>> {
+    ) -> io::Result<Option<std::sync::Arc<super::changes::ContinuousHints>>> {
         self.startup
             .continuous_hints
             .lock()
@@ -5170,33 +5167,33 @@ impl DirectRequestSender {
     }
 
     #[cfg(test)]
-    pub(super) fn set_test_continuous_hints(
+    pub(in crate::api) fn set_test_continuous_hints(
         &self,
-        watch: std::sync::Arc<super::direct_changes::ContinuousHints>,
+        watch: std::sync::Arc<super::changes::ContinuousHints>,
     ) {
         *self.startup.continuous_hints.lock().unwrap() = Some(watch);
     }
 
-    pub(super) fn mark_traversal_finished(&self) {
+    pub(in crate::api) fn mark_traversal_finished(&self) {
         self.startup
             .traversal_finished
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    pub(super) fn traversal_finished(&self) -> bool {
+    pub(in crate::api) fn traversal_finished(&self) -> bool {
         self.startup
             .traversal_finished
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(super) fn change_observed(&self) -> bool {
+    pub(in crate::api) fn change_observed(&self) -> bool {
         self.startup
             .change_observed
             .load(std::sync::atomic::Ordering::Acquire)
             == 1
     }
 
-    pub(super) fn change_watcher_failed(&self) -> bool {
+    pub(in crate::api) fn change_watcher_failed(&self) -> bool {
         self.startup
             .change_observed
             .load(std::sync::atomic::Ordering::Acquire)
@@ -5208,29 +5205,29 @@ impl DirectRequestSender {
             })
     }
 
-    pub(super) fn take_change_hints(&self) -> Option<super::direct_changes::ChangeHints> {
+    pub(in crate::api) fn take_change_hints(&self) -> Option<super::changes::ChangeHints> {
         self.startup.pending_changes.lock().ok()?.take()?.take()
     }
 
-    pub(super) fn take_retired_directories(&self) -> Option<RetiredDirectories> {
+    pub(in crate::api) fn take_retired_directories(&self) -> Option<RetiredDirectories> {
         self.startup.retired_directories.lock().ok()?.take()
     }
 
-    pub(super) fn mark_waiting_for_changes(&self) {
+    pub(in crate::api) fn mark_waiting_for_changes(&self) {
         self.startup
             .phase
             .store(DIRECT_WAITING, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(test)]
-    pub(super) fn mark_test_change(&self) {
+    pub(in crate::api) fn mark_test_change(&self) {
         self.startup
             .change_observed
             .store(1, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(test)]
-    pub(super) fn mark_test_watcher_failure(&self) {
+    pub(in crate::api) fn mark_test_watcher_failure(&self) {
         self.startup
             .change_observed
             .store(2, std::sync::atomic::Ordering::Release);
@@ -5238,12 +5235,12 @@ impl DirectRequestSender {
 
     /// A verified bridge source is provisional even if its remote endpoint
     /// advertises stronger continuity; transport alone does not prove it.
-    pub(super) fn mark_proxy_observed(&self) {
+    pub(in crate::api) fn mark_proxy_observed(&self) {
         self.startup
             .continuity
             .store(CONTINUITY_OBSERVED, std::sync::atomic::Ordering::Release);
     }
-    pub(super) fn same_worker(&self, other: &Self) -> bool {
+    pub(in crate::api) fn same_worker(&self, other: &Self) -> bool {
         std::sync::Arc::ptr_eq(&self.stopped, &other.stopped)
     }
     #[cfg(test)]
@@ -5690,15 +5687,15 @@ pub fn spawn_observed_scoped_mft(
     clippy::too_many_arguments,
     reason = "worker policy and continuous observation are independent"
 )]
-pub(super) fn spawn_observed_scoped_mft_with_policy(
+pub(in crate::api) fn spawn_observed_scoped_mft_with_policy(
     root: PathBuf,
     max_directories: usize,
     stream_capacity: usize,
     startup_entries_per_window: usize,
     startup_window: std::time::Duration,
     estimate_initial_rate: bool,
-    priority_hints: Option<super::direct_changes::ChangeHints>,
-    continuous_hints: Option<std::sync::Arc<super::direct_changes::ContinuousHints>>,
+    priority_hints: Option<super::changes::ChangeHints>,
+    continuous_hints: Option<std::sync::Arc<super::changes::ContinuousHints>>,
     retired_directories: Option<RetiredDirectories>,
     #[cfg(windows)] selection: Option<std::sync::Arc<crate::scan::DirectRootSelection>>,
 ) -> io::Result<(DirectRequestSender, std::thread::JoinHandle<io::Result<()>>)> {
@@ -5777,7 +5774,7 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
                 let mut continuous = startup.continuous_hints.lock()
                     .map_err(|_| io::Error::other("continuous MFT watch unavailable"))?;
                 if continuous.is_none() {
-                    match super::direct_changes::ContinuousHints::open(source.root_path()) {
+                    match super::changes::ContinuousHints::open(source.root_path()) {
                         Ok(watch) => *continuous = Some(std::sync::Arc::new(watch)),
                         Err(error) => eprintln!("zdirstat: continuous MFT change hints unavailable: {error}; replacement scans remain full"),
                     }
@@ -5816,9 +5813,9 @@ pub(super) fn spawn_observed_scoped_mft_with_policy(
 }
 
 fn checked_observed_checkpoint(
-    worker: &super::direct_changes::ProvisionalChangeSignal,
+    worker: &super::changes::ProvisionalChangeSignal,
     worker_baseline: u64,
-    continuous: Option<(&super::direct_changes::ProvisionalChangeSignal, u64)>,
+    continuous: Option<(&super::changes::ProvisionalChangeSignal, u64)>,
     changed: &std::sync::atomic::AtomicU8,
     proof: &impl Fn() -> io::Result<Checkpoint>,
 ) -> io::Result<Checkpoint> {
@@ -5892,7 +5889,7 @@ where
             let (signal, baseline, later) = watch.begin_batch()?;
             (
                 Some((signal, baseline)),
-                super::direct_changes::merge_complete_batches(hints, later),
+                super::changes::merge_complete_batches(hints, later),
             )
         }
         None => (None, hints),
@@ -5901,7 +5898,7 @@ where
         .as_ref()
         .map(|hints| hints.paths.iter().cloned().collect::<Vec<_>>());
     let mut frontier = TemporaryFrontier::with_hints(hints)?;
-    let pending = std::sync::Arc::new(super::direct_changes::PendingChanges::new(root));
+    let pending = std::sync::Arc::new(super::changes::PendingChanges::new(root));
     *requests
         .startup
         .pending_changes
@@ -5912,7 +5909,7 @@ where
     // watcher. Standalone sources still own their watch for the worker lifetime.
     let local_watch = if continuous_owner.is_none() {
         Some(
-            super::direct_changes::ProvisionalChangeWatch::open_with_change_flag(
+            super::changes::ProvisionalChangeWatch::open_with_change_flag(
                 root,
                 Some(requests.startup.change_observed.clone()),
                 Some(pending),
@@ -6253,7 +6250,7 @@ mod tests {
     fn retirement_guard_detects_observed_changes_and_shutdown() {
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
-        let watch = super::super::direct_changes::ProvisionalChangeWatch::open(&root).unwrap();
+        let watch = super::super::changes::ProvisionalChangeWatch::open(&root).unwrap();
         let signal = watch.signal();
         let baseline = signal.generation().unwrap();
         let (sender, requests) = direct_request_channel(1).unwrap();
@@ -6976,7 +6973,7 @@ mod tests {
             let mut hard_ids = IdentityCache::new(checkpoint.clone(), 4, 1024).unwrap();
             hard_ids.intern(&checkpoint, hard_link).unwrap();
             let hard_path = root.join("hello.txt");
-            let hard_hints = super::super::direct_changes::ChangeHints {
+            let hard_hints = super::super::changes::ChangeHints {
                 directories: HashSet::new(),
                 paths: HashSet::from([hard_path.clone()]),
                 file_updates_only: true,
@@ -7006,7 +7003,7 @@ mod tests {
             )
             .unwrap();
         let path = root.join(file_name);
-        let hints = super::super::direct_changes::ChangeHints {
+        let hints = super::super::changes::ChangeHints {
             directories: HashSet::new(),
             paths: HashSet::from([path.clone()]),
             file_updates_only: true,
@@ -7115,9 +7112,8 @@ mod tests {
         let temporary = tempfile::tempdir().unwrap();
         let root = temporary.path().to_path_buf();
         std::fs::write(root.join("single.txt"), b"a").unwrap();
-        let watch = std::sync::Arc::new(
-            super::super::direct_changes::ContinuousHints::open(&root).unwrap(),
-        );
+        let watch =
+            std::sync::Arc::new(super::super::changes::ContinuousHints::open(&root).unwrap());
         let (signal, initial, _) = watch.begin_batch().unwrap();
         let baseline = std::rc::Rc::new(Cell::new(initial));
         let source_signal = signal.clone();
@@ -7988,7 +7984,7 @@ mod tests {
 
     #[tokio::test]
     async fn live_query_publishes_settled_hardlink_total_before_finished() {
-        use crate::api::direct_live::{DirectLiveEvent, DirectLiveHub};
+        use crate::api::direct::live::{DirectLiveEvent, DirectLiveHub};
         use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
         let (sender, worker) = spawn_direct_worker(4, move |requests| {
             let source = WithMetadata::new(
@@ -8647,7 +8643,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
         let target = root.join("changed");
-        let hints = super::super::direct_changes::ChangeHints {
+        let hints = super::super::changes::ChangeHints {
             directories: std::collections::HashSet::from([root.clone(), target.clone()]),
             paths: std::collections::HashSet::from([target.clone()]),
             file_updates_only: false,
@@ -8694,10 +8690,10 @@ mod tests {
         let root = dunce::canonicalize(temp.path()).unwrap();
         let target = root.join("changed");
         std::fs::create_dir(&target).unwrap();
-        let pending = std::sync::Arc::new(super::super::direct_changes::PendingChanges::new(&root));
+        let pending = std::sync::Arc::new(super::super::changes::PendingChanges::new(&root));
         let (sender, _requests) = direct_request_channel(1).unwrap();
         *sender.startup.pending_changes.lock().unwrap() = Some(pending.clone());
-        let watch = super::super::direct_changes::ProvisionalChangeWatch::open_with_change_flag(
+        let watch = super::super::changes::ProvisionalChangeWatch::open_with_change_flag(
             &root,
             None,
             Some(pending.clone()),
@@ -8792,12 +8788,12 @@ mod tests {
                 },
             )
             .unwrap();
-        let mut hints = super::super::direct_changes::ChangeHints {
+        let mut hints = super::super::changes::ChangeHints {
             directories: HashSet::new(),
             paths: HashSet::from([path.clone()]),
             file_updates_only: true,
         };
-        let resolve = |hints: &super::super::direct_changes::ChangeHints, paths: &[PathBuf]| {
+        let resolve = |hints: &super::super::changes::ChangeHints, paths: &[PathBuf]| {
             traversal.resolve_known_file_updates(&source, &identities, &root, hints, paths, || {
                 ControlFlow::Continue(())
             })
@@ -9227,10 +9223,9 @@ mod tests {
         use std::sync::atomic::{AtomicU8, Ordering};
         let continuous_root = tempfile::tempdir().unwrap();
         let worker_root = tempfile::tempdir().unwrap();
-        let watch =
-            super::super::direct_changes::ContinuousHints::open(continuous_root.path()).unwrap();
+        let watch = super::super::changes::ContinuousHints::open(continuous_root.path()).unwrap();
         let worker =
-            super::super::direct_changes::ProvisionalChangeWatch::open(worker_root.path()).unwrap();
+            super::super::changes::ProvisionalChangeWatch::open(worker_root.path()).unwrap();
         let signal = watch.signal();
         let worker_signal = worker.signal();
         let baseline = signal.generation().unwrap();
@@ -10231,7 +10226,7 @@ mod tests {
 
     #[test]
     fn hardlink_settlement_updates_owner_ancestors_once() {
-        use super::super::direct_traversal_stage::LinkCharge;
+        use super::super::traversal_stage::LinkCharge;
         use crate::snapshot::{ByteSizes, Bytes, EntryId, EntryKind};
         let source = source();
         for temporary in [false, true] {
@@ -10939,7 +10934,7 @@ mod tests {
             Bytes::Partial(2)
         );
         changed.set(true);
-        let hints = super::super::direct_changes::ChangeHints {
+        let hints = super::super::changes::ChangeHints {
             directories: HashSet::new(),
             paths: [root.join("file-1")].into_iter().collect(),
             file_updates_only: true,
@@ -11005,7 +11000,7 @@ mod tests {
             .is_some()
         {}
         sizes.set(true);
-        let hints = super::super::direct_changes::ChangeHints {
+        let hints = super::super::changes::ChangeHints {
             directories: HashSet::new(),
             paths: [root.join("file-1"), root.join("file-2")]
                 .into_iter()
@@ -11098,7 +11093,7 @@ mod tests {
 
     #[tokio::test]
     async fn fenced_session_updates_reach_live_clients_and_loss_invalidates() {
-        use crate::api::direct_live::{DirectLiveEvent, DirectLiveHub};
+        use crate::api::direct::live::{DirectLiveEvent, DirectLiveHub};
         use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11139,7 +11134,7 @@ mod tests {
                 if !self.started {
                     self.started = true;
                     self.sizes.set(true);
-                    let hints = super::super::direct_changes::ChangeHints {
+                    let hints = super::super::changes::ChangeHints {
                         directories: HashSet::new(),
                         paths: [self.root.join("file-1"), self.root.join("file-2")]
                             .into_iter()
@@ -11297,11 +11292,11 @@ mod tests {
         std::fs::write(root.join("file-1"), b"before").unwrap();
         #[cfg(windows)]
         let watch = std::sync::Arc::new(
-            super::super::direct_changes::ContinuousHints::open_notification_test(&root).unwrap(),
+            super::super::changes::ContinuousHints::open_notification_test(&root).unwrap(),
         );
         #[cfg(not(windows))]
         let watch = std::sync::Arc::new(
-            super::super::direct_changes::ContinuousHints::open_synthetic_test(&root).unwrap(),
+            super::super::changes::ContinuousHints::open_synthetic_test(&root).unwrap(),
         );
         let (signal, initial, _) = watch.begin_batch().unwrap();
         let baseline = std::rc::Rc::new(Cell::new(initial));
@@ -11485,7 +11480,7 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_watcher_changes_flow_through_worker_to_live_hub() {
-        use crate::api::direct_live::{DirectLiveEvent, DirectLiveHub};
+        use crate::api::direct::live::{DirectLiveEvent, DirectLiveHub};
         use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -11497,9 +11492,7 @@ mod tests {
         let worker_root = root.clone();
         let (sender, worker) = spawn_direct_worker(4, move |requests| {
             let watch = std::sync::Arc::new(
-                super::super::direct_changes::ContinuousHints::open_notification_test(
-                    &worker_root,
-                )?,
+                super::super::changes::ContinuousHints::open_notification_test(&worker_root)?,
             );
             let (signal, initial, _) = watch.begin_batch()?;
             let baseline = std::rc::Rc::new(Cell::new(initial));

@@ -9485,10 +9485,10 @@ fn direct_partial_snapshot_and_loading_progress_reach_terminal() {
         allocated: Bytes::Partial(4),
     };
     parent.descendants.files = 1;
-    let child = crate::api::direct_mft::ObservedLink {
+    let child = crate::api::direct::mft::ObservedLink {
         id: 2,
         parent_id: 1,
-        link: crate::api::direct_mft::LinkIdentity {
+        link: crate::api::direct::mft::LinkIdentity {
             parent: 1,
             reference: 2,
             name: "leaf".into(),

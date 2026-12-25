@@ -11,9 +11,9 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{
+use crate::api::{
     Api,
-    direct_mft::{DirectRequestSender, DirectStartupPhase},
+    direct::mft::{DirectRequestSender, DirectStartupPhase},
 };
 
 pub type DirectWorker = (DirectRequestSender, JoinHandle<io::Result<()>>);
@@ -89,7 +89,7 @@ impl DirectCandidate {
         self.sender.clone()
     }
 
-    pub fn startup_status(&self) -> Option<super::direct_mft::DirectStartupStatus> {
+    pub fn startup_status(&self) -> Option<super::mft::DirectStartupStatus> {
         self.sender
             .as_ref()
             .map(DirectRequestSender::startup_status)
@@ -174,7 +174,7 @@ impl DirectCandidate {
     ) -> io::Result<Self> {
         #[cfg(unix)]
         let root = std::fs::canonicalize(root)?;
-        let (sender, worker) = super::direct_mft::spawn_observed_scoped_mft_with_policy(
+        let (sender, worker) = super::mft::spawn_observed_scoped_mft_with_policy(
             #[cfg(windows)]
             selection.requested().to_owned(),
             #[cfg(unix)]
@@ -288,7 +288,7 @@ impl DirectCandidate {
         fn ready(candidate: &mut DirectCandidate) -> bool {
             candidate.state() == DirectCandidateState::Ready
                 && candidate.startup_status().is_some_and(|status| {
-                    status.continuity != super::direct_mft::DirectContinuity::Unknown
+                    status.continuity != super::mft::DirectContinuity::Unknown
                 })
         }
         if !ready(self) {
@@ -347,7 +347,7 @@ impl DirectCandidate {
         })?;
         if self
             .startup_status()
-            .is_none_or(|status| status.continuity == super::direct_mft::DirectContinuity::Unknown)
+            .is_none_or(|status| status.continuity == super::mft::DirectContinuity::Unknown)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -401,11 +401,11 @@ impl DirectCandidate {
                     .filter(|watch| watch.signal().generation().is_ok());
                 let hints = match continuous.as_ref() {
                     Some(watch) => {
-                        super::direct_changes::merge_complete_batches(worker_hints, watch.drain())
+                        super::changes::merge_complete_batches(worker_hints, watch.drain())
                     }
                     None => worker_hints,
                 };
-                let worker = super::direct_mft::spawn_observed_scoped_mft_with_policy(
+                let worker = super::mft::spawn_observed_scoped_mft_with_policy(
                     #[cfg(windows)]
                     settings.selection.as_ref().map_or_else(
                         || worker_root.clone(),
@@ -567,7 +567,7 @@ impl DirectSupervisor {
     }
 
     #[cfg(test)]
-    pub(super) fn start_with_interval<F>(
+    pub(in crate::api) fn start_with_interval<F>(
         api: Api,
         root: PathBuf,
         factory: F,
@@ -1058,7 +1058,7 @@ mod tests {
     use super::*;
     use crate::api::{
         self,
-        direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
+        direct::mft::{DirectQuery, DirectoryProgress, QueryPage},
     };
     use std::{
         ops::ControlFlow,
@@ -1089,19 +1089,19 @@ mod tests {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     #[test]
     fn initial_pacing_survives_failed_generations_but_ends_after_completion() {
-        let (first, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (first, _requests) = api::direct::mft::direct_request_channel(1).unwrap();
         let mut history = InitialTraversalHistory {
             finished: false,
             latest: first,
         };
         assert!(history.estimate_next(true));
         assert!(!history.estimate_next(false));
-        let (second, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (second, _requests) = api::direct::mft::direct_request_channel(1).unwrap();
         history.latest = second.clone();
         assert!(history.estimate_next(true));
         second.mark_traversal_finished();
         assert!(!history.estimate_next(true));
-        let (third, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (third, _requests) = api::direct::mft::direct_request_channel(1).unwrap();
         history.latest = third;
         assert!(!history.estimate_next(true));
     }
@@ -1126,13 +1126,13 @@ mod tests {
         let root = temp.path().join("root");
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (existing, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (existing, _requests) = api::direct::mft::direct_request_channel(1).unwrap();
         let existing_instance = api.attach_direct(root.clone(), existing).unwrap();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
         let supervisor = DirectSupervisor::start(api.clone(), root.clone(), move || {
             let wait = wait.lock().unwrap().take().unwrap();
-            api::direct_mft::spawn_direct_worker(1, move |_requests| {
+            api::direct::mft::spawn_direct_worker(1, move |_requests| {
                 let _ = wait.recv();
                 Ok(())
             })
@@ -1175,9 +1175,9 @@ mod tests {
         let root = temp.path().join("root");
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (existing, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (existing, _requests) = api::direct::mft::direct_request_channel(1).unwrap();
         let instance = api.attach_direct(root.clone(), existing).unwrap();
-        let (sender, requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (sender, requests) = api::direct::mft::direct_request_channel(1).unwrap();
         sender.mark_test_observed();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
@@ -1218,10 +1218,10 @@ mod tests {
     #[tokio::test]
     async fn migration_requires_ready_observed_or_fenced_and_verified_source() {
         let valid = Arc::new(AtomicBool::new(true));
-        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, {
+        let (sender, worker) = api::direct::mft::spawn_direct_worker(2, {
             let valid = valid.clone();
             move |requests| {
-                api::direct_mft::serve_direct_requests(
+                api::direct::mft::serve_direct_requests(
                     &mut Fake {
                         generation: 0,
                         first_valid: valid,
@@ -1364,8 +1364,8 @@ mod tests {
                 let wait = wait.lock().unwrap().take().unwrap();
                 let entered = entered.lock().unwrap().take().unwrap();
                 let exited = exited.clone();
-                api::direct_mft::spawn_direct_worker(2, move |requests| {
-                    api::direct_mft::serve_direct_requests(
+                api::direct::mft::spawn_direct_worker(2, move |requests| {
+                    api::direct::mft::serve_direct_requests(
                         &mut Fake {
                             generation: 0,
                             first_valid: Arc::new(AtomicBool::new(true)),
@@ -1451,8 +1451,8 @@ mod tests {
         let token = api.begin_managed_classification(&root).unwrap();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let (entered, blocked) = tokio::sync::oneshot::channel();
-        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
-            api::direct_mft::serve_direct_requests(
+        let (sender, worker) = api::direct::mft::spawn_direct_worker(2, move |requests| {
+            api::direct::mft::serve_direct_requests(
                 &mut Fake {
                     generation: 0,
                     first_valid: Arc::new(AtomicBool::new(true)),
@@ -1530,8 +1530,8 @@ mod tests {
         let supervisor = DirectSupervisor::start(api.clone(), root.clone(), move || {
             let wait = wait.lock().unwrap().take().unwrap();
             let entered = entered.lock().unwrap().take().unwrap();
-            api::direct_mft::spawn_direct_worker(2, move |requests| {
-                api::direct_mft::serve_direct_requests(
+            api::direct::mft::spawn_direct_worker(2, move |requests| {
+                api::direct::mft::serve_direct_requests(
                     &mut Fake {
                         generation: 0,
                         first_valid: Arc::new(AtomicBool::new(true)),
@@ -1598,8 +1598,8 @@ mod tests {
             let wait = wait.clone();
             move || {
                 let wait = wait.lock().unwrap().take().unwrap();
-                api::direct_mft::spawn_direct_worker(2, move |requests| {
-                    api::direct_mft::serve_direct_requests(
+                api::direct::mft::spawn_direct_worker(2, move |requests| {
+                    api::direct::mft::serve_direct_requests(
                         &mut Fake {
                             generation: 0,
                             first_valid: Arc::new(AtomicBool::new(true)),
@@ -1678,10 +1678,10 @@ mod tests {
                 let workers = workers.clone();
                 move || {
                     let valid = Arc::new(AtomicBool::new(true));
-                    let (sender, thread) = api::direct_mft::spawn_direct_worker(2, {
+                    let (sender, thread) = api::direct::mft::spawn_direct_worker(2, {
                         let valid = valid.clone();
                         move |requests| {
-                            api::direct_mft::serve_direct_requests(
+                            api::direct::mft::serve_direct_requests(
                                 &mut Fake {
                                     generation: 0,
                                     first_valid: valid,
@@ -1795,8 +1795,8 @@ mod tests {
             move || {
                 attempts.fetch_add(1, Ordering::AcqRel);
                 let valid = valid.clone();
-                api::direct_mft::spawn_direct_worker(2, move |requests| {
-                    api::direct_mft::serve_direct_requests(
+                api::direct::mft::spawn_direct_worker(2, move |requests| {
+                    api::direct::mft::serve_direct_requests(
                         &mut Fake {
                             generation: usize::MAX,
                             first_valid: valid,
@@ -1851,8 +1851,8 @@ mod tests {
             move || {
                 let generation = count.fetch_add(1, Ordering::AcqRel);
                 let valid = valid.clone();
-                api::direct_mft::spawn_direct_worker(4, move |requests| {
-                    api::direct_mft::serve_direct_requests(
+                api::direct::mft::spawn_direct_worker(4, move |requests| {
+                    api::direct::mft::serve_direct_requests(
                         &mut Fake {
                             generation,
                             first_valid: valid,
@@ -1912,13 +1912,13 @@ mod tests {
             move || {
                 let generation = count.fetch_add(1, Ordering::AcqRel);
                 let active = active.clone();
-                api::direct_mft::spawn_direct_worker(2, move |requests| {
+                api::direct::mft::spawn_direct_worker(2, move |requests| {
                     assert_eq!(
                         active.fetch_add(1, Ordering::AcqRel),
                         0,
                         "workers overlapped"
                     );
-                    api::direct_mft::serve_direct_requests(
+                    api::direct::mft::serve_direct_requests(
                         &mut Fake {
                             generation,
                             first_valid: Arc::new(AtomicBool::new(true)),
@@ -1990,8 +1990,8 @@ mod tests {
                 if attempts.fetch_add(1, Ordering::AcqRel) > 0 {
                     return Err(io::Error::other("injected replacement failure"));
                 }
-                api::direct_mft::spawn_direct_worker(2, |requests| {
-                    api::direct_mft::serve_direct_requests(
+                api::direct::mft::spawn_direct_worker(2, |requests| {
+                    api::direct::mft::serve_direct_requests(
                         &mut Fake {
                             generation: 0,
                             first_valid: Arc::new(AtomicBool::new(true)),
@@ -2030,7 +2030,7 @@ mod tests {
     #[tokio::test]
     async fn restart_api_returns_a_ticket_for_the_new_source_instance() {
         use crate::snapshot::{ByteSizes, Bytes, EntryKind};
-        use api::direct_mft::{DirectRestartState, LinkIdentity, ObservedLink};
+        use api::direct::mft::{DirectRestartState, LinkIdentity, ObservedLink};
         struct FreshSource {
             root: PathBuf,
             calls: Arc<AtomicUsize>,
@@ -2105,8 +2105,8 @@ mod tests {
             move || {
                 let root = root.clone();
                 let calls = calls.clone();
-                api::direct_mft::spawn_direct_worker(2, move |requests| {
-                    api::direct_mft::serve_direct_requests(
+                api::direct::mft::spawn_direct_worker(2, move |requests| {
+                    api::direct::mft::serve_direct_requests(
                         &mut FreshSource {
                             root,
                             calls,
@@ -2153,7 +2153,7 @@ mod tests {
         assert!(client.restart_direct_mft(&root, &first).await.is_err());
         assert!(
             client
-                .direct_mft_restart_status(&api::direct_mft::DirectRestartTicket {
+                .direct_mft_restart_status(&api::direct::mft::DirectRestartTicket {
                     id: "0".repeat(32),
                 })
                 .await
@@ -2168,7 +2168,7 @@ mod tests {
             .subscribe_restarted_direct_mft(&root, &second, &ticket)
             .await
             .unwrap();
-        let api::direct_live::DirectLiveEvent::Batch {
+        let api::direct::live::DirectLiveEvent::Batch {
             sequence, entries, ..
         } = stream.recv().await.unwrap()
         else {
@@ -2179,7 +2179,7 @@ mod tests {
         assert_eq!(entries[0].entry.path, root.join("fresh"));
         assert!(matches!(
             stream.recv().await.unwrap(),
-            api::direct_live::DirectLiveEvent::Finished { sequence: 1 }
+            api::direct::live::DirectLiveEvent::Finished { sequence: 1 }
         ));
         assert!(
             client
@@ -2197,16 +2197,16 @@ mod tests {
         let root = temp.path().join("root");
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (first, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (first, _requests) = api::direct::mft::direct_request_channel(1).unwrap();
         let first_id = api.attach_direct(root.clone(), first.clone()).unwrap();
-        let (second, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (second, _requests) = api::direct::mft::direct_request_channel(1).unwrap();
         let second_id = api
             .replace_direct(&root, &first_id, second.clone())
             .unwrap();
         assert_ne!(first_id, second_id);
         assert_eq!(first.startup_status().phase, DirectStartupPhase::Stopped);
         assert!(!api.detach_direct_instance(&root, &first_id).unwrap());
-        let (third, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (third, _requests) = api::direct::mft::direct_request_channel(1).unwrap();
         assert_eq!(
             api.replace_direct(&root, &first_id, third)
                 .unwrap_err()
@@ -2229,7 +2229,7 @@ mod tests {
             Duration::from_millis(10),
         ), Err(error) if error.kind() == io::ErrorKind::NotFound));
         for kind in [io::ErrorKind::Other, io::ErrorKind::StorageFull] {
-            let (sender, worker) = api::direct_mft::spawn_direct_worker(1, move |_| {
+            let (sender, worker) = api::direct::mft::spawn_direct_worker(1, move |_| {
                 Err(io::Error::new(kind, "injected startup failure"))
             })
             .unwrap();
@@ -2259,8 +2259,8 @@ mod tests {
     #[test]
     fn ready_candidate_transfers_ownership_without_stopping_worker() {
         let valid = Arc::new(AtomicBool::new(true));
-        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
-            api::direct_mft::serve_direct_requests(
+        let (sender, worker) = api::direct::mft::spawn_direct_worker(2, move |requests| {
+            api::direct::mft::serve_direct_requests(
                 &mut Fake {
                     generation: 0,
                     first_valid: valid,
@@ -2310,8 +2310,8 @@ mod tests {
     #[tokio::test]
     async fn observed_or_fenced_candidate_is_adopted_under_its_own_root() {
         for continuity in [
-            api::direct_mft::DirectContinuity::Observed,
-            api::direct_mft::DirectContinuity::Fenced,
+            api::direct::mft::DirectContinuity::Observed,
+            api::direct::mft::DirectContinuity::Fenced,
         ] {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("root");
@@ -2319,8 +2319,8 @@ mod tests {
             let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
             let api = Api::new(index, Arc::new(NoRoots)).unwrap();
             let valid = Arc::new(AtomicBool::new(true));
-            let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
-                api::direct_mft::serve_direct_requests(
+            let (sender, worker) = api::direct::mft::spawn_direct_worker(2, move |requests| {
+                api::direct::mft::serve_direct_requests(
                     &mut Fake {
                         generation: 0,
                         first_valid: valid,
@@ -2331,12 +2331,11 @@ mod tests {
             })
             .unwrap();
             match continuity {
-                api::direct_mft::DirectContinuity::Observed => sender.mark_test_observed(),
-                api::direct_mft::DirectContinuity::Fenced => sender.mark_test_fenced(),
-                api::direct_mft::DirectContinuity::Unknown => unreachable!(),
+                api::direct::mft::DirectContinuity::Observed => sender.mark_test_observed(),
+                api::direct::mft::DirectContinuity::Fenced => sender.mark_test_fenced(),
+                api::direct::mft::DirectContinuity::Unknown => unreachable!(),
             }
-            let continuous =
-                Arc::new(super::super::direct_changes::ContinuousHints::open(&root).unwrap());
+            let continuous = Arc::new(super::super::changes::ContinuousHints::open(&root).unwrap());
             let signal = continuous.signal();
             sender.set_test_continuous_hints(continuous);
             let baseline = signal.generation().unwrap();

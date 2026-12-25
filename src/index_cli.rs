@@ -276,7 +276,7 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
             crate::local_input::expand_home(&requested)
                 .ok()
                 .and_then(|path| {
-                    zdirstat::api::direct_supervisor::SelectedDirectRoot::capture(&path).ok()
+                    zdirstat::api::direct::supervisor::SelectedDirectRoot::capture(&path).ok()
                 })
         })
         .flatten();
@@ -551,9 +551,9 @@ mod tests {
             Arc::new(crate::daemon_cli::ManagedRefresh(walk.clone())),
         )
         .unwrap();
-        let (sender, _receiver) = api::direct_mft::direct_request_channel(2).unwrap();
+        let (sender, _receiver) = api::direct::mft::direct_request_channel(2).unwrap();
         let instance = api.attach_direct(root.clone(), sender).unwrap();
-        let (other_sender, _other_receiver) = api::direct_mft::direct_request_channel(2).unwrap();
+        let (other_sender, _other_receiver) = api::direct::mft::direct_request_channel(2).unwrap();
         api.attach_direct(other.clone(), other_sender).unwrap();
         let control = IndexerBridgeControl {
             roots: vec![root.clone()],

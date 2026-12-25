@@ -35,7 +35,7 @@ const PREVIEW_INTERVAL: Duration = Duration::from_millis(500);
 struct PendingDirectFollow {
     batches: VecDeque<(
         Vec<crate::index::IndexedEntry>,
-        Vec<crate::api::direct_mft::DirectoryProgress>,
+        Vec<crate::api::direct::mft::DirectoryProgress>,
     )>,
     entries: usize,
     directories: usize,
@@ -46,9 +46,9 @@ impl PendingDirectFollow {
     fn push(
         &mut self,
         entries: Vec<crate::index::IndexedEntry>,
-        directories: Vec<crate::api::direct_mft::DirectoryProgress>,
+        directories: Vec<crate::api::direct::mft::DirectoryProgress>,
     ) -> Result<(), crate::api::Error> {
-        use crate::api::direct_live::{
+        use crate::api::direct::live::{
             MAX_BATCH_BYTES, MAX_BATCH_ITEMS, MAX_DIRECTORY_UPDATES, encoded_entry_bytes,
         };
         let size =
@@ -81,7 +81,7 @@ impl PendingDirectFollow {
 
     fn apply(
         &mut self,
-        preview: &mut crate::api::direct_preview::DirectPreview,
+        preview: &mut crate::api::direct::preview::DirectPreview,
     ) -> io::Result<bool> {
         let batches = std::mem::take(self);
         if batches.batches.is_empty() {
@@ -118,7 +118,7 @@ struct ExistingDirectPreview {
 struct ExistingDirectPreviewState {
     epoch: u64,
     handle: Option<crate::api::DirectDirectoryHandle>,
-    preview: Option<crate::api::direct_preview::DirectPreview>,
+    preview: Option<crate::api::direct::preview::DirectPreview>,
     pinned: Option<Arc<crate::index::preview::PreviewHandle>>,
 }
 
@@ -222,9 +222,9 @@ impl ExistingDirectPreview {
     }
 }
 
-impl crate::api::direct_snapshot::DirectReadObserver for ExistingDirectPreview {
+impl crate::api::direct::snapshot::DirectReadObserver for ExistingDirectPreview {
     fn begin(&self, handle: &crate::api::DirectDirectoryHandle) -> Result<(), crate::api::Error> {
-        let preview = crate::api::direct_preview::DirectPreview::new_at(
+        let preview = crate::api::direct::preview::DirectPreview::new_at(
             handle.path.clone(),
             handle.path.clone(),
             handle.id,
@@ -243,7 +243,7 @@ impl crate::api::direct_snapshot::DirectReadObserver for ExistingDirectPreview {
     }
 
     fn page(&self, entries: &[crate::index::IndexedEntry]) -> Result<(), crate::api::Error> {
-        use crate::api::direct_live::{MAX_BATCH_BYTES, encoded_entry_bytes};
+        use crate::api::direct::live::{MAX_BATCH_BYTES, encoded_entry_bytes};
         let mut state = self
             .state
             .lock()
@@ -376,10 +376,10 @@ async fn forward_direct_live<S>(
     invalid: Arc<AtomicBool>,
 ) where
     S: futures_util::Stream<
-            Item = Result<crate::api::direct_live::DirectLiveEvent, crate::api::Error>,
+            Item = Result<crate::api::direct::live::DirectLiveEvent, crate::api::Error>,
         >,
 {
-    use crate::api::{Error, direct_live::DirectLiveEvent};
+    use crate::api::{Error, direct::live::DirectLiveEvent};
     use futures_util::StreamExt;
     futures_util::pin_mut!(events);
     let mut finished = false;
@@ -419,9 +419,9 @@ async fn forward_direct_live<S>(
                 Some(Ok(DirectLiveEvent::Batch { entries, directories, .. })) => {
                     let target = if finish_pending { &mut after_finish } else { &mut pending };
                     if target.push(entries, directories).is_err()
-                        || pending.entries.saturating_add(after_finish.entries) > crate::api::direct_live::MAX_BATCH_ITEMS
-                        || pending.directories.saturating_add(after_finish.directories) > crate::api::direct_live::MAX_DIRECTORY_UPDATES
-                        || pending.bytes.saturating_add(after_finish.bytes) > crate::api::direct_live::MAX_BATCH_BYTES
+                        || pending.entries.saturating_add(after_finish.entries) > crate::api::direct::live::MAX_BATCH_ITEMS
+                        || pending.directories.saturating_add(after_finish.directories) > crate::api::direct::live::MAX_DIRECTORY_UPDATES
+                        || pending.bytes.saturating_add(after_finish.bytes) > crate::api::direct::live::MAX_BATCH_BYTES
                     {
                         invalid.store(true, Ordering::Release);
                         return;
@@ -1322,7 +1322,7 @@ impl LocalScanFeed {
                         let progress = totals_progress.clone();
                         let observer = partial_totals.as_ref().expect("local totals observer").clone();
                         Some(tokio::spawn(async move {
-                            crate::api::direct_snapshot::visit_existing_observed(&reader, &scope, progress.as_ref(), observer.as_ref()).await
+                            crate::api::direct::snapshot::visit_existing_observed(&reader, &scope, progress.as_ref(), observer.as_ref()).await
                         }))
                     } else { None });
                     let mut final_totals_pending = false;
@@ -1379,7 +1379,7 @@ impl LocalScanFeed {
                                 // aggregate. Clear any previously shown lower bounds
                                 // immediately, even if the next batch is not due yet.
                                 if let Some(partial) = &partial_totals {
-                                    crate::api::direct_snapshot::DirectReadObserver::invalidate(partial.as_ref());
+                                    crate::api::direct::snapshot::DirectReadObserver::invalidate(partial.as_ref());
                                     let page = updates.borrow().snapshot.clone();
                                     if page_published_for.is_some() && let Some(page) = page {
                                         let cleared = clear_direct_aggregate(&page)?;
@@ -1770,7 +1770,7 @@ impl LocalScanFeed {
                 let task_observer = observer.clone();
                 let task_tracker = tracker.clone();
                 let mut task = DirectTotalsTask(Some(tokio::spawn(async move {
-                    crate::api::direct_snapshot::visit_existing_observed(&reader, &scope, task_tracker.as_ref(), task_observer.as_ref()).await
+                    crate::api::direct::snapshot::visit_existing_observed(&reader, &scope, task_tracker.as_ref(), task_observer.as_ref()).await
                 })));
                 let mut epoch = observer.epoch();
                 let mut displayed = None;
@@ -1939,7 +1939,7 @@ impl LocalScanFeed {
         client: crate::api::Client,
         requested: PathBuf,
     ) -> io::Result<Self> {
-        use crate::api::direct_live::DirectLiveEvent;
+        use crate::api::direct::live::DirectLiveEvent;
         let placeholder = Self::placeholder(&requested)?;
         let initial = LocalScanView {
             snapshot: Some(placeholder.clone()),
@@ -1987,13 +1987,13 @@ impl LocalScanFeed {
                         }
                     }
                 };
-                if stream.continuity() == crate::api::direct_mft::DirectContinuity::Unknown {
+                if stream.continuity() == crate::api::direct::mft::DirectContinuity::Unknown {
                     return Err("direct MFT continuity is unavailable".into());
                 }
                 state.problem = None;
                 updates.send_replace(state.clone());
                 let instance = stream.instance().to_owned();
-                let mut preview = crate::api::direct_preview::DirectPreview::new(root.clone(), scope)?;
+                let mut preview = crate::api::direct::preview::DirectPreview::new(root.clone(), scope)?;
                 let mut next = Instant::now();
                 loop {
                     let event = tokio::select! {
@@ -3338,7 +3338,7 @@ mod tests {
     #[test]
     fn direct_follow_batches_wait_for_publication_and_are_bounded() {
         use super::*;
-        use crate::api::direct_mft::{LinkIdentity, ObservedLink};
+        use crate::api::direct::mft::{LinkIdentity, ObservedLink};
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         let path = root.join("file");
@@ -3371,7 +3371,7 @@ mod tests {
             .into_provisional_indexed()
         };
         let mut preview =
-            crate::api::direct_preview::DirectPreview::new(root.clone(), root.clone()).unwrap();
+            crate::api::direct::preview::DirectPreview::new(root.clone(), root.clone()).unwrap();
         preview.ingest(&[entry(0)], &[]).unwrap();
         preview.publish().unwrap();
         let mut pending = PendingDirectFollow::default();
@@ -3407,14 +3407,14 @@ mod tests {
         let progress = preview.pinned().unwrap().unwrap();
         assert_eq!((progress.files_found, progress.files_sized), (1, 1));
         assert!(!pending.apply(&mut preview).unwrap());
-        let too_many = vec![entry(1); crate::api::direct_live::MAX_BATCH_ITEMS + 1];
+        let too_many = vec![entry(1); crate::api::direct::live::MAX_BATCH_ITEMS + 1];
         assert!(matches!(
             pending.push(too_many, Vec::new()),
             Err(crate::api::Error::DirectResnapshot)
         ));
         assert!(pending.batches.is_empty());
 
-        use crate::api::direct_snapshot::DirectReadObserver;
+        use crate::api::direct::snapshot::DirectReadObserver;
         let observer = ExistingDirectPreview::default();
         observer
             .begin(&crate::api::DirectDirectoryHandle {
@@ -3422,7 +3422,7 @@ mod tests {
                 path: root.clone(),
                 instance: "test".into(),
                 id: EntryId(1),
-                continuity: crate::api::direct_mft::DirectContinuity::Observed,
+                continuity: crate::api::direct::mft::DirectContinuity::Observed,
             })
             .unwrap();
         observer.page(&[entry(0)]).unwrap();
@@ -3467,7 +3467,7 @@ mod tests {
             .unwrap()
             .directory
             .entry;
-        let matching = crate::api::direct_mft::DirectoryProgress {
+        let matching = crate::api::direct::mft::DirectoryProgress {
             id: EntryId(1),
             descendants: root_entry.descendants,
             subtree_bytes: root_entry.subtree_bytes,
@@ -3477,7 +3477,7 @@ mod tests {
         pending
             .push(
                 Vec::new(),
-                vec![crate::api::direct_mft::DirectoryProgress {
+                vec![crate::api::direct::mft::DirectoryProgress {
                     id: EntryId(1),
                     descendants: Counts::default(),
                     subtree_bytes: ByteSizes {
@@ -3523,8 +3523,8 @@ mod tests {
         use super::*;
         use crate::api::{
             Error,
-            direct_live::DirectLiveEvent,
-            direct_mft::{LinkIdentity, ObservedLink},
+            direct::live::DirectLiveEvent,
+            direct::mft::{LinkIdentity, ObservedLink},
         };
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::tungstenite::Message;
@@ -3617,7 +3617,7 @@ mod tests {
             path: root,
             instance: "a".repeat(32),
             id: EntryId(1),
-            continuity: crate::api::direct_mft::DirectContinuity::Observed,
+            continuity: crate::api::direct::mft::DirectContinuity::Observed,
         };
         let client = crate::api::Client::new("http://127.0.0.1:8118", None, None).unwrap();
         let mut source =
@@ -3705,7 +3705,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_live_finish_and_disconnect_do_not_bypass_batch_interval() {
-        use crate::api::{Error, direct_live::DirectLiveEvent};
+        use crate::api::{Error, direct::live::DirectLiveEvent};
         let events = futures_util::stream::unfold(0_u8, |step| async move {
             if step == 1 {
                 tokio::time::sleep(Duration::from_millis(550)).await;
@@ -3714,7 +3714,7 @@ mod tests {
                 0 | 1 | 3 => Ok(DirectLiveEvent::Batch {
                     sequence: u64::from(step) + 1,
                     entries: Vec::new(),
-                    directories: vec![crate::api::direct_mft::DirectoryProgress {
+                    directories: vec![crate::api::direct::mft::DirectoryProgress {
                         id: EntryId(u64::from(step) + 1),
                         descendants: Counts::default(),
                         subtree_bytes: ByteSizes {
@@ -3764,7 +3764,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn direct_live_drains_when_input_is_continuously_ready() {
         use super::*;
-        use crate::api::{Error, direct_live::DirectLiveEvent};
+        use crate::api::{Error, direct::live::DirectLiveEvent};
 
         // Every poll is ready, including after the timer is due. The short
         // delay lets the timer expire before the bounded directory queue fills.
@@ -3774,7 +3774,7 @@ mod tests {
                 Ok(DirectLiveEvent::Batch {
                     sequence,
                     entries: Vec::new(),
-                    directories: vec![crate::api::direct_mft::DirectoryProgress {
+                    directories: vec![crate::api::direct::mft::DirectoryProgress {
                         id: EntryId(1),
                         descendants: Counts::default(),
                         subtree_bytes: ByteSizes {
@@ -3812,12 +3812,12 @@ mod tests {
     #[tokio::test]
     async fn direct_live_errors_and_overflow_bypass_a_full_queue() {
         use super::*;
-        use crate::api::{Error, direct_live::DirectLiveEvent};
+        use crate::api::{Error, direct::live::DirectLiveEvent};
 
         let batch = || DirectLiveEvent::Batch {
             sequence: 1,
             entries: Vec::new(),
-            directories: vec![crate::api::direct_mft::DirectoryProgress {
+            directories: vec![crate::api::direct::mft::DirectoryProgress {
                 id: EntryId(1),
                 descendants: Counts::default(),
                 subtree_bytes: ByteSizes {
@@ -3896,8 +3896,8 @@ mod tests {
     async fn direct_refresh_previews_only_new_stream_and_recovers_after_invalidation() {
         use crate::api::{
             self,
-            direct_mft::{DirectQuery, DirectoryProgress, LinkIdentity, ObservedLink, QueryPage},
-            direct_supervisor::{DirectSupervisor, DirectSupervisorStatus},
+            direct::mft::{DirectQuery, DirectoryProgress, LinkIdentity, ObservedLink, QueryPage},
+            direct::supervisor::{DirectSupervisor, DirectSupervisorStatus},
         };
         use std::sync::atomic::AtomicUsize;
         struct NoRoots;
@@ -4052,8 +4052,8 @@ mod tests {
                 let root = root.clone();
                 let invalid = invalid.clone();
                 let follow = follow.clone();
-                let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
-                    api::direct_mft::serve_direct_requests(
+                let (sender, worker) = api::direct::mft::spawn_direct_worker(2, move |requests| {
+                    api::direct::mft::serve_direct_requests(
                         &mut FreshSource {
                             root,
                             generation,
@@ -4158,8 +4158,8 @@ mod tests {
                 let root = root.clone();
                 let invalid = invalid.clone();
                 let follow = follow.clone();
-                let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
-                    api::direct_mft::serve_direct_requests(
+                let (sender, worker) = api::direct::mft::spawn_direct_worker(2, move |requests| {
+                    api::direct::mft::serve_direct_requests(
                         &mut FreshSource {
                             root,
                             generation: 1,
@@ -4314,7 +4314,7 @@ mod tests {
 
     #[test]
     fn retried_direct_read_clears_published_totals_without_waiting_for_a_batch() {
-        use crate::api::{direct_mft::DirectContinuity, direct_snapshot::DirectReadObserver};
+        use crate::api::{direct::mft::DirectContinuity, direct::snapshot::DirectReadObserver};
         let root = std::env::temp_dir();
         let handle = crate::api::DirectDirectoryHandle {
             root: root.clone(),
@@ -4530,7 +4530,7 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         drop(paged);
-        let (direct, pending) = api::direct_mft::direct_request_channel(2).unwrap();
+        let (direct, pending) = api::direct::mft::direct_request_channel(2).unwrap();
         let instance = api.attach_direct(root.clone(), direct).unwrap();
         let feed =
             LocalScanFeed::start_direct(api::Client::in_process(api.clone()), scope.clone(), true)
@@ -4617,7 +4617,7 @@ mod tests {
     fn direct_feed_navigates_and_cancels_an_inflight_child_read() {
         use crate::api::{
             self,
-            direct_mft::{DirectQuery, DirectoryProgress, LinkIdentity, ObservedLink, QueryPage},
+            direct::mft::{DirectQuery, DirectoryProgress, LinkIdentity, ObservedLink, QueryPage},
         };
         use std::sync::atomic::AtomicUsize;
         struct NoRoots {
@@ -4919,8 +4919,8 @@ mod tests {
         let worker_follow_size = follow_size.clone();
         let worker_follow_summary = follow_summary.clone();
         let worker_valid = valid.clone();
-        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, move |requests| {
-            api::direct_mft::serve_direct_requests(
+        let (sender, worker) = api::direct::mft::spawn_direct_worker(2, move |requests| {
+            api::direct::mft::serve_direct_requests(
                 &mut Fake {
                     root: worker_root,
                     block: worker_block,
@@ -4978,7 +4978,7 @@ mod tests {
         let visitor = super::super::direct_totals::DirectReadTotals::new(&handle);
         let tracker = LoadingTracker::new(LoadingKind::LocalMftDirectory);
         runtime
-            .block_on(crate::api::direct_snapshot::visit_existing_observed(
+            .block_on(crate::api::direct::snapshot::visit_existing_observed(
                 &visitor_client,
                 &root,
                 &tracker,
@@ -5143,7 +5143,7 @@ mod tests {
         block.store(true, Ordering::Release);
         entered.store(false, Ordering::Release);
         runtime.block_on(async {
-            let mut read = Box::pin(crate::api::direct_snapshot::visit_existing_observed(
+            let mut read = Box::pin(crate::api::direct::snapshot::visit_existing_observed(
                 &visitor_client, &root, &tracker, &visitor,
             ));
             tokio::select! {
@@ -5237,7 +5237,7 @@ mod tests {
         let settled =
             super::super::direct_totals::DirectReadTotals::with_hardlink_settlement(&handle);
         runtime
-            .block_on(crate::api::direct_snapshot::visit_existing_observed(
+            .block_on(crate::api::direct::snapshot::visit_existing_observed(
                 &visitor_client,
                 &root,
                 &tracker,
@@ -5348,7 +5348,7 @@ mod tests {
                 .next()
                 .is_some()
         );
-        crate::api::direct_snapshot::DirectReadObserver::invalidate(&settled);
+        crate::api::direct::snapshot::DirectReadObserver::invalidate(&settled);
         assert!(
             std::fs::read_dir(local_stage.path())
                 .unwrap()

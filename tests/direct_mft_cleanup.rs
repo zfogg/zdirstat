@@ -1,7 +1,7 @@
 use std::{cell::Cell, io, ops::ControlFlow, path::Path, rc::Rc, time::SystemTime};
 
 use zdirstat::{
-    api::direct_mft::{
+    api::direct::mft::{
         Checkpoint, DirectContinuity, DirectoryNode, DirectorySource, FencedMft, IdentityCache,
         LinkIdentity, MemoryFrontier, MetadataSource, QuerySession, SourcePage, Traversal,
     },

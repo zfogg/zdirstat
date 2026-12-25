@@ -423,7 +423,7 @@ pub struct DirectMftPageSource {
     page_limit: u32,
     ancestors: Vec<crate::snapshot::Entry>,
     current: crate::snapshot::Entry,
-    current_progress: Option<super::direct_mft::DirectoryProgress>,
+    current_progress: Option<super::direct::mft::DirectoryProgress>,
     next_materialize: Option<tokio::time::Instant>,
     failed: Option<DirectSourceFailure>,
 }
@@ -539,7 +539,7 @@ impl DirectMftPageSource {
         &mut self,
         batches: std::collections::VecDeque<(
             Vec<crate::index::IndexedEntry>,
-            Vec<super::direct_mft::DirectoryProgress>,
+            Vec<super::direct::mft::DirectoryProgress>,
         )>,
     ) -> Result<Option<Snapshot>, Error> {
         use crate::snapshot::{Bytes, Coverage, EntryKind};
@@ -581,7 +581,7 @@ impl DirectMftPageSource {
             }
             let mut entries = std::collections::BTreeMap::<_, crate::index::IndexedEntry>::new();
             let mut directories =
-                std::collections::BTreeMap::<_, super::direct_mft::DirectoryProgress>::new();
+                std::collections::BTreeMap::<_, super::direct::mft::DirectoryProgress>::new();
             let mut sizes = std::collections::HashMap::new();
             let mut totals = [0_u128; 2];
             for entry in self.accumulated.entries.values() {
@@ -712,7 +712,7 @@ impl DirectMftPageSource {
     pub async fn apply_live(
         &mut self,
         entries: Vec<crate::index::IndexedEntry>,
-        directories: Vec<super::direct_mft::DirectoryProgress>,
+        directories: Vec<super::direct::mft::DirectoryProgress>,
     ) -> Result<Option<Snapshot>, Error> {
         if self.failed.is_some() {
             return Err(Error::Protocol(
@@ -1313,7 +1313,7 @@ fn direct_page_snapshot(
 mod direct_page_tests {
     use super::*;
     use crate::{
-        api::direct_mft::{LinkIdentity, ObservedLink},
+        api::direct::mft::{LinkIdentity, ObservedLink},
         scan::Observation,
         snapshot::{ByteSizes, Bytes, Coverage, EntryId, EntryKind},
     };
@@ -1603,7 +1603,7 @@ mod direct_page_tests {
         let client = Client::new("http://127.0.0.1:8118", None, None).unwrap();
         let mut source =
             DirectMftPageSource::new_bounded(client, handle, 4, 10, 1_000_000).unwrap();
-        let progress = super::super::direct_mft::DirectoryProgress {
+        let progress = super::super::direct::mft::DirectoryProgress {
             id: current.entry.id,
             descendants: crate::snapshot::Counts {
                 files: 7,
@@ -1693,7 +1693,7 @@ mod direct_page_tests {
             Err(Error::DirectResnapshot)
         ));
 
-        let invalid_progress = super::super::direct_mft::DirectoryProgress {
+        let invalid_progress = super::super::direct::mft::DirectoryProgress {
             id: EntryId(1),
             descendants: crate::snapshot::Counts::default(),
             subtree_bytes: ByteSizes {
@@ -1701,7 +1701,7 @@ mod direct_page_tests {
                 allocated: Bytes::Unknown,
             },
         };
-        let valid_progress = super::super::direct_mft::DirectoryProgress {
+        let valid_progress = super::super::direct::mft::DirectoryProgress {
             subtree_bytes: ByteSizes {
                 apparent: Bytes::Partial(1),
                 allocated: Bytes::Unknown,
@@ -1746,7 +1746,7 @@ mod direct_page_tests {
             .apply_live(vec![unverified_directory.clone()], Vec::new())
             .await
             .unwrap();
-        let unverified_progress = super::super::direct_mft::DirectoryProgress {
+        let unverified_progress = super::super::direct::mft::DirectoryProgress {
             id: unverified_directory.entry.id,
             descendants: crate::snapshot::Counts {
                 files: 1,
@@ -1771,7 +1771,7 @@ mod direct_page_tests {
             .apply_live(vec![unverified_directory.clone()], Vec::new())
             .await
             .unwrap();
-        let newer_progress = super::super::direct_mft::DirectoryProgress {
+        let newer_progress = super::super::direct::mft::DirectoryProgress {
             subtree_bytes: ByteSizes {
                 apparent: Bytes::Partial(5),
                 allocated: Bytes::Partial(5),
@@ -1796,7 +1796,7 @@ mod direct_page_tests {
             .apply_live(vec![child_directory.clone()], Vec::new())
             .await
             .unwrap();
-        let old = super::super::direct_mft::DirectoryProgress {
+        let old = super::super::direct::mft::DirectoryProgress {
             id: child_directory.entry.id,
             descendants: crate::snapshot::Counts {
                 files: 3,
@@ -2006,12 +2006,12 @@ mod direct_page_tests {
             directories: 0,
         };
         let updates = vec![
-            super::super::direct_mft::DirectoryProgress {
+            super::super::direct::mft::DirectoryProgress {
                 id: EntryId(1),
                 descendants: counts,
                 subtree_bytes: totals,
             },
-            super::super::direct_mft::DirectoryProgress {
+            super::super::direct::mft::DirectoryProgress {
                 id: EntryId(2),
                 descendants: counts,
                 subtree_bytes: totals,
@@ -2081,7 +2081,7 @@ mod direct_page_tests {
 
     #[tokio::test]
     async fn fetching_pages_continues_before_the_next_render_deadline() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -2163,8 +2163,8 @@ mod direct_page_tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let worker_calls = calls.clone();
         let worker_root = root.clone();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(
                 &mut Pages {
                     root: worker_root,
                     calls: worker_calls,

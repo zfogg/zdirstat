@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use super::{Client, DirectDirectoryPager, Error, direct_live::DirectLiveEvent};
+use crate::api::{Client, DirectDirectoryPager, Error, direct::live::DirectLiveEvent};
 use crate::{
     flow::{InputFlowThrottle, TimedGate},
     loading::{LoadingKind, LoadingProgress, LoadingReporter},
@@ -47,8 +47,8 @@ impl PendingUpdates {
             entries: HashMap::new(),
             paths: HashMap::new(),
             bytes: 0,
-            max_entries: super::direct_live::MAX_BATCH_ITEMS,
-            max_bytes: super::direct_live::MAX_BATCH_BYTES,
+            max_entries: super::live::MAX_BATCH_ITEMS,
+            max_bytes: super::live::MAX_BATCH_BYTES,
         }
     }
 
@@ -67,7 +67,7 @@ impl PendingUpdates {
             {
                 return Err(Error::DirectResnapshot);
             }
-            let size = super::direct_live::encoded_entry_bytes(std::slice::from_ref(&indexed))
+            let size = super::live::encoded_entry_bytes(std::slice::from_ref(&indexed))
                 .map_err(|_| Error::DirectResnapshot)?;
             let previous = self.entries.get(&entry.id);
             if let Some((old, _)) = previous {
@@ -320,7 +320,7 @@ pub async fn load_existing_with_preview(
     progress: &dyn LoadingReporter,
     publish: &mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>,
 ) -> Result<Snapshot, Error> {
-    let observer = super::direct_preview::ReadPreview::default();
+    let observer = super::preview::ReadPreview::default();
     let mut gate = TimedGate::new(Duration::from_millis(500), Instant::now());
     for number in 0..SNAPSHOT_ATTEMPTS {
         let result = load_mode(
@@ -357,10 +357,10 @@ pub async fn load_existing_with_preview(
 /// An attempt can be restarted, so consumers must discard their previous
 /// provisional state on both `begin` and `invalidate`.
 pub(crate) trait DirectReadObserver: Send + Sync {
-    fn begin(&self, handle: &super::DirectDirectoryHandle) -> Result<(), Error>;
+    fn begin(&self, handle: &crate::api::DirectDirectoryHandle) -> Result<(), Error>;
     fn attach_stage(
         &self,
-        _stage: Arc<Mutex<super::direct_traversal_stage::DirectTraversalStage>>,
+        _stage: Arc<Mutex<super::traversal_stage::DirectTraversalStage>>,
     ) -> Result<(), Error> {
         Ok(())
     }
@@ -441,12 +441,10 @@ async fn visit_existing_attempt(
     .await?;
     observer.begin(&handle)?;
     let stage = match client.direct_stage_directory() {
-        Some(directory) => super::direct_traversal_stage::DirectTraversalStage::new(
-            handle.id,
-            &handle.path,
-            directory,
-        )?,
-        None => super::direct_traversal_stage::DirectTraversalStage::new_memory(
+        Some(directory) => {
+            super::traversal_stage::DirectTraversalStage::new(handle.id, &handle.path, directory)?
+        }
+        None => super::traversal_stage::DirectTraversalStage::new_memory(
             handle.id,
             &handle.path,
             MAX_REMOTE_STAGE_BYTES,
@@ -550,10 +548,10 @@ where
 pub(crate) async fn wait_for_directory<F, Fut>(
     mut resolve: F,
     progress: &dyn LoadingReporter,
-) -> Result<super::DirectDirectoryHandle, Error>
+) -> Result<crate::api::DirectDirectoryHandle, Error>
 where
     F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<Option<super::DirectDirectoryHandle>, Error>>,
+    Fut: std::future::Future<Output = Result<Option<crate::api::DirectDirectoryHandle>, Error>>,
 {
     let handle = loop {
         check_loading_cancelled(progress)?;
@@ -584,7 +582,7 @@ where
 }
 
 type PreviewSink<'a> = (
-    &'a super::direct_preview::ReadPreview,
+    &'a super::preview::ReadPreview,
     &'a mut dyn FnMut(Option<Snapshot>) -> std::ops::ControlFlow<()>,
     &'a mut TimedGate,
 );
@@ -789,7 +787,7 @@ fn materialize(
     mut entries: Vec<Entry>,
     parents: Vec<usize>,
     started: SystemTime,
-    continuity: super::direct_mft::DirectContinuity,
+    continuity: super::mft::DirectContinuity,
     cancel: &AtomicBool,
 ) -> Result<Snapshot, Error> {
     check_cancelled(cancel)?;
@@ -868,7 +866,7 @@ fn materialize(
         }
     }
     let now = SystemTime::now();
-    let issues = if continuity == super::direct_mft::DirectContinuity::Fenced {
+    let issues = if continuity == super::mft::DirectContinuity::Fenced {
         Vec::new()
     } else {
         vec![crate::snapshot::ScanIssue {
@@ -1247,12 +1245,12 @@ mod tests {
             fn finish(&self) {}
         }
         let root = std::env::temp_dir().join("direct-loading");
-        let handle = super::super::DirectDirectoryHandle {
+        let handle = crate::api::DirectDirectoryHandle {
             root: root.clone(),
             path: root,
             instance: "0123456789abcdef0123456789abcdef".into(),
             id: EntryId(1),
-            continuity: super::super::direct_mft::DirectContinuity::Observed,
+            continuity: super::super::mft::DirectContinuity::Observed,
         };
         let mut attempts = 0;
         let reporter = Reporter::default();
@@ -1356,7 +1354,7 @@ mod tests {
                             let _ = started.send(());
                         }
                         std::future::pending::<
-                            Result<Option<super::super::DirectDirectoryHandle>, Error>,
+                            Result<Option<crate::api::DirectDirectoryHandle>, Error>,
                         >()
                         .await
                     }
@@ -1380,7 +1378,7 @@ mod tests {
         use crate::loading::LoadingTracker;
         struct Observer(AtomicBool);
         impl DirectReadObserver for Observer {
-            fn begin(&self, _: &super::super::DirectDirectoryHandle) -> Result<(), Error> {
+            fn begin(&self, _: &crate::api::DirectDirectoryHandle) -> Result<(), Error> {
                 panic!("cancelled visit began")
             }
             fn page(&self, _: &[crate::index::IndexedEntry]) -> Result<(), Error> {
@@ -1436,7 +1434,7 @@ mod tests {
     }
 
     fn live_file(root: &Path, size: u64, observed: u64) -> crate::index::IndexedEntry {
-        use crate::api::direct_mft::{LinkIdentity, ObservedLink};
+        use crate::api::direct::mft::{LinkIdentity, ObservedLink};
         ObservedLink {
             id: 2,
             parent_id: 1,
@@ -1507,7 +1505,7 @@ mod tests {
             entries,
             vec![usize::MAX, 0],
             SystemTime::now(),
-            super::super::direct_mft::DirectContinuity::Observed,
+            super::super::mft::DirectContinuity::Observed,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -1645,7 +1643,7 @@ mod tests {
             ],
             vec![usize::MAX, 0, 1, 1],
             SystemTime::now(),
-            super::super::direct_mft::DirectContinuity::Observed,
+            super::super::mft::DirectContinuity::Observed,
             &AtomicBool::new(false),
         )
         .unwrap();
@@ -1688,7 +1686,7 @@ mod tests {
                 ],
                 vec![usize::MAX, 2, 0],
                 SystemTime::now(),
-                super::super::direct_mft::DirectContinuity::Fenced,
+                super::super::mft::DirectContinuity::Fenced,
                 &AtomicBool::new(false),
             )
             .is_err()
@@ -1708,7 +1706,7 @@ mod tests {
                 ],
                 vec![usize::MAX, 0],
                 SystemTime::now(),
-                super::super::direct_mft::DirectContinuity::Fenced,
+                super::super::mft::DirectContinuity::Fenced,
                 &AtomicBool::new(false),
             )
             .is_err()
@@ -1750,7 +1748,7 @@ mod tests {
                     entries.clone(),
                     parents,
                     SystemTime::now(),
-                    super::super::direct_mft::DirectContinuity::Observed,
+                    super::super::mft::DirectContinuity::Observed,
                     &AtomicBool::new(false),
                 ),
                 Err(Error::DirectResnapshot)

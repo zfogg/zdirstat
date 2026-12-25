@@ -6,7 +6,7 @@ use std::{
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::{sync::Arc, time::Duration};
 
-use super::{Api, Client, direct_supervisor::DirectCandidate};
+use super::{Api, Client, direct::supervisor::DirectCandidate};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use super::{Refresh, RefreshReply};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
@@ -102,7 +102,7 @@ impl LocalDirectMftSource {
         let result = runtime.block_on(async {
             match preview.as_deref_mut() {
                 Some(preview) => {
-                    super::direct_snapshot::load_existing_with_preview(
+                    super::direct::snapshot::load_existing_with_preview(
                         &client,
                         direct.root(),
                         &reporter,
@@ -111,7 +111,7 @@ impl LocalDirectMftSource {
                     .await
                 }
                 None => {
-                    super::direct_snapshot::load_existing(&client, direct.root(), &reporter).await
+                    super::direct::snapshot::load_existing(&client, direct.root(), &reporter).await
                 }
             }
         });
@@ -200,7 +200,7 @@ impl LocalDirectMft {
     /// The worker's actual startup failure, when it has already exited.
     pub fn failure(&mut self) -> Option<String> {
         match self.candidate.state() {
-            super::direct_supervisor::DirectCandidateState::Failed { message } => Some(message),
+            super::direct::supervisor::DirectCandidateState::Failed { message } => Some(message),
             _ => None,
         }
     }

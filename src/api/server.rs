@@ -89,7 +89,7 @@ struct Shared {
     index: Index,
     direct: Mutex<BTreeMap<PathBuf, DirectBackend>>,
     backend_owners: Mutex<BackendOwners>,
-    direct_restarts: Mutex<BTreeMap<String, super::direct_mft::DirectRestartStatus>>,
+    direct_restarts: Mutex<BTreeMap<String, super::direct::mft::DirectRestartStatus>>,
     refresh: Arc<dyn Refresh>,
     published: watch::Sender<Revision>,
     progress: watch::Sender<BTreeMap<PathBuf, Arc<Progress>>>,
@@ -118,9 +118,9 @@ struct Shared {
 #[derive(Clone)]
 struct DirectBackend {
     instance: String,
-    sender: super::direct_mft::DirectRequestSender,
-    live: Arc<Mutex<Option<super::direct_live::DirectLiveHub>>>,
-    restarter: Option<Arc<dyn super::direct_supervisor::RestartSource>>,
+    sender: super::direct::mft::DirectRequestSender,
+    live: Arc<Mutex<Option<super::direct::live::DirectLiveHub>>>,
+    restarter: Option<Arc<dyn super::direct::supervisor::RestartSource>>,
     reservation: Arc<Mutex<Option<DirectStreamReservation>>>,
     background: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -322,7 +322,7 @@ impl Api {
     pub fn attach_direct(
         &self,
         root: PathBuf,
-        sender: super::direct_mft::DirectRequestSender,
+        sender: super::direct::mft::DirectRequestSender,
     ) -> io::Result<String> {
         self.attach_direct_owned(root, sender, None)
     }
@@ -332,7 +332,7 @@ impl Api {
     pub fn attach_managed_direct(
         &self,
         root: PathBuf,
-        sender: super::direct_mft::DirectRequestSender,
+        sender: super::direct::mft::DirectRequestSender,
         token: &ManagedBackendToken,
     ) -> io::Result<String> {
         self.attach_direct_owned(root, sender, Some(token))
@@ -341,11 +341,11 @@ impl Api {
     fn attach_direct_owned(
         &self,
         root: PathBuf,
-        sender: super::direct_mft::DirectRequestSender,
+        sender: super::direct::mft::DirectRequestSender,
         token: Option<&ManagedBackendToken>,
     ) -> io::Result<String> {
         if !root.is_absolute()
-            || root.as_os_str().len() > super::direct_mft::MAX_DIRECT_ROOT_BYTES
+            || root.as_os_str().len() > super::direct::mft::MAX_DIRECT_ROOT_BYTES
             || root
                 .components()
                 .any(|part| matches!(part, std::path::Component::ParentDir))
@@ -397,7 +397,7 @@ impl Api {
                 "direct MFT root already registered",
             ));
         }
-        if roots.len() >= super::direct_mft::MAX_DIRECT_ROOTS {
+        if roots.len() >= super::direct::mft::MAX_DIRECT_ROOTS {
             return Err(io::Error::other("direct MFT root limit reached"));
         }
         if token.is_none() {
@@ -501,7 +501,7 @@ impl Api {
                 instance.to_owned(),
                 identity.clone(),
             );
-            let (mut hub, first, start) = super::direct_live::DirectLiveHub::start_paused_observed(
+            let (mut hub, first, start) = super::direct::live::DirectLiveHub::start_paused_observed(
                 backend.sender.clone(),
                 identity,
                 Some(observer),
@@ -628,7 +628,7 @@ impl Api {
         &self,
         root: &std::path::Path,
         expected: &str,
-        sender: super::direct_mft::DirectRequestSender,
+        sender: super::direct::mft::DirectRequestSender,
     ) -> io::Result<String> {
         let instance = direct_instance()?;
         if instance == expected {
@@ -719,7 +719,7 @@ impl Api {
         &self,
         root: &std::path::Path,
         instance: &str,
-        restarter: Arc<dyn super::direct_supervisor::RestartSource>,
+        restarter: Arc<dyn super::direct::supervisor::RestartSource>,
     ) -> io::Result<()> {
         let mut roots = self
             .inner
@@ -743,7 +743,7 @@ impl Api {
         &self,
         root: &std::path::Path,
         instance: &str,
-        sender: &super::direct_mft::DirectRequestSender,
+        sender: &super::direct::mft::DirectRequestSender,
     ) -> bool {
         self.inner.direct.lock().is_ok_and(|roots| {
             roots
@@ -1139,7 +1139,7 @@ impl Api {
             instance.to_owned(),
             identity.clone(),
         );
-        let (mut hub, receiver, start) = super::direct_live::DirectLiveHub::start_paused_observed(
+        let (mut hub, receiver, start) = super::direct::live::DirectLiveHub::start_paused_observed(
             backend.sender.clone(),
             identity,
             Some(observer),
@@ -1160,7 +1160,7 @@ impl Api {
         root: &std::path::Path,
         instance: &str,
     ) -> io::Result<()> {
-        use super::direct_live::DirectLiveEvent;
+        use super::direct::live::DirectLiveEvent;
         let mut terminal = {
             let roots = self
                 .inner
@@ -1224,7 +1224,7 @@ impl Api {
             .map_err(|_| io::Error::other("direct MFT live state unavailable"))?;
         Ok(live
             .as_ref()
-            .is_some_and(super::direct_live::DirectLiveHub::initial_finished))
+            .is_some_and(super::direct::live::DirectLiveHub::initial_finished))
     }
 
     /// A remote indexer may resend an older per-root status when another root
@@ -2846,12 +2846,12 @@ async fn type_members(
 
 async fn direct_roots(
     State(api): State<Api>,
-) -> Result<Json<Vec<super::direct_mft::DirectRoot>>, Failure> {
+) -> Result<Json<Vec<super::direct::mft::DirectRoot>>, Failure> {
     let roots = api.inner.direct.lock().map_err(|_| Failure::Internal)?;
     Ok(Json(
         roots
             .iter()
-            .map(|(root, backend)| super::direct_mft::DirectRoot {
+            .map(|(root, backend)| super::direct::mft::DirectRoot {
                 root: root.clone(),
                 instance: backend.instance.clone(),
                 provisional: true,
@@ -2863,9 +2863,9 @@ async fn direct_roots(
 
 async fn direct_restart(
     State(api): State<Api>,
-    request: Result<Json<super::direct_mft::DirectVerifyRequest>, JsonRejection>,
-) -> Result<(StatusCode, Json<super::direct_mft::DirectRestartTicket>), Failure> {
-    use super::direct_mft::{DirectRestartState, DirectRestartStatus, DirectRestartTicket};
+    request: Result<Json<super::direct::mft::DirectVerifyRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<super::direct::mft::DirectRestartTicket>), Failure> {
+    use super::direct::mft::{DirectRestartState, DirectRestartStatus, DirectRestartTicket};
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
     if request.instance.len() != 32
         || !request
@@ -3003,8 +3003,8 @@ async fn direct_restart(
 
 async fn direct_restart_status(
     State(api): State<Api>,
-    request: Result<Json<super::direct_mft::DirectRestartTicket>, JsonRejection>,
-) -> Result<Json<super::direct_mft::DirectRestartStatus>, Failure> {
+    request: Result<Json<super::direct::mft::DirectRestartTicket>, JsonRejection>,
+) -> Result<Json<super::direct::mft::DirectRestartStatus>, Failure> {
     let Json(ticket) = request.map_err(|_| Failure::BadRequest)?;
     if ticket.id.len() != 32 || !ticket.id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(Failure::BadRequest);
@@ -3021,8 +3021,8 @@ async fn direct_restart_status(
 
 async fn direct_verify(
     State(api): State<Api>,
-    request: Result<Json<super::direct_mft::DirectVerifyRequest>, JsonRejection>,
-) -> Result<Json<super::direct_mft::DirectVerifyReply>, Failure> {
+    request: Result<Json<super::direct::mft::DirectVerifyRequest>, JsonRejection>,
+) -> Result<Json<super::direct::mft::DirectVerifyReply>, Failure> {
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
     if request.instance.len() != 32
         || !request
@@ -3065,15 +3065,15 @@ async fn direct_verify(
     if !current {
         return Err(Failure::Changed);
     }
-    Ok(Json(super::direct_mft::DirectVerifyReply {
+    Ok(Json(super::direct::mft::DirectVerifyReply {
         instance: backend.instance,
     }))
 }
 
 async fn direct_directory_page(
     State(api): State<Api>,
-    request: Result<Json<super::direct_mft::DirectDirectoryRequest>, JsonRejection>,
-) -> Result<Json<super::direct_mft::DirectDirectoryReply>, Failure> {
+    request: Result<Json<super::direct::mft::DirectDirectoryRequest>, JsonRejection>,
+) -> Result<Json<super::direct::mft::DirectDirectoryReply>, Failure> {
     let Json(request) = request.map_err(|_| Failure::BadRequest)?;
     if !(1..=MAX_QUERY_PAGE).contains(&request.limit)
         || (request.instance.is_none() && (request.directory.is_some() || request.cursor.is_some()))
@@ -3122,7 +3122,7 @@ async fn direct_directory_page(
     if !current {
         return Err(Failure::Changed);
     }
-    Ok(Json(super::direct_mft::DirectDirectoryReply {
+    Ok(Json(super::direct::mft::DirectDirectoryReply {
         instance: backend.instance,
         provisional: true,
         page,
@@ -4030,8 +4030,8 @@ fn direct_live_observer(
     root: PathBuf,
     instance: String,
     identity: Arc<()>,
-) -> Arc<dyn Fn(&super::direct_live::DirectLiveEvent) + Send + Sync> {
-    use super::direct_live::DirectLiveEvent;
+) -> Arc<dyn Fn(&super::direct::live::DirectLiveEvent) + Send + Sync> {
+    use super::direct::live::DirectLiveEvent;
     use std::sync::atomic::AtomicU64;
     let observed = AtomicU64::new(0);
     let finished = std::sync::atomic::AtomicBool::new(false);
@@ -4108,14 +4108,14 @@ fn direct_live_observer(
 }
 
 async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamError> {
-    use super::direct_live::{DirectLiveEvent, DirectLiveHub};
+    use super::direct::live::{DirectLiveEvent, DirectLiveHub};
     use tokio::sync::broadcast::error::RecvError;
 
     // The native path codec preserves non-UTF-8 names and avoids embedding a
     // potentially sensitive root in the WebSocket URL or request logs.
     let request = match timeout(REQUEST_TIMEOUT, socket.recv()).await {
         Ok(Some(Ok(Message::Text(text)))) => {
-            match serde_json::from_str::<super::direct_mft::DirectStreamRequest>(&text) {
+            match serde_json::from_str::<super::direct::mft::DirectStreamRequest>(&text) {
                 Ok(request) => request,
                 Err(_) => return send(&mut socket, Message::Close(None)).await,
             }
@@ -4299,10 +4299,10 @@ async fn direct_stream(mut socket: WebSocket, api: Api) -> Result<(), StreamErro
 // matching broadcast event. Drain the subscriber's already-queued batches
 // first; otherwise a late subscriber can receive Finished before a batch.
 fn direct_initial_events(
-    receiver: &mut tokio::sync::broadcast::Receiver<Arc<super::direct_live::DirectLiveEvent>>,
-    status: Option<Arc<super::direct_live::DirectLiveEvent>>,
-) -> Result<std::collections::VecDeque<Arc<super::direct_live::DirectLiveEvent>>, ()> {
-    use super::direct_live::DirectLiveEvent;
+    receiver: &mut tokio::sync::broadcast::Receiver<Arc<super::direct::live::DirectLiveEvent>>,
+    status: Option<Arc<super::direct::live::DirectLiveEvent>>,
+) -> Result<std::collections::VecDeque<Arc<super::direct::live::DirectLiveEvent>>, ()> {
+    use super::direct::live::DirectLiveEvent;
     use tokio::sync::broadcast::error::TryRecvError;
     let mut pending = std::collections::VecDeque::new();
     let Some(finished) =
@@ -4473,12 +4473,12 @@ struct CommitFrame(Vec<u8>);
 /// with a partial frame.
 fn encode_direct_frame(
     instance: &str,
-    event: &super::direct_live::DirectLiveEvent,
+    event: &super::direct::live::DirectLiveEvent,
 ) -> serde_json::Result<Option<String>> {
     #[derive(serde::Serialize)]
     struct DirectFrame<'a> {
         instance: &'a str,
-        event: &'a super::direct_live::DirectLiveEvent,
+        event: &'a super::direct::live::DirectLiveEvent,
     }
     let mut frame = CommitFrame(Vec::new());
     match serde_json::to_writer(&mut frame, &DirectFrame { instance, event }) {
@@ -5313,7 +5313,7 @@ mod tests {
 
     #[test]
     fn direct_frame_encoding_preserves_wire_format_and_rejects_oversize() {
-        use super::super::direct_live::DirectLiveEvent;
+        use super::super::direct::live::DirectLiveEvent;
         let event = DirectLiveEvent::Finished { sequence: 42 };
         let actual = encode_direct_frame("instance", &event).unwrap().unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&actual).unwrap();
@@ -5330,7 +5330,7 @@ mod tests {
 
     #[test]
     fn direct_late_join_places_completion_before_later_batches() {
-        use super::super::direct_live::DirectLiveEvent;
+        use super::super::direct::live::DirectLiveEvent;
         let (sender, mut receiver) = tokio::sync::broadcast::channel(4);
         sender
             .send(Arc::new(DirectLiveEvent::Batch {
@@ -5353,7 +5353,7 @@ mod tests {
 
     #[test]
     fn direct_late_join_drains_batches_before_finished_and_rejects_lag() {
-        use super::super::direct_live::DirectLiveEvent;
+        use super::super::direct::live::DirectLiveEvent;
         let (sender, mut receiver) = tokio::sync::broadcast::channel(2);
         sender
             .send(Arc::new(DirectLiveEvent::Batch {
@@ -5427,7 +5427,7 @@ mod tests {
             );
             assert_eq!(values[&other].message, None);
         }
-        let (sender, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let (sender, _requests) = super::super::direct::mft::direct_request_channel(1).unwrap();
         assert_eq!(
             api.attach_direct(root.clone(), sender).unwrap_err().kind(),
             io::ErrorKind::WouldBlock
@@ -5464,12 +5464,13 @@ mod tests {
             .is_err()
         );
         assert!(!called.get());
-        let (stale, _stale_requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let (stale, _stale_requests) =
+            super::super::direct::mft::direct_request_channel(1).unwrap();
         assert!(
             api.attach_managed_direct(root.clone(), stale, &old)
                 .is_err()
         );
-        let (sender, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let (sender, _requests) = super::super::direct::mft::direct_request_channel(1).unwrap();
         let instance = api
             .attach_managed_direct(root.clone(), sender, &current)
             .unwrap();
@@ -5502,10 +5503,11 @@ mod tests {
             Arc::new(NoRoots),
         )
         .unwrap();
-        let (first, _first_requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let (first, _first_requests) =
+            super::super::direct::mft::direct_request_channel(1).unwrap();
         api.attach_direct(root, first).unwrap();
         let (second, _second_requests) =
-            super::super::direct_mft::direct_request_channel(1).unwrap();
+            super::super::direct::mft::direct_request_channel(1).unwrap();
         assert_eq!(
             api.attach_direct(alias, second).unwrap_err().kind(),
             io::ErrorKind::AlreadyExists
@@ -5623,13 +5625,13 @@ mod tests {
             Arc::new(NoRoots),
         )
         .unwrap();
-        let (first, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let (first, _requests) = super::super::direct::mft::direct_request_channel(1).unwrap();
         let first_id = api.attach_direct(root.clone(), first).unwrap();
         let pending = api.reserve_bridge_direct(&root, &first_id).unwrap();
         assert!(api.reserve_bridge_direct(&root, &first_id).is_err());
         drop(pending);
         let mut pending = api.reserve_bridge_direct(&root, &first_id).unwrap();
-        let (second, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let (second, _requests) = super::super::direct::mft::direct_request_channel(1).unwrap();
         let second_id = api.replace_direct(&root, &first_id, second).unwrap();
         assert!(pending.mark_ready(&first_id).is_err());
         pending.mark_ready(&second_id).unwrap();
@@ -5643,7 +5645,7 @@ mod tests {
 
     #[tokio::test]
     async fn bridge_claim_subscribes_before_reserved_traversal_starts() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::atomic::{AtomicUsize, Ordering},
@@ -5709,13 +5711,13 @@ mod tests {
             Arc::new(NoRoots),
         )
         .unwrap();
-        let (old, _requests) = direct_mft::direct_request_channel(1).unwrap();
+        let (old, _requests) = mft::direct_request_channel(1).unwrap();
         let first = api.attach_direct(root.clone(), old).unwrap();
         let mut reservation = api.reserve_bridge_direct(&root, &first).unwrap();
         let scans = Arc::new(AtomicUsize::new(0));
         let worker_scans = scans.clone();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(
                 &mut Source {
                     scans: worker_scans,
                     sent: false,
@@ -5737,7 +5739,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(
-            matches!(first.as_ref(), super::super::direct_live::DirectLiveEvent::Batch { sequence: 1, directories, .. } if directories.len() == 1)
+            matches!(first.as_ref(), super::super::direct::live::DirectLiveEvent::Batch { sequence: 1, directories, .. } if directories.len() == 1)
         );
         assert!(scans.load(Ordering::Acquire) > 0);
         assert!(api.detach_direct(&root).unwrap());
@@ -5776,7 +5778,7 @@ mod tests {
         let root = temp.path().join("root");
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (sender, _requests) = super::super::direct_mft::direct_request_channel(2).unwrap();
+        let (sender, _requests) = super::super::direct::mft::direct_request_channel(2).unwrap();
         let instance = api.attach_direct(root.clone(), sender).unwrap();
         let advertised = api.bridge_direct_roots().unwrap();
         assert_eq!(advertised.len(), 1);
@@ -5964,13 +5966,13 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
     async fn direct_root_reports_startup_progress_without_waiting_for_pages() {
-        use crate::api::direct_mft::{self, DirectStartupPhase};
+        use crate::api::direct::mft::{self, DirectStartupPhase};
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = mount.join("sample");
         let temp = tempfile::tempdir().unwrap();
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (sender, worker) = direct_mft::spawn_pinned_scoped_mft(
+        let (sender, worker) = direct::mft::spawn_pinned_scoped_mft(
             root.clone(),
             || Err(io::Error::other("checkpoint must not be needed")),
             128,
@@ -6025,7 +6027,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_MOUNT and raw-device permission"]
     async fn direct_loading_reports_progress_and_finishes_when_fixture_is_ready() {
-        use crate::api::direct_mft::{self, Checkpoint};
+        use crate::api::direct::mft::{self, Checkpoint};
         use crate::loading::{LoadingKind, LoadingSource, LoadingTracker};
         let mount = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_MOUNT").unwrap());
         let root = mount.join("sample");
@@ -6038,9 +6040,9 @@ mod tests {
             volume: [2; 16],
             journal: 1,
             generation: 1,
-            continuity: direct_mft::DirectContinuity::Fenced,
+            continuity: direct::mft::DirectContinuity::Fenced,
         };
-        let (sender, worker) = direct_mft::spawn_pinned_scoped_mft(
+        let (sender, worker) = direct::mft::spawn_pinned_scoped_mft(
             root.clone(),
             move || Ok(checkpoint.clone()),
             128,
@@ -6129,7 +6131,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_direct_page_source_requires_a_restart() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use crate::api::source::{DirectMftPageSource, IncrementalDirectorySource};
         use std::ops::ControlFlow;
         struct Blocking;
@@ -6166,8 +6168,8 @@ mod tests {
         let root = temp.path().join("root");
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(&mut Blocking, requests);
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(&mut Blocking, requests);
             Ok(())
         })
         .unwrap();
@@ -6193,7 +6195,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_pager_retries_busy_without_losing_its_cursor_and_can_be_cancelled() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -6245,11 +6247,11 @@ mod tests {
         .unwrap();
         let busy = Arc::new(AtomicBool::new(true));
         let calls = Arc::new(AtomicUsize::new(0));
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, {
+        let (sender, worker) = mft::spawn_direct_worker(2, {
             let busy = busy.clone();
             let calls = calls.clone();
             move |requests| {
-                direct_mft::serve_direct_requests(&mut Source { busy, calls }, requests);
+                mft::serve_direct_requests(&mut Source { busy, calls }, requests);
                 Ok(())
             }
         })
@@ -6283,7 +6285,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_pager_throttles_empty_continuations() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::ops::ControlFlow;
         struct Pending;
         impl DirectQuery for Pending {
@@ -6319,8 +6321,8 @@ mod tests {
         let root = temp.path().join("root");
         let index = Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(&mut Pending, requests);
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(&mut Pending, requests);
             Ok(())
         })
         .unwrap();
@@ -6362,7 +6364,7 @@ mod tests {
             Arc::new(NoRoots),
         )
         .unwrap();
-        let (sender, requests) = super::super::direct_mft::direct_request_channel(2).unwrap();
+        let (sender, requests) = super::super::direct::mft::direct_request_channel(2).unwrap();
         let instance = api.attach_direct(root.clone(), sender.clone()).unwrap();
         api.start_background_direct(&root, &instance).unwrap();
         let weak = api.downgrade();
@@ -6383,7 +6385,7 @@ mod tests {
     }
 
     async fn managed_refresh_continues_after_disconnect(managed_before_claim: bool) {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::{ops::ControlFlow, sync::atomic::AtomicBool};
 
         struct Source {
@@ -6432,7 +6434,7 @@ mod tests {
             Arc::new(NoRoots),
         )
         .unwrap();
-        let (old, _requests) = direct_mft::direct_request_channel(2).unwrap();
+        let (old, _requests) = mft::direct_request_channel(2).unwrap();
         let first = api.attach_direct(root.clone(), old).unwrap();
         let reservation = api
             .inner
@@ -6443,7 +6445,7 @@ mod tests {
             .unwrap()
             .reservation
             .clone();
-        let ticket = direct_mft::DirectRestartTicket { id: "a".repeat(32) };
+        let ticket = mft::DirectRestartTicket { id: "a".repeat(32) };
         *reservation.lock().unwrap() = Some(DirectStreamReservation {
             ticket: ticket.id.clone(),
             bridge: false,
@@ -6455,11 +6457,11 @@ mod tests {
         }
         let entered = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, {
+        let (sender, worker) = mft::spawn_direct_worker(2, {
             let entered = entered.clone();
             let release = release.clone();
             move |requests| {
-                direct_mft::serve_direct_requests(&mut Source { entered, release }, requests);
+                mft::serve_direct_requests(&mut Source { entered, release }, requests);
                 Ok(())
             }
         })
@@ -6529,17 +6531,17 @@ mod tests {
 
     #[tokio::test]
     async fn combined_service_starts_one_background_direct_traversal() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::atomic::{AtomicUsize, Ordering},
         };
         struct Source(Arc<AtomicUsize>, PathBuf);
         fn child(root: &std::path::Path) -> crate::index::IndexedEntry {
-            direct_mft::ObservedLink {
+            mft::ObservedLink {
                 id: 2,
                 parent_id: 1,
-                link: direct_mft::LinkIdentity {
+                link: mft::LinkIdentity {
                     parent: 1,
                     reference: 2,
                     name: "child".into(),
@@ -6610,8 +6612,8 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let source_calls = calls.clone();
         let source_root = root.clone();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(&mut Source(source_calls, source_root), requests);
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(&mut Source(source_calls, source_root), requests);
             Ok(())
         })
         .unwrap();
@@ -6666,7 +6668,7 @@ mod tests {
         let mut feed = api.bridge_direct_feed(&root, &instance).unwrap().unwrap();
         assert!(matches!(
             feed.next().await.unwrap().as_ref(),
-            super::super::direct_live::DirectLiveEvent::Finished { .. }
+            super::super::direct::live::DirectLiveEvent::Finished { .. }
         ));
         let listener = crate::api::ListenerConfig {
             port: 0,
@@ -6688,11 +6690,11 @@ mod tests {
         let mut late = client.subscribe_direct_mft(&root, &instance).await.unwrap();
         assert!(matches!(
             late.recv().await.unwrap(),
-            super::super::direct_live::DirectLiveEvent::Finished { .. }
+            super::super::direct::live::DirectLiveEvent::Finished { .. }
         ));
         let progress =
             crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
-        let snapshot = super::super::direct_snapshot::load_existing(&client, &root, &progress)
+        let snapshot = super::super::direct::snapshot::load_existing(&client, &root, &progress)
             .await
             .unwrap();
         assert!(
@@ -6710,7 +6712,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_directory_requires_the_current_instance_and_configured_root() {
-        use crate::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         use std::ops::ControlFlow;
         struct Fake(
             PathBuf,
@@ -6744,10 +6746,10 @@ mod tests {
                     });
                 }
                 assert_eq!(id, 1);
-                let child = direct_mft::ObservedLink {
+                let child = mft::ObservedLink {
                     id: 2,
                     parent_id: 1,
-                    link: direct_mft::LinkIdentity {
+                    link: mft::LinkIdentity {
                         parent: 1,
                         reference: 2,
                         name: "child".into(),
@@ -6784,10 +6786,10 @@ mod tests {
                 }
                 self.2 = true;
                 Ok(Some(vec![
-                    direct_mft::ObservedLink {
+                    mft::ObservedLink {
                         id: 2,
                         parent_id: 1,
-                        link: direct_mft::LinkIdentity {
+                        link: mft::LinkIdentity {
                             parent: 1,
                             reference: 2,
                             name: "child".into(),
@@ -6828,8 +6830,8 @@ mod tests {
         let worker_valid = valid.clone();
         let scan_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let worker_calls = scan_calls.clone();
-        let (sender, worker) = direct_mft::spawn_direct_worker(2, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (sender, worker) = mft::spawn_direct_worker(2, move |requests| {
+            mft::serve_direct_requests(
                 &mut Fake(worker_root, worker_valid, false, worker_calls),
                 requests,
             );
@@ -6841,7 +6843,7 @@ mod tests {
                 .is_err()
         );
         let instance = api.attach_direct(root.clone(), sender).unwrap();
-        let request = |instance, directory| super::super::direct_mft::DirectDirectoryRequest {
+        let request = |instance, directory| super::super::direct::mft::DirectDirectoryRequest {
             root: root.clone(),
             instance,
             directory,
@@ -6857,7 +6859,7 @@ mod tests {
         let client = crate::api::Client::in_process(api.clone());
         let tracker =
             crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
-        let existing = super::super::direct_snapshot::load_existing(&client, &root, &tracker)
+        let existing = super::super::direct::snapshot::load_existing(&client, &root, &tracker)
             .await
             .unwrap();
         assert_eq!(existing.root().descendants.directories, 1);
@@ -6972,7 +6974,7 @@ mod tests {
             tokio_tungstenite::client_async(format!("ws://{address}/v2/mft/stream"), stream)
                 .await
                 .unwrap();
-        let stale_request = super::super::direct_mft::DirectVerifyRequest {
+        let stale_request = super::super::direct::mft::DirectVerifyRequest {
             root: root.clone(),
             instance: "0".repeat(32),
         };
@@ -6991,7 +6993,7 @@ mod tests {
             tokio_tungstenite::client_async(format!("ws://{address}/v2/mft/stream"), stream)
                 .await
                 .unwrap();
-        let open = super::super::direct_mft::DirectVerifyRequest {
+        let open = super::super::direct::mft::DirectVerifyRequest {
             root: root.clone(),
             instance: instance.clone(),
         };
@@ -7081,7 +7083,7 @@ mod tests {
         api.direct_ready_progress(&root, "old-instance");
         let stale_observer =
             direct_live_observer(api.clone(), root.clone(), instance.clone(), Arc::new(()));
-        stale_observer(&super::super::direct_live::DirectLiveEvent::Invalidated { sequence: 1 });
+        stale_observer(&super::super::direct::live::DirectLiveEvent::Invalidated { sequence: 1 });
         let status = client.status().await.unwrap();
         assert_eq!(
             status
@@ -7093,10 +7095,10 @@ mod tests {
             RefreshPhase::Complete
         );
         let mut direct = client.subscribe_direct_mft(&root, &instance).await.unwrap();
-        assert_eq!(direct.continuity(), direct_mft::DirectContinuity::Unknown);
+        assert_eq!(direct.continuity(), mft::DirectContinuity::Unknown);
         assert!(matches!(
             direct.recv().await.unwrap(),
-            super::super::direct_live::DirectLiveEvent::Finished { .. }
+            super::super::direct::live::DirectLiveEvent::Finished { .. }
         ));
         valid.store(false, std::sync::atomic::Ordering::Release);
         assert!(matches!(
@@ -7152,7 +7154,7 @@ mod tests {
         valid.store(true, std::sync::atomic::Ordering::Release);
         let progress =
             crate::loading::LoadingTracker::new(crate::loading::LoadingKind::RemoteMftDirectory);
-        let snapshot = super::super::direct_snapshot::load(&client, &root, &progress)
+        let snapshot = super::super::direct::snapshot::load(&client, &root, &progress)
             .await
             .unwrap();
         assert_eq!(snapshot.root().coverage, crate::snapshot::Coverage::Partial);

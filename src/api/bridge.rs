@@ -73,18 +73,18 @@ pub trait IndexerControl: Send + Sync + 'static {
 /// A bounded subscription to a single direct-MFT generation. The terminal
 /// watch also serves late subscribers after the initial traversal finished.
 pub struct DirectFeed {
-    events: tokio::sync::broadcast::Receiver<std::sync::Arc<super::direct_live::DirectLiveEvent>>,
+    events: tokio::sync::broadcast::Receiver<std::sync::Arc<super::direct::live::DirectLiveEvent>>,
     terminal:
-        tokio::sync::watch::Receiver<Option<std::sync::Arc<super::direct_live::DirectLiveEvent>>>,
+        tokio::sync::watch::Receiver<Option<std::sync::Arc<super::direct::live::DirectLiveEvent>>>,
     finished: bool,
-    pending: Option<std::sync::Arc<super::direct_live::DirectLiveEvent>>,
+    pending: Option<std::sync::Arc<super::direct::live::DirectLiveEvent>>,
 }
 
 impl DirectFeed {
     fn check_valid(&self) -> io::Result<()> {
         if matches!(
             self.terminal.borrow().as_deref(),
-            Some(super::direct_live::DirectLiveEvent::Invalidated { .. })
+            Some(super::direct::live::DirectLiveEvent::Invalidated { .. })
         ) {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -96,10 +96,10 @@ impl DirectFeed {
     }
     pub(crate) fn new(
         events: tokio::sync::broadcast::Receiver<
-            std::sync::Arc<super::direct_live::DirectLiveEvent>,
+            std::sync::Arc<super::direct::live::DirectLiveEvent>,
         >,
         terminal: tokio::sync::watch::Receiver<
-            Option<std::sync::Arc<super::direct_live::DirectLiveEvent>>,
+            Option<std::sync::Arc<super::direct::live::DirectLiveEvent>>,
         >,
     ) -> Self {
         Self {
@@ -112,8 +112,8 @@ impl DirectFeed {
 
     pub async fn next(
         &mut self,
-    ) -> io::Result<std::sync::Arc<super::direct_live::DirectLiveEvent>> {
-        use super::direct_live::DirectLiveEvent;
+    ) -> io::Result<std::sync::Arc<super::direct::live::DirectLiveEvent>> {
+        use super::direct::live::DirectLiveEvent;
         use tokio::sync::broadcast::error::TryRecvError;
         loop {
             if matches!(
@@ -221,7 +221,7 @@ impl DirectFeed {
 struct SharedDirectCursor {
     feed: DirectFeed,
     entries: std::collections::VecDeque<crate::index::IndexedEntry>,
-    directories: std::collections::VecDeque<super::direct_mft::DirectoryProgress>,
+    directories: std::collections::VecDeque<super::direct::mft::DirectoryProgress>,
     finished: bool,
 }
 
@@ -236,7 +236,7 @@ impl SharedDirectCursor {
     }
 
     async fn scan(&mut self, limit: usize) -> io::Result<Option<Vec<crate::index::IndexedEntry>>> {
-        use super::direct_live::DirectLiveEvent;
+        use super::direct::live::DirectLiveEvent;
         self.feed.check_valid()?;
         if !(1..=1024).contains(&limit) {
             return Err(io::Error::new(
@@ -265,8 +265,8 @@ impl SharedDirectCursor {
                         directories,
                         ..
                     } => {
-                        if entries.len() > super::direct_live::MAX_BATCH_ITEMS
-                            || directories.len() > super::direct_live::MAX_DIRECTORY_UPDATES
+                        if entries.len() > super::direct::live::MAX_BATCH_ITEMS
+                            || directories.len() > super::direct::live::MAX_DIRECTORY_UPDATES
                         {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -296,7 +296,7 @@ impl SharedDirectCursor {
         ))
     }
 
-    fn updates(&mut self, limit: usize) -> io::Result<Vec<super::direct_mft::DirectoryProgress>> {
+    fn updates(&mut self, limit: usize) -> io::Result<Vec<super::direct::mft::DirectoryProgress>> {
         self.feed.check_valid()?;
         if !(1..=1024).contains(&limit) {
             return Err(io::Error::new(
@@ -317,7 +317,7 @@ impl SharedDirectCursor {
 #[derive(Clone)]
 pub struct DirectSource {
     pub instance: String,
-    pub sender: super::direct_mft::DirectRequestSender,
+    pub sender: super::direct::mft::DirectRequestSender,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,7 +326,7 @@ pub struct DirectAnnouncement {
     #[serde(with = "crate::api::codec::path")]
     pub root: std::path::PathBuf,
     pub instance: String,
-    pub startup: super::direct_mft::DirectStartupStatus,
+    pub startup: super::direct::mft::DirectStartupStatus,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -359,13 +359,13 @@ pub enum DirectOperation {
 pub enum DirectResult {
     Verified,
     Page {
-        page: super::direct_mft::QueryPage,
+        page: super::direct::mft::QueryPage,
     },
     Scan {
         entries: Option<Vec<crate::index::IndexedEntry>>,
     },
     Updates {
-        directories: Vec<super::direct_mft::DirectoryProgress>,
+        directories: Vec<super::direct::mft::DirectoryProgress>,
     },
     Lookup {
         observation: WireObservation,
@@ -1041,7 +1041,7 @@ pub async fn read_frame_async<T: DeserializeOwned>(
 }
 
 async fn execute_direct(
-    sender: super::direct_mft::DirectRequestSender,
+    sender: super::direct::mft::DirectRequestSender,
     operation: DirectOperation,
 ) -> io::Result<DirectResult> {
     sender.verify().await?;
@@ -1073,7 +1073,7 @@ async fn execute_direct(
 }
 
 async fn execute_shared_direct(
-    sender: super::direct_mft::DirectRequestSender,
+    sender: super::direct::mft::DirectRequestSender,
     operation: DirectOperation,
     feed: std::sync::Arc<tokio::sync::Mutex<SharedDirectCursor>>,
 ) -> io::Result<DirectResult> {
@@ -1262,7 +1262,7 @@ where
                             direct_only = true;
                             let configured = control.roots();
                             let roots = control.direct_roots();
-                            if roots.len() > super::direct_mft::MAX_DIRECT_ROOTS
+                            if roots.len() > super::direct::mft::MAX_DIRECT_ROOTS
                                 || roots.iter().any(|root| !configured.contains(&root.root)
                                     || root.instance.len() != 32
                                     || !root.instance.bytes().all(|byte| byte.is_ascii_hexdigit()))
@@ -1276,7 +1276,7 @@ where
                             let claim = if control.roots().contains(&root.root)
                                 && source.as_ref().is_some_and(|source| source.instance == source_instance
                                     && source.sender.startup_status().restart_admissible()
-                                    && source.sender.startup_status().continuity != super::direct_mft::DirectContinuity::Unknown)
+                                    && source.sender.startup_status().continuity != super::direct::mft::DirectContinuity::Unknown)
                             { leases.claim(owner, &root.root, &source_instance) }
                             else { Err(io::Error::new(io::ErrorKind::NotFound, "direct source unavailable")) };
                             let (token, error) = match claim { Ok(token) => (Some(token), None), Err(error) => (None, Some(error.to_string())) };
@@ -1286,7 +1286,7 @@ where
                             let allowed = control.roots().contains(&root.root)
                                 && control.direct_source(&root.root).is_some_and(|source| source.instance == source_instance
                                     && source.sender.startup_status().restart_admissible()
-                                    && source.sender.startup_status().continuity != super::direct_mft::DirectContinuity::Unknown);
+                                    && source.sender.startup_status().continuity != super::direct::mft::DirectContinuity::Unknown);
                             let recovery = if allowed { leases.recover(owner, &root.root, &source_instance) }
                                 else { Err(io::Error::new(io::ErrorKind::NotFound, "direct source unavailable")) };
                             let (token, error) = match recovery { Ok(token) => (Some(token), None), Err(error) => (None, Some(error.to_string())) };
@@ -1609,7 +1609,7 @@ mod tests {
             }
         }
         let api = super::super::Api::new(index, Arc::new(NoRoots)).unwrap();
-        let (sender, _requests) = super::super::direct_mft::direct_request_channel(1).unwrap();
+        let (sender, _requests) = super::super::direct::mft::direct_request_channel(1).unwrap();
         sender.mark_test_observed();
         let instance = api.attach_direct(root.clone(), sender).unwrap();
         let control = Arc::new(Control {
@@ -1673,8 +1673,8 @@ mod tests {
     #[tokio::test]
     async fn shared_feed_scan_uses_lease_across_request_connections() {
         use crate::api::{
-            direct_live::DirectLiveEvent,
-            direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage},
+            direct::live::DirectLiveEvent,
+            direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage},
         };
         use std::{
             ops::ControlFlow,
@@ -1753,8 +1753,8 @@ mod tests {
         let root = dunce::canonicalize(temp.path()).unwrap();
         let scans = Arc::new(AtomicUsize::new(0));
         let source_scans = scans.clone();
-        let (sender, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(&mut Source(source_scans), requests);
+        let (sender, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(&mut Source(source_scans), requests);
             Ok(())
         })
         .unwrap();
@@ -1884,7 +1884,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_requests_are_bounded_and_fenced_to_the_source() {
-        use crate::api::direct_mft::{DirectQuery, DirectoryProgress, QueryPage};
+        use crate::api::direct::mft::{DirectQuery, DirectoryProgress, QueryPage};
         use std::{
             ops::ControlFlow,
             sync::{
@@ -1983,14 +1983,14 @@ mod tests {
         let entered = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
         let release = Arc::new(AtomicBool::new(false));
-        let (sender, worker) = crate::api::direct_mft::spawn_direct_worker(2, {
+        let (sender, worker) = crate::api::direct::mft::spawn_direct_worker(2, {
             let root = root.clone();
             let valid = valid.clone();
             let entered = entered.clone();
             let cancelled = cancelled.clone();
             let release = release.clone();
             move |requests| {
-                crate::api::direct_mft::serve_direct_requests(
+                crate::api::direct::mft::serve_direct_requests(
                     &mut Source {
                         root,
                         valid,
@@ -2234,7 +2234,7 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let root = dunce::canonicalize(temp.path()).unwrap();
-        let (sender, _receiver) = crate::api::direct_mft::direct_request_channel(2).unwrap();
+        let (sender, _receiver) = crate::api::direct::mft::direct_request_channel(2).unwrap();
         sender.mark_test_observed();
         let control = std::sync::Arc::new(Control {
             root: root.clone(),
@@ -2693,7 +2693,7 @@ mod tests {
 
     #[tokio::test]
     async fn late_direct_feed_sends_completion_before_later_batches() {
-        use crate::api::direct_live::DirectLiveEvent;
+        use crate::api::direct::live::DirectLiveEvent;
         use std::sync::Arc;
         let (events, receiver) = tokio::sync::broadcast::channel(4);
         let (terminal, terminal_receiver) = tokio::sync::watch::channel(None);
@@ -2718,7 +2718,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_feed_reports_lag_and_late_completion() {
-        use crate::api::direct_live::DirectLiveEvent;
+        use crate::api::direct::live::DirectLiveEvent;
         use std::sync::Arc;
         let (events, receiver) = tokio::sync::broadcast::channel(2);
         let (terminal, terminal_receiver) = tokio::sync::watch::channel(None);
@@ -2754,8 +2754,8 @@ mod tests {
     async fn shared_direct_cursor_splits_entries_before_directory_updates() {
         use crate::{
             api::{
-                direct_live::DirectLiveEvent,
-                direct_mft::{DirectoryProgress, LinkIdentity, ObservedLink},
+                direct::live::DirectLiveEvent,
+                direct::mft::{DirectoryProgress, LinkIdentity, ObservedLink},
             },
             snapshot::{ByteSizes, Bytes, Counts, EntryId, EntryKind},
         };

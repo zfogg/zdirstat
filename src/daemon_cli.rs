@@ -510,7 +510,7 @@ impl DirectRecovery {
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 async fn drain_direct_for_fallback(
-    supervisor: api::direct_supervisor::DirectSupervisor,
+    supervisor: api::direct::supervisor::DirectSupervisor,
     root: &Path,
     api: &Api,
     stop: &mut tokio::sync::watch::Receiver<bool>,
@@ -546,7 +546,7 @@ async fn drain_direct_for_fallback(
     reason = "supervisor, ownership, shutdown and reconciliation controls are independent"
 )]
 async fn monitor_managed_direct(
-    supervisor: api::direct_supervisor::DirectSupervisor,
+    supervisor: api::direct::supervisor::DirectSupervisor,
     root: &Path,
     api: &Api,
     stop: &mut tokio::sync::watch::Receiver<bool>,
@@ -575,7 +575,7 @@ async fn monitor_managed_direct(
     reason = "the injected start operation is independent of supervisor controls"
 )]
 async fn monitor_managed_direct_with_start(
-    supervisor: api::direct_supervisor::DirectSupervisor,
+    supervisor: api::direct::supervisor::DirectSupervisor,
     root: &Path,
     api: &Api,
     stop: &mut tokio::sync::watch::Receiver<bool>,
@@ -585,7 +585,7 @@ async fn monitor_managed_direct_with_start(
     token: Option<&api::ManagedBackendToken>,
     start_background: impl Fn(&Api, &Path, &str) -> io::Result<bool>,
 ) -> Option<String> {
-    use api::direct_supervisor::DirectSupervisorStatus;
+    use api::direct::supervisor::DirectSupervisorStatus;
     let report = |progress| {
         if let Some(token) = token {
             api.managed_progress(token, progress);
@@ -790,10 +790,10 @@ async fn retire_legacy_for_direct(
     walk: &RefreshHandle,
     root: PathBuf,
     expected: zdirstat::index::Revision,
-    sender: &api::direct_mft::DirectRequestSender,
+    sender: &api::direct::mft::DirectRequestSender,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<(), String> {
-    if sender.startup_status().continuity != api::direct_mft::DirectContinuity::Fenced {
+    if sender.startup_status().continuity != api::direct::mft::DirectContinuity::Fenced {
         return Err("direct MFT continuity is not established".into());
     }
     if !sender.migration_metadata_complete() {
@@ -804,7 +804,7 @@ async fn retire_legacy_for_direct(
         .map_err(|error| error.to_string())?;
     let fenced = sender.clone();
     let source_guard: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-        fenced.startup_status().continuity != api::direct_mft::DirectContinuity::Fenced
+        fenced.startup_status().continuity != api::direct::mft::DirectContinuity::Fenced
             || !fenced.migration_metadata_complete()
             || observed()
     });
@@ -816,7 +816,7 @@ async fn retire_legacy_verified(
     walk: &RefreshHandle,
     root: PathBuf,
     expected: zdirstat::index::Revision,
-    sender: &api::direct_mft::DirectRequestSender,
+    sender: &api::direct::mft::DirectRequestSender,
     stop: &mut tokio::sync::watch::Receiver<bool>,
     source_guard: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> Result<(), String> {
@@ -910,7 +910,7 @@ async fn retire_after_direct_traversal(
             };
             if completed.is_ok() {
                 if source.sender.startup_status().continuity
-                    != api::direct_mft::DirectContinuity::Fenced
+                    != api::direct::mft::DirectContinuity::Fenced
                 {
                     eprintln!(
                         "zdirstat: retaining legacy index because direct MFT continuity is not established"
@@ -1009,7 +1009,7 @@ fn fallback_to_walk(
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 async fn stop_direct_candidate(
-    candidate: &mut api::direct_supervisor::DirectCandidate,
+    candidate: &mut api::direct::supervisor::DirectCandidate,
     stop: &mut tokio::sync::watch::Receiver<bool>,
 ) -> bool {
     if *stop.borrow() {
@@ -1029,7 +1029,7 @@ async fn stop_direct_candidate(
 pub(super) async fn classify_managed_root(
     root: PathBuf,
     token: api::ManagedBackendToken,
-    #[cfg(windows)] selected: Option<api::direct_supervisor::SelectedDirectRoot>,
+    #[cfg(windows)] selected: Option<api::direct::supervisor::SelectedDirectRoot>,
     legacy: Option<(PathBuf, zdirstat::index::Revision)>,
     api: Api,
     walk: RefreshHandle,
@@ -1040,7 +1040,7 @@ pub(super) async fn classify_managed_root(
     reconcile_interval: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) {
-    use api::direct_supervisor::{DirectCandidate, DirectCandidateState};
+    use api::direct::supervisor::{DirectCandidate, DirectCandidateState};
     let fallback_stop = stop.clone();
     let fallback = |message: String| {
         fallback_to_walk(
@@ -1266,8 +1266,8 @@ pub(super) async fn classify_managed_root(
 #[cfg(windows)]
 pub(super) fn select_configured_root(
     root: &std::path::Path,
-    selections: &[Option<api::direct_supervisor::SelectedDirectRoot>],
-) -> Option<api::direct_supervisor::SelectedDirectRoot> {
+    selections: &[Option<api::direct::supervisor::SelectedDirectRoot>],
+) -> Option<api::direct::supervisor::SelectedDirectRoot> {
     if selections.iter().any(Option::is_none) {
         return None;
     }
@@ -1341,7 +1341,7 @@ async fn serve(
         .map(|root| {
             settings
                 .ntfs_mft
-                .then(|| api::direct_supervisor::SelectedDirectRoot::capture(root).ok())
+                .then(|| api::direct::supervisor::SelectedDirectRoot::capture(root).ok())
                 .flatten()
         })
         .collect();
@@ -1833,14 +1833,17 @@ mod tests {
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api = zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk))).unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));
-        let supervisor =
-            zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+        let supervisor = zdirstat::api::direct::supervisor::DirectSupervisor::start(
+            api.clone(),
+            root.clone(),
+            {
                 let attempts = attempts.clone();
                 move || {
                     attempts.fetch_add(1, Ordering::AcqRel);
                     Err(io::Error::other("device unavailable"))
                 }
-            });
+            },
+        );
         let (_stop, mut stopped) = tokio::sync::watch::channel(false);
         let message = tokio::time::timeout(
             Duration::from_secs(2),
@@ -1887,7 +1890,7 @@ mod tests {
         };
         use zdirstat::api::{
             self,
-            direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
+            direct::mft::{DirectQuery, DirectoryProgress, QueryPage},
         };
         struct Source;
         impl DirectQuery for Source {
@@ -1932,14 +1935,14 @@ mod tests {
         let entered = Arc::new(std::sync::Mutex::new(Some(entered)));
         let exited = Arc::new(AtomicBool::new(false));
         let supervisor =
-            api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+            api::direct::supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
                 let exited = exited.clone();
                 move || {
                     let wait = wait.lock().unwrap().take().unwrap();
                     let entered = entered.lock().unwrap().take().unwrap();
                     let exited = exited.clone();
-                    api::direct_mft::spawn_direct_worker(2, move |requests| {
-                        api::direct_mft::serve_direct_requests(&mut Source, requests);
+                    api::direct::mft::spawn_direct_worker(2, move |requests| {
+                        api::direct::mft::serve_direct_requests(&mut Source, requests);
                         let _ = entered.send(());
                         let _ = wait.recv();
                         exited.store(true, Ordering::Release);
@@ -1951,7 +1954,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             while !matches!(
                 *status.borrow_and_update(),
-                api::direct_supervisor::DirectSupervisorStatus::Ready { .. }
+                api::direct::supervisor::DirectSupervisorStatus::Ready { .. }
             ) {
                 status.changed().await.unwrap();
             }
@@ -2045,7 +2048,7 @@ mod tests {
         use std::{sync::Arc, time::Duration};
         use zdirstat::api::{
             self,
-            direct_supervisor::{DirectSupervisor, DirectSupervisorStatus},
+            direct::supervisor::{DirectSupervisor, DirectSupervisorStatus},
         };
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
@@ -2054,13 +2057,13 @@ mod tests {
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk))).unwrap();
-        let (existing, _requests) = api::direct_mft::direct_request_channel(1).unwrap();
+        let (existing, _requests) = api::direct::mft::direct_request_channel(1).unwrap();
         let instance = api.attach_direct(root.clone(), existing).unwrap();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
         let supervisor = DirectSupervisor::start(api.clone(), root.clone(), move || {
             let wait = wait.lock().unwrap().take().unwrap();
-            api::direct_mft::spawn_direct_worker(1, move |_requests| {
+            api::direct::mft::spawn_direct_worker(1, move |_requests| {
                 let _ = wait.recv();
                 Ok(())
             })
@@ -2120,7 +2123,7 @@ mod tests {
         };
         use zdirstat::api::{
             self,
-            direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
+            direct::mft::{DirectQuery, DirectoryProgress, QueryPage},
         };
 
         struct Source(Arc<AtomicBool>, bool);
@@ -2174,7 +2177,7 @@ mod tests {
             let valid = Arc::new(AtomicBool::new(true));
             let attempts = Arc::new(AtomicUsize::new(0));
             let supervisor =
-                api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+                api::direct::supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
                     let valid = valid.clone();
                     let attempts = attempts.clone();
                     move || {
@@ -2182,8 +2185,8 @@ mod tests {
                             return Err(io::Error::other("device unavailable"));
                         }
                         let valid = valid.clone();
-                        api::direct_mft::spawn_direct_worker(2, move |requests| {
-                            api::direct_mft::serve_direct_requests(
+                        api::direct::mft::spawn_direct_worker(2, move |requests| {
+                            api::direct::mft::serve_direct_requests(
                                 &mut Source(valid, storage_full),
                                 requests,
                             );
@@ -2196,7 +2199,7 @@ mod tests {
                 loop {
                     if matches!(
                         *status.borrow_and_update(),
-                        api::direct_supervisor::DirectSupervisorStatus::Ready { .. }
+                        api::direct::supervisor::DirectSupervisorStatus::Ready { .. }
                     ) {
                         break;
                     }
@@ -2283,7 +2286,7 @@ mod tests {
             },
             time::Duration,
         };
-        use zdirstat::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use zdirstat::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         struct Source {
             scans: Arc<AtomicUsize>,
             finish: Arc<AtomicBool>,
@@ -2340,8 +2343,10 @@ mod tests {
         let starts = Arc::new(AtomicUsize::new(0));
         let finish = Arc::new(AtomicBool::new(false));
         let observed_sizes = Arc::new(Mutex::new(Vec::new()));
-        let supervisor =
-            zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+        let supervisor = zdirstat::api::direct::supervisor::DirectSupervisor::start(
+            api.clone(),
+            root.clone(),
+            {
                 let scans = scans.clone();
                 let starts = starts.clone();
                 let finish = finish.clone();
@@ -2353,8 +2358,8 @@ mod tests {
                     let finish = finish.clone();
                     let file = file.clone();
                     let observed_sizes = observed_sizes.clone();
-                    direct_mft::spawn_direct_worker(2, move |requests| {
-                        direct_mft::serve_direct_requests(
+                    mft::spawn_direct_worker(2, move |requests| {
+                        mft::serve_direct_requests(
                             &mut Source {
                                 scans,
                                 finish,
@@ -2366,7 +2371,8 @@ mod tests {
                         Ok(())
                     })
                 }
-            });
+            },
+        );
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let monitor = tokio::spawn({
             let api = api.clone();
@@ -2457,7 +2463,7 @@ mod tests {
         };
         use zdirstat::api::{
             self,
-            direct_mft::{DirectQuery, DirectRestartState, DirectoryProgress, QueryPage},
+            direct::mft::{DirectQuery, DirectRestartState, DirectoryProgress, QueryPage},
         };
         struct Source {
             root: PathBuf,
@@ -2498,10 +2504,10 @@ mod tests {
                 self.sent = true;
                 self.scans.fetch_add(1, Ordering::AcqRel);
                 Ok(Some(vec![
-                    api::direct_mft::ObservedLink {
+                    api::direct::mft::ObservedLink {
                         id: 2,
                         parent_id: 1,
-                        link: api::direct_mft::LinkIdentity {
+                        link: api::direct::mft::LinkIdentity {
                             parent: 1,
                             reference: 2,
                             name: "fresh".into(),
@@ -2546,7 +2552,7 @@ mod tests {
         }
         let _release_on_drop = ReleaseOnDrop(release.clone());
         let supervisor =
-            api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+            api::direct::supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
                 let root = root.clone();
                 let starts = starts.clone();
                 let scans = scans.clone();
@@ -2556,8 +2562,8 @@ mod tests {
                     let root = root.clone();
                     let scans = scans.clone();
                     let release = release.clone();
-                    api::direct_mft::spawn_direct_worker(2, move |requests| {
-                        api::direct_mft::serve_direct_requests(
+                    api::direct::mft::spawn_direct_worker(2, move |requests| {
+                        api::direct::mft::serve_direct_requests(
                             &mut Source {
                                 root,
                                 sent: false,
@@ -2629,7 +2635,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             stream.recv().await.unwrap(),
-            api::direct_live::DirectLiveEvent::Batch { .. }
+            api::direct::live::DirectLiveEvent::Batch { .. }
         ));
         drop(stream);
         release.store(true, Ordering::Release);
@@ -2713,7 +2719,7 @@ mod tests {
         let api =
             zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
         let (_stop, mut stopped) = tokio::sync::watch::channel(true);
-        let supervisor = zdirstat::api::direct_supervisor::DirectSupervisor::start(
+        let supervisor = zdirstat::api::direct::supervisor::DirectSupervisor::start(
             api.clone(),
             root.clone(),
             || Err(std::io::Error::other("unavailable")),
@@ -2770,7 +2776,7 @@ mod tests {
         let expected = index.read().unwrap().root_revision(&root).unwrap();
         #[cfg(windows)]
         let selected =
-            Some(zdirstat::api::direct_supervisor::SelectedDirectRoot::capture(&root).unwrap());
+            Some(zdirstat::api::direct::supervisor::SelectedDirectRoot::capture(&root).unwrap());
         std::fs::rename(&root, temp.path().join("offline")).unwrap();
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api =
@@ -2810,7 +2816,7 @@ mod tests {
     fn configured_root_selection_rejects_ambiguous_or_missing_identity() {
         let temp = tempfile::tempdir().unwrap();
         let selected =
-            zdirstat::api::direct_supervisor::SelectedDirectRoot::capture(temp.path()).unwrap();
+            zdirstat::api::direct::supervisor::SelectedDirectRoot::capture(temp.path()).unwrap();
         let root = selected.root().to_owned();
         assert!(super::select_configured_root(&root, &[Some(selected.clone())]).is_some());
         assert!(
@@ -2831,7 +2837,7 @@ mod tests {
             },
             time::Duration,
         };
-        use zdirstat::api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage};
+        use zdirstat::api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage};
         struct Source {
             state: Arc<AtomicU8>,
             incomplete: zdirstat::index::IndexedEntry,
@@ -2917,16 +2923,18 @@ mod tests {
         )
         .unwrap();
         let states = Arc::new(Mutex::new(Vec::<Arc<AtomicU8>>::new()));
-        let supervisor =
-            zdirstat::api::direct_supervisor::DirectSupervisor::start(api.clone(), root.clone(), {
+        let supervisor = zdirstat::api::direct::supervisor::DirectSupervisor::start(
+            api.clone(),
+            root.clone(),
+            {
                 let states = states.clone();
                 let incomplete = incomplete.clone();
                 move || {
                     let state = Arc::new(AtomicU8::new(0));
                     states.lock().unwrap().push(state.clone());
                     let incomplete = incomplete.clone();
-                    direct_mft::spawn_direct_worker(2, move |requests| {
-                        direct_mft::serve_direct_requests(
+                    mft::spawn_direct_worker(2, move |requests| {
+                        mft::serve_direct_requests(
                             &mut Source {
                                 state,
                                 incomplete,
@@ -2937,7 +2945,8 @@ mod tests {
                         Ok(())
                     })
                 }
-            });
+            },
+        );
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let monitor = tokio::spawn({
             let mut stopped = stopped.clone();
@@ -3039,7 +3048,7 @@ mod tests {
                 .sender
                 .startup_status()
                 .continuity,
-            zdirstat::api::direct_mft::DirectContinuity::Fenced
+            zdirstat::api::direct::mft::DirectContinuity::Fenced
         );
         assert!(
             index
@@ -3106,7 +3115,7 @@ mod tests {
         use zdirstat::{
             api::{
                 self,
-                direct_mft::{DirectQuery, DirectoryProgress, QueryPage},
+                direct::mft::{DirectQuery, DirectoryProgress, QueryPage},
             },
             index::{IndexedEntry, Revision},
             scan::Observation,
@@ -3182,11 +3191,11 @@ mod tests {
         .unwrap();
         let valid = Arc::new(AtomicBool::new(false));
         let checks = Arc::new(AtomicUsize::new(0));
-        let (sender, worker) = api::direct_mft::spawn_direct_worker(2, {
+        let (sender, worker) = api::direct::mft::spawn_direct_worker(2, {
             let valid = valid.clone();
             let checks = checks.clone();
             move |requests| {
-                api::direct_mft::serve_direct_requests(&mut Source(valid, checks), requests);
+                api::direct::mft::serve_direct_requests(&mut Source(valid, checks), requests);
                 Ok(())
             }
         })

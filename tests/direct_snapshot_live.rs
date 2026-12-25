@@ -12,8 +12,10 @@ use std::{
 use zdirstat::{
     api::{
         Api, Client, ListenerConfig, Refresh, RefreshReply,
-        direct_live::DirectLiveEvent,
-        direct_mft::{self, DirectQuery, DirectoryProgress, LinkIdentity, ObservedLink, QueryPage},
+        direct::live::DirectLiveEvent,
+        direct::mft::{
+            self, DirectQuery, DirectoryProgress, LinkIdentity, ObservedLink, QueryPage,
+        },
     },
     index::{Index, IndexedEntry},
     loading::LoadingReporter,
@@ -235,8 +237,8 @@ async fn cli_server_indexed_renders_direct_pages_without_refresh() {
         root_reads: root_reads.clone(),
         scan_calls: scan_calls.clone(),
     };
-    let (sender, worker) = direct_mft::spawn_direct_worker(8, move |requests| {
-        direct_mft::serve_direct_requests(&mut { source }, requests);
+    let (sender, worker) = mft::spawn_direct_worker(8, move |requests| {
+        mft::serve_direct_requests(&mut { source }, requests);
         Ok(())
     })
     .unwrap();
@@ -349,8 +351,8 @@ async fn text_snapshot_applies_file_update_received_while_loading_pages() {
         root_reads: Arc::new(AtomicUsize::new(0)),
         scan_calls: Arc::new(AtomicUsize::new(0)),
     };
-    let (sender, worker) = direct_mft::spawn_direct_worker(8, move |requests| {
-        direct_mft::serve_direct_requests(&mut { source }, requests);
+    let (sender, worker) = mft::spawn_direct_worker(8, move |requests| {
+        mft::serve_direct_requests(&mut { source }, requests);
         Ok(())
     })
     .unwrap();
@@ -405,7 +407,7 @@ async fn text_snapshot_applies_file_update_received_while_loading_pages() {
     };
     let snapshot = tokio::time::timeout(
         Duration::from_secs(10),
-        zdirstat::api::direct_snapshot::load(&client, &root, &progress),
+        zdirstat::api::direct::snapshot::load(&client, &root, &progress),
     )
     .await
     .unwrap()
@@ -448,8 +450,8 @@ async fn existing_snapshot_retries_inconsistent_pages_without_starting_a_scan() 
         root_reads: root_reads.clone(),
         scan_calls: scan_calls.clone(),
     };
-    let (sender, worker) = direct_mft::spawn_direct_worker(8, move |requests| {
-        direct_mft::serve_direct_requests(&mut { source }, requests);
+    let (sender, worker) = mft::spawn_direct_worker(8, move |requests| {
+        mft::serve_direct_requests(&mut { source }, requests);
         Ok(())
     })
     .unwrap();
@@ -457,7 +459,7 @@ async fn existing_snapshot_retries_inconsistent_pages_without_starting_a_scan() 
     let client = Client::in_process(api.clone());
     let progress =
         zdirstat::loading::LoadingTracker::new(zdirstat::loading::LoadingKind::RemoteIndex);
-    let snapshot = zdirstat::api::direct_snapshot::load_existing(&client, &root, &progress)
+    let snapshot = zdirstat::api::direct::snapshot::load_existing(&client, &root, &progress)
         .await
         .unwrap();
     assert_eq!(snapshot.root().subtree_bytes.apparent, Bytes::Partial(2));
@@ -493,8 +495,8 @@ async fn duplicate_names_across_directory_pages_are_rejected() {
         root_reads: root_reads.clone(),
         scan_calls: scan_calls.clone(),
     };
-    let (sender, worker) = direct_mft::spawn_direct_worker(8, move |requests| {
-        direct_mft::serve_direct_requests(&mut { source }, requests);
+    let (sender, worker) = mft::spawn_direct_worker(8, move |requests| {
+        mft::serve_direct_requests(&mut { source }, requests);
         Ok(())
     })
     .unwrap();
@@ -502,7 +504,7 @@ async fn duplicate_names_across_directory_pages_are_rejected() {
     let client = Client::in_process(api.clone());
     let progress =
         zdirstat::loading::LoadingTracker::new(zdirstat::loading::LoadingKind::RemoteIndex);
-    let result = zdirstat::api::direct_snapshot::load_existing(&client, &root, &progress).await;
+    let result = zdirstat::api::direct::snapshot::load_existing(&client, &root, &progress).await;
     assert!(matches!(
         result,
         Err(zdirstat::api::Error::DirectResnapshot)
@@ -533,8 +535,8 @@ async fn direct_snapshot_accounts_verified_hard_links_once_and_rejects_conflicts
             root_reads: Arc::new(AtomicUsize::new(0)),
             scan_calls: Arc::new(AtomicUsize::new(0)),
         };
-        let (sender, worker) = direct_mft::spawn_direct_worker(8, move |requests| {
-            direct_mft::serve_direct_requests(&mut { source }, requests);
+        let (sender, worker) = mft::spawn_direct_worker(8, move |requests| {
+            mft::serve_direct_requests(&mut { source }, requests);
             Ok(())
         })
         .unwrap();
@@ -542,7 +544,8 @@ async fn direct_snapshot_accounts_verified_hard_links_once_and_rejects_conflicts
         let client = Client::in_process(api.clone());
         let progress =
             zdirstat::loading::LoadingTracker::new(zdirstat::loading::LoadingKind::RemoteIndex);
-        let result = zdirstat::api::direct_snapshot::load_existing(&client, &root, &progress).await;
+        let result =
+            zdirstat::api::direct::snapshot::load_existing(&client, &root, &progress).await;
         if conflict {
             assert!(matches!(
                 result,

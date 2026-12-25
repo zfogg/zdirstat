@@ -3,7 +3,7 @@
 #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
 fn fenced_direct_query_reads_an_immutable_ntfs_fixture() {
     use std::{io, ops::ControlFlow};
-    use zdirstat::api::direct_mft::{Checkpoint, Guarded, Raw, children};
+    use zdirstat::api::direct::mft::{Checkpoint, Guarded, Raw, children};
 
     let image = std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap();
     let volume = ntfs_mft::Volume::from_device_path(image).unwrap();
@@ -19,7 +19,7 @@ fn fenced_direct_query_reads_an_immutable_ntfs_fixture() {
                 volume: [2; 16],
                 journal: 3,
                 generation: 4,
-                continuity: zdirstat::api::direct_mft::DirectContinuity::Fenced,
+                continuity: zdirstat::api::direct::mft::DirectContinuity::Fenced,
             })
         },
         |parent, path: &std::path::Path| {

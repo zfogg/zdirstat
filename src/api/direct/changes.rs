@@ -25,14 +25,14 @@ const MAX_PRIORITY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Bounded hints for ordering a replacement traversal. These are never proof
 /// of completeness and never remove the need to traverse the remaining root.
-pub(super) struct ChangeHints {
-    pub(super) directories: HashSet<PathBuf>,
+pub(in crate::api) struct ChangeHints {
+    pub(in crate::api) directories: HashSet<PathBuf>,
     /// Exact paths reported by the watcher, distinct from priority ancestors.
-    pub(super) paths: HashSet<PathBuf>,
+    pub(in crate::api) paths: HashSet<PathBuf>,
     /// All observed events were single-path content or write-time candidates.
     /// This is a hint only: identity, scope and continuity still need proof;
     /// an empty batch does not establish that no changes occurred.
-    pub(super) file_updates_only: bool,
+    pub(in crate::api) file_updates_only: bool,
 }
 
 impl Default for ChangeHints {
@@ -46,7 +46,7 @@ impl Default for ChangeHints {
 }
 
 impl ChangeHints {
-    pub(super) fn merge(mut self, other: Self) -> Option<Self> {
+    pub(in crate::api) fn merge(mut self, other: Self) -> Option<Self> {
         self.file_updates_only &= other.file_updates_only;
         self.directories.extend(other.directories);
         self.paths.extend(other.paths);
@@ -66,20 +66,20 @@ impl ChangeHints {
 
 /// Both intervals must be complete. A later valid batch cannot repair a lost
 /// earlier interval; callers must use an unprioritized full traversal.
-pub(super) fn merge_complete_batches(
+pub(in crate::api) fn merge_complete_batches(
     earlier: Option<ChangeHints>,
     later: Option<ChangeHints>,
 ) -> Option<ChangeHints> {
     earlier?.merge(later?)
 }
 
-pub(super) struct PendingChanges {
+pub(in crate::api) struct PendingChanges {
     root: PathBuf,
     state: Mutex<Option<(ChangeHints, usize)>>,
 }
 
 impl PendingChanges {
-    pub(super) fn new(root: &Path) -> Self {
+    pub(in crate::api) fn new(root: &Path) -> Self {
         Self {
             root: root.to_owned(),
             state: Mutex::new(Some((ChangeHints::default(), 0))),
@@ -157,7 +157,7 @@ impl PendingChanges {
         }
     }
 
-    pub(super) fn take(&self) -> Option<ChangeHints> {
+    pub(in crate::api) fn take(&self) -> Option<ChangeHints> {
         let pending = self.state.lock().ok()?.take();
         if pending.is_none() {
             eprintln!(
@@ -178,7 +178,7 @@ impl PendingChanges {
 
 /// Best-effort observation that remains alive across worker replacement.
 /// It improves invalidation and ordering but does not prove journal continuity.
-pub(super) struct ContinuousHints {
+pub(in crate::api) struct ContinuousHints {
     #[cfg(windows)]
     _journal: Option<JournalHints>,
     _watch: Mutex<Option<ProvisionalChangeWatch>>,
@@ -188,11 +188,11 @@ pub(super) struct ContinuousHints {
 
 impl ContinuousHints {
     #[cfg(test)]
-    pub(super) fn inject_test_event(&self, event: Event) {
+    pub(in crate::api) fn inject_test_event(&self, event: Event) {
         self.signal.0.record(Ok(event));
     }
 
-    pub(super) fn open(root: &Path) -> io::Result<Self> {
+    pub(in crate::api) fn open(root: &Path) -> io::Result<Self> {
         let pending = Arc::new(PendingChanges::new(root));
         let watch =
             ProvisionalChangeWatch::open_with_change_flag(root, None, Some(pending.clone()))?;
@@ -211,7 +211,7 @@ impl ContinuousHints {
     /// Exercise synthetic event delivery on non-Windows hosts without live OS
     /// watcher startup noise (such as macOS FSEvents reporting tempdir setup).
     #[cfg(all(test, not(windows)))]
-    pub(super) fn open_synthetic_test(root: &Path) -> io::Result<Self> {
+    pub(in crate::api) fn open_synthetic_test(root: &Path) -> io::Result<Self> {
         let pending = Arc::new(PendingChanges::new(root));
         let signal = ProvisionalChangeSignal(Arc::new(State {
             pending: Some(pending.clone()),
@@ -228,7 +228,7 @@ impl ContinuousHints {
     /// volume-wide journal activity invalidating deterministic tests. Journal
     /// delivery and failure handling are tested separately.
     #[cfg(all(test, windows))]
-    pub(super) fn open_notification_test(root: &Path) -> io::Result<Self> {
+    pub(in crate::api) fn open_notification_test(root: &Path) -> io::Result<Self> {
         let pending = Arc::new(PendingChanges::new(root));
         let watch =
             ProvisionalChangeWatch::open_with_change_flag(root, None, Some(pending.clone()))?;
@@ -241,11 +241,11 @@ impl ContinuousHints {
         })
     }
 
-    pub(super) fn signal(&self) -> ProvisionalChangeSignal {
+    pub(in crate::api) fn signal(&self) -> ProvisionalChangeSignal {
         self.signal.clone()
     }
 
-    pub(super) fn drain(&self) -> Option<ChangeHints> {
+    pub(in crate::api) fn drain(&self) -> Option<ChangeHints> {
         if self.signal.generation().is_err() {
             return None;
         }
@@ -255,7 +255,7 @@ impl ContinuousHints {
     /// Fence setup before consuming hints. Notifications arriving during or
     /// after the drain must invalidate the replacement, even if its source
     /// has not finished opening yet.
-    pub(super) fn begin_batch(
+    pub(in crate::api) fn begin_batch(
         &self,
     ) -> io::Result<(ProvisionalChangeSignal, u64, Option<ChangeHints>)> {
         let signal = self.signal();
@@ -556,7 +556,7 @@ impl ProvisionalChangeWatch {
         Self::open_with_change_flag(root, None, None)
     }
 
-    pub(super) fn open_with_change_flag(
+    pub(in crate::api) fn open_with_change_flag(
         root: &Path,
         changed: Option<Arc<AtomicU8>>,
         pending: Option<Arc<PendingChanges>>,

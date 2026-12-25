@@ -171,7 +171,7 @@ pub(super) fn server(
                     .is_some_and(|v| v == "mft")
             {
                 crate::local_input::expand_home(root).ok().and_then(|root| {
-                    api::direct_supervisor::SelectedDirectRoot::capture(&root).ok()
+                    api::direct::supervisor::SelectedDirectRoot::capture(&root).ok()
                 })
             } else {
                 None
@@ -606,7 +606,11 @@ pub(super) fn open(
     {
         tracker.update(zdirstat::loading::LoadingKind::RemoteMftDirectory, 0, None);
         return runtime
-            .block_on(api::direct_snapshot::load(&client, &root, tracker.as_ref()))
+            .block_on(api::direct::snapshot::load(
+                &client,
+                &root,
+                tracker.as_ref(),
+            ))
             .map(|snapshot| (snapshot, None))
             .map_err(|error| existing_direct_error(&client, error));
     }
@@ -781,7 +785,7 @@ pub(super) fn open_existing(
             return runtime()?
                 .block_on(api::source::cancel_remote(
                     tracker.as_ref(),
-                    api::direct_snapshot::load_existing_with_preview(
+                    api::direct::snapshot::load_existing_with_preview(
                         &client,
                         &direct_root,
                         tracker.as_ref(),
@@ -793,7 +797,7 @@ pub(super) fn open_existing(
         return runtime()?
             .block_on(api::source::cancel_remote(
                 tracker.as_ref(),
-                api::direct_snapshot::load_existing(&client, &direct_root, tracker.as_ref()),
+                api::direct::snapshot::load_existing(&client, &direct_root, tracker.as_ref()),
             ))?
             .map_err(|error| existing_direct_error(&client, error));
     }

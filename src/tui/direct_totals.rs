@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    api::{self, direct_snapshot::DirectReadObserver},
+    api::{self, direct::snapshot::DirectReadObserver},
     index::IndexedEntry,
     snapshot::{
         ByteSizes, Bytes, Counts, Coverage, EntryId, EntryKind, IndexedAge, ObjectId, Snapshot,
@@ -55,14 +55,14 @@ struct State {
     access_sequence: u64,
     settling: bool,
     complete: bool,
-    stage: Option<Arc<Mutex<crate::api::direct_traversal_stage::DirectTraversalStage>>>,
+    stage: Option<Arc<Mutex<crate::api::direct::traversal_stage::DirectTraversalStage>>>,
 }
 
 impl State {
     fn project_entry(
         &mut self,
         item: &crate::snapshot::Entry,
-        stage: Option<&Arc<Mutex<crate::api::direct_traversal_stage::DirectTraversalStage>>>,
+        stage: Option<&Arc<Mutex<crate::api::direct::traversal_stage::DirectTraversalStage>>>,
     ) -> Result<(crate::snapshot::Entry, Option<IndexedAge>), api::Error> {
         let mut entry = item.clone();
         let mut age = None;
@@ -281,7 +281,7 @@ impl DirectReadTotals {
         &self,
         handle: &api::DirectDirectoryHandle,
         generation: (u64, u64),
-    ) -> Result<Arc<Mutex<crate::api::direct_traversal_stage::DirectTraversalStage>>, api::Error>
+    ) -> Result<Arc<Mutex<crate::api::direct::traversal_stage::DirectTraversalStage>>, api::Error>
     {
         if handle.instance != self.instance || handle.id != self.root || handle.path != self.path {
             return Err(api::Error::DirectResnapshot);
@@ -519,7 +519,7 @@ impl DirectReadObserver for DirectReadTotals {
 
     fn attach_stage(
         &self,
-        stage: Arc<Mutex<crate::api::direct_traversal_stage::DirectTraversalStage>>,
+        stage: Arc<Mutex<crate::api::direct::traversal_stage::DirectTraversalStage>>,
     ) -> Result<(), api::Error> {
         if self.settle_hardlinks {
             let mut state = self
@@ -632,7 +632,7 @@ impl DirectReadObserver for DirectReadTotals {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::direct_mft::{DirectContinuity, LinkIdentity, ObservedLink};
+    use crate::api::direct::mft::{DirectContinuity, LinkIdentity, ObservedLink};
     use std::time::SystemTime;
 
     fn item(id: u64, parent: u64, kind: EntryKind, links: Option<u64>, size: u64) -> IndexedEntry {
@@ -677,7 +677,7 @@ mod tests {
         totals.begin(&handle).unwrap();
         let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
         let stage = Arc::new(Mutex::new(
-            crate::api::direct_traversal_stage::DirectTraversalStage::new(
+            crate::api::direct::traversal_stage::DirectTraversalStage::new(
                 handle.id,
                 &root,
                 protected.path(),
@@ -789,7 +789,7 @@ mod tests {
             Err(api::Error::DirectResnapshot)
         ));
         let stage = Arc::new(Mutex::new(
-            crate::api::direct_traversal_stage::DirectTraversalStage::new(
+            crate::api::direct::traversal_stage::DirectTraversalStage::new(
                 handle.id,
                 &handle.root,
                 protected.path(),
@@ -829,7 +829,7 @@ mod tests {
     fn directory_totals_survive_cache_eviction_and_updates() {
         let root = std::env::temp_dir();
         let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
-        let stage = crate::api::direct_traversal_stage::DirectTraversalStage::new(
+        let stage = crate::api::direct::traversal_stage::DirectTraversalStage::new(
             EntryId(1),
             &root,
             protected.path(),
@@ -880,7 +880,7 @@ mod tests {
     fn directory_cache_keeps_recent_ancestors_resident() {
         let root = std::env::temp_dir();
         let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
-        let stage = crate::api::direct_traversal_stage::DirectTraversalStage::new(
+        let stage = crate::api::direct::traversal_stage::DirectTraversalStage::new(
             EntryId(1),
             &root,
             protected.path(),
@@ -923,7 +923,7 @@ mod tests {
         totals.begin(&handle).unwrap();
         let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
         let stage = Arc::new(Mutex::new(
-            crate::api::direct_traversal_stage::DirectTraversalStage::new(
+            crate::api::direct::traversal_stage::DirectTraversalStage::new(
                 handle.id,
                 &root,
                 protected.path(),
@@ -1152,7 +1152,7 @@ mod tests {
         )
         .unwrap();
         let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
-        let mut stage = crate::api::direct_traversal_stage::DirectTraversalStage::new(
+        let mut stage = crate::api::direct::traversal_stage::DirectTraversalStage::new(
             EntryId(1),
             &root,
             protected.path(),
@@ -1222,7 +1222,7 @@ mod tests {
         let mut second = item(3, 1, EntryKind::File, Some(2), 8);
         second.entry.object = first.entry.object;
         let protected = crate::index::preview::PreviewDirectory::create(None).unwrap();
-        let mut stage = crate::api::direct_traversal_stage::DirectTraversalStage::new(
+        let mut stage = crate::api::direct::traversal_stage::DirectTraversalStage::new(
             handle.id,
             &handle.root,
             protected.path(),
@@ -1242,7 +1242,7 @@ mod tests {
     fn snapshot_free_view_attributes_real_ntfs_image_hardlinks() {
         use crate::api::{
             self, Refresh, RefreshReply,
-            direct_mft::{
+            direct::mft::{
                 self, Checkpoint, DirectoryNode, Guarded, MemoryFrontier, QuerySession, Raw,
                 VerifiedObservation, WithMetadata,
             },
@@ -1268,7 +1268,7 @@ mod tests {
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let api = api::Api::new(index, Arc::new(NoRefresh)).unwrap();
         let worker_root = root.clone();
-        let (sender, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
+        let (sender, worker) = direct::mft::spawn_direct_worker(4, move |requests| {
             let volume = ntfs_mft::Volume::from_device_path(&image).map_err(io::Error::other)?;
             let mft = volume.raw_mft().map_err(io::Error::other)?;
             let mut directory_index = DirectoryIndex::new(std::fs::File::open(&image)?)?;
@@ -1310,7 +1310,7 @@ mod tests {
             );
             let source = WithMetadata::new(
                 guarded,
-                |parent: &Path, link: &direct_mft::LinkIdentity| metadata.read(parent, link),
+                |parent: &Path, link: &direct::mft::LinkIdentity| metadata.read(parent, link),
                 |_, path: &Path| {
                     if path.starts_with(&worker_root) {
                         Ok(())
@@ -1329,7 +1329,7 @@ mod tests {
                 MemoryFrontier::new(128)?,
                 128,
             )?;
-            direct_mft::serve_direct_requests(&mut query, requests);
+            direct::mft::serve_direct_requests(&mut query, requests);
             Ok(())
         })
         .unwrap();
@@ -1379,9 +1379,11 @@ mod tests {
             let totals = DirectReadTotals::with_hardlink_settlement(&handle);
             let tracker =
                 crate::loading::LoadingTracker::new(crate::loading::LoadingKind::LocalMftDirectory);
-            crate::api::direct_snapshot::visit_existing_observed(&client, &root, &tracker, &totals)
-                .await
-                .unwrap();
+            crate::api::direct::snapshot::visit_existing_observed(
+                &client, &root, &tracker, &totals,
+            )
+            .await
+            .unwrap();
             let mut page = DirectMftPageSource::new(client.clone(), handle, 128).unwrap();
             let root_page = page
                 .next_snapshot()

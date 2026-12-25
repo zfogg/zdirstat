@@ -4,13 +4,7 @@ pub mod bridge;
 mod candidate_sessions;
 mod client;
 pub(crate) mod codec;
-pub mod direct_changes;
-pub mod direct_live;
-pub mod direct_mft;
-pub(crate) mod direct_preview;
-pub mod direct_snapshot;
-pub mod direct_supervisor;
-pub(crate) mod direct_traversal_stage;
+pub mod direct;
 mod forced_refresh;
 pub(crate) use forced_refresh::{bounded_preview_page, valid_preview_batch};
 mod foreground;
@@ -51,7 +45,7 @@ pub use candidate_sessions::{
 pub use client::{
     Client, DirectDirectoryHandle, DirectDirectoryPager, DirectSubscription, Error, Subscription,
 };
-pub use direct_preview::{load_fresh_direct, load_fresh_direct_with_preview};
+pub use direct::preview::{load_fresh_direct, load_fresh_direct_with_preview};
 pub(crate) use forced_refresh::stream_initial_scan_browsing;
 pub use forced_refresh::{
     ForcedRefreshResult, ForcedRefreshUpdate, PreviewBrowse, stream_forced_refresh,

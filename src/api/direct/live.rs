@@ -9,7 +9,7 @@ use std::{collections::VecDeque, io, sync::Arc, time::Duration};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, watch};
 
-use super::direct_mft::{DirectRequestSender, DirectoryProgress};
+use super::mft::{DirectRequestSender, DirectoryProgress};
 use crate::{flow::ThrottledBatch, index::IndexedEntry};
 
 pub(crate) const MAX_BATCH_ITEMS: usize = 8192;
@@ -48,7 +48,7 @@ fn account_entry(budget: &mut EntryBudget, entry: &IndexedEntry) -> io::Result<u
 
 /// Match the producer's encoded-entry budget without building another encoded
 /// batch. Each entry includes the same comma allowance used by the producer.
-pub(super) fn validate_entry_bytes(entries: &[IndexedEntry]) -> io::Result<()> {
+pub(in crate::api) fn validate_entry_bytes(entries: &[IndexedEntry]) -> io::Result<()> {
     encoded_entry_bytes(entries).map(|_| ())
 }
 
@@ -477,7 +477,7 @@ async fn pump(
 mod tests {
     use super::*;
     use crate::{
-        api::direct_mft::{self, DirectQuery, DirectoryProgress, QueryPage},
+        api::direct::mft::{self, DirectQuery, DirectoryProgress, QueryPage},
         scan::Observation,
         snapshot::{ByteSizes, Bytes, Counts, Coverage, Entry, EntryId, EntryKind},
     };
@@ -554,7 +554,7 @@ mod tests {
 
     #[test]
     fn empty_traversal_does_not_prove_root_metadata() {
-        let (source, _requests) = direct_mft::direct_request_channel(1).unwrap();
+        let (source, _requests) = mft::direct_request_channel(1).unwrap();
         source.mark_test_fenced();
         source.mark_traversal_finished();
         assert!(!source.migration_metadata_complete());
@@ -612,8 +612,8 @@ mod tests {
                 self.0.take_directory_updates(limit)
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut HardLinks(Stub {
                     valid: Arc::new(AtomicBool::new(true)),
                     scanned: false,
@@ -798,8 +798,8 @@ mod tests {
         }
         let allow_follow = Arc::new(AtomicBool::new(false));
         let worker_allow_follow = allow_follow.clone();
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Following {
                     source: Stub {
                         valid: Arc::new(AtomicBool::new(true)),
@@ -902,8 +902,8 @@ mod tests {
                 }
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(&mut ThrottledUpdate { attempts: 0 }, requests);
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(&mut ThrottledUpdate { attempts: 0 }, requests);
             Ok(())
         })
         .unwrap();
@@ -988,8 +988,8 @@ mod tests {
                 Ok(updates)
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut DirectoryOnly {
                     following: false,
                     next: 0,
@@ -1069,8 +1069,8 @@ mod tests {
                 }
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Busy {
                     source: Stub {
                         valid: Arc::new(AtomicBool::new(true)),
@@ -1145,8 +1145,8 @@ mod tests {
                 Ok(Vec::new())
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(&mut Many { next: 2 }, requests);
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(&mut Many { next: 2 }, requests);
             Ok(())
         })
         .unwrap();
@@ -1215,8 +1215,8 @@ mod tests {
                 self.0.take_directory_updates(limit)
             }
         }
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut DirectoryOnly(Stub {
                     valid: Arc::new(AtomicBool::new(true)),
                     scanned: false,
@@ -1252,8 +1252,8 @@ mod tests {
     #[tokio::test]
     async fn background_receiver_drains_batches_without_clients() {
         let valid = Arc::new(AtomicBool::new(true));
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Stub {
                     valid,
                     scanned: false,
@@ -1287,8 +1287,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_waiting_change_batch_invalidates_the_live_stream() {
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Stub {
                     valid: Arc::new(AtomicBool::new(true)),
                     scanned: false,
@@ -1326,8 +1326,8 @@ mod tests {
     async fn producer_fans_out_ordered_provisional_observations_and_finishes() {
         let valid = Arc::new(AtomicBool::new(true));
         let worker_valid = valid.clone();
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Stub {
                     valid: worker_valid,
                     scanned: false,
@@ -1387,8 +1387,8 @@ mod tests {
 
     #[tokio::test]
     async fn end_of_scan_propagates_failed_final_verification() {
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Stub {
                     valid: Arc::new(AtomicBool::new(false)),
                     scanned: true,
@@ -1409,8 +1409,8 @@ mod tests {
     #[tokio::test]
     async fn failed_continuity_invalidates_without_publishing_buffered_entries() {
         let valid = Arc::new(AtomicBool::new(false));
-        let (source, worker) = direct_mft::spawn_direct_worker(4, move |requests| {
-            direct_mft::serve_direct_requests(
+        let (source, worker) = mft::spawn_direct_worker(4, move |requests| {
+            mft::serve_direct_requests(
                 &mut Stub {
                     valid,
                     scanned: false,

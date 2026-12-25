@@ -179,7 +179,7 @@ fn wait_for_pid(client: &Client, pid: u32) {
 
 #[test]
 fn managed_mft_selects_direct_or_walk_without_duplicate_indexing() {
-    use zdirstat::api::direct_mft::{DirectContinuity, DirectStartupPhase};
+    use zdirstat::api::direct::mft::{DirectContinuity, DirectStartupPhase};
     let fixture = Fixture::new();
     fs::write(fixture.root.join("file"), b"data").unwrap();
     let mut command = fixture.daemon(&fixture.data);
@@ -223,7 +223,7 @@ fn managed_mft_selects_direct_or_walk_without_duplicate_indexing() {
             zdirstat::loading::LoadingKind::RemoteMftDirectory,
         );
         let snapshot = runtime
-            .block_on(zdirstat::api::direct_snapshot::load(
+            .block_on(zdirstat::api::direct::snapshot::load(
                 &client,
                 &fixture.root,
                 &tracker,
