@@ -565,6 +565,14 @@ async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
         let fetch_started = Arc::new(Semaphore::new(0));
         let release_fetch = Arc::new(Semaphore::new(0));
         let ack_received = Arc::new(Semaphore::new(0));
+        let append_started = Arc::new(Semaphore::new(0));
+        let release_append = Arc::new(Semaphore::new(0));
+        let session_closed = Arc::new(Semaphore::new(0));
+        let close_succeeds = Arc::new(AtomicBool::new(true));
+        let mock_append_started = Arc::clone(&append_started);
+        let mock_release_append = Arc::clone(&release_append);
+        let mock_session_closed = Arc::clone(&session_closed);
+        let mock_close_succeeds = Arc::clone(&close_succeeds);
         let ws_trigger = Arc::clone(&send_commit);
         let ws_disconnect = Arc::clone(&disconnect);
         let ws_start_ahead = Arc::clone(&start_ahead);
@@ -578,6 +586,13 @@ async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
         let app = Router::new()
             .route("/v1/selection/page", post(move || { let page = marks_page.clone(); async move { Json(page) } }))
             .route("/v1/selection/inventory", post(move || { let page = inventory_page.clone(); async move { Json(page) } }))
+            .route("/v1/selection/start", post(|| async { Json(zdirstat::api::SelectionSession { session: "c".repeat(32), instance: Some("a".repeat(32)) }) }))
+            .route("/v1/selection/append", post(move || {
+                let started = Arc::clone(&mock_append_started);
+                let release = Arc::clone(&mock_release_append);
+                async move { started.add_permits(1); release.acquire().await.unwrap().forget(); Json(zdirstat::api::SelectionOffset { next: 1 }) }
+            }))
+            .route("/v1/selection/close", post(move || { let closed = Arc::clone(&mock_session_closed); let success = Arc::clone(&mock_close_succeeds); async move { closed.add_permits(1); Json(success.load(Ordering::SeqCst)) } }))
             .route(
                 "/v1/stream",
                 get(move |upgrade: WebSocketUpgrade| {
@@ -729,6 +744,61 @@ async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
             matches!(result, Err(error) if error.to_string().contains("instance is unavailable"))
         );
         assert!(gate.load(Ordering::SeqCst));
+        let proof = FrozenRevisionReplay::new(directory, evidence, &|| false).unwrap();
+        let callback_gate = Arc::clone(&gate);
+        let (stop, mut stop_receiver) = tokio::sync::watch::channel(false);
+        let mut cancelled_stream = FrozenReplayStream::connect(
+            proof,
+            Arc::new(move || callback_gate.store(true, Ordering::SeqCst)),
+            &mut stop_receiver,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            cancelled_stream.next(&mut stop_receiver).await.unwrap(),
+            FrozenReplayStatus::Ready {
+                reached_initial_target: true,
+                ..
+            }
+        ));
+        gate.store(false, Ordering::SeqCst);
+        let (result, ()) = tokio::join!(
+            cancelled_stream.compare_restaged(evidence, directory, &mut stop_receiver),
+            async {
+                tokio::time::timeout(Duration::from_secs(10), append_started.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .forget();
+                stop.send_replace(true);
+            }
+        );
+        assert!(matches!(result, Err(error) if error.kind() == std::io::ErrorKind::Interrupted));
+        assert!(
+            session_closed.try_acquire().is_ok(),
+            "the known session must be closed before returning"
+        );
+        assert!(gate.load(Ordering::SeqCst));
+        release_append.add_permits(1);
+        drop(cancelled_stream);
+        close_succeeds.store(false, Ordering::SeqCst);
+        let proof = FrozenRevisionReplay::new(directory, evidence, &|| false).unwrap();
+        let (_stop, mut stop_receiver) = tokio::sync::watch::channel(false);
+        let mut failed_close =
+            FrozenReplayStream::connect(proof, Arc::new(|| {}), &mut stop_receiver)
+                .await
+                .unwrap();
+        assert!(failed_close.next(&mut stop_receiver).await.is_ok());
+        release_append.add_permits(1);
+        let result = failed_close
+            .compare_restaged(evidence, directory, &mut stop_receiver)
+            .await;
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("restaged selection close failed"))
+        );
+        assert!(failed_close.next(&mut stop_receiver).await.is_err());
+        close_succeeds.store(true, Ordering::SeqCst);
+        drop(failed_close);
         let proof = FrozenRevisionReplay::new(directory, evidence, &|| false).unwrap();
         let callback_gate = Arc::clone(&gate);
         let (_cancel, mut cancelled) = tokio::sync::watch::channel(false);
@@ -1159,6 +1229,14 @@ async fn frozen_replay_checks_real_api_pages_without_authorizing_cleanup() {
         matches!(advanced, FrozenReplayStatus::Advanced { revision, reached_initial_target: true, .. } if revision == unrelated.revision)
     );
     assert!(closed.load(Ordering::SeqCst) >= 2);
+    let before_restage = closed.load(Ordering::SeqCst);
+    assert!(
+        stream
+            .compare_restaged(&bound_evidence, temp.path(), &mut cancelled)
+            .await
+            .unwrap()
+    );
+    assert!(closed.load(Ordering::SeqCst) > before_restage);
 
     let refreshed_session = client
         .selection_start(&SelectionStart {

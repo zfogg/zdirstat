@@ -7,13 +7,16 @@
 //! authorizes cleanup; the caller must separately stage and compare the new
 //! session, and fence that handoff and every mutation.
 
-use std::{io, sync::Arc};
+use std::{io, path::Path, sync::Arc, time::Duration};
 
 use tokio::sync::watch;
 
 use super::{FrozenRevisionReplay, IndexedEvidence};
 use crate::{
-    api::{Client, SemanticReplayRequest, StreamEvent, Subscription},
+    api::{
+        Client, SelectionAppend, SelectionPageRequest, SelectionStart, SemanticReplayRequest,
+        StreamEvent, Subscription,
+    },
     index::Revision,
 };
 
@@ -47,6 +50,138 @@ pub struct FrozenReplayStream {
 }
 
 impl FrozenReplayStream {
+    /// Restage only the original frozen marks, compare the resulting inventory,
+    /// and close the temporary session. This is a necessary check, not cleanup
+    /// authorization. The caller must await this future through session close.
+    pub async fn compare_restaged(
+        &mut self,
+        original: &IndexedEvidence,
+        directory: &Path,
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> io::Result<bool> {
+        (self.close_gate)();
+        let result = self
+            .compare_restaged_inner(original, directory, cancelled)
+            .await;
+        if result.is_err() {
+            self.invalid = true;
+            self.proof.invalidate();
+        }
+        result
+    }
+
+    async fn compare_restaged_inner(
+        &mut self,
+        original: &IndexedEvidence,
+        directory: &Path,
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> io::Result<bool> {
+        check_cancelled(cancelled)?;
+        if self.invalid {
+            return Err(io::Error::other("frozen replay stream is invalid"));
+        }
+        let revision = self
+            .proof
+            .revision()
+            .ok_or_else(|| io::Error::other("frozen replay is not ready"))?;
+        let target = self
+            .target
+            .ok_or_else(|| io::Error::other("frozen stream was not ready"))?;
+        if revision.0 < target.0 {
+            return Err(io::Error::other("frozen replay has not caught up"));
+        }
+        let (source_client, source_session) = self
+            .proof
+            .source_binding()
+            .ok_or_else(|| io::Error::other("frozen replay source session is unavailable"))?;
+        let (original_client, original_session) = original
+            .frozen_source()
+            .ok_or_else(|| io::Error::other("frozen review source session is unavailable"))?;
+        if !source_client.same_source(original_client)
+            || source_session.session != original_session.session
+            || source_session.instance.as_deref() != Some(self.instance.as_str())
+            || original_session.instance.as_deref() != Some(self.instance.as_str())
+        {
+            return Err(io::Error::other("frozen review source changed"));
+        }
+        let root = original
+            .frozen_root()
+            .ok_or_else(|| io::Error::other("frozen review root is unavailable"))?;
+        // Do not abandon an admitted start when cancellation arrives: a
+        // returned session must be closed. A timeout leaves ownership unknown.
+        let session = tokio::time::timeout(
+            Duration::from_secs(5),
+            source_client.selection_start(&SelectionStart {
+                root: root.path.clone(),
+                root_identity: root.object,
+                watermark: revision,
+            }),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "selection start timed out; remote session ownership is unknown",
+            )
+        })?
+        .map_err(io::Error::other)?;
+        let result: io::Result<bool> = async {
+            check_cancelled(cancelled)?;
+            if session.instance.as_deref() != Some(self.instance.as_str()) {
+                return Err(io::Error::other("selection service instance changed"));
+            }
+            let count = original.frozen_mark_count();
+            let mut offset = 0u64;
+            while offset < count {
+                check_cancelled(cancelled)?;
+                let marks: Vec<_> = original.marks_page(offset, 512)?.into_iter().map(|member| member.mark).collect();
+                if marks.is_empty() { return Err(io::Error::other("frozen mark page ended early")); }
+                let next = offset.checked_add(marks.len() as u64).ok_or_else(|| io::Error::other("frozen mark count overflow"))?;
+                if next > count { return Err(io::Error::other("frozen mark count changed")); }
+                let request = SelectionAppend { session: session.session.clone(), offset, marks };
+                let response = tokio::select! {
+                    biased;
+                    _ = cancellation(cancelled) => return Err(interrupted()),
+                    result = source_client.selection_append(&request) => result.map_err(io::Error::other)?,
+                };
+                if response.next != next { return Err(io::Error::other("selection append offset changed")); }
+                offset = next;
+            }
+            let mut offset = 0;
+            let summary = loop {
+                let request = SelectionPageRequest { session: session.session.clone(), offset, limit: 512 };
+                let page = tokio::select! {
+                    biased;
+                    _ = cancellation(cancelled) => return Err(interrupted()),
+                    result = source_client.selection_finish_page(&request) => result.map_err(io::Error::other)?,
+                };
+                if page.watermark != revision { return Err(io::Error::other("selection revision changed")); }
+                match (page.next, page.result) {
+                    (Some(next), None) if next > offset && next <= count => offset = next,
+                    (None, Some(summary)) if summary.watermark == revision && summary.marks == count => break summary,
+                    _ => return Err(io::Error::other("selection finish returned inconsistent progress")),
+                }
+            };
+            let candidate = tokio::select! {
+                biased;
+                _ = cancellation(cancelled) => return Err(interrupted()),
+                result = IndexedEvidence::from_session(directory, &source_client, &session, &summary) => result.map_err(io::Error::other)?,
+            };
+            self.compare_candidate(original, &candidate, &|| is_cancelled(cancelled))
+        }.await;
+        let closed = tokio::time::timeout(
+            Duration::from_secs(5),
+            source_client.selection_close(&session),
+        )
+        .await;
+        match closed {
+            Ok(Ok(true)) => result,
+            other => Err(io::Error::other(format!(
+                "restaged selection close failed: {other:?}; comparison: {result:?}"
+            ))),
+        }
+    }
+
     /// Check a restaged inventory against the evidence that created this
     /// stream. The gate stays closed: queued stream events and a separately
     /// fenced handoff must still be handled before any mutation can begin.
