@@ -217,9 +217,9 @@ pub struct SeedCommitAffected<'a> {
 impl TypedQuery for SeedCommitAffected<'_> {
     const NAME: &'static str = "SeedCommitAffected";
     const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_affected(root, entry, parent)
-SELECT e.root, e.id, e.parent FROM entries e
-JOIN commit_dirty d ON d.root = e.root AND d.entry = e.id
-WHERE e.root = :root"#;
+SELECT :root, e.id, e.parent FROM entries e
+JOIN commit_dirty d ON d.root = :root AND d.entry = e.id
+WHERE e.root_id = (SELECT id FROM roots WHERE path = :root)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
@@ -261,9 +261,9 @@ pub struct ExpandCommitAffected<'a> {
 impl TypedQuery for ExpandCommitAffected<'_> {
     const NAME: &'static str = "ExpandCommitAffected";
     const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_affected(root, entry, parent)
-SELECT e.root, e.id, e.parent FROM entries e
-JOIN commit_affected child ON child.root = e.root AND child.parent = e.id
-WHERE e.root = :root"#;
+SELECT :root, e.id, e.parent FROM entries e
+JOIN commit_affected child ON child.root = :root AND child.parent = e.id
+WHERE e.root_id = (SELECT id FROM roots WHERE path = :root)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
@@ -326,9 +326,9 @@ pub struct PageCommitAffectedLeaves<'a> {
 }
 impl TypedQuery for PageCommitAffectedLeaves<'_> {
     const NAME: &'static str = "PageCommitAffectedLeaves";
-    const SQL: &'static str = r#"SELECT a.entry, e.path, e.parent, e.data, e.object, o.owner FROM commit_affected a
-LEFT JOIN entries e ON e.root = a.root AND e.id = a.entry
-LEFT JOIN commit_object o ON o.root = e.root AND o.object_key = e.object
+    const SQL: &'static str = r#"SELECT a.entry, e.name AS path, e.parent, e.data, e.object, o.owner FROM commit_affected a
+LEFT JOIN entries e ON e.root_id = (SELECT id FROM roots WHERE path = a.root) AND e.id = a.entry
+LEFT JOIN commit_object o ON o.root = a.root AND o.object_key = e.object
 WHERE a.root = :root AND a.entry > :after AND NOT EXISTS (
   SELECT 1 FROM commit_affected child
   WHERE child.root = a.root AND child.parent = a.entry
@@ -805,8 +805,8 @@ pub struct PageCommitObjectAliases<'a> {
 }
 impl TypedQuery for PageCommitObjectAliases<'_> {
     const NAME: &'static str = "PageCommitObjectAliases";
-    const SQL: &'static str = r#"SELECT id, path, parent, data FROM entries
-WHERE root = :root AND object = :object_key AND id > :after
+    const SQL: &'static str = r#"SELECT id, name AS path, parent, data FROM entries
+WHERE root_id = (SELECT id FROM roots WHERE path = :root) AND object = :object_key AND id > :after
 ORDER BY id LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
@@ -950,7 +950,7 @@ pub struct SeedCommitSubtree<'a> {
 impl TypedQuery for SeedCommitSubtree<'_> {
     const NAME: &'static str = "SeedCommitSubtree";
     const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_subtree(root, entry)
-SELECT e.root, e.id FROM entries e WHERE e.root = :root AND e.id = :entry"#;
+SELECT :root, e.id FROM entries e WHERE e.root_id = (SELECT id FROM roots WHERE path = :root) AND e.id = :entry"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -1003,9 +1003,9 @@ pub struct ExpandCommitSubtree<'a> {
 impl TypedQuery for ExpandCommitSubtree<'_> {
     const NAME: &'static str = "ExpandCommitSubtree";
     const SQL: &'static str = r#"INSERT OR IGNORE INTO commit_subtree(root, entry)
-SELECT e.root, e.id FROM entries e
-JOIN commit_subtree parent ON parent.root = e.root AND parent.entry = e.parent
-WHERE e.root = :root"#;
+SELECT :root, e.id FROM entries e
+JOIN commit_subtree parent ON parent.root = :root AND parent.entry = e.parent
+WHERE e.root_id = (SELECT id FROM roots WHERE path = :root)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 1] = [(":root", &self.root)];
@@ -1481,12 +1481,14 @@ impl ReadQuery for ReadWatermark {
     const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
         ReadWatermarkRow::from_row;
 }
+#[allow(dead_code)]
 pub struct FindEntryByPathRow {
     pub id: i64,
     pub path: Vec<u8>,
     pub parent: Option<i64>,
     pub data: Vec<u8>,
 }
+#[allow(dead_code)]
 impl FindEntryByPathRow {
     pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -1497,6 +1499,7 @@ impl FindEntryByPathRow {
         })
     }
 }
+#[allow(dead_code)]
 pub struct FindEntryByPath<'a> {
     root: &'a [u8],
     path: &'a [u8],
@@ -1525,6 +1528,7 @@ impl ReadQuery for FindEntryByPath<'_> {
     const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
         FindEntryByPathRow::from_row;
 }
+#[allow(dead_code)]
 impl<'a> FindEntryByPath<'a> {
     pub const fn builder() -> FindEntryByPathBuilder<'a, ((), ())> {
         FindEntryByPathBuilder {
@@ -1533,10 +1537,12 @@ impl<'a> FindEntryByPath<'a> {
         }
     }
 }
+#[allow(dead_code)]
 pub struct FindEntryByPathBuilder<'a, Fields = ((), ())> {
     fields: Fields,
     _phantom: std::marker::PhantomData<&'a ()>,
 }
+#[allow(dead_code)]
 impl<'a, Path> FindEntryByPathBuilder<'a, ((), Path)> {
     pub fn root(self, root: &'a [u8]) -> FindEntryByPathBuilder<'a, (&'a [u8], Path)> {
         let ((), path) = self.fields;
@@ -1547,6 +1553,7 @@ impl<'a, Path> FindEntryByPathBuilder<'a, ((), Path)> {
         }
     }
 }
+#[allow(dead_code)]
 impl<'a, Root> FindEntryByPathBuilder<'a, (Root, ())> {
     pub fn path(self, path: &'a [u8]) -> FindEntryByPathBuilder<'a, (Root, &'a [u8])> {
         let (root, ()) = self.fields;
@@ -1557,6 +1564,7 @@ impl<'a, Root> FindEntryByPathBuilder<'a, (Root, ())> {
         }
     }
 }
+#[allow(dead_code)]
 impl<'a> FindEntryByPathBuilder<'a, (&'a [u8], &'a [u8])> {
     pub fn build(self) -> FindEntryByPath<'a> {
         let (root, path) = self.fields;
@@ -1587,12 +1595,12 @@ impl TypedQuery for FindEntryById<'_> {
     const NAME: &'static str = "FindEntryById";
     const SQL: &'static str = r#"SELECT
   id,
-  path,
+  name AS path,
   parent,
   data
 FROM entries
 WHERE
-  root = :root
+  root_id = (SELECT id FROM roots WHERE path = :root)
   AND id = :id"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
@@ -1669,12 +1677,12 @@ impl TypedQuery for ListChildren<'_> {
     const NAME: &'static str = "ListChildren";
     const SQL: &'static str = r#"SELECT
   id,
-  path,
+  name AS path,
   parent,
   data
 FROM entries
 WHERE
-  root = :root
+  root_id = (SELECT id FROM roots WHERE path = :root)
   AND parent = :parent
 ORDER BY
   id
@@ -1767,7 +1775,7 @@ impl TypedQuery for VisitChildRollups<'_> {
   data
 FROM entries
 WHERE
-  root = :root
+  root_id = (SELECT id FROM roots WHERE path = :root)
   AND parent = :directory
 ORDER BY
   id"#;
@@ -1851,12 +1859,12 @@ impl TypedQuery for PageChildren<'_> {
     const NAME: &'static str = "PageChildren";
     const SQL: &'static str = r#"SELECT
   id,
-  path,
+  name AS path,
   parent,
   data
 FROM entries
 WHERE
-  root = :root
+  root_id = (SELECT id FROM roots WHERE path = :root)
   AND parent = :directory
   AND id > :after
 ORDER BY
@@ -1973,12 +1981,12 @@ impl TypedQuery for PagePreviousChildren<'_> {
     const NAME: &'static str = "PagePreviousChildren";
     const SQL: &'static str = r#"SELECT
   id,
-  path,
+  name AS path,
   parent,
   data
 FROM entries
 WHERE
-  root = :root
+  root_id = (SELECT id FROM roots WHERE path = :root)
   AND parent = :directory
   AND id < :before
 ORDER BY
@@ -2104,7 +2112,7 @@ impl TypedQuery for ListSubtree<'_> {
     entries.id
   FROM entries
   WHERE
-    entries.root = :root
+    entries.root_id = (SELECT id FROM roots WHERE path = :root)
     AND entries.id = :id
   UNION
   SELECT
@@ -2112,13 +2120,13 @@ impl TypedQuery for ListSubtree<'_> {
   FROM tree t CROSS
   JOIN entries e
   WHERE
-    e.root = :root
+    e.root_id = (SELECT id FROM roots WHERE path = :root)
     AND e.parent = t.id
   LIMIT :limit
 )
 SELECT
   id,
-  path,
+  name AS path,
   parent,
   data
 FROM entries
@@ -2217,12 +2225,12 @@ impl TypedQuery for ListRootEntries<'_> {
     const NAME: &'static str = "ListRootEntries";
     const SQL: &'static str = r#"SELECT
   id,
-  path,
+  name AS path,
   parent,
   data
 FROM entries
 WHERE
-  root = :root
+  root_id = (SELECT id FROM roots WHERE path = :root)
 ORDER BY
   id
 LIMIT :limit"#;
@@ -2482,12 +2490,12 @@ impl TypedQuery for PageEntries<'_> {
     const NAME: &'static str = "PageEntries";
     const SQL: &'static str = r#"SELECT
   id,
-  path,
+  name AS path,
   parent,
   data
 FROM entries
 WHERE
-  root = :root
+  root_id = (SELECT id FROM roots WHERE path = :root)
   AND id > :after
 ORDER BY
   id
@@ -2555,12 +2563,14 @@ impl<'a> PageEntriesBuilder<'a, (&'a [u8], i64, i64)> {
         PageEntries { root, after, limit }
     }
 }
+#[allow(dead_code)]
 pub struct VisitScopedEntriesRow {
     pub id: i64,
     pub path: Vec<u8>,
     pub parent: Option<i64>,
     pub data: Vec<u8>,
 }
+#[allow(dead_code)]
 impl VisitScopedEntriesRow {
     pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -2571,6 +2581,7 @@ impl VisitScopedEntriesRow {
         })
     }
 }
+#[allow(dead_code)]
 pub struct VisitScopedEntries<'a> {
     root: &'a [u8],
     lower: &'a [u8],
@@ -2606,6 +2617,7 @@ impl ReadQuery for VisitScopedEntries<'_> {
     const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
         VisitScopedEntriesRow::from_row;
 }
+#[allow(dead_code)]
 impl<'a> VisitScopedEntries<'a> {
     pub const fn builder() -> VisitScopedEntriesBuilder<'a, ((), (), ())> {
         VisitScopedEntriesBuilder {
@@ -2614,10 +2626,12 @@ impl<'a> VisitScopedEntries<'a> {
         }
     }
 }
+#[allow(dead_code)]
 pub struct VisitScopedEntriesBuilder<'a, Fields = ((), (), ())> {
     fields: Fields,
     _phantom: std::marker::PhantomData<&'a ()>,
 }
+#[allow(dead_code)]
 impl<'a, Lower, Upper> VisitScopedEntriesBuilder<'a, ((), Lower, Upper)> {
     pub fn root(self, root: &'a [u8]) -> VisitScopedEntriesBuilder<'a, (&'a [u8], Lower, Upper)> {
         let ((), lower, upper) = self.fields;
@@ -2628,6 +2642,7 @@ impl<'a, Lower, Upper> VisitScopedEntriesBuilder<'a, ((), Lower, Upper)> {
         }
     }
 }
+#[allow(dead_code)]
 impl<'a, Root, Upper> VisitScopedEntriesBuilder<'a, (Root, (), Upper)> {
     pub fn lower(self, lower: &'a [u8]) -> VisitScopedEntriesBuilder<'a, (Root, &'a [u8], Upper)> {
         let (root, (), upper) = self.fields;
@@ -2638,6 +2653,7 @@ impl<'a, Root, Upper> VisitScopedEntriesBuilder<'a, (Root, (), Upper)> {
         }
     }
 }
+#[allow(dead_code)]
 impl<'a, Root, Lower> VisitScopedEntriesBuilder<'a, (Root, Lower, ())> {
     pub fn upper(self, upper: &'a [u8]) -> VisitScopedEntriesBuilder<'a, (Root, Lower, &'a [u8])> {
         let (root, lower, ()) = self.fields;
@@ -2648,18 +2664,21 @@ impl<'a, Root, Lower> VisitScopedEntriesBuilder<'a, (Root, Lower, ())> {
         }
     }
 }
+#[allow(dead_code)]
 impl<'a> VisitScopedEntriesBuilder<'a, (&'a [u8], &'a [u8], &'a [u8])> {
     pub fn build(self) -> VisitScopedEntries<'a> {
         let (root, lower, upper) = self.fields;
         VisitScopedEntries { root, lower, upper }
     }
 }
+#[allow(dead_code)]
 pub struct VisitRootEntriesRow {
     pub id: i64,
     pub path: Vec<u8>,
     pub parent: Option<i64>,
     pub data: Vec<u8>,
 }
+#[allow(dead_code)]
 impl VisitRootEntriesRow {
     pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -2670,6 +2689,7 @@ impl VisitRootEntriesRow {
         })
     }
 }
+#[allow(dead_code)]
 pub struct VisitRootEntries<'a> {
     root: &'a [u8],
     lower: &'a [u8],
@@ -2700,6 +2720,7 @@ impl ReadQuery for VisitRootEntries<'_> {
     const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
         VisitRootEntriesRow::from_row;
 }
+#[allow(dead_code)]
 impl<'a> VisitRootEntries<'a> {
     pub const fn builder() -> VisitRootEntriesBuilder<'a, ((), ())> {
         VisitRootEntriesBuilder {
@@ -2708,10 +2729,12 @@ impl<'a> VisitRootEntries<'a> {
         }
     }
 }
+#[allow(dead_code)]
 pub struct VisitRootEntriesBuilder<'a, Fields = ((), ())> {
     fields: Fields,
     _phantom: std::marker::PhantomData<&'a ()>,
 }
+#[allow(dead_code)]
 impl<'a, Lower> VisitRootEntriesBuilder<'a, ((), Lower)> {
     pub fn root(self, root: &'a [u8]) -> VisitRootEntriesBuilder<'a, (&'a [u8], Lower)> {
         let ((), lower) = self.fields;
@@ -2722,6 +2745,7 @@ impl<'a, Lower> VisitRootEntriesBuilder<'a, ((), Lower)> {
         }
     }
 }
+#[allow(dead_code)]
 impl<'a, Root> VisitRootEntriesBuilder<'a, (Root, ())> {
     pub fn lower(self, lower: &'a [u8]) -> VisitRootEntriesBuilder<'a, (Root, &'a [u8])> {
         let (root, ()) = self.fields;
@@ -2732,6 +2756,7 @@ impl<'a, Root> VisitRootEntriesBuilder<'a, (Root, ())> {
         }
     }
 }
+#[allow(dead_code)]
 impl<'a> VisitRootEntriesBuilder<'a, (&'a [u8], &'a [u8])> {
     pub fn build(self) -> VisitRootEntries<'a> {
         let (root, lower) = self.fields;
@@ -2764,12 +2789,12 @@ impl TypedQuery for PageExtensionEntries<'_> {
     const NAME: &'static str = "PageExtensionEntries";
     const SQL: &'static str = r#"SELECT
   id,
-  path,
+  name AS path,
   parent,
   data
 FROM entries
 WHERE
-  root = :root
+  root_id = (SELECT id FROM roots WHERE path = :root)
   AND extension = :extension
   AND id > :after
 ORDER BY
@@ -2886,7 +2911,7 @@ pub struct ListRootTypeKeys<'a> {
 impl TypedQuery for ListRootTypeKeys<'_> {
     const NAME: &'static str = "ListRootTypeKeys";
     const SQL: &'static str = r#"SELECT id,extension FROM entries INDEXED BY files_by_extension
-WHERE root=:root AND extension IS NOT NULL LIMIT :limit"#;
+WHERE root_id=(SELECT id FROM roots WHERE path = :root) AND extension IS NOT NULL LIMIT :limit"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 2] =
@@ -2938,10 +2963,12 @@ impl<'a> ListRootTypeKeysBuilder<'a, (&'a [u8], i64)> {
         ListRootTypeKeys { root, limit }
     }
 }
+#[allow(dead_code)]
 pub struct ListSubtreeTypeKeysRow {
     pub id: i64,
     pub extension: Option<Vec<u8>>,
 }
+#[allow(dead_code)]
 impl ListSubtreeTypeKeysRow {
     pub fn from_row(row: &rusqlite::Row) -> rusqlite::Result<Self> {
         Ok(Self {
@@ -2950,6 +2977,7 @@ impl ListSubtreeTypeKeysRow {
         })
     }
 }
+#[allow(dead_code)]
 pub struct ListSubtreeTypeKeys<'a> {
     root: &'a [u8],
     lower: &'a [u8],
@@ -2977,6 +3005,7 @@ impl ReadQuery for ListSubtreeTypeKeys<'_> {
     const DECODE: fn(&rusqlite::Row<'_>) -> rusqlite::Result<Self::Row> =
         ListSubtreeTypeKeysRow::from_row;
 }
+#[allow(dead_code)]
 impl<'a> ListSubtreeTypeKeys<'a> {
     pub const fn builder() -> ListSubtreeTypeKeysBuilder<'a, ((), (), (), ())> {
         ListSubtreeTypeKeysBuilder {
@@ -2985,10 +3014,12 @@ impl<'a> ListSubtreeTypeKeys<'a> {
         }
     }
 }
+#[allow(dead_code)]
 pub struct ListSubtreeTypeKeysBuilder<'a, Fields = ((), (), (), ())> {
     fields: Fields,
     _phantom: std::marker::PhantomData<&'a ()>,
 }
+#[allow(dead_code)]
 impl<'a, Lower, Upper, Limit> ListSubtreeTypeKeysBuilder<'a, ((), Lower, Upper, Limit)> {
     pub fn root(
         self,
@@ -3002,6 +3033,7 @@ impl<'a, Lower, Upper, Limit> ListSubtreeTypeKeysBuilder<'a, ((), Lower, Upper, 
         }
     }
 }
+#[allow(dead_code)]
 impl<'a, Root, Upper, Limit> ListSubtreeTypeKeysBuilder<'a, (Root, (), Upper, Limit)> {
     pub fn lower(
         self,
@@ -3015,6 +3047,7 @@ impl<'a, Root, Upper, Limit> ListSubtreeTypeKeysBuilder<'a, (Root, (), Upper, Li
         }
     }
 }
+#[allow(dead_code)]
 impl<'a, Root, Lower, Limit> ListSubtreeTypeKeysBuilder<'a, (Root, Lower, (), Limit)> {
     pub fn upper(
         self,
@@ -3028,6 +3061,7 @@ impl<'a, Root, Lower, Limit> ListSubtreeTypeKeysBuilder<'a, (Root, Lower, (), Li
         }
     }
 }
+#[allow(dead_code)]
 impl<'a, Root, Lower, Upper> ListSubtreeTypeKeysBuilder<'a, (Root, Lower, Upper, ())> {
     pub fn limit(self, limit: i64) -> ListSubtreeTypeKeysBuilder<'a, (Root, Lower, Upper, i64)> {
         let (root, lower, upper, ()) = self.fields;
@@ -3038,6 +3072,7 @@ impl<'a, Root, Lower, Upper> ListSubtreeTypeKeysBuilder<'a, (Root, Lower, Upper,
         }
     }
 }
+#[allow(dead_code)]
 impl<'a> ListSubtreeTypeKeysBuilder<'a, (&'a [u8], &'a [u8], &'a [u8], i64)> {
     pub fn build(self) -> ListSubtreeTypeKeys<'a> {
         let (root, lower, upper, limit) = self.fields;
@@ -3166,7 +3201,7 @@ JOIN entries e
 WHERE
   s.root = :root
   AND s.entry = :entry
-  AND s.path = e.path"#;
+  AND e.root_id = (SELECT id FROM roots WHERE path = s.root)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 3] = [
@@ -3274,7 +3309,7 @@ JOIN entries e
   ON e.id = s.entry
 WHERE
   s.root = :root
-  AND s.path = e.path
+  AND e.root_id = (SELECT id FROM roots WHERE path = s.root)
 ORDER BY
   s.entry
 LIMIT :limit"#;
@@ -4786,9 +4821,9 @@ pub struct InsertEntry<'a> {
 }
 impl TypedQuery for InsertEntry<'_> {
     const NAME: &'static str = "InsertEntry";
-    const SQL: &'static str = r#"INSERT INTO entries(root, path, parent, object, data, extension)
+    const SQL: &'static str = r#"INSERT INTO entries(root_id, name, parent, object, data, extension)
 VALUES
-  (:root, :path, :parent, :object, :data, :extension)"#;
+  ((SELECT id FROM roots WHERE path = :root), :path, :parent, :object, :data, :extension)"#;
 
     fn params(&self) -> impl AsRef<[(&str, &dyn rusqlite::ToSql)]> {
         let params: [(&str, &dyn rusqlite::ToSql); 6] = [
@@ -4986,7 +5021,7 @@ impl TypedQuery for UpdateEntry<'_> {
     const NAME: &'static str = "UpdateEntry";
     const SQL: &'static str = r#"UPDATE entries
 SET
-  path = :path,
+  name = :path,
   parent = :parent,
   object = :object,
   data = :data,

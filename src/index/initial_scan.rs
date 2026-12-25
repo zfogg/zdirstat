@@ -317,7 +317,7 @@ impl InitialScan {
     pub fn has_indexed_children(&self, parent: super::EntryId) -> Result<bool, Error> {
         let root = NativePath::new(&self.root);
         Ok(self.connection()?.query_row(
-            "SELECT EXISTS(SELECT 1 FROM entries WHERE root=?1 AND parent=?2)",
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE root_id=(SELECT id FROM roots WHERE path=?1) AND parent=?2)",
             params![&root.0, parent.0 as i64],
             |row| row.get(0),
         )?)
@@ -399,17 +399,28 @@ impl InitialScan {
         limit: u32,
     ) -> Result<Vec<(u64, PathBuf)>, Error> {
         let root = NativePath::new(&self.root);
-        let directory = NativePath::new(&storage::normalized(directory)?);
+        let norm_dir = storage::normalized(directory)?;
+        let dir_native = NativePath::new(&norm_dir);
         let connection = self.connection()?;
-        let mut statement = connection.prepare_cached("SELECT e.id,e.path FROM entries e WHERE e.root=?1 AND e.parent=?2 AND e.id>?3 AND NOT EXISTS (SELECT 1 FROM initial_scan_seen s WHERE s.root=?1 AND s.parent=?4 AND s.path=e.path) ORDER BY e.id LIMIT ?5")?;
-        let rows = statement.query_map(
-            params![&root.0, parent.0 as i64, after as i64, &directory.0, limit],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        let mut statement = connection.prepare_cached("SELECT e.id,e.name FROM entries e WHERE e.root_id=(SELECT id FROM roots WHERE path=?1) AND e.parent=?2 AND e.id>?3 ORDER BY e.id")?;
+        let rows = statement.query_map(params![&root.0, parent.0 as i64, after as i64], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut seen_stmt = connection.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM initial_scan_seen WHERE root=?1 AND parent=?2 AND path=?3)",
         )?;
         let mut result = Vec::new();
         for row in rows {
-            let (id, path) = row?;
-            result.push((id as u64, NativePath(path).decode()?));
+            let (id, name) = row?;
+            let full = storage::join_native(&dir_native, &NativePath(name));
+            let seen: bool =
+                seen_stmt.query_row(params![&root.0, &dir_native.0, &full.0], |r| r.get(0))?;
+            if !seen {
+                result.push((id as u64, full.decode()?));
+                if result.len() >= limit as usize {
+                    break;
+                }
+            }
         }
         Ok(result)
     }

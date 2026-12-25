@@ -103,7 +103,10 @@ fn retire_transaction(
 
     // Entries may reference parents within the same root; that foreign key is
     // deferred until commit. Subtree reports and journal chunks cascade.
-    tx.execute("DELETE FROM entries WHERE root = ?1", [&root.0])?;
+    tx.execute(
+        "DELETE FROM entries WHERE root_id = (SELECT id FROM roots WHERE path = ?1)",
+        [&root.0],
+    )?;
     tx.execute("DELETE FROM clocks WHERE root = ?1", [&root.0])?;
     tx.execute("DELETE FROM roots WHERE path = ?1", [&root.0])?;
     // Walk checkpoints can outlive an interrupted scan. They must not retain
@@ -209,8 +212,11 @@ mod tests {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .unwrap();
         let native = NativePath::new(&normalized(&first).unwrap());
-        tx.execute("DELETE FROM entries WHERE root = ?1", [&native.0])
-            .unwrap();
+        tx.execute(
+            "DELETE FROM entries WHERE root_id = (SELECT id FROM roots WHERE path = ?1)",
+            [&native.0],
+        )
+        .unwrap();
         assert!(matches!(check_cancelled(&cancelled), Err(Error::Scan(_))));
         drop(tx);
         let read = index.read().unwrap();
@@ -324,14 +330,24 @@ mod tests {
             "initial_scan_directories",
             "initial_scan_seen",
         ] {
-            let column = if table == "roots" { "path" } else { "root" };
-            let count: i64 = connection
-                .query_row(
-                    &format!("SELECT count(*) FROM {table} WHERE {column} = ?1"),
-                    [&key],
-                    |row| row.get(0),
-                )
-                .unwrap();
+            let count: i64 = if table == "entries" {
+                connection
+                    .query_row(
+                        "SELECT count(*) FROM entries WHERE root_id = (SELECT id FROM roots WHERE path = ?1)",
+                        [&key],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            } else {
+                let column = if table == "roots" { "path" } else { "root" };
+                connection
+                    .query_row(
+                        &format!("SELECT count(*) FROM {table} WHERE {column} = ?1"),
+                        [&key],
+                        |row| row.get(0),
+                    )
+                    .unwrap()
+            };
             assert_eq!(count, 0, "{table}");
         }
         for table in [

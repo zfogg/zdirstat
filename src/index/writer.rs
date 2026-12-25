@@ -268,14 +268,10 @@ impl Refresh {
         // A fresh root has no prior observations to reconcile. Test once in
         // the pinned read transaction instead of looking up every new path.
         let mut has_prior = false;
-        VisitRootEntries::builder()
-            .root(&root_key.0)
-            .lower(&[])
-            .build()
-            .visit::<Error>(&read.connection, |_| {
-                has_prior = true;
-                Ok(std::ops::ControlFlow::Break(()))
-            })?;
+        read.visit_query_entries::<Error>(root, None, None, &mut |_| {
+            has_prior = true;
+            Ok(std::ops::ControlFlow::Break(()))
+        })?;
         let missing_root = stage.find(path)?.is_none();
         if missing_root && by_path(&read.connection, &root_key, &scan_key)?.is_none() {
             return Err(
@@ -421,21 +417,34 @@ fn visit_prior_records(
 ) -> Result<(), Error> {
     check_cancelled()?;
     let scope_key = NativePath::new(scope);
-    if let Some(entry) = by_path(&read.connection, root, &scope_key)? {
-        visit(entry)?;
-    }
-    check_cancelled()?;
-    let (lower, upper) = descendants_range(scope);
-    VisitScopedEntries::builder()
-        .root(&root.0)
-        .lower(&lower)
-        .upper(&upper)
-        .build()
-        .visit(&read.connection, |row| {
+    let Some(scope_entry) = by_path(&read.connection, root, &scope_key)? else {
+        return Ok(());
+    };
+    let Some(root_id) = super::storage::root_id_for(&read.connection, root)? else {
+        return Ok(());
+    };
+    let mut stack = vec![(scope_entry.id.0 as i64, scope_entry.path.clone())];
+    visit(scope_entry)?;
+    let mut stmt = read.connection.prepare_cached(
+        "SELECT id, name, parent, data FROM entries WHERE root_id = ?1 AND parent = ?2",
+    )?;
+    while let Some((dir_id, dir_path)) = stack.pop() {
+        check_cancelled()?;
+        let mut rows = stmt.query(rusqlite::params![root_id, dir_id])?;
+        while let Some(row) = rows.next()? {
             check_cancelled()?;
-            visit(record(row.id, row.path, row.parent, &row.data)?)?;
-            Ok::<_, Error>(ControlFlow::Continue(()))
-        })?;
+            let id: i64 = row.get(0)?;
+            let name: Vec<u8> = row.get(1)?;
+            let parent: Option<i64> = row.get(2)?;
+            let data: Vec<u8> = row.get(3)?;
+            let full = super::storage::join_native(&dir_path, &NativePath(name));
+            let rec = record(id, full.0, parent, &data)?;
+            if rec.data.metadata.kind == EntryKind::Directory {
+                stack.push((id, rec.path.clone()));
+            }
+            visit(rec)?;
+        }
+    }
     check_cancelled()
 }
 
@@ -624,7 +633,7 @@ fn commit_inner<'a>(
         )?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !telemetry::enabled() {
-            return commit_transaction(
+            let result = commit_transaction(
                 tx,
                 database,
                 updates,
@@ -633,6 +642,10 @@ fn commit_inner<'a>(
                 cancelled.as_deref(),
                 max_database_bytes,
             );
+            if result.is_ok() {
+                let _ = connection.execute_batch("PRAGMA incremental_vacuum(2048);");
+            }
+            return result;
         }
         let mut count = 0;
         let result = commit_transaction(
@@ -644,6 +657,9 @@ fn commit_inner<'a>(
             cancelled.as_deref(),
             max_database_bytes,
         );
+        if result.is_ok() {
+            let _ = connection.execute_batch("PRAGMA incremental_vacuum(2048);");
+        }
         BATCH_SIZE.record(count, &[]);
         match &result {
             Ok((commit, rejected)) => {
@@ -777,6 +793,7 @@ fn commit_transaction<'a>(
             .execute(&tx)?;
     }
     super::replay::write_staged(&tx, next, &journal)?;
+    let _pruned = prune_commits(&tx, next)?;
     let full = if materialize {
         let journal = journal
             .into_iter()
@@ -790,6 +807,56 @@ fn commit_transaction<'a>(
     check_tx_database_size_limit(&tx, database, max_database_bytes)?;
     tx.commit()?;
     Ok((Some(Committed { revision, full }), rejected))
+}
+
+const MAX_RETAINED_COMMITS: i64 = 256;
+const MAX_RETAINED_COMMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+fn prune_commits(tx: &Connection, latest: i64) -> Result<bool, Error> {
+    prune_commits_with_limit(tx, latest, MAX_RETAINED_COMMITS, MAX_RETAINED_COMMIT_BYTES)
+}
+
+pub(super) fn prune_commits_with_limit(
+    tx: &Connection,
+    latest: i64,
+    max_retained_commits: i64,
+    max_retained_bytes: i64,
+) -> Result<bool, Error> {
+    let mut pruned = false;
+    if latest > max_retained_commits {
+        let cutoff = latest - max_retained_commits;
+        if tx.execute("DELETE FROM commits WHERE revision <= ?1", [cutoff])? > 0 {
+            pruned = true;
+        }
+    }
+    let total_bytes: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(COALESCE(payload_size, length(data))), 0) FROM commits WHERE revision < ?1",
+        [latest],
+        |row| row.get(0),
+    )?;
+    if total_bytes > max_retained_bytes {
+        let mut remaining = total_bytes;
+        let mut cutoff = None;
+        let mut stmt = tx.prepare(
+            "SELECT revision, COALESCE(payload_size, length(data)) FROM commits WHERE revision < ?1 ORDER BY revision ASC",
+        )?;
+        let mut rows = stmt.query([latest])?;
+        while remaining > max_retained_bytes {
+            let Some(row) = rows.next()? else { break };
+            let rev: i64 = row.get(0)?;
+            let size: i64 = row.get(1)?;
+            remaining -= size;
+            cutoff = Some(rev);
+        }
+        drop(rows);
+        drop(stmt);
+        if let Some(rev) = cutoff
+            && tx.execute("DELETE FROM commits WHERE revision <= ?1", [rev])? > 0
+        {
+            pruned = true;
+        }
+    }
+    Ok(pruned)
 }
 
 fn check_tx_database_size_limit(
@@ -1521,12 +1588,13 @@ impl<'a> Writer<'a> {
             metadata,
             rollup: Rollup::default(),
         };
+        let entry_name = super::storage::entry_name(&self.root, &path)?;
         InsertEntry::builder()
             .root(&self.root.0)
-            .path(&path.0)
+            .path(&entry_name.0)
             .parent(parent.map(|id| id.0 as i64))
             .object(object.as_deref())
-            .data(&bincode::serialize(&data)?)
+            .data(&super::storage::encode_data(&data)?)
             .extension(extension_for(&path, data.metadata.kind)?.as_deref())
             .build()
             .execute(self.db)?;
@@ -1590,12 +1658,13 @@ impl<'a> Writer<'a> {
         let object = file_object(&record.data.metadata)
             .map(|object| bincode::serialize(&object))
             .transpose()?;
+        let entry_name = super::storage::entry_name(&self.root, &record.path)?;
         UpdateEntry::builder()
             .id(record.id.0 as i64)
-            .path(&record.path.0)
+            .path(&entry_name.0)
             .parent(record.parent.map(|id| id.0 as i64))
             .object(object.as_deref())
-            .data(&bincode::serialize(&record.data)?)
+            .data(&super::storage::encode_data(&record.data)?)
             .extension(extension_for(&record.path, record.data.metadata.kind)?.as_deref())
             .build()
             .execute(self.db)?;
@@ -1660,6 +1729,7 @@ impl<'a> Writer<'a> {
         {}
         const LEAF_PAGE_SIZE: u32 = 128;
         let mut after = 0_i64;
+        let mut resolver = super::storage::PathResolver::default();
         loop {
             check_cancelled(self.cancelled)?;
             let leaves = PageCommitAffectedLeaves::builder()
@@ -1671,13 +1741,13 @@ impl<'a> Writer<'a> {
                     check_cancelled(self.cancelled)?;
                     u64::try_from(leaf.entry)
                         .map_err(|_| Error::Invalid("invalid affected entry ID"))?;
-                    let path = leaf
+                    let name = leaf
                         .path
                         .ok_or(Error::Invalid("affected index entry is missing"))?;
                     let data = leaf
                         .data
                         .ok_or(Error::Invalid("affected index entry is missing"))?;
-                    let record = record(leaf.entry, path, leaf.parent, &data)?;
+                    let record = resolver.record(self.db, leaf.entry, name, leaf.parent, &data)?;
                     let object = file_object(&record.data.metadata)
                         .map(|value| bincode::serialize(&value))
                         .transpose()?;
@@ -1964,7 +2034,7 @@ fn fold(
         .directory(Some(record.id.0 as i64))
         .build()
         .visit(connection, |row| -> Result<ControlFlow<()>, Error> {
-            let child: Data = bincode::deserialize(&row.data)?;
+            let child: Data = super::storage::decode_data(&row.data)?;
             let child_rollup = child.rollup;
             if child_rollup.coverage != Coverage::Complete && rollup.coverage == Coverage::Complete
             {

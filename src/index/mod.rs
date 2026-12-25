@@ -39,7 +39,7 @@ use std::{
 
 use crate::{
     scan::{NativeSnapshotProvider, Observation, ScanEvent},
-    snapshot::{Coverage, Entry, EntryId, ObjectId, ScanIssue, Snapshot},
+    snapshot::{Coverage, Entry, EntryId, ObjectId, ScanIssue},
     utils::batcher::{CommitPipeline, DriveResult, PushError},
 };
 
