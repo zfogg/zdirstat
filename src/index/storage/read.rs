@@ -1,8 +1,7 @@
 use super::{
-    EXTENSION_SCHEMA_VERSION, MAX_ANCESTORS, MAX_ENTRIES, MAX_PAYLOAD_BYTES, MAX_ROOTS, NativePath,
-    PathResolver, Record, by_id, by_path, charge_payload, check_page, children, descendants_range,
-    extension_key, join_native, normalized, record, root_id_for, root_revision, schema_version,
-    subtree,
+    MAX_ANCESTORS, MAX_ENTRIES, MAX_PAYLOAD_BYTES, MAX_ROOTS, NativePath, PathResolver, Record,
+    by_id, by_path, charge_payload, check_page, children, descendants_range, extension_key,
+    join_native, normalized, record, root_id_for, root_revision, subtree,
 };
 use crate::index::{
     EntryId, Error, IndexedEntry, Read, Revision,
@@ -404,7 +403,7 @@ impl Read {
         root: &Path,
         browse: Option<EntryId>,
     ) -> Result<Option<(Snapshot, crate::file_type::FileTypeIndex)>, Error> {
-        use crate::file_type::{FileTypeIndex, SuffixRules, TypeKey, metrics::Source};
+        use crate::file_type::{FileTypeIndex, TypeKey, metrics::Source};
         use std::collections::HashMap;
 
         let Some(snapshot) = self.snapshot(root)? else {
@@ -418,16 +417,6 @@ impl Read {
             return Ok(None);
         };
         let revision = self.root_revision(root)?;
-        if schema_version(&self.connection)? < EXTENSION_SCHEMA_VERSION {
-            let types = FileTypeIndex::build(
-                &snapshot,
-                browse,
-                Some(revision),
-                Source::LegacySqlite,
-                |entry| Some(SuffixRules.classify(&entry.path)),
-            );
-            return Ok(types.map(|types| (snapshot, types)));
-        }
         let root = NativePath::new(&normalized(root)?);
         let decode_key = |id: i64, extension: Option<Vec<u8>>| {
             let bytes = extension.ok_or(Error::Invalid("missing indexed suffix key"))?;

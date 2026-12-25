@@ -16,7 +16,6 @@ pub(crate) enum Source {
     CommittedSnapshot,
     Archive,
     Sqlite,
-    LegacySqlite,
     Remote,
 }
 
@@ -33,7 +32,6 @@ impl Dimensions {
             Source::CommittedSnapshot => "committed_snapshot",
             Source::Archive => "archive",
             Source::Sqlite => "sqlite",
-            Source::LegacySqlite => "sqlite_legacy",
             Source::Remote => "remote",
         };
         [

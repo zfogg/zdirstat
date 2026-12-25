@@ -1,7 +1,7 @@
 use super::{
     MAX_ENTRIES, MAX_MATERIALIZED_BYTES, MAX_PAYLOAD_BYTES, MAX_REPORTS, NativePath, PathResolver,
     Scan, StoredSubtreeScan, by_path, charge_payload, decode_reference, describe_unreported_gaps,
-    normalized, schema_version,
+    normalized,
 };
 use crate::index::{
     CompletedScan, CompletedSubtreeScan, EntryId, Error, IndexedEntry, Read, ScanIssue,
@@ -122,10 +122,6 @@ impl Read {
         entry: EntryId,
     ) -> Result<Option<CompletedSubtreeScan>, Error> {
         let root = NativePath::new(&normalized(root)?);
-        // Version 1 has no per-directory scan report table.
-        if schema_version(&self.connection)? == 1 {
-            return Ok(None);
-        }
         ReadSubtreeScan::builder()
             .root(&root.0)
             .entry(entry.0 as i64)
@@ -352,10 +348,6 @@ impl Read {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<CompletedSubtreeScan>, Error> {
         let root = NativePath::new(&normalized(root)?);
-        // Version 1 stored only full-root scan reports.
-        if schema_version(&self.connection)? == 1 {
-            return Ok(Vec::new());
-        }
         let mut total = 0;
         let mut scans = ListSubtreeScans::builder()
             .root(&root.0)

@@ -84,26 +84,6 @@ SELECT entry, data FROM commit_delta
 WHERE root = :root AND kind = :kind AND entry > :after
 ORDER BY entry LIMIT :limit;
 
--- name: MigrationEntries :many
-SELECT
-  id,
-  path,
-  parent,
-  data
-FROM entries
-WHERE
-  id > :after
-ORDER BY
-  id
-LIMIT 1024;
-
--- name: SetEntryExtension :exec
-UPDATE entries
-SET
-  extension = :extension
-WHERE
-  id = :id;
-
 -- name: ReadWatermark :one
 SELECT
   revision
@@ -352,33 +332,6 @@ WHERE
 ORDER BY
   revision
 LIMIT :limit;
-
--- name: PageLegacyCommits :many
-SELECT
-  revision,
-  CAST (
-    coalesce(
-      CASE
-        WHEN length(data
-      ) <= CAST (:max_bytes AS INTEGER
-      ) THEN data
-      END, x'') AS BLOB) AS data,
-  format,
-  CAST (length(data) AS INTEGER) AS size
-FROM commits
-WHERE
-  revision > :after
-  AND revision <= :through
-ORDER BY
-  revision
-LIMIT :limit;
-
--- name: ReadLegacyCommitSize :one
-SELECT
-  CAST (length(data) AS INTEGER) AS size
-FROM commits
-WHERE
-  revision = :revision;
 
 -- name: ReadCommitSize :one
 SELECT

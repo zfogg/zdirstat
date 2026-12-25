@@ -1,14 +1,8 @@
-use super::{
-    MAX_PAYLOAD_BYTES, NativePath, Record, Stamp, VERSION, charge_payload, check_page,
-    schema_version,
-};
+use super::{MAX_PAYLOAD_BYTES, NativePath, Record, Stamp, charge_payload, check_page};
 use crate::index::{
     Commit, CompletedScan, CompletedSubtreeScan, EntryDelta, EntryId, Error, Read, Revision,
     RootDelta, ScanIssue,
-    generated::{
-        PageCommits, PageLegacyCommits, ReadChunkedCommitSize, ReadCommitChunk, ReadCommitSize,
-        ReadLegacyCommitSize,
-    },
+    generated::{PageCommits, ReadChunkedCommitSize, ReadCommitChunk, ReadCommitSize},
     queries::ReadQuery,
 };
 use crate::operation_metrics::measured;
@@ -112,28 +106,8 @@ pub(in crate::index) struct StagedJournalRoot {
     pub subtree_scans: Vec<StoredSubtreeScan>,
 }
 
-#[derive(Deserialize)]
-struct JournalRootV1 {
-    root: NativePath,
-    upsert: Vec<Record>,
-    removed: Vec<EntryId>,
-    reference: Stamp,
-    scan: Option<Scan>,
-}
-
 fn journal(format: i64, bytes: &[u8]) -> Result<Vec<JournalRoot>, Error> {
     match format {
-        1 => Ok(bincode::deserialize::<Vec<JournalRootV1>>(bytes)?
-            .into_iter()
-            .map(|old| JournalRoot {
-                root: old.root,
-                upsert: old.upsert,
-                removed: old.removed,
-                reference: old.reference,
-                scan: old.scan,
-                subtree_scans: Vec::new(),
-            })
-            .collect()),
         2 => Ok(bincode::deserialize(bytes)?),
         _ => Err(Error::Invalid("unsupported index journal format")),
     }
@@ -188,7 +162,7 @@ impl Read {
         &self,
         revision: Revision,
     ) -> Result<Option<crate::index::replay::SemanticDecoder<'_>>, Error> {
-        if revision > self.watermark || schema_version(&self.connection)? < VERSION {
+        if revision > self.watermark {
             return Ok(None);
         }
         let revision =
@@ -220,21 +194,6 @@ impl Read {
             return Err(Error::Invalid("consumer watermark is ahead of the index"));
         }
         let mut total = 0;
-        if schema_version(&self.connection)? < VERSION {
-            return PageLegacyCommits::builder()
-                .after(after.0 as i64)
-                .through(self.watermark.0 as i64)
-                .limit(limit.into())
-                .max_bytes(MAX_PAYLOAD_BYTES.into())
-                .build()
-                .map(&self.connection, |row| {
-                    charge_payload("commit replay page", &mut total, row.size)?;
-                    commit_record(
-                        Revision(row.revision as u64),
-                        journal(row.format, &row.data)?,
-                    )
-                });
-        }
         PageCommits::builder()
             .after(after.0 as i64)
             .through(self.watermark.0 as i64)
@@ -259,7 +218,7 @@ impl Read {
         revision: Revision,
         ordinal: u32,
     ) -> Result<Option<(u64, Vec<u8>)>, Error> {
-        if revision > self.watermark || schema_version(&self.connection)? < VERSION {
+        if revision > self.watermark {
             return Ok(None);
         }
         let Some(size) = ReadChunkedCommitSize::builder()
@@ -279,13 +238,6 @@ impl Read {
     }
 
     pub(crate) fn commit_size(&self, revision: Revision) -> Result<Option<i64>, Error> {
-        if schema_version(&self.connection)? < VERSION {
-            return Ok(ReadLegacyCommitSize::builder()
-                .revision(revision.0 as i64)
-                .build()
-                .optional(&self.connection)?
-                .map(|row| row.size));
-        }
         Ok(ReadCommitSize::builder()
             .revision(revision.0 as i64)
             .build()

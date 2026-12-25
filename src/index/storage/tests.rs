@@ -246,117 +246,6 @@ fn managed_scan_crosses_staging_batches_and_replays_multiple_chunks() {
 }
 
 #[test]
-fn migrates_v1_extensions_and_replays_existing_commits() {
-    let temp = tempfile::tempdir().unwrap();
-    let root = temp.path().join("root");
-    std::fs::create_dir(&root).unwrap();
-    std::fs::write(root.join("book.PDF"), b"pdf").unwrap();
-    std::fs::write(root.join("backup.TAR.GZ"), b"tarball").unwrap();
-    std::fs::write(root.join(".profile"), b"profile").unwrap();
-    let database = temp.path().join("index.sqlite");
-    let index = Index::open(&database).unwrap();
-    let scan = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
-    let original = index.commit(&[scan]).unwrap().unwrap();
-    let connection = connect(&database, true, false).unwrap();
-    let size = ReadCommitSize::builder()
-        .revision(1)
-        .build()
-        .one(&connection)
-        .unwrap()
-        .size;
-    // Recreate the previous layout and journal serialization from these rows.
-    let old: Vec<_> = crate::index::replay::read(&connection, 1, size)
-        .unwrap()
-        .into_iter()
-        .map(|root| {
-            (
-                root.root,
-                root.upsert,
-                root.removed,
-                root.reference,
-                root.scan,
-            )
-        })
-        .collect();
-    connection
-        .execute(
-            "UPDATE commits SET data=?",
-            [bincode::serialize(&old).unwrap()],
-        )
-        .unwrap();
-    connection
-        .execute_batch(
-            "DROP INDEX files_by_extension;
-             ALTER TABLE entries DROP COLUMN extension;
-             DROP TABLE commit_chunks;
-             ALTER TABLE commits DROP COLUMN payload_size;
-             ALTER TABLE commits DROP COLUMN format;
-             ALTER TABLE clocks DROP COLUMN incarnation;
-             DROP TABLE subtree_scans;
-             PRAGMA user_version=1;",
-        )
-        .unwrap();
-    drop(connection);
-    {
-        use crate::candidates::{Report, Rules};
-
-        let read = Index::read_existing(&database).unwrap();
-        let rules = Rules {
-            large_bytes: 1,
-            ..Rules::default()
-        };
-        let candidates = Report::from_index(&read, &root, &rules).unwrap().unwrap();
-        assert_eq!(candidates.revision, Some(original.revision));
-        assert_eq!(candidates.candidates().len(), 3);
-        let (snapshot, types) = read.snapshot_with_file_types(&root, None).unwrap().unwrap();
-        assert!(
-            read.completed_subtree_scan(&root, snapshot.root().id)
-                .unwrap()
-                .is_none()
-        );
-        assert_eq!(types.scope().revision, Some(original.revision));
-        for file in ["book.PDF", "backup.TAR.GZ", ".profile"] {
-            let key = SuffixRules.classify(Path::new(file));
-            let members = types.members(&key);
-            assert_eq!(members.len(), 1, "{file}");
-            assert_eq!(snapshot.entry(members[0]).unwrap().path, root.join(file));
-        }
-        assert_eq!(schema_version(&read.connection).unwrap(), 1);
-    }
-    let migrated = Index::open(&database).unwrap();
-    let read = migrated.read().unwrap();
-    assert_eq!(read.watermark(), original.revision);
-    assert_eq!(read.commits_after(Revision(0), 10).unwrap(), [original]);
-    assert_eq!(
-        read.entries_by_extension(&root, Some(OsStr::new("pdf")), None, 10)
-            .unwrap()[0]
-            .entry
-            .path,
-        root.join("book.PDF")
-    );
-    assert_eq!(
-        read.entries_by_extension(&root, None, None, 10).unwrap()[0]
-            .entry
-            .path,
-        root.join(".profile")
-    );
-    let followup = migrated.scan(&root, |_| ControlFlow::Continue(())).unwrap();
-    assert_eq!(
-        migrated.commit(&[followup]).unwrap().unwrap().revision,
-        Revision(2)
-    );
-    assert_eq!(
-        migrated
-            .read()
-            .unwrap()
-            .commits_after(Revision(0), 10)
-            .unwrap()
-            .len(),
-        2
-    );
-}
-
-#[test]
 fn candidate_issue_overlay_resolves_missing_paths_and_rejects_unavailable_evidence() {
     use crate::{
         candidates::indexed_issue_ancestors,
@@ -589,7 +478,7 @@ fn commit_pruning_caps_history_and_enables_incremental_vacuum() {
 }
 
 #[test]
-fn schema_v4_stores_basenames_and_root_ids_and_migrates_v3() {
+fn schema_v4_stores_basenames_and_root_ids_and_rejects_old_versions() {
     use std::ops::ControlFlow;
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("very-long-root-directory-name");
@@ -627,81 +516,21 @@ fn schema_v4_stores_basenames_and_root_ids_and_migrates_v3() {
     );
     drop(conn);
 
-    // Build a synthetic v3 database and verify migrate_v3 upgrades it cleanly to v4.
-    let v3_db = dir.path().join("v3.sqlite3");
-    let conn = connect(&v3_db, true, true).unwrap();
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
-             CREATE TABLE state(revision INTEGER NOT NULL);
-             INSERT INTO state VALUES (1);
-             CREATE TABLE roots(path BLOB PRIMARY KEY, revision INTEGER NOT NULL, scan BLOB, reference BLOB);
-             CREATE TABLE entries(id INTEGER PRIMARY KEY AUTOINCREMENT, root BLOB NOT NULL REFERENCES roots(path), path BLOB NOT NULL, parent INTEGER REFERENCES entries(id), object BLOB, data BLOB NOT NULL, extension BLOB, UNIQUE(root, path));
-             CREATE TABLE clocks(root BLOB NOT NULL, path BLOB NOT NULL, stamp BLOB NOT NULL, incarnation BLOB, PRIMARY KEY(root, path));
-             CREATE TABLE commits(revision INTEGER PRIMARY KEY, data BLOB NOT NULL, format INTEGER NOT NULL, payload_size INTEGER);
-             CREATE TABLE commit_chunks(revision INTEGER NOT NULL REFERENCES commits(revision) ON DELETE CASCADE, ordinal INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(revision, ordinal)) WITHOUT ROWID;
-             CREATE TABLE subtree_scans(root BLOB NOT NULL REFERENCES roots(path), entry INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE, path BLOB NOT NULL, scan BLOB NOT NULL, PRIMARY KEY(root, entry));
-             CREATE INDEX files_by_extension ON entries(root, extension, id) WHERE extension IS NOT NULL;",
-    )
-    .unwrap();
-    let root_native = NativePath::new(&root);
-    let direct_leaf = root.join("tiny.txt");
-    let leaf_native = NativePath::new(&normalized(&direct_leaf).unwrap());
-    let zero_bytes = ByteSizes {
-        apparent: crate::snapshot::Bytes::Known(0),
-        allocated: crate::snapshot::Bytes::Known(0),
-    };
-    let data_bytes = bincode::serialize(&Data {
-        metadata: Metadata {
-            kind: EntryKind::Directory,
-            object: None,
-            links: Some(1),
-            bytes: zero_bytes,
-            observed: None,
-            object_observed: None,
-            modified: None,
-            created: None,
-            direct: Coverage::Complete,
-            stale: false,
-        },
-        rollup: Rollup {
-            coverage: Coverage::Complete,
-            contribution: Some(zero_bytes),
-            counts: Counts {
-                files: 1,
-                directories: 0,
-            },
-            newest: None,
-            earliest: None,
-        },
-    })
-    .unwrap();
-    conn.execute(
-        "INSERT INTO roots(path, revision) VALUES (?1, 1)",
-        [&root_native.0],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO entries(id, root, path, parent, data) VALUES (1, ?1, ?1, NULL, ?2)",
-        rusqlite::params![&root_native.0, &data_bytes],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO entries(id, root, path, parent, data) VALUES (2, ?1, ?2, 1, ?3)",
-        rusqlite::params![&root_native.0, &leaf_native.0, &data_bytes],
-    )
-    .unwrap();
-    conn.pragma_update(None, "application_id", APPLICATION_ID)
-        .unwrap();
-    conn.pragma_update(None, "user_version", 3).unwrap();
-    drop(conn);
-
-    let migrated = Index::open(&v3_db).unwrap();
-    let found = migrated
-        .read()
-        .unwrap()
-        .by_path(&root, &normalized(&direct_leaf).unwrap())
-        .unwrap()
-        .unwrap();
-    assert_eq!(found.entry.id, EntryId(2));
-    assert_eq!(found.entry.path, normalized(&direct_leaf).unwrap());
+    for old_version in [1_i64, 2, 3] {
+        let old_db = dir.path().join(format!("v{old_version}.sqlite3"));
+        let conn = connect(&old_db, true, true).unwrap();
+        conn.pragma_update(None, "application_id", APPLICATION_ID)
+            .unwrap();
+        conn.pragma_update(None, "user_version", old_version)
+            .unwrap();
+        drop(conn);
+        assert!(matches!(
+            Index::open(&old_db),
+            Err(Error::Invalid("unsupported index schema version"))
+        ));
+        assert!(matches!(
+            Index::read_existing(&old_db),
+            Err(Error::Invalid("unsupported index schema version"))
+        ));
+    }
 }

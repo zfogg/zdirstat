@@ -9,7 +9,6 @@ mod codec;
 mod extensive;
 mod journal;
 mod lookup;
-mod migrate;
 mod read;
 mod snapshot;
 #[cfg(test)]
@@ -42,7 +41,6 @@ use std::{
 
 const APPLICATION_ID: i64 = 0x5a44_5354;
 const VERSION: i64 = 4;
-const EXTENSION_SCHEMA_VERSION: i64 = 2;
 pub(crate) const MAX_ENTRIES: u32 = 100_000;
 pub(in crate::index) const MAX_SCAN_ISSUES: u32 = 4096;
 pub(in crate::index) const MAX_MATERIALIZED_BYTES: u32 = 64 * 1024 * 1024;
@@ -129,27 +127,10 @@ pub(in crate::index) fn open(path: &Path) -> Result<Index, Error> {
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
-        1 => {
-            migrate::migrate_v1(&tx)?;
-            migrate::migrate_v2(&tx)?;
-            migrate::migrate_v3(&tx)?;
-        }
-        2 => {
-            migrate::migrate_v2(&tx)?;
-            migrate::migrate_v3(&tx)?;
-        }
-        3 => migrate::migrate_v3(&tx)?,
         VERSION => {}
         _ => return Err(Error::Invalid("unsupported index schema version")),
     }
     tx.commit()?;
-    if initial_version > 0 && initial_version < VERSION {
-        let auto_vacuum: i64 = connection.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
-        if auto_vacuum != 2 {
-            connection.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-        }
-        connection.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
-    }
     Ok(Index {
         database,
         pinned: None,
@@ -232,7 +213,7 @@ pub(in crate::index) fn read(path: &Path) -> Result<Read, Error> {
 fn open_read(path: &Path) -> Result<Read, Error> {
     let connection = connect(path, false, false)?;
     queries::batch(&connection, "BeginRead", sqlite_sql!("begin_read"))?;
-    if !matches!(schema_version(&connection)?, 1 | 2 | VERSION) {
+    if schema_version(&connection)? != VERSION {
         return Err(Error::Invalid("unsupported index schema version"));
     }
     let watermark = watermark(&connection)?;
