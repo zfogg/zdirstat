@@ -247,6 +247,7 @@ fn report_mft_fallback(
     error: &io::Error,
     on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<()> {
+    eprintln!("zdirstat: NTFS MFT fallback: {error}");
     let reason = match error.kind() {
         io::ErrorKind::PermissionDenied => "raw volume access was denied",
         io::ErrorKind::Unsupported => "volume or capability is unsupported",

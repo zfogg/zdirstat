@@ -374,11 +374,9 @@ pub(crate) fn batched_evidence(
             }
             inspector.as_mut().unwrap().inspect(entry)
         };
-        if evidence.changed_or_unreadable {
-            return Err(io::Error::other(
-                "NTFS sparse or compressed record changed during verification",
-            ));
-        }
+        // Return evidence even when changed_or_unreadable is true so live
+        // volumes (like C:\) mark the individual entry incomplete instead of
+        // aborting the entire MFT scan and falling back to walk.
         Ok(evidence)
     } else {
         Ok(MftEvidence {

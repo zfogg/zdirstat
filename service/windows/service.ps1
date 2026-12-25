@@ -506,7 +506,8 @@ try {
     $legacyExecutable = Join-Path (Join-Path $legacyHome 'bin') 'zdirstat.exe'
     $legacyConfigDirectory = Join-Path $legacyHome 'config'
     $legacyData = Join-Path $legacyHome 'state'
-    $programDataHome = Join-Path (Join-Path (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'zdirstat') 'service') $name
+    $programDataHome = Join-Path (Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'zdirstat') 'service'
+    if ($name -ne 'zdirstat') { $programDataHome = Join-Path $programDataHome $name }
     $programDataState = Join-Path $programDataHome 'state'
     $programDataConfig = Join-Path (Join-Path $programDataHome 'config') 'config.toml'
     $program = if ($stage) { Join-Path (Absolute-Path $stage) 'bin' } else { Get-ProgramDirectory $base $name }
