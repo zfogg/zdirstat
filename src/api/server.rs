@@ -1044,6 +1044,10 @@ impl Api {
             .roots
             .get(dunce::simplified(&progress.root))
             .is_some_and(|owner| owner.walk_fallback)
+            && progress
+                .message
+                .as_deref()
+                .is_none_or(|message| !message.ends_with(WALK_FALLBACK_STATUS))
         {
             progress.message = Some(match progress.message {
                 Some(message) => format!("{message}. {WALK_FALLBACK_STATUS}"),

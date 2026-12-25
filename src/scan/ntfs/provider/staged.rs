@@ -596,6 +596,7 @@ pub(super) fn scan_staged_verified(
                                     }
                                 }
                                 if !entry.file_name.is_empty()
+                                    && entry.namespace != ntfs_mft::FileNameNamespace::Dos
                                     && !entry.links.iter().any(|link| {
                                         link.parent_reference == entry.parent_reference
                                             && link.file_name == entry.file_name

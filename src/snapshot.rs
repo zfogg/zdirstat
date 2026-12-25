@@ -264,20 +264,13 @@ impl Snapshot {
             }
             ordered.binary_search_by_key(&id, |entry| entry.id).ok()
         };
-        if index_of_id(root).is_none() {
-            return Err(InvalidSnapshot::MissingRoot(root));
-        }
+        let root_idx = index_of_id(root).ok_or(InvalidSnapshot::MissingRoot(root))?;
 
         let mut children = vec![Vec::new(); ordered.len()];
-        let mut root_count = 0usize;
         for (child_idx, entry) in ordered.iter().enumerate() {
             if entry.id == root {
                 if entry.parent.is_some() {
                     return Err(InvalidSnapshot::InvalidParent(entry.id));
-                }
-                root_count += 1;
-                if root_count > 1 {
-                    return Err(InvalidSnapshot::DuplicatePath(entry.path.clone()));
                 }
             } else {
                 let Some(parent_id) = entry.parent else {
@@ -292,7 +285,7 @@ impl Snapshot {
                 {
                     return Err(InvalidSnapshot::InvalidParent(entry.id));
                 }
-                if entry.path == ordered[index_of_id(root).unwrap()].path {
+                if entry.path == ordered[root_idx].path {
                     return Err(InvalidSnapshot::DuplicatePath(entry.path.clone()));
                 }
                 children[parent_idx].push(child_idx);
