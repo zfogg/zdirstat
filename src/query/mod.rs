@@ -123,6 +123,11 @@ pub trait Backend: Send {
         None
     }
 
+    /// Optional progress for a source still producing queryable results.
+    fn live_progress(&self) -> Option<LiveProgress> {
+        None
+    }
+
     fn page(
         &self,
         query: &Query,
@@ -137,6 +142,12 @@ pub trait Backend: Send {
         revision: Revision,
         cancel: &dyn Fn() -> bool,
     ) -> Result<Snapshot, Error>;
+}
+
+#[derive(Clone)]
+pub struct LiveProgress {
+    pub tracker: std::sync::Arc<crate::loading::LoadingTracker>,
+    pub active: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Query a pinned, non-authoritative refresh publication without reading the

@@ -99,11 +99,13 @@ struct Worker {
     results: Receiver<(Reply, u64)>,
     cancelled: Arc<AtomicBool>,
     changes: Option<Arc<AtomicU64>>,
+    progress: Option<query::LiveProgress>,
 }
 
 impl Worker {
     fn start(backend: Box<dyn Backend>) -> io::Result<Self> {
         let changes = backend.changes();
+        let progress = backend.live_progress();
         let (jobs, next) = mpsc::channel::<(Request, TraceContext, u64)>();
         let (done, results) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -136,6 +138,7 @@ impl Worker {
             results,
             cancelled,
             changes,
+            progress,
         })
     }
 
@@ -229,6 +232,7 @@ struct Search {
     flags: Vec<FilesystemMark>,
     scope_blocked: bool,
     has_searched: bool,
+    source_active: bool,
 }
 
 pub(super) struct SearchPane {
@@ -305,6 +309,7 @@ impl SearchPane {
     pub(super) fn suspend_index(&mut self) {
         self.worker.cancel();
         self.view.scope_blocked = true;
+        self.view.source_active = false;
         self.view.pending = false;
         self.view.cancelled = true;
         self.view.page = None;
@@ -335,6 +340,7 @@ impl SearchPane {
         self.view.query.scope = Some(scope);
         self.seen_generation = self.worker.generation();
         self.view.scope_blocked = false;
+        self.view.source_active = false;
         self.view.pending = false;
         self.view.cancelled = false;
         self.view.message = Some((
@@ -355,6 +361,17 @@ impl SearchPane {
         if self.view.scope_blocked {
             return Ok(false);
         }
+        let mut progress_changed = false;
+        if let Some(source) = &self.worker.progress {
+            let progress = source.tracker.progress();
+            let active = source.active.load(Ordering::Acquire);
+            progress_changed =
+                self.view.loading.progress() != progress || self.view.source_active != active;
+            self.view
+                .loading
+                .update(progress.kind, progress.completed, progress.total);
+            self.view.source_active = active;
+        }
         let generation = self.worker.generation();
         let changed = generation != self.seen_generation;
         if changed {
@@ -372,7 +389,7 @@ impl SearchPane {
             }
         }
         let Some((reply, requested_generation)) = self.worker.reply()? else {
-            return Ok(changed || self.view.animate_loading(Instant::now()));
+            return Ok(progress_changed || changed || self.view.animate_loading(Instant::now()));
         };
         if requested_generation != self.worker.generation() {
             self.view.pending = false;
@@ -476,6 +493,7 @@ impl Search {
             flags: Vec::new(),
             scope_blocked: false,
             has_searched: false,
+            source_active: false,
         }
     }
 
@@ -535,7 +553,8 @@ impl Search {
     }
 
     fn animate_loading(&mut self, now: Instant) -> bool {
-        if !self.pending || self.cancelled || now < self.next_loading_frame {
+        if !(self.pending || self.source_active) || self.cancelled || now < self.next_loading_frame
+        {
             return false;
         }
         self.loading_frame = self.loading_frame.wrapping_add(1);
@@ -753,7 +772,7 @@ impl Search {
             }
         }
 
-        let status = if self.pending && !self.cancelled {
+        let status = if (self.pending || self.source_active) && !self.cancelled {
             (
                 crate::loading::progress_line_for_width(
                     self.loading.progress(),
@@ -1204,6 +1223,10 @@ mod tests {
         assert_ne!(first, second);
         let narrow = render(&mut search, 24, 12, Theme::Dark);
         assert!(narrow.contains("Loading 0/?"), "{narrow}");
+        search.pending = false;
+        search.source_active = true;
+        search.loading.update(LoadingKind::Files, 12, None);
+        assert!(render(&mut search, 80, 12, Theme::Dark).contains("Scanning files 12/?"));
         assert!(!search.animate_loading(now + Duration::from_millis(99)));
         assert!(search.animate_loading(now + Duration::from_millis(100)));
         search.cancelled = true;

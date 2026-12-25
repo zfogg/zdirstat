@@ -51,6 +51,7 @@ struct LiveDirectShared {
     ready: Condvar,
     generation: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
+    progress: query::LiveProgress,
 }
 
 struct LiveDirectBackend {
@@ -61,11 +62,19 @@ struct LiveDirectBackend {
 
 impl LiveDirectBackend {
     fn start(client: zdirstat::api::Client, root: PathBuf) -> io::Result<Self> {
+        let cancelled = Arc::new(AtomicBool::new(false));
         let shared = Arc::new(LiveDirectShared {
             state: Mutex::new(LiveDirectState::default()),
             ready: Condvar::new(),
             generation: Arc::new(AtomicU64::new(0)),
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled: cancelled.clone(),
+            progress: query::LiveProgress {
+                tracker: Arc::new(zdirstat::loading::LoadingTracker::with_cancellation(
+                    zdirstat::loading::LoadingKind::RemoteIndex,
+                    cancelled,
+                )),
+                active: Arc::new(AtomicBool::new(true)),
+            },
         });
         let runtime = crate::api_cli::runtime()?;
         let worker_shared = shared.clone();
@@ -73,18 +82,18 @@ impl LiveDirectBackend {
         std::thread::Builder::new()
             .name("zdirstat-direct-search".into())
             .spawn(move || {
-                let progress = zdirstat::loading::LoadingTracker::with_cancellation(
-                    zdirstat::loading::LoadingKind::RemoteIndex,
-                    worker_shared.cancelled.clone(),
-                );
                 let result = crate::api_cli::runtime().and_then(|runtime| {
                     runtime
                         .block_on(zdirstat::api::follow_fresh_direct_pages(
                             &worker_client,
                             &root,
-                            &progress,
+                            worker_shared.progress.tracker.as_ref(),
                             &mut |page| {
                                 if let Ok(mut state) = worker_shared.state.lock() {
+                                    worker_shared.progress.active.store(
+                                        page.as_ref().is_some_and(|page| !page.finished),
+                                        Ordering::Release,
+                                    );
                                     state.page = page;
                                     worker_shared.generation.fetch_add(1, Ordering::Release);
                                     worker_shared.ready.notify_all();
@@ -97,6 +106,10 @@ impl LiveDirectBackend {
                         .map_err(io::Error::other)
                 });
                 if let Ok(mut state) = worker_shared.state.lock() {
+                    worker_shared
+                        .progress
+                        .active
+                        .store(false, Ordering::Release);
                     state.page = None;
                     if !worker_shared.cancelled.load(Ordering::Acquire) {
                         state.error = Some(result.err().map_or_else(
@@ -177,6 +190,10 @@ impl Backend for LiveDirectBackend {
         Some(self.shared.generation.clone())
     }
 
+    fn live_progress(&self) -> Option<query::LiveProgress> {
+        Some(self.shared.progress.clone())
+    }
+
     fn page(
         &self,
         query: &Query,
@@ -253,6 +270,10 @@ impl Backend for FreshDirectBackend {
 impl Backend for RefreshedRootBackend {
     fn changes(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
         self.inner.changes()
+    }
+
+    fn live_progress(&self) -> Option<query::LiveProgress> {
+        self.inner.live_progress()
     }
 
     fn page(
