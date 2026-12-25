@@ -3462,18 +3462,23 @@ mod tests {
             (inspect_root, true, false, None, PREVIEW_ENTRY_LIMIT),
         )
         .unwrap();
-        assert_eq!(
-            status.fallback_reason,
-            Some("Windows MFT scan consistency is unverified")
-        );
-        assert_eq!(status.provider, Some("walk"));
-        assert!(
-            reports
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|value| value.fallback_reason == status.fallback_reason)
-        );
+        if crate::util::elevation::is_elevated().unwrap() {
+            assert!(
+                (status.provider == Some("ntfs-mft") && status.fallback_reason.is_none())
+                    || (status.provider == Some("walk") && status.fallback_reason.is_some()),
+                "{status:?}"
+            );
+        } else {
+            assert_eq!(status.fallback_reason, Some("raw volume access was denied"));
+            assert_eq!(status.provider, Some("walk"));
+            assert!(
+                reports
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|value| value.fallback_reason == status.fallback_reason)
+            );
+        }
         index.commit_revision(&[update]).unwrap();
     }
 

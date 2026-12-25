@@ -59,10 +59,11 @@ impl PrivateDirectory {
             io::Error::new(error.kind(), format!("pin preview parent: {error}"))
         })?;
         // An elevated user's ordinary SID is also present in its unelevated
-        // token. Use the Administrators owner and suppress implicit owner ACL
-        // changes on descendants, while allowing System and Administrators.
+        // token. Use the Administrators owner and restrict OWNER RIGHTS (OW)
+        // to READ_CONTROL only, while allowing System and Administrators full
+        // access (including creating protected nested preview directories).
         let sddl = if crate::util::elevation::is_elevated()? {
-            "O:BAD:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
+            "O:BAD:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
         } else {
             "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
         };
@@ -384,7 +385,7 @@ mod tests {
         }
         assert!(sddl.starts_with("D:P"), "{sddl}");
         if crate::util::elevation::is_elevated().unwrap() {
-            assert!(sddl.contains("(D;OICI;"), "{sddl}");
+            assert!(sddl.contains("(A;OICI;RC;;;OW)"), "{sddl}");
         }
         assert_eq!(sddl.matches("OICI").count(), 3, "{sddl}");
         for sid in ["OW", "SY", "BA"] {

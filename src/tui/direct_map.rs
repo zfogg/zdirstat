@@ -1196,7 +1196,7 @@ mod tests {
                 assert_eq!(id, 1);
                 assert!(cursor.is_none());
                 let name = if self.generation == 0 || self.stale_page.load(Ordering::Acquire) {
-                    "old"
+                    "old-entry"
                 } else {
                     "fresh"
                 };
@@ -1216,7 +1216,7 @@ mod tests {
                 }
                 self.sent = true;
                 Ok(Some(vec![self.item(if self.generation == 0 {
-                    "old"
+                    "old-entry"
                 } else {
                     "fresh"
                 })]))
@@ -1232,11 +1232,11 @@ mod tests {
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
         let root = dunce::canonicalize(root).unwrap();
-        std::fs::write(root.join("old"), b"old").unwrap();
+        std::fs::write(root.join("old-entry"), b"old").unwrap();
         let index = crate::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let old = index.scan(&root, |_| ControlFlow::Continue(())).unwrap();
         index.commit(&[old]).unwrap();
-        std::fs::remove_file(root.join("old")).unwrap();
+        std::fs::remove_file(root.join("old-entry")).unwrap();
         let api = api::Api::new(index.clone(), Arc::new(NoRefresh)).unwrap();
         let generation = Arc::new(AtomicUsize::new(0));
         let stale_page = Arc::new(AtomicBool::new(false));
@@ -1295,7 +1295,7 @@ mod tests {
                             !projection
                                 .entries
                                 .values()
-                                .any(|entry| entry.entry.path.ends_with("old"))
+                                .any(|entry| entry.entry.path.ends_with("old-entry"))
                         );
                         let metrics = crate::map::TerminalMetrics::default();
                         let clip = crate::map::CellRect {
@@ -1323,7 +1323,7 @@ mod tests {
                             text.contains("fresh"),
                             "paged frame must show the newly scanned file: {text}"
                         );
-                        assert!(!text.contains("old"));
+                        assert!(!text.contains("old-entry"));
                         paged_frames.fetch_add(1, Ordering::AcqRel);
                     }
                     ControlFlow::Continue(())
@@ -1378,13 +1378,13 @@ mod tests {
             !fresh
                 .entries
                 .values()
-                .any(|entry| entry.entry.path.ends_with("old"))
+                .any(|entry| entry.entry.path.ends_with("old-entry"))
         );
         assert!(
             index
                 .read()
                 .unwrap()
-                .by_path(&root, &root.join("old"))
+                .by_path(&root, &root.join("old-entry"))
                 .unwrap()
                 .is_some()
         );

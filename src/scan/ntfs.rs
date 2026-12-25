@@ -459,7 +459,7 @@ pub(crate) fn with_test_fresh_enrichment<T>(
 /// Re-read one base record through the pinned volume's attribute-list reader.
 /// Its nonresident-list enrichment can recover names that `MftStream` cannot
 /// read. It does not establish completeness or live journal continuity.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(super) fn fresh_enriched_record(
     mft: &RawMft<'_>,
     stream_entry: &RawMftEntry,
@@ -490,7 +490,7 @@ pub(super) fn fresh_enriched_record(
 /// Recheck an already collected bulk generation through one newly opened
 /// volume object. This detects changes to returned base records; it does not
 /// prove that the allocation bitmap or directory traversal missed no entries.
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 pub(super) fn verify_fresh_bulk_records(
     mft: &RawMft<'_>,
     entries: &[RawMftEntry],
@@ -598,7 +598,7 @@ pub(super) fn verify_fresh_bulk_records(
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn metadata_preserved(old: ntfs_mft::MftMetadata, new: ntfs_mft::MftMetadata) -> bool {
     use ntfs_mft::MftFieldState;
     fn preserves(old: MftFieldState, new: MftFieldState) -> bool {
@@ -638,7 +638,7 @@ fn same_names(first: &RawMftEntry, second: &RawMftEntry) -> bool {
         || names(first) == names(second)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn enriched_names_consistent(
     expected: &RawMftEntry,
     stream: &RawMftEntry,
@@ -652,7 +652,7 @@ fn enriched_names_consistent(
 
 /// Check an exact prior/enriched set and ensure the fresh stream contributes no
 /// conflicting name. Callers use their existing set or sorted-array storage.
-#[cfg(any(windows, test))]
+#[cfg(test)]
 pub(super) fn enriched_sets_match<T>(
     equal: bool,
     stream: impl IntoIterator<Item = T>,

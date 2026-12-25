@@ -424,6 +424,15 @@ fn windows_system_migration_prefers_registered_programdata_and_preserves_source(
     drop(old_index);
     // A second candidate must not be chosen when the registered location exists.
     fs::write(profile.join("index.sqlite3"), b"not a valid index").unwrap();
+    let profile_config = temp.path().join("profile-config.toml");
+    fs::write(
+        &profile_config,
+        format!(
+            "[daemon]\nroots = [{}]\n",
+            serde_json::to_string(&root.to_string_lossy()).unwrap()
+        ),
+    )
+    .unwrap();
     let script =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("service/windows/service.ps1");
     let check = r#"
@@ -448,7 +457,8 @@ if (Test-Path -LiteralPath (Join-Path $namedTarget 'index.sqlite3')) { throw 'Na
 $profileTarget = Join-Path $env:ZDIRSTAT_FIXTURE 'profile-target'
 New-Item -ItemType Directory -Path $profileTarget | Out-Null
 Copy-Item -LiteralPath (Join-Path $env:ZDIRSTAT_OLD 'index.sqlite3') -Destination (Join-Path $env:ZDIRSTAT_PROFILE 'index.sqlite3') -Force
-Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $profileTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $missingConfig $env:ZDIRSTAT_LEGACY $missingConfig
+$profileConfig = Join-Path $env:ZDIRSTAT_FIXTURE 'profile-config.toml'
+Copy-SystemIndexIfNeeded $env:ZDIRSTAT_BINARY $profileTarget $missingState $missingConfig $env:ZDIRSTAT_PROFILE $profileConfig $env:ZDIRSTAT_LEGACY $missingConfig
 if (!(Test-Path -LiteralPath (Join-Path $profileTarget 'index.sqlite3'))) { throw 'Default profile index was not migrated' }
 "#;
     let result = Command::new("powershell.exe")

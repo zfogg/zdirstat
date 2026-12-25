@@ -222,7 +222,7 @@ fn protected_nested_directory_supports_sqlite() {
     let parent = super::PrivateDirectory::create(&super::default_parent().unwrap()).unwrap();
     let ancestors = super::parent::pin(parent.path()).unwrap();
     let sddl = if crate::util::elevation::is_elevated().unwrap() {
-        "O:BAD:P(D;OICI;WDWO;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
+        "O:BAD:P(A;OICI;RC;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
     } else {
         "D:P(A;OICI;FA;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\0"
     };

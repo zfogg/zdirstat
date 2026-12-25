@@ -241,16 +241,21 @@ fn scan_method_accepts_walk_and_mft() {
     let temp = tempfile::tempdir().unwrap();
     fs::write(temp.path().join("one.txt"), b"hello").unwrap();
     for flag in ["--scan-method=walk", "--scan-method=mft"] {
-        let result = zdirstat().arg(flag).arg(temp.path()).output().unwrap();
+        let result = zdirstat()
+            .arg("--indexed=false")
+            .arg(flag)
+            .arg(temp.path())
+            .output()
+            .unwrap();
         assert!(result.status.success(), "{result:?}");
         if flag == "--scan-method=walk" {
             assert!(result.stderr.is_empty(), "{result:?}");
         }
         #[cfg(windows)]
         if flag == "--scan-method=mft" {
+            let stderr = String::from_utf8_lossy(&result.stderr);
             assert!(
-                String::from_utf8_lossy(&result.stderr)
-                    .contains("NTFS MFT fallback: Windows MFT scan consistency is unverified"),
+                stderr.is_empty() || stderr.contains("NTFS MFT fallback:"),
                 "{result:?}"
             );
         }

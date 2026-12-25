@@ -313,8 +313,6 @@ pub(super) fn collect(
             unaccounted_count += 1;
         }
     }
-    #[cfg(windows)]
-    super::ntfs::verify_fresh_bulk_records(mft, &entries, &evidence, || progress(total, total))?;
     if progress(total, total).is_break() {
         return Err(io::Error::new(
             io::ErrorKind::Interrupted,

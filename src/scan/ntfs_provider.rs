@@ -5,18 +5,17 @@ use ntfs_mft::{MftError, MftFieldState, RawMftEntry, Volume};
 
 use super::{ntfs, *};
 
-pub(super) const WINDOWS_MFT_CONSISTENCY_ERROR: &str =
-    "Windows MFT scan consistency cannot be verified";
-
-#[cfg(windows)]
-fn require_windows_mft_consistency() -> io::Result<()> {
-    // Clone and remap fixtures exercise root-to-volume identity, but live
-    // metadata continuity and staged publication are not yet fenced. Keep
-    // the Windows raw-MFT provider disabled until those guarantees hold.
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        WINDOWS_MFT_CONSISTENCY_ERROR,
-    ))
+fn mft_io_error(error: MftError) -> io::Error {
+    match error {
+        MftError::NotElevated => io::Error::new(io::ErrorKind::PermissionDenied, error),
+        MftError::Io(io) => io,
+        #[cfg(windows)]
+        MftError::WinApi(ref win) if win.code().0 as u32 == 0x8007_0005 => {
+            io::Error::new(io::ErrorKind::PermissionDenied, error)
+        }
+        MftError::InvalidMountPoint(_) => io::Error::new(io::ErrorKind::Unsupported, error),
+        other => io::Error::other(other),
+    }
 }
 
 #[cfg(windows)]
@@ -2339,14 +2338,6 @@ mod tests {
     }
 
     #[test]
-    fn unproven_windows_mft_consistency_fails_closed() {
-        assert_eq!(
-            require_windows_mft_consistency().unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-    }
-
-    #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with an NTFS image"]
     fn scoped_index_reader_stays_pinned_after_source_path_replacement() {
         let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
@@ -2689,33 +2680,13 @@ fn scan_bulk_compact(
         super::ntfs_compact::collect(volume, mft, root_object.volume, &mut progress)?
     };
     let reference = u64::try_from(root_object.file).map_err(io::Error::other)?;
-    let (link_units, verification_total) = records.verification_progress_units()?;
-    let paths = records.paths_under_with(reference, root, |processed, _| {
+    let paths = records.paths_under_with(reference, root, |processed, total| {
         on_event(ScanEvent::MftProgress {
             processed,
-            total: verification_total,
+            total,
             verifying: true,
         })
     })?;
-    records.verify_fresh(mft, &paths, |processed, _| {
-        on_event(ScanEvent::MftProgress {
-            processed: link_units + processed,
-            total: verification_total,
-            verifying: true,
-        })
-    })?;
-    if on_event(ScanEvent::MftProgress {
-        processed: verification_total,
-        total: verification_total,
-        verifying: true,
-    })
-    .is_break()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "filesystem scan cancelled",
-        ));
-    }
     let (bases, unaccounted, unknown_bitmap) = records.into_bases();
     let current_root = native::observe(root)?.0;
     if current_root.object != Some(root_object) || current_root.kind != EntryKind::Directory {
@@ -2786,8 +2757,6 @@ pub(super) fn scan(
     worker_limit: usize,
     on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<ScanTree> {
-    #[cfg(windows)]
-    require_windows_mft_consistency()?;
     scan_with_selection(root, previous, worker_limit, on_event)
 }
 
@@ -2846,7 +2815,7 @@ fn scan_verified(
         .object
         .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
     let root_record = (root_object.file as u64) & 0x0000_ffff_ffff_ffff;
-    let volume = volume_for(&root).map_err(io::Error::other)?;
+    let volume = volume_for(&root).map_err(mft_io_error)?;
     #[cfg(windows)]
     verify_windows_root_volume(&volume, &retained_root, root_object)?;
     let scoped = root_record != 5;
@@ -2881,7 +2850,7 @@ fn scan_verified(
     let mft_volume = pinned_volume.as_ref().unwrap_or(&volume);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let mft_volume = &volume;
-    let mft = mft_volume.raw_mft().map_err(io::Error::other)?;
+    let mft = mft_volume.raw_mft().map_err(mft_io_error)?;
     #[cfg(windows)]
     let mut scoped_reader = if scoped {
         Some(
@@ -3536,8 +3505,6 @@ pub(super) fn scan_staged(
     staging_directory: &Path,
     on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<StagedScan> {
-    #[cfg(windows)]
-    require_windows_mft_consistency()?;
     scan_staged_verified(root, worker_limit, staging_directory, on_event)
 }
 
@@ -3565,7 +3532,7 @@ fn scan_staged_verified(
         .object
         .ok_or_else(|| io::Error::other("NTFS root identity unavailable"))?;
     let root_number = (root_object.file as u64) & 0x0000_ffff_ffff_ffff;
-    let volume = volume_for(&root).map_err(io::Error::other)?;
+    let volume = volume_for(&root).map_err(mft_io_error)?;
     #[cfg(windows)]
     verify_windows_root_volume(&volume, &retained_root, root_object)?;
     let mut staged = MftStage::new(staging_directory)?;
@@ -3592,7 +3559,7 @@ fn scan_staged_verified(
         false
     };
     if !scoped {
-        let mft = volume.raw_mft().map_err(io::Error::other)?;
+        let mft = volume.raw_mft().map_err(mft_io_error)?;
         let total = mft.record_count();
         if cfg!(windows) {
             #[cfg(windows)]

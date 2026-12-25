@@ -178,7 +178,10 @@ impl Events {
                     )));
                 }
             }
-            return Ok(Self::outside_file_fallback(root, attributes));
+            if reason.contains(Reason::HARD_LINK_CHANGE) {
+                return Ok(Self::outside_file_fallback(root, attributes));
+            }
+            return Ok(None);
         }
         self.translate(reason, id, attributes, path)
     }
@@ -845,27 +848,41 @@ mod tests {
         let internal = PathBuf::from(r"C:\state\index.sqlite3");
         let excluded = |path: &Path| path == internal;
         let mut events = Events::default();
+        let fallback = events
+            .translate_scoped(
+                root,
+                Reason::HARD_LINK_CHANGE,
+                1,
+                0,
+                Some(outside.clone()),
+                &excluded,
+                &|_, _| None,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(fallback.paths, [root.to_owned()]);
+        assert_eq!(
+            fallback.kind,
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        );
         for reason in [
-            Reason::HARD_LINK_CHANGE,
             Reason::DATA_OVERWRITE,
+            Reason::FILE_CREATE,
             Reason::FILE_DELETE,
         ] {
-            let fallback = events
-                .translate_scoped(
-                    root,
-                    reason,
-                    1,
-                    0,
-                    Some(outside.clone()),
-                    &excluded,
-                    &|_, _| None,
-                )
-                .unwrap()
-                .unwrap();
-            assert_eq!(fallback.paths, [root.to_owned()]);
-            assert_eq!(
-                fallback.kind,
-                EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+            assert!(
+                events
+                    .translate_scoped(
+                        root,
+                        reason,
+                        1,
+                        0,
+                        Some(outside.clone()),
+                        &excluded,
+                        &|_, _| None,
+                    )
+                    .unwrap()
+                    .is_none()
             );
         }
         assert!(

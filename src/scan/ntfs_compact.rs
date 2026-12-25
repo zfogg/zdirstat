@@ -26,11 +26,11 @@ const DIRECTORY: u16 = 1 << 7;
 const REPARSE: u16 = 1 << 8;
 const HAS_DATA: u16 = 1 << 9;
 const NAMES_COMPLETE: u16 = 1 << 10;
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 const HAS_EXTENSION: u16 = 1 << 11;
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 const VERIFY_LINK_CHUNK: usize = 16 * 1024;
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 const SLOT_MASK: u64 = 0x0000_ffff_ffff_ffff;
 
 fn reserve_growth<T>(items: &mut Vec<T>, additional: usize) -> io::Result<()> {
@@ -124,7 +124,7 @@ impl Base {
     }
 
     pub fn extension_seen(&mut self) {
-        #[cfg(windows)]
+        #[cfg(all(windows, test))]
         {
             self.flags |= HAS_EXTENSION;
         }
@@ -205,7 +205,7 @@ struct Link {
     extension: bool,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn link_sort_key(names: &Names, index: usize) -> (u64, u64, u64, &[u16]) {
     let link = &names.links[index];
     (
@@ -216,7 +216,7 @@ fn link_sort_key(names: &Names, index: usize) -> (u64, u64, u64, &[u16]) {
     )
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 fn sorted_link_runs(names: &Names, mut cancelled: impl FnMut() -> bool) -> io::Result<Vec<usize>> {
     let mut order = Vec::new();
     order
@@ -239,11 +239,11 @@ fn sorted_link_runs(names: &Names, mut cancelled: impl FnMut() -> bool) -> io::R
     Ok(order)
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 type LinkHeap<'a> =
     std::collections::BinaryHeap<std::cmp::Reverse<(u64, u64, u64, &'a [u16], usize)>>;
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 struct LinkMerge<'a> {
     names: &'a Names,
     order: Vec<usize>,
@@ -251,7 +251,7 @@ struct LinkMerge<'a> {
     heap: LinkHeap<'a>,
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 impl<'a> LinkMerge<'a> {
     fn new(names: &'a Names, order: Vec<usize>) -> io::Result<Self> {
         let count = order.len().div_ceil(VERIFY_LINK_CHUNK);
@@ -410,18 +410,6 @@ pub(super) struct Records {
 }
 
 impl Records {
-    #[cfg(windows)]
-    pub(super) fn verification_progress_units(&self) -> io::Result<(u64, u64)> {
-        let links = u64::try_from(self.names.links.len()).map_err(io::Error::other)?;
-        let bases = u64::try_from(self.bases.len()).map_err(io::Error::other)?;
-        Ok((
-            links,
-            links
-                .checked_add(bases)
-                .ok_or_else(|| io::Error::other("NTFS progress overflow"))?,
-        ))
-    }
-
     #[cfg(all(test, windows))]
     pub(super) fn has_extension_record(&self, reference: u64) -> bool {
         self.position(reference)
@@ -431,7 +419,7 @@ impl Records {
     /// Reopen the pinned volume and verify every retained base and non-DOS
     /// link before the foreground path publishes any observations. This is a
     /// change detector, not a journal fence or a consistent live snapshot.
-    #[cfg(windows)]
+    #[cfg(all(windows, test))]
     pub(super) fn verify_fresh(
         &self,
         mft: &ntfs_mft::RawMft<'_>,

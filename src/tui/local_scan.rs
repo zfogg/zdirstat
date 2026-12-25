@@ -6155,11 +6155,18 @@ mod tests {
             }
             if !state.active {
                 assert!(state.problem.is_none(), "{:?}", state.problem);
-                assert_eq!(
-                    state.fallback_reason,
-                    Some("Windows MFT scan consistency is unverified")
-                );
-                assert_eq!(state.provider, Some("walk"));
+                if crate::util::elevation::is_elevated().unwrap() {
+                    assert!(
+                        state.provider == Some("ntfs-mft") && state.fallback_reason.is_none()
+                            || (state.provider == Some("walk") && state.fallback_reason.is_some()),
+                        "{:?} {:?}",
+                        state.provider,
+                        state.fallback_reason
+                    );
+                } else {
+                    assert_eq!(state.fallback_reason, Some("raw volume access was denied"));
+                    assert_eq!(state.provider, Some("walk"));
+                }
                 break;
             }
             assert!(Instant::now() < deadline, "local refresh did not finish");

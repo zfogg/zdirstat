@@ -265,16 +265,10 @@ fn report_mft_fallback(
     error: &io::Error,
     on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<()> {
-    let reason = if error.kind() == io::ErrorKind::Unsupported
-        && error.to_string() == ntfs_provider::WINDOWS_MFT_CONSISTENCY_ERROR
-    {
-        "Windows MFT scan consistency is unverified"
-    } else {
-        match error.kind() {
-            io::ErrorKind::PermissionDenied => "raw volume access was denied",
-            io::ErrorKind::Unsupported => "volume or capability is unsupported",
-            _ => "MFT access or validation failed",
-        }
+    let reason = match error.kind() {
+        io::ErrorKind::PermissionDenied => "raw volume access was denied",
+        io::ErrorKind::Unsupported => "volume or capability is unsupported",
+        _ => "MFT access or validation failed",
     };
     if on_event(ScanEvent::Fallback).is_break()
         || on_event(ScanEvent::FallbackReason(reason)).is_break()
@@ -1722,10 +1716,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(reason, Some("raw volume access was denied"));
-        let error = io::Error::new(
-            io::ErrorKind::Unsupported,
-            ntfs_provider::WINDOWS_MFT_CONSISTENCY_ERROR,
-        );
+        let error = io::Error::new(io::ErrorKind::Unsupported, "unsupported filesystem");
         report_mft_fallback(&error, &mut |event| {
             if let ScanEvent::FallbackReason(value) = event {
                 reason = Some(value);
@@ -1733,7 +1724,7 @@ mod tests {
             ControlFlow::Continue(())
         })
         .unwrap();
-        assert_eq!(reason, Some("Windows MFT scan consistency is unverified"));
+        assert_eq!(reason, Some("volume or capability is unsupported"));
         let stopped = report_mft_fallback(&error, &mut |event| {
             if matches!(event, ScanEvent::FallbackReason(_)) {
                 ControlFlow::Break(())

@@ -1947,6 +1947,7 @@ mod tests {
         let _restore = Restore(blocked.clone());
         std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o0)).unwrap();
         let (sender, receiver) = mpsc::channel();
+        let watched_root = root.clone();
         let runtime = super::super::Runtime::start_revisions_with_preview(
             index.clone(),
             Settings {
@@ -1960,7 +1961,7 @@ mod tests {
             handle,
             |_| Ok(()),
             move |status| {
-                if !status.active {
+                if !status.active && status.path == watched_root {
                     let _ = sender.send(status.error);
                 }
             },
