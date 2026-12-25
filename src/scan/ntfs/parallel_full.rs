@@ -27,10 +27,8 @@ mod tests {
         let volume = Volume::from_device_path(&image).unwrap();
         let mft = volume.raw_mft().unwrap();
         let options = ntfs_mft::MftStreamOptions::new(mft.file_record_size()).unwrap();
-        let reader = super::super::ntfs_bulk::BufferedSeeker::new(
-            4 * 1024 * 1024,
-            mft.byte_reader().unwrap(),
-        );
+        let reader =
+            super::super::bulk::BufferedSeeker::new(4 * 1024 * 1024, mft.byte_reader().unwrap());
         let mut stream = ntfs_mft::MftStream::from_reader(reader, options).unwrap();
         let total = stream.record_count();
         let mut sequential = Vec::new();
@@ -143,7 +141,7 @@ mod tests {
         );
         let buffer = std::num::NonZeroUsize::new(16 * 1024).unwrap();
         let reader = raw.volume_byte_reader(buffer).unwrap();
-        let index = super::super::ntfs_index::DirectoryIndex::new(reader).unwrap();
+        let index = super::super::index::DirectoryIndex::new(reader).unwrap();
         assert_eq!(index.volume_serial(), serial);
     }
 }
@@ -169,7 +167,7 @@ where
         .min(usize::try_from(total).unwrap_or(usize::MAX));
     let chunk = total.div_ceil(workers as u64);
     let cancelled = AtomicBool::new(false);
-    let token = super::native::worker_token()?;
+    let token = crate::scan::native::worker_token()?;
     thread::scope(|scope| {
         let (send, receive) = mpsc::sync_channel::<Message>(workers * 2);
         let mut started = 0;
@@ -186,7 +184,7 @@ where
             scope.spawn(move || {
                 let result =
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
-                        super::native::apply_worker_token(&token)?;
+                        crate::scan::native::apply_worker_token(&token)?;
                         let volume = open_verified()?;
                         let mft = volume.raw_mft().map_err(io::Error::other)?;
                         if mft.volume_serial() != serial {

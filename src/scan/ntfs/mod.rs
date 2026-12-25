@@ -1,7 +1,39 @@
-//! Raw NTFS volume discovery for the MFT scanner.
+//! Raw NTFS volume discovery, MFT scanning, and directory-index readers.
 //!
 //! A mounted subtree must first be mapped to its actual mount root. A volume
 //! open is read-only but still requires permission to read the backing device.
+
+mod alloc;
+mod bulk;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod compact;
+#[cfg(windows)]
+mod extents;
+pub mod index;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod parallel_discovery;
+#[cfg(any(windows, all(test, target_os = "linux")))]
+mod parallel_full;
+#[cfg(any(windows, test))]
+mod parallel_records;
+mod pipeline;
+mod provider;
+pub mod volume;
+
+#[allow(
+    unused_imports,
+    reason = "direct-MFT service integration consumes this seam"
+)]
+pub(crate) use pipeline::verified_mft_link_observation;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+#[allow(unused_imports, reason = "direct-MFT service source integration")]
+pub(crate) use provider::PinnedScopedIndex;
+#[cfg(windows)]
+pub(crate) use provider::{DirectRootSelection, full_volume_record_capacity};
+#[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
+#[doc(hidden)]
+pub use provider::{probe_windows_retained_root_path, probe_windows_root_volume_binding};
+pub(super) use provider::{scan, scan_staged};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -10,7 +42,61 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use ntfs_mft::{RawMft, RawMftEntry, RawMftScanOptions};
+use ntfs_mft::{MftError, RawMft, RawMftEntry, RawMftScanOptions};
+
+/// Mask for the 48-bit MFT record number inside a 64-bit NTFS file reference.
+pub(super) const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
+
+/// Record number of the NTFS root directory (`\`).
+pub(super) const ROOT_DIRECTORY_RECORD: u64 = 5;
+
+/// First MFT record slot used by ordinary user files and directories.
+pub(super) const FIRST_USER_RECORD: u64 = 24;
+
+/// Extract the 48-bit MFT record number from a sequence-bearing file reference.
+pub(super) const fn record_number(reference: u64) -> u64 {
+    reference & RECORD_MASK
+}
+
+/// Combined read+seek trait object boundary shared by buffered MFT streams.
+pub(super) trait ReadSeek: io::Read + io::Seek {}
+impl<T: io::Read + io::Seek> ReadSeek for T {}
+
+/// Convert an `ntfs-mft` error into an `io::Error` while preserving permission
+/// and unsupported-volume classifications for fallback reporting.
+pub(super) fn mft_io_error(error: MftError) -> io::Error {
+    match error {
+        MftError::NotElevated => io::Error::new(io::ErrorKind::PermissionDenied, error),
+        MftError::Io(io) => io,
+        #[cfg(windows)]
+        MftError::WinApi(ref win) if win.code().0 as u32 == 0x8007_0005 => {
+            io::Error::new(io::ErrorKind::PermissionDenied, error)
+        }
+        MftError::InvalidMountPoint(_) => io::Error::new(io::ErrorKind::Unsupported, error),
+        other => io::Error::other(other),
+    }
+}
+
+/// Flow-control and cancellation interface used while verifying scoped NTFS roots.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(crate) trait RootVerificationFlow {
+    fn cancelled(&self) -> bool;
+    fn credit(&self) -> io::Result<()>;
+    fn inspected(&self, child: bool) -> io::Result<()>;
+}
+
+#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
+impl RootVerificationFlow for () {
+    fn cancelled(&self) -> bool {
+        false
+    }
+    fn credit(&self) -> io::Result<()> {
+        Ok(())
+    }
+    fn inspected(&self, _child: bool) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Geometry of a readable NTFS master file table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -122,7 +208,7 @@ pub(crate) fn inspect_records_visit(
 /// Reuses independent MFT readers across random record inspections. This permits
 /// scoped directory discovery to validate only records in the selected subtree.
 pub(crate) struct MftInspector {
-    stream: ntfs_mft::MftStream<super::ntfs_bulk::BufferedSeeker<ntfs_mft::MftByteReader>>,
+    stream: ntfs_mft::MftStream<bulk::BufferedSeeker<ntfs_mft::MftByteReader>>,
     cluster_size: u64,
 }
 
@@ -265,7 +351,7 @@ impl MftInspector {
         // sequential buffer amplifies each random read across the volume.
         const RANDOM_READ_BUFFER: std::num::NonZeroUsize =
             std::num::NonZeroUsize::new(16 * 1024).unwrap();
-        let reader = super::ntfs_bulk::BufferedSeeker::new(
+        let reader = bulk::BufferedSeeker::new(
             RANDOM_READ_BUFFER.get(),
             mft.byte_reader_with_buffer_size(RANDOM_READ_BUFFER)
                 .map_err(io::Error::other)?,
@@ -294,7 +380,7 @@ impl MftInspector {
             .map_err(io::Error::other)?
             .resolve_extensions(true);
         let stream = ntfs_mft::MftStream::from_reader(
-            super::ntfs_bulk::BufferedSeeker::new(RANDOM_READ_BUFFER.get(), source),
+            bulk::BufferedSeeker::new(RANDOM_READ_BUFFER.get(), source),
             options,
         )
         .map_err(io::Error::other)?;
@@ -312,7 +398,7 @@ impl MftInspector {
         reference: u64,
     ) -> io::Result<RawMftEntry> {
         self.stream.reader_mut().invalidate_cache()?;
-        let number = reference & 0x0000_ffff_ffff_ffff;
+        let number = record_number(reference);
         if number >= mft.record_count() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -365,7 +451,7 @@ impl MftInspector {
                         ntfs_mft::MftFieldState::Present { complete: true }
                     ) {
                     self.stream.last_base_record_bytes().and_then(|record| {
-                        super::ntfs_alloc::physical_allocation_fixed(
+                        alloc::physical_allocation_fixed(
                             record,
                             entry.sequence_number,
                             entry.real_size,
@@ -771,12 +857,12 @@ pub fn paths_under(
 /// sequence-bearing references must agree in both directions with the MFT;
 /// callers still need a journal fence to treat the result as an atomic view.
 pub fn read_scoped_records<R: io::Read + io::Seek>(
-    index: &mut super::ntfs_index::DirectoryIndex<R>,
+    index: &mut index::DirectoryIndex<R>,
     mft: &RawMft<'_>,
     root: u64,
     mut progress: impl FnMut(u64, bool) -> std::ops::ControlFlow<()>,
 ) -> io::Result<MftRecords> {
-    use super::ntfs_index::Namespace;
+    use index::Namespace;
     let mut record_reader = MftInspector::new(mft)?;
     let root_entry = record_reader.read_reference(mft, root)?;
     if !root_entry.is_directory || root_entry.is_reparse_point {
@@ -802,7 +888,9 @@ pub fn read_scoped_records<R: io::Read + io::Seek>(
                     "NTFS scoped scan cancelled",
                 ));
             }
-            if child.namespace == Namespace::Dos || (child.reference & 0x0000_ffff_ffff_ffff) < 24 {
+            if child.namespace == Namespace::Dos
+                || record_number(child.reference) < FIRST_USER_RECORD
+            {
                 return Ok(None);
             }
             let reference = child.reference;

@@ -1248,7 +1248,7 @@ mod tests {
             },
             source::{DirectMftPageSource, IncrementalDirectorySource},
         };
-        use crate::scan::ntfs_index::DirectoryIndex;
+        use crate::scan::ntfs::index::DirectoryIndex;
         use std::{io, ops::ControlFlow, path::Path};
 
         struct NoRefresh;

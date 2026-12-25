@@ -12,7 +12,8 @@ use std::{
 
 use ntfs_mft::RawMftEntry;
 
-use super::{Observation, ntfs::MftEvidence, ntfs_provider};
+use super::{FIRST_USER_RECORD, MftEvidence, ReadSeek, provider, record_number};
+use crate::scan::Observation;
 use crate::snapshot::{ByteSizes, Bytes, EntryKind, ObjectId};
 
 const KIND_DIRECTORY: u16 = 1;
@@ -30,8 +31,6 @@ const NAMES_COMPLETE: u16 = 1 << 10;
 const HAS_EXTENSION: u16 = 1 << 11;
 #[cfg(all(windows, test))]
 const VERIFY_LINK_CHUNK: usize = 16 * 1024;
-#[cfg(all(windows, test))]
-const SLOT_MASK: u64 = 0x0000_ffff_ffff_ffff;
 
 fn reserve_growth<T>(items: &mut Vec<T>, additional: usize) -> io::Result<()> {
     let needed = items
@@ -64,8 +63,7 @@ pub(super) struct Base {
 
 impl Base {
     pub fn from_record(entry: &RawMftEntry, evidence: &MftEvidence) -> Self {
-        let (kind, bytes, timestamps_complete) =
-            ntfs_provider::record_measurements(entry, evidence);
+        let (kind, bytes, timestamps_complete) = provider::record_measurements(entry, evidence);
         let mut flags = match kind {
             EntryKind::Directory => KIND_DIRECTORY,
             EntryKind::Symlink => KIND_SYMLINK,
@@ -176,7 +174,7 @@ impl Base {
         #[cfg(windows)]
         let file = u128::from(self.reference);
         #[cfg(not(windows))]
-        let file = u128::from(self.reference & 0x0000_ffff_ffff_ffff);
+        let file = u128::from(record_number(self.reference));
         Observation {
             path,
             kind: self.kind(),
@@ -209,7 +207,7 @@ struct Link {
 fn link_sort_key(names: &Names, index: usize) -> (u64, u64, u64, &[u16]) {
     let link = &names.links[index];
     (
-        link.target & SLOT_MASK,
+        record_number(link.target),
         link.target,
         link.parent,
         &names.units[link.offset..link.offset + link.len],
@@ -423,7 +421,7 @@ impl Records {
     pub(super) fn verify_fresh(
         &self,
         mft: &ntfs_mft::RawMft<'_>,
-        paths: &[super::ntfs::MftPath],
+        paths: &[super::MftPath],
         mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
     ) -> io::Result<()> {
         use std::{num::NonZeroUsize, ops::ControlFlow};
@@ -502,7 +500,7 @@ impl Records {
                 return Err(cancelled());
             }
             let number = number as u64;
-            if old.reference & SLOT_MASK != number {
+            if record_number(old.reference) != number {
                 return Err(io::Error::other("NTFS compact index changed"));
             }
             if fresh.bitmap_usage(number) != Some(true) {
@@ -515,13 +513,12 @@ impl Records {
             if !entry.is_used || entry.base_reference().is_some() {
                 return Err(io::Error::other("NTFS base record changed"));
             }
-            super::ntfs::poll_expensive_verification(
+            super::poll_expensive_verification(
                 &mut expensive_checks,
                 entry.is_sparse || entry.is_compressed,
                 || progress(position as u64, total),
             )?;
-            let evidence =
-                super::ntfs::batched_evidence(&fresh, entry, record.metadata, &mut inspector)?;
+            let evidence = super::batched_evidence(&fresh, entry, record.metadata, &mut inspector)?;
             let mut current = Base::from_record(entry, &evidence);
             if old.flags & HAS_EXTENSION != 0 {
                 current.extension_seen();
@@ -569,7 +566,7 @@ impl Records {
                 let stream_base = stream.last_base_record_bytes().ok_or_else(|| {
                     io::Error::other("NTFS stream did not retain the base record")
                 })?;
-                let enriched = super::ntfs::fresh_enriched_record(&fresh, entry, stream_base)?;
+                let enriched = super::fresh_enriched_record(&fresh, entry, stream_base)?;
                 if progress(position as u64, total).is_break() {
                     return Err(cancelled());
                 }
@@ -593,7 +590,7 @@ impl Records {
                 }
                 enriched_names.sort_unstable();
                 enriched_names.dedup();
-                if !super::ntfs::enriched_sets_match(expected == enriched_names, &actual, |name| {
+                if !super::enriched_sets_match(expected == enriched_names, &actual, |name| {
                     enriched_names.binary_search(name).is_ok()
                 }) {
                     return Err(io::Error::other(
@@ -619,7 +616,7 @@ impl Records {
     }
 
     fn position(&self, reference: u64) -> Option<usize> {
-        let slot = usize::try_from(reference & 0x0000_ffff_ffff_ffff).ok()?;
+        let slot = usize::try_from(record_number(reference)).ok()?;
         let index = *self.positions.get(slot)?;
         (index != usize::MAX && self.bases[index].reference == reference).then_some(index)
     }
@@ -627,11 +624,7 @@ impl Records {
     /// Resolve only descendants of the verified root, retaining hard-link
     /// paths separately while rejecting stale references and directory cycles.
     #[cfg(test)]
-    pub fn paths_under(
-        &self,
-        root: u64,
-        root_path: &Path,
-    ) -> io::Result<Vec<super::ntfs::MftPath>> {
+    pub fn paths_under(&self, root: u64, root_path: &Path) -> io::Result<Vec<super::MftPath>> {
         self.paths_under_with(root, root_path, |_, _| std::ops::ControlFlow::Continue(()))
     }
 
@@ -640,7 +633,7 @@ impl Records {
         root: u64,
         root_path: &Path,
         mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
-    ) -> io::Result<Vec<super::ntfs::MftPath>> {
+    ) -> io::Result<Vec<super::MftPath>> {
         use std::collections::{HashSet, VecDeque};
         use std::path::Component;
 
@@ -654,7 +647,7 @@ impl Records {
             .position(root)
             .filter(|&index| self.bases[index].flags & DIRECTORY != 0)
             .ok_or_else(|| io::Error::other("scan root is missing from the NTFS MFT"))?;
-        let mut paths = vec![super::ntfs::MftPath {
+        let mut paths = vec![super::MftPath {
             path: root_path.to_owned(),
             record_index: root_index,
             parent: None,
@@ -678,7 +671,7 @@ impl Records {
                     return Err(cancelled());
                 }
                 inspected += 1;
-                if link.target & 0x0000_ffff_ffff_ffff < 24 || link.target == root {
+                if record_number(link.target) < FIRST_USER_RECORD || link.target == root {
                     continue;
                 }
                 let Some(index) = self.position(link.target) else {
@@ -706,7 +699,7 @@ impl Records {
                 let path = paths[parent].path.join(name);
                 let child = paths.len();
                 paths.try_reserve(1).map_err(io::Error::other)?;
-                paths.push(super::ntfs::MftPath {
+                paths.push(super::MftPath {
                     path,
                     record_index: index,
                     parent: Some(parent),
@@ -735,12 +728,9 @@ pub(super) fn collect(
     serial: u64,
     mut progress: impl FnMut(u64, u64) -> std::ops::ControlFlow<()>,
 ) -> io::Result<Records> {
-    use std::io::{Read, Seek};
-    trait ReadSeek: Read + Seek {}
-    impl<T: Read + Seek> ReadSeek for T {}
     #[cfg(windows)]
     let (source, ranges): (Box<dyn ReadSeek>, Option<Vec<std::ops::Range<u64>>>) =
-        match super::ntfs_extents::MftExtentReader::open(volume, mft, serial) {
+        match super::extents::MftExtentReader::open(volume, mft, serial) {
             Ok(reader) => {
                 let ranges = reader.record_ranges(mft.file_record_size());
                 (Box::new(reader), Some(ranges))
@@ -755,7 +745,7 @@ pub(super) fn collect(
         let _ = (volume, serial);
         (Box::new(mft.byte_reader().map_err(io::Error::other)?), None)
     };
-    let reader = super::ntfs_bulk::BufferedSeeker::new(4 * 1024 * 1024, source);
+    let reader = super::bulk::BufferedSeeker::new(4 * 1024 * 1024, source);
     let options =
         ntfs_mft::MftStreamOptions::new(mft.file_record_size()).map_err(io::Error::other)?;
     let mut stream = ntfs_mft::MftStream::from_reader(reader, options).map_err(io::Error::other)?;
@@ -824,17 +814,13 @@ pub(super) fn collect(
             reserve_growth(&mut records.bases, 1)?;
             *position = records.bases.len();
             #[cfg(windows)]
-            super::ntfs::poll_expensive_verification(
+            super::poll_expensive_verification(
                 &mut expensive_checks,
                 entry.is_sparse || entry.is_compressed,
                 || progress(processed - 1, total),
             )?;
-            let evidence = super::ntfs::batched_evidence(
-                mft,
-                &entry,
-                record.metadata,
-                &mut allocation_inspector,
-            )?;
+            let evidence =
+                super::batched_evidence(mft, &entry, record.metadata, &mut allocation_inspector)?;
             records.bases.push(Base::from_record(&entry, &evidence));
             records.names.add_base(&entry)?;
         }
@@ -904,7 +890,7 @@ where
     #[cfg(windows)]
     let mut expensive_checks = 0;
     let mut processed = 0u64;
-    super::ntfs_parallel_full::visit(
+    super::parallel_full::visit(
         total,
         size,
         serial,
@@ -951,12 +937,12 @@ where
                 reserve_growth(&mut records.bases, 1)?;
                 *position = records.bases.len();
                 #[cfg(windows)]
-                super::ntfs::poll_expensive_verification(
+                super::poll_expensive_verification(
                     &mut expensive_checks,
                     entry.is_sparse || entry.is_compressed,
                     || progress(processed - 1, total),
                 )?;
-                let evidence = super::ntfs::batched_evidence(
+                let evidence = super::batched_evidence(
                     mft,
                     &entry,
                     record.metadata,
@@ -1303,8 +1289,8 @@ mod tests {
         let paths = parallel.paths_under(reference, root).unwrap();
         let reconstruction = started.elapsed();
         let started = std::time::Instant::now();
-        let mut callback = |_: super::super::ScanEvent<'_>| ControlFlow::Continue(());
-        let mut scan = super::super::Scan::new(&mut callback);
+        let mut callback = |_: crate::scan::ScanEvent<'_>| ControlFlow::Continue(());
+        let mut scan = crate::scan::Scan::new(&mut callback);
         for path in paths {
             let observation =
                 parallel.bases[path.record_index].observation_owned(path.path, serial);
@@ -1417,20 +1403,20 @@ mod tests {
             .file_reference
             .get();
         let (rich, evidence) =
-            super::super::ntfs_bulk::collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(()))
+            super::super::bulk::collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(()))
                 .unwrap();
         let compact = collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(())).unwrap();
         assert_eq!(rich.unaccounted_count, compact.unaccounted);
         assert_eq!(rich.unknown_bitmap_slots, compact.unknown_bitmap);
         let rich_paths =
-            super::super::ntfs::paths_under(&rich.entries, root_number, root.path()).unwrap();
+            super::super::paths_under(&rich.entries, root_number, root.path()).unwrap();
         let compact_paths = compact.paths_under(root_reference, root.path()).unwrap();
         let expected: HashMap<_, _> = rich_paths
             .into_iter()
             .map(|path| {
                 let entry = &rich.entries[path.record_index];
                 let observation =
-                    ntfs_provider::observation(&path.path, entry, &evidence[path.record_index], 0);
+                    provider::observation(&path.path, entry, &evidence[path.record_index], 0);
                 (path.path, observation)
             })
             .collect();

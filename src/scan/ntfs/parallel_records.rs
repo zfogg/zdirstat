@@ -31,15 +31,15 @@ pub(super) fn visit<F>(
 where
     F: Fn() -> io::Result<Volume> + Sync,
 {
-    let token = super::native::worker_token()?;
+    let token = crate::scan::native::worker_token()?;
     run(
         references,
         workers,
         &|slice, emit| {
-            super::native::apply_worker_token(&token)?;
+            crate::scan::native::apply_worker_token(&token)?;
             let volume = open_verified()?;
             let mft = volume.raw_mft().map_err(io::Error::other)?;
-            super::ntfs_bulk::visit_selected(&volume, &mft, volume_id, slice, emit)
+            super::bulk::visit_selected(&volume, &mft, volume_id, slice, emit)
         },
         publish,
     )

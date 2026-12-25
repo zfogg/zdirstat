@@ -193,7 +193,7 @@ impl<'a> NativeScope<'a> {
 pub(crate) struct VerifiedObservation<'a, 'volume, R, V> {
     mft: &'a ntfs_mft::RawMft<'volume>,
     inspector: RefCell<crate::scan::ntfs::MftInspector>,
-    index: RefCell<crate::scan::ntfs_index::DirectoryIndex<R>>,
+    index: RefCell<crate::scan::ntfs::index::DirectoryIndex<R>>,
     volume: u64,
     verify_volume: V,
 }
@@ -206,7 +206,7 @@ where
 {
     pub(crate) fn new(
         mft: &'a ntfs_mft::RawMft<'volume>,
-        index: crate::scan::ntfs_index::DirectoryIndex<R>,
+        index: crate::scan::ntfs::index::DirectoryIndex<R>,
         volume: u64,
         verify_volume: V,
     ) -> io::Result<Self> {
@@ -251,10 +251,10 @@ where
             })?
             .encode_utf16()
             .collect();
-        let child = crate::scan::ntfs_index::Child {
+        let child = crate::scan::ntfs::index::Child {
             reference: link.reference,
             name,
-            namespace: crate::scan::ntfs_index::Namespace::Win32,
+            namespace: crate::scan::ntfs::index::Namespace::Win32,
             directory: record.is_directory,
         };
         let (observation, evidence) = crate::scan::verified_mft_link_observation(
@@ -932,7 +932,7 @@ impl<F, R> NativeChildStreamFactory<F, R> {
 
 impl<F, R> ChildStreamFactory for NativeChildStreamFactory<F, R>
 where
-    F: Fn(&ChildStreamWorker) -> io::Result<crate::scan::ntfs_index::DirectoryIndex<R>>
+    F: Fn(&ChildStreamWorker) -> io::Result<crate::scan::ntfs::index::DirectoryIndex<R>>
         + Send
         + Sync
         + 'static,
@@ -963,7 +963,7 @@ where
                     || worker.report(ChildStreamItem::Skipped),
                     || worker.report(ChildStreamItem::End),
                     |child| {
-                        if child.namespace == crate::scan::ntfs_index::Namespace::Dos {
+                        if child.namespace == crate::scan::ntfs::index::Namespace::Dos {
                             if let Err(error) = worker.report(ChildStreamItem::Skipped) {
                                 failed = Some(error);
                                 return ControlFlow::Break(());
@@ -5855,7 +5855,7 @@ pub(crate) fn serve_native_mft<R, C, V, D>(
     root_reference: u64,
     volume: u64,
     mft: &ntfs_mft::RawMft<'_>,
-    index: crate::scan::ntfs_index::DirectoryIndex<R>,
+    index: crate::scan::ntfs::index::DirectoryIndex<R>,
     directory_source: D,
     checkpoint: C,
     verify_volume: V,
@@ -6487,7 +6487,7 @@ mod tests {
     #[test]
     fn native_child_stream_reports_opener_failure_after_credit() {
         let factory = NativeChildStreamFactory::new(|_: &ChildStreamWorker| {
-            crate::scan::ntfs_index::DirectoryIndex::new(io::Cursor::new(vec![0; 4096]))
+            crate::scan::ntfs::index::DirectoryIndex::new(io::Cursor::new(vec![0; 4096]))
         });
         let mut stream = factory.open(1).unwrap();
         match stream.poll(1) {
@@ -6527,7 +6527,7 @@ mod tests {
             worker.wait_for_credit()?;
             worker.report(ChildStreamItem::Skipped)?;
             worker.wait_for_credit()?;
-            crate::scan::ntfs_index::DirectoryIndex::new(io::Cursor::new(vec![0; 4096]))
+            crate::scan::ntfs::index::DirectoryIndex::new(io::Cursor::new(vec![0; 4096]))
         });
         let mut stream = factory.open(1).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -6581,7 +6581,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
     fn credited_native_stream_matches_ntfs_image_links() {
-        use crate::scan::ntfs_index::{DirectoryIndex, Namespace};
+        use crate::scan::ntfs::index::{DirectoryIndex, Namespace};
         use std::{fs::File, path::PathBuf};
 
         let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
@@ -6722,7 +6722,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
     fn temporary_query_identities_round_trip_real_mft_links() {
-        use crate::scan::ntfs_index::DirectoryIndex;
+        use crate::scan::ntfs::index::DirectoryIndex;
         let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
         let volume = ntfs_mft::Volume::from_device_path(&image).unwrap();
         let mft = volume.raw_mft().unwrap();
@@ -6812,7 +6812,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture"]
     fn direct_file_refresh_reads_ntfs_image() {
-        use crate::scan::ntfs_index::{DirectoryIndex, Namespace};
+        use crate::scan::ntfs::index::{DirectoryIndex, Namespace};
         let image = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());
         let volume = ntfs_mft::Volume::from_device_path(&image).unwrap();
         let mft = volume.raw_mft().unwrap();
@@ -7072,7 +7072,7 @@ mod tests {
     #[test]
     #[ignore = "requires ZDIRSTAT_NTFS_TEST_IMAGE with the sample fixture and ntfscp"]
     fn observed_file_updates_read_changed_ntfs_image() {
-        use crate::scan::ntfs_index::DirectoryIndex;
+        use crate::scan::ntfs::index::DirectoryIndex;
         use crate::snapshot::Bytes;
         use std::os::unix::fs::PermissionsExt;
         let template = PathBuf::from(std::env::var_os("ZDIRSTAT_NTFS_TEST_IMAGE").unwrap());

@@ -14,37 +14,19 @@ mod dust_adapter;
 pub(crate) mod internal_paths;
 mod native;
 pub mod ntfs;
-mod ntfs_alloc;
-mod ntfs_bulk;
-#[cfg(any(windows, all(test, target_os = "linux")))]
-mod ntfs_compact;
-#[cfg(windows)]
-mod ntfs_extents;
-pub mod ntfs_index;
-#[cfg(any(windows, all(test, target_os = "linux")))]
-mod ntfs_parallel_discovery;
-#[cfg(any(windows, all(test, target_os = "linux")))]
-mod ntfs_parallel_full;
-#[cfg(any(windows, test))]
-mod ntfs_parallel_records;
-mod ntfs_pipeline;
 #[allow(
     unused_imports,
     reason = "direct-MFT service integration consumes this seam"
 )]
-pub(crate) use ntfs_pipeline::verified_mft_link_observation;
-mod ntfs_provider;
+pub(crate) use ntfs::verified_mft_link_observation;
 #[cfg(windows)]
-pub(crate) use ntfs_provider::DirectRootSelection;
-#[cfg(windows)]
-pub(crate) use ntfs_provider::full_volume_record_capacity;
+pub(crate) use ntfs::{DirectRootSelection, full_volume_record_capacity};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 #[allow(unused_imports, reason = "direct-MFT service source integration")]
-pub(crate) use ntfs_provider::{PinnedScopedIndex, RootVerificationFlow};
+pub(crate) use ntfs::{PinnedScopedIndex, RootVerificationFlow};
 #[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
 #[doc(hidden)]
-pub use ntfs_provider::{probe_windows_retained_root_path, probe_windows_root_volume_binding};
-pub mod ntfs_volume;
+pub use ntfs::{probe_windows_retained_root_path, probe_windows_root_volume_binding};
 mod parallel;
 pub use dust_adapter::DustSnapshotProvider;
 pub mod preview;
@@ -426,11 +408,10 @@ impl NativeSnapshotProvider {
         if prefer_mft && ancestors.is_empty() {
             start_provider("ntfs-mft", &mut on_event)?;
             let mut emitted = false;
-            let result =
-                ntfs_provider::scan_staged(root, worker_limit, staging_directory, |event| {
-                    emitted |= !matches!(event, ScanEvent::MftProgress { .. });
-                    on_event(event)
-                });
+            let result = ntfs::scan_staged(root, worker_limit, staging_directory, |event| {
+                emitted |= !matches!(event, ScanEvent::MftProgress { .. });
+                on_event(event)
+            });
             match result {
                 Ok(scan) => {
                     if on_event(ScanEvent::Provider("ntfs-mft")).is_break() {
@@ -712,7 +693,7 @@ impl NativeSnapshotProvider {
     ) -> io::Result<Snapshot> {
         start_provider("ntfs-mft", &mut on_event)?;
         let mut emitted = false;
-        let result = ntfs_provider::scan(root, previous, MAX_WORKERS, |event| {
+        let result = ntfs::scan(root, previous, MAX_WORKERS, |event| {
             emitted |= !matches!(
                 event,
                 ScanEvent::MftProgress { .. }

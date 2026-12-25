@@ -1782,7 +1782,7 @@ mod tests {
             self, Checkpoint, DirectoryNode, Guarded, MemoryFrontier, QuerySession, Raw,
             VerifiedObservation, WithMetadata,
         };
-        use crate::scan::ntfs_index::DirectoryIndex;
+        use crate::scan::ntfs::index::DirectoryIndex;
         use std::{num::NonZeroUsize, ops::ControlFlow};
         struct NoRefresh;
         impl api::Refresh for NoRefresh {

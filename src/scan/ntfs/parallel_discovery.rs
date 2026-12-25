@@ -13,9 +13,10 @@ use std::{
 use ntfs_mft::Volume;
 
 use super::{
-    ntfs::MftInspector,
-    ntfs_index::{DirectoryIndex, Namespace, Visit},
-    ntfs_pipeline::{Job, verify_reference},
+    FIRST_USER_RECORD, MftInspector,
+    index::{DirectoryIndex, Namespace, Visit},
+    pipeline::{Job, verify_reference},
+    record_number,
 };
 
 struct Task {
@@ -71,7 +72,7 @@ where
 {
     let workers = workers.clamp(1, 16);
     let cancelled = AtomicBool::new(false);
-    let token = super::native::worker_token()?;
+    let token = crate::scan::native::worker_token()?;
     std::thread::scope(|scope| {
         let (messages, received) = mpsc::sync_channel::<Message>(workers * 4);
         let mut senders = Vec::with_capacity(workers);
@@ -83,7 +84,7 @@ where
             let token = token.clone();
             scope.spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    super::native::apply_worker_token(&token)?;
+                    crate::scan::native::apply_worker_token(&token)?;
                     worker(id, tasks, &messages, cancelled, volume_id, open_verified)
                 }));
                 let error = match result {
@@ -183,7 +184,7 @@ where
     let volume = open_verified()?;
     let mft = volume.raw_mft().map_err(io::Error::other)?;
     const BUFFER: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16 * 1024).unwrap();
-    let mut index = DirectoryIndex::new(super::ntfs_bulk::BufferedSeeker::new(
+    let mut index = DirectoryIndex::new(super::bulk::BufferedSeeker::new(
         16 * 1024,
         mft.volume_byte_reader(BUFFER).map_err(io::Error::other)?,
     ))?;
@@ -212,7 +213,7 @@ where
             |child| {
                 let result = (|| {
                     if child.namespace == Namespace::Dos
-                        || child.reference & 0x0000_ffff_ffff_ffff < 24
+                        || record_number(child.reference) < FIRST_USER_RECORD
                     {
                         return Ok(());
                     }
@@ -271,7 +272,7 @@ where
         match result {
             Ok(Visit::Complete) => {}
             Ok(Visit::Stopped) => return Err(interrupted()),
-            Err(error) => return Err(super::ntfs_index::directory_context(task.reference, error)),
+            Err(error) => return Err(super::index::directory_context(task.reference, error)),
         }
         if !batch.is_empty() {
             messages

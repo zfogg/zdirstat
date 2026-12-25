@@ -3,20 +3,8 @@ use std::{io, num::NonZeroUsize, ops::ControlFlow, path::Path, time::SystemTime}
 
 use ntfs_mft::{MftError, MftFieldState, RawMftEntry, Volume};
 
-use super::{ntfs, *};
-
-fn mft_io_error(error: MftError) -> io::Error {
-    match error {
-        MftError::NotElevated => io::Error::new(io::ErrorKind::PermissionDenied, error),
-        MftError::Io(io) => io,
-        #[cfg(windows)]
-        MftError::WinApi(ref win) if win.code().0 as u32 == 0x8007_0005 => {
-            io::Error::new(io::ErrorKind::PermissionDenied, error)
-        }
-        MftError::InvalidMountPoint(_) => io::Error::new(io::ErrorKind::Unsupported, error),
-        other => io::Error::other(other),
-    }
-}
+use super::super::*;
+use super::{self as ntfs, RootVerificationFlow, mft_io_error};
 
 #[cfg(windows)]
 fn windows_device_path(file: &std::fs::File) -> io::Result<Vec<u16>> {
@@ -243,29 +231,9 @@ fn volume_for(root: &Path) -> Result<Volume, MftError> {
     ))
 }
 
-#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-pub(crate) trait RootVerificationFlow {
-    fn cancelled(&self) -> bool;
-    fn credit(&self) -> io::Result<()>;
-    fn inspected(&self, child: bool) -> io::Result<()>;
-}
-
-#[cfg(all(test, any(windows, target_os = "linux", target_os = "macos")))]
-impl RootVerificationFlow for () {
-    fn cancelled(&self) -> bool {
-        false
-    }
-    fn credit(&self) -> io::Result<()> {
-        Ok(())
-    }
-    fn inspected(&self, _child: bool) -> io::Result<()> {
-        Ok(())
-    }
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn verify_scoped_root<R: io::Read + io::Seek>(
-    index: &mut super::ntfs_index::DirectoryIndex<R>,
+    index: &mut super::index::DirectoryIndex<R>,
     root: &Path,
     mount: &Path,
     expected: u64,
@@ -303,14 +271,14 @@ fn verify_scoped_root<R: io::Read + io::Seek>(
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn verify_scoped_root_with_flow<R: io::Read + io::Seek>(
-    index: &mut super::ntfs_index::DirectoryIndex<R>,
+    index: &mut super::index::DirectoryIndex<R>,
     root: &Path,
     mount: &Path,
     expected: u64,
     root_object: ObjectId,
     flow: &impl RootVerificationFlow,
 ) -> io::Result<()> {
-    use super::ntfs_index::{Namespace, Visit};
+    use super::index::{Namespace, Visit};
     use std::{os::unix::fs::MetadataExt, path::Component};
     if flow.cancelled() {
         return Err(io::Error::from(io::ErrorKind::Interrupted));
@@ -390,7 +358,7 @@ pub(crate) struct PinnedScopedIndex {
     mount: PathBuf,
     object: ObjectId,
     reference: u64,
-    reader: super::ntfs_volume::AlignedReader<std::fs::File>,
+    reader: super::volume::AlignedReader<std::fs::File>,
     pinned: ntfs_mft::volume::PinnedVolumeSource,
 }
 
@@ -424,7 +392,7 @@ impl PinnedScopedIndex {
             .mount_point()
             .ok_or_else(|| io::Error::other("missing NTFS mount root"))?
             .to_owned();
-        let reader = super::ntfs_volume::open(&volume)?;
+        let reader = super::volume::open(&volume)?;
         let anchor = reader.pin_device()?;
         let prefix = if cfg!(target_os = "linux") {
             "/proc/self/fd"
@@ -497,9 +465,7 @@ impl PinnedScopedIndex {
     pub(crate) fn open_index(
         &self,
     ) -> io::Result<
-        super::ntfs_index::DirectoryIndex<
-            super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
-        >,
+        super::index::DirectoryIndex<super::volume::AlignedReader<super::volume::PinnedReader>>,
     > {
         self.open_index_with_flow(&())
     }
@@ -510,15 +476,13 @@ impl PinnedScopedIndex {
         &self,
         flow: &impl RootVerificationFlow,
     ) -> io::Result<
-        super::ntfs_index::DirectoryIndex<
-            super::ntfs_volume::AlignedReader<super::ntfs_volume::PinnedReader>,
-        >,
+        super::index::DirectoryIndex<super::volume::AlignedReader<super::volume::PinnedReader>>,
     > {
         if flow.cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
         self.open_verified_volume()?;
-        let mut index = super::ntfs_index::DirectoryIndex::new(self.reader.pinned_reader()?)?;
+        let mut index = super::index::DirectoryIndex::new(self.reader.pinned_reader()?)?;
         verify_scoped_root_with_flow(
             &mut index,
             &self.root,
@@ -741,7 +705,7 @@ impl PinnedScopedIndex {
     pub(crate) fn open_index_with_flow(
         &self,
         flow: &impl RootVerificationFlow,
-    ) -> io::Result<super::ntfs_index::DirectoryIndex<ntfs_mft::raw_mft::VolumeByteReader>> {
+    ) -> io::Result<super::index::DirectoryIndex<ntfs_mft::raw_mft::VolumeByteReader>> {
         if flow.cancelled() {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
         }
@@ -753,7 +717,7 @@ impl PinnedScopedIndex {
         let reader = raw
             .volume_byte_reader(NonZeroUsize::new(64 * 1024).unwrap())
             .map_err(io::Error::other)?;
-        let index = super::ntfs_index::DirectoryIndex::new(reader)?;
+        let index = super::index::DirectoryIndex::new(reader)?;
         if index.volume_serial() != self.object.volume {
             return Err(io::Error::other("NTFS directory reader volume changed"));
         }
@@ -888,7 +852,7 @@ fn resident_allocation(size: u64) -> Bytes {
     reason = "scan context, provider and callback are independent"
 )]
 fn scan_scoped<R, F, V, P>(
-    index: super::ntfs_index::DirectoryIndex<R>,
+    index: super::index::DirectoryIndex<R>,
     root: &Path,
     root_reference: u64,
     root_object: ObjectId,
@@ -907,7 +871,7 @@ where
     V: FnOnce() -> io::Result<()>,
     P: FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 {
-    use super::bounded_pipeline::Event;
+    use crate::scan::bounded_pipeline::Event;
     use std::sync::atomic::AtomicBool;
     let mut scan = Scan::new(on_event);
     scan.add(None, root_observation, root_issues);
@@ -925,13 +889,13 @@ where
             Event::Discovered => scan.emit(ScanEvent::FileFound),
             Event::DiscoveryFinished => scan.emit(ScanEvent::DiscoveryFinished),
             #[cfg(any(windows, all(test, target_os = "linux")))]
-            Event::Processed(super::ntfs_pipeline::ScanOutput::Progress) => {
+            Event::Processed(super::pipeline::ScanOutput::Progress) => {
                 scan.emit(ScanEvent::Discovering)
             }
-            Event::Processed(super::ntfs_pipeline::ScanOutput::Vanished(path, error)) => {
+            Event::Processed(super::pipeline::ScanOutput::Vanished(path, error)) => {
                 scan.issue(&path, &error);
             }
-            Event::Processed(super::ntfs_pipeline::ScanOutput::Observation(observation)) => {
+            Event::Processed(super::pipeline::ScanOutput::Observation(observation)) => {
                 let parent = observation
                     .path
                     .parent()
@@ -961,7 +925,7 @@ where
     let result = {
         let _ = (workers, &cancelled);
         let volume = open_verified()?;
-        super::ntfs_pipeline::run_scoped_batched(
+        super::pipeline::run_scoped_batched(
             index,
             root,
             root_reference,
@@ -973,7 +937,7 @@ where
         )
     };
     #[cfg(not(windows))]
-    let result = super::ntfs_pipeline::run_scoped(
+    let result = super::pipeline::run_scoped(
         index,
         root.to_owned(),
         root_reference,
@@ -1463,7 +1427,7 @@ mod tests {
         );
         let raw = first_volume.raw_mft().unwrap();
         let pinned = first_volume.pinned_source().unwrap();
-        let parallel = super::ntfs_compact::collect_parallel(
+        let parallel = super::super::compact::collect_parallel(
             &raw,
             raw.volume_serial(),
             2,
@@ -1475,7 +1439,7 @@ mod tests {
         let hits = std::rc::Rc::new(std::cell::Cell::new(0));
         let observed = hits.clone();
         let staged_with_enriched_data =
-            super::ntfs::with_test_fresh_enrichment(
+            ntfs::with_test_fresh_enrichment(
                 move |entry, _| {
                     if entry.file_reference.get() == linked_reference {
                         observed.set(observed.get() + 1);
@@ -1506,7 +1470,7 @@ mod tests {
         for change_metadata in [false, true] {
             let hits = std::rc::Rc::new(std::cell::Cell::new(0));
             let observed = hits.clone();
-            let result = super::ntfs::with_test_fresh_enrichment(
+            let result = ntfs::with_test_fresh_enrichment(
                 move |entry, base| {
                     if entry.file_reference.get() == linked_reference {
                         observed.set(observed.get() + 1);
@@ -1548,7 +1512,7 @@ mod tests {
             .unwrap();
         let hits = std::rc::Rc::new(std::cell::Cell::new(0));
         let observed = hits.clone();
-        super::ntfs::with_test_fresh_enrichment(
+        ntfs::with_test_fresh_enrichment(
             move |entry, _| {
                 if entry.file_reference.get() == linked_reference {
                     observed.set(observed.get() + 1);
@@ -1573,7 +1537,7 @@ mod tests {
         for change_metadata in [false, true] {
             let hits = std::rc::Rc::new(std::cell::Cell::new(0));
             let observed = hits.clone();
-            let result = super::ntfs::with_test_fresh_enrichment(
+            let result = ntfs::with_test_fresh_enrichment(
                 move |entry, base| {
                     if entry.file_reference.get() == linked_reference {
                         observed.set(observed.get() + 1);
@@ -1706,7 +1670,7 @@ mod tests {
         ));
         let directory_object = native_accounting.root().object.unwrap();
         let directory_mft = first_volume.raw_mft().unwrap();
-        let mut inspector = super::ntfs::MftInspector::new(&directory_mft).unwrap();
+        let mut inspector = ntfs::MftInspector::new(&directory_mft).unwrap();
         let directory_entry = inspector
             .read_reference(
                 &directory_mft,
@@ -1721,7 +1685,7 @@ mod tests {
             directory_object.volume,
         );
         let compact =
-            crate::scan::ntfs_compact::Base::from_record(&directory_entry, &directory_evidence)
+            super::super::compact::Base::from_record(&directory_entry, &directory_evidence)
                 .observation(&accounting, directory_object.volume);
         for observed in [direct, compact] {
             assert_eq!(observed.kind, EntryKind::Directory);
@@ -1915,7 +1879,7 @@ mod tests {
             let serial = raw.volume_serial();
             let pinned = first_volume.pinned_source().unwrap();
             let open = || pinned.open().map_err(io::Error::other);
-            let result = super::ntfs::with_test_batch_inspection(
+            let result = ntfs::with_test_batch_inspection(
                 move |_| {
                     hook_inspected.set(hook_inspected.get() + 1);
                     Ok(())
@@ -1930,21 +1894,18 @@ mod tests {
                         }
                     };
                     match collector {
-                        0 => crate::scan::ntfs_bulk::collect(
+                        0 => {
+                            super::super::bulk::collect(&first_volume, &raw, serial, &mut progress)
+                                .map(|_| ())
+                        }
+                        1 => super::super::compact::collect(
                             &first_volume,
                             &raw,
                             serial,
                             &mut progress,
                         )
                         .map(|_| ()),
-                        1 => crate::scan::ntfs_compact::collect(
-                            &first_volume,
-                            &raw,
-                            serial,
-                            &mut progress,
-                        )
-                        .map(|_| ()),
-                        _ => crate::scan::ntfs_compact::collect_parallel(
+                        _ => super::super::compact::collect_parallel(
                             &raw,
                             serial,
                             2,
@@ -1976,7 +1937,7 @@ mod tests {
             let staging = tempfile::tempdir().unwrap();
             let mut observed = Vec::new();
             let mut finished = false;
-            let result = super::ntfs::with_test_batch_inspection(
+            let result = ntfs::with_test_batch_inspection(
                 move |entry| {
                     if entry.file_reference.get() == reference && !hook_called.replace(true) {
                         entry.real_size = entry.real_size.checked_add(1).unwrap();
@@ -2167,21 +2128,21 @@ mod tests {
             native::observe(&sparse_path).unwrap().0.bytes.apparent,
             Bytes::Known(4 * 1024 * 1024 + 1)
         );
-        let direct_result = super::ntfs::MftInspector::new(&raw_mft)
-            .map(|mut inspector| inspector.inspect(&old.entry));
+        let direct_result =
+            ntfs::MftInspector::new(&raw_mft).map(|mut inspector| inspector.inspect(&old.entry));
         let mut inspector = None;
         let verified_result =
-            super::ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector);
+            ntfs::batched_evidence(&raw_mft, &old.entry, old.metadata, &mut inspector);
         // Probe a new file object opened from the retained volume handle,
         // before any path-based reopen can affect volume visibility.
         let handle_reopen_result = (|| -> io::Result<_> {
             let reopened = first_volume.reopen_object().map_err(io::Error::other)?;
             verify_windows_root_volume(&reopened, &first_root, first_object)?;
             let reopened_mft = reopened.raw_mft().map_err(io::Error::other)?;
-            Ok(super::ntfs::MftInspector::new(&reopened_mft)?.inspect(&old.entry))
+            Ok(ntfs::MftInspector::new(&reopened_mft)?.inspect(&old.entry))
         })();
-        let retained_after_handle_reopen = super::ntfs::MftInspector::new(&raw_mft)
-            .map(|mut inspector| inspector.inspect(&old.entry));
+        let retained_after_handle_reopen =
+            ntfs::MftInspector::new(&raw_mft).map(|mut inspector| inspector.inspect(&old.entry));
         // Diagnose whether an independently opened, identity-checked volume
         // sees a newer record than the retained source. This is a fixture
         // probe only; production readers remain pinned to their original handle.
@@ -2189,9 +2150,9 @@ mod tests {
         verify_windows_root_volume(&reopened, &first_root, first_object).unwrap();
         let reopened_mft = reopened.raw_mft().unwrap();
         let reopened_result =
-            super::ntfs::batched_evidence(&reopened_mft, &old.entry, old.metadata, &mut None);
-        let retained_after_reopen = super::ntfs::MftInspector::new(&raw_mft)
-            .map(|mut inspector| inspector.inspect(&old.entry));
+            ntfs::batched_evidence(&reopened_mft, &old.entry, old.metadata, &mut None);
+        let retained_after_reopen =
+            ntfs::MftInspector::new(&raw_mft).map(|mut inspector| inspector.inspect(&old.entry));
         eprintln!(
             "direct retained MFT: {direct_result:?}; same-object verification: {verified_result:?}; handle reopen: {handle_reopen_result:?}; retained after handle reopen: {retained_after_handle_reopen:?}; path reopen: {reopened_result:?}; retained after path reopen: {retained_after_reopen:?}"
         );
@@ -2254,7 +2215,7 @@ mod tests {
         let reopened = first_volume.reopen_object().unwrap();
         verify_windows_root_volume(&reopened, &first_root, first_object).unwrap();
         let fresh = reopened.raw_mft().unwrap();
-        let mut inspector = super::ntfs::MftInspector::new(&fresh).unwrap();
+        let mut inspector = ntfs::MftInspector::new(&fresh).unwrap();
         let current = inspector
             .read_reference(&fresh, ordinary_reference)
             .unwrap();
@@ -2265,12 +2226,12 @@ mod tests {
             evidence.changed_or_unreadable,
             "reopened volume did not detect the ordinary-file change"
         );
-        let old_evidence = super::ntfs::MftEvidence {
+        let old_evidence = ntfs::MftEvidence {
             metadata: Some(before.metadata),
             changed_or_unreadable: false,
             physical_allocation: None,
         };
-        let error = super::ntfs::verify_fresh_bulk_records(
+        let error = ntfs::verify_fresh_bulk_records(
             &raw_mft,
             std::slice::from_ref(&before.entry),
             std::slice::from_ref(&old_evidence),
@@ -2285,20 +2246,20 @@ mod tests {
         );
         let current_evidence = inspector.inspect(&current);
         assert!(!current_evidence.changed_or_unreadable);
-        super::ntfs::verify_fresh_bulk_records(
+        ntfs::verify_fresh_bulk_records(
             &fresh,
             std::slice::from_ref(&current),
             std::slice::from_ref(&current_evidence),
             || ControlFlow::Continue(()),
         )
         .unwrap();
-        let incomplete = super::ntfs::MftEvidence {
+        let incomplete = ntfs::MftEvidence {
             metadata: current_evidence.metadata,
             changed_or_unreadable: true,
             physical_allocation: None,
         };
         assert!(
-            super::ntfs::verify_fresh_bulk_records(
+            ntfs::verify_fresh_bulk_records(
                 &fresh,
                 std::slice::from_ref(&current),
                 std::slice::from_ref(&incomplete),
@@ -2309,14 +2270,14 @@ mod tests {
             .contains("already incomplete")
         );
         assert_eq!(
-            super::ntfs::verify_fresh_bulk_records(&fresh, &[], &[], || ControlFlow::Break(()))
+            ntfs::verify_fresh_bulk_records(&fresh, &[], &[], || ControlFlow::Break(()))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::Interrupted,
         );
         let many_records = vec![current.clone(); 129];
         let many_evidence: Vec<_> = (0..many_records.len())
-            .map(|_| super::ntfs::MftEvidence {
+            .map(|_| ntfs::MftEvidence {
                 metadata: current_evidence.metadata,
                 changed_or_unreadable: false,
                 physical_allocation: None,
@@ -2324,7 +2285,7 @@ mod tests {
             .collect();
         let calls = std::cell::Cell::new(0);
         let cancelled =
-            super::ntfs::verify_fresh_bulk_records(&fresh, &many_records, &many_evidence, || {
+            ntfs::verify_fresh_bulk_records(&fresh, &many_records, &many_evidence, || {
                 calls.set(calls.get() + 1);
                 if calls.get() == 3 {
                     ControlFlow::Break(())
@@ -2356,7 +2317,7 @@ mod tests {
             let reader = raw
                 .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
                 .unwrap();
-            let mut index = super::super::ntfs_index::DirectoryIndex::new(reader).unwrap();
+            let mut index = super::super::index::DirectoryIndex::new(reader).unwrap();
             assert_eq!(index.volume_serial(), mft.volume_serial());
             assert_eq!(index.root_reference().unwrap(), expected);
         }
@@ -2527,8 +2488,8 @@ mod scoped_identity_tests {
             .unwrap()
             .file_reference
             .get();
-        let reader = super::super::ntfs_volume::open(&volume).unwrap();
-        let index = super::super::ntfs_index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
+        let reader = super::super::volume::open(&volume).unwrap();
+        let index = super::super::index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
         let tree = scan_scoped(
             index,
             &root,
@@ -2562,8 +2523,8 @@ mod scoped_identity_tests {
         );
 
         let (observation, issues) = native::observe(&root).unwrap();
-        let reader = super::super::ntfs_volume::open(&volume).unwrap();
-        let index = super::super::ntfs_index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
+        let reader = super::super::volume::open(&volume).unwrap();
+        let index = super::super::index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
         let mut observations = 0;
         let mut finished = false;
         let result = scan_scoped(
@@ -2610,9 +2571,8 @@ mod scoped_identity_tests {
             .unwrap()
             .file_reference
             .get();
-        let reader = super::super::ntfs_volume::open(&volume).unwrap();
-        let mut index =
-            super::super::ntfs_index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
+        let reader = super::super::volume::open(&volume).unwrap();
+        let mut index = super::super::index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
         verify_scoped_root(&mut index, &root, &mount, reference, object, || {
             ControlFlow::Continue(())
         })
@@ -2667,9 +2627,9 @@ fn scan_bulk_compact(
             verifying: false,
         })
     };
-    let records = if workers > 1 && super::ntfs_volume::has_no_seek_penalty(volume) {
+    let records = if workers > 1 && super::volume::has_no_seek_penalty(volume) {
         let source = volume.pinned_source().map_err(io::Error::other)?;
-        super::ntfs_compact::collect_parallel(
+        super::compact::collect_parallel(
             mft,
             root_object.volume,
             workers,
@@ -2677,7 +2637,7 @@ fn scan_bulk_compact(
             &mut progress,
         )?
     } else {
-        super::ntfs_compact::collect(volume, mft, root_object.volume, &mut progress)?
+        super::compact::collect(volume, mft, root_object.volume, &mut progress)?
     };
     let reference = u64::try_from(root_object.file).map_err(io::Error::other)?;
     let paths = records.paths_under_with(reference, root, |processed, total| {
@@ -2751,7 +2711,7 @@ fn scan_bulk_compact(
 /// Attempt a foreground MFT snapshot; callers can fall back before any events
 /// are emitted. The foreground caller consumes only the snapshot; staged
 /// indexing uses `scan_staged` and maintains its own observation metadata.
-pub(super) fn scan(
+pub(in crate::scan) fn scan(
     root: &Path,
     previous: Option<&Snapshot>,
     worker_limit: usize,
@@ -2821,7 +2781,7 @@ fn scan_verified(
     let scoped = root_record != 5;
     #[cfg(not(windows))]
     let mut scoped_reader = if scoped {
-        Some(super::ntfs_volume::open(&volume)?)
+        Some(super::volume::open(&volume)?)
     } else {
         None
     };
@@ -2888,7 +2848,7 @@ fn scan_verified(
             let reader = mft
                 .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
                 .map_err(io::Error::other)?;
-            let index = super::ntfs_index::DirectoryIndex::new(reader)?;
+            let index = super::index::DirectoryIndex::new(reader)?;
             if index.volume_serial() != root_object.volume {
                 return Err(io::Error::other("NTFS volume does not match scan root"));
             }
@@ -2933,9 +2893,8 @@ fn scan_verified(
         }
         let reader = scoped_reader.take().expect("scoped volume reader");
         #[cfg_attr(windows, allow(unused_mut))]
-        let mut index = super::ntfs_index::DirectoryIndex::new(
-            super::ntfs_bulk::BufferedSeeker::new(16 * 1024, reader),
-        )?;
+        let mut index =
+            super::index::DirectoryIndex::new(super::bulk::BufferedSeeker::new(16 * 1024, reader))?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         verify_scoped_root(
             &mut index,
@@ -2986,7 +2945,7 @@ fn scan_verified(
                 let reader = raw
                     .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
                     .map_err(io::Error::other)?;
-                let index = super::ntfs_index::DirectoryIndex::new(reader)?;
+                let index = super::index::DirectoryIndex::new(reader)?;
                 if index.volume_serial() != root_object.volume {
                     return Err(io::Error::other("NTFS worker volume changed"));
                 }
@@ -3246,10 +3205,10 @@ fn stage_scoped(
     volume: &Volume,
     on_event: &mut impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<(bool, Vec<(PathBuf, io::Error)>)> {
-    use super::ntfs_index::{DirectoryIndex, Namespace, Visit};
+    use super::index::{DirectoryIndex, Namespace, Visit};
     use std::path::Component;
     #[cfg(not(windows))]
-    let reader = super::ntfs_volume::open(volume)?;
+    let reader = super::volume::open(volume)?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let pinned_device = reader.pin_device()?;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3408,7 +3367,7 @@ fn stage_scoped(
                             #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
                             let source = &volume;
                             #[cfg(not(windows))]
-                            let reader = super::ntfs_volume::open(source)?;
+                            let reader = super::volume::open(source)?;
                             #[cfg(windows)]
                             let reader = mft
                                 .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
@@ -3499,7 +3458,7 @@ fn stage_scoped(
 }
 
 /// Collect a complete MFT scan into a disk-backed traversal stage.
-pub(super) fn scan_staged(
+pub(in crate::scan) fn scan_staged(
     root: &Path,
     worker_limit: usize,
     staging_directory: &Path,
@@ -3567,23 +3526,19 @@ fn scan_staged_verified(
                 let source = mft
                     .volume_byte_reader(NonZeroUsize::new(16 * 1024).unwrap())
                     .map_err(io::Error::other)?;
-                let index = super::ntfs_index::DirectoryIndex::new(source)?;
+                let index = super::index::DirectoryIndex::new(source)?;
                 if index.volume_serial() != root_object.volume {
                     return Err(io::Error::other("NTFS volume does not match scan root"));
                 }
             }
-            let (records, evidence) = super::ntfs_bulk::collect(
-                &volume,
-                &mft,
-                root_object.volume,
-                |processed, total| {
+            let (records, evidence) =
+                super::bulk::collect(&volume, &mft, root_object.volume, |processed, total| {
                     on_event(ScanEvent::MftProgress {
                         processed,
                         total,
                         verifying: false,
                     })
-                },
-            )?;
+                })?;
             incomplete |= records.unaccounted_count != 0 || records.unknown_bitmap_slots != 0;
             for (number, (entry, evidence)) in records.entries.iter().zip(&evidence).enumerate() {
                 if number % 4096 == 0

@@ -10,10 +10,7 @@ use std::{
 
 use ntfs_mft::{MftFieldState, MftStream, MftStreamOptions, RawMft, RawMftEntry};
 
-use super::ntfs::{MftEvidence, MftRecords};
-
-trait ReadSeek: Read + Seek {}
-impl<T: Read + Seek> ReadSeek for T {}
+use super::{MftEvidence, MftRecords, ReadSeek, record_number};
 
 // MftStream seeks to selected records. BufReader::seek discards its buffer,
 // even when the target is already buffered; seek_relative preserves it.
@@ -87,10 +84,9 @@ pub(super) fn visit_selected(
     references: &[u64],
     mut visit: impl FnMut(u64, io::Result<ntfs_mft::MftRecord>) -> io::Result<()>,
 ) -> io::Result<()> {
-    const RECORD_MASK: u64 = 0x0000_ffff_ffff_ffff;
     if references
         .windows(2)
-        .any(|pair| (pair[0] & RECORD_MASK) >= (pair[1] & RECORD_MASK))
+        .any(|pair| record_number(pair[0]) >= record_number(pair[1]))
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -112,7 +108,7 @@ pub(super) fn visit_selected(
     // copy while providing no additional read-ahead.
     let mut stream = MftStream::from_reader(source, options).map_err(io::Error::other)?;
     for &reference in references {
-        let number = reference & RECORD_MASK;
+        let number = record_number(reference);
         if number >= mft.record_count() {
             visit(
                 reference,
@@ -169,7 +165,7 @@ pub(super) fn collect(
     const BUFFER_BYTES: usize = 4 * 1024 * 1024;
     #[cfg(windows)]
     let (source, ranges): (Box<dyn ReadSeek>, Option<Vec<std::ops::Range<u64>>>) =
-        match super::ntfs_extents::MftExtentReader::open(volume, mft, serial) {
+        match super::extents::MftExtentReader::open(volume, mft, serial) {
             Ok(reader) => {
                 let ranges = reader.record_ranges(mft.file_record_size());
                 (Box::new(reader), Some(ranges))
@@ -240,15 +236,15 @@ pub(super) fn collect(
             extensions.try_reserve(1).map_err(io::Error::other)?;
             extensions.push((base.get(), entry.links));
         } else {
-            super::ntfs::reserve_record_batch(&mut entries, 1)?;
+            super::reserve_record_batch(&mut entries, 1)?;
             evidence.try_reserve(1).map_err(io::Error::other)?;
             #[cfg(windows)]
-            super::ntfs::poll_expensive_verification(
+            super::poll_expensive_verification(
                 &mut expensive_checks,
                 entry.is_sparse || entry.is_compressed,
                 || progress(processed - 1, total),
             )?;
-            evidence.push(super::ntfs::batched_evidence(
+            evidence.push(super::batched_evidence(
                 mft,
                 &entry,
                 record.metadata,
@@ -289,7 +285,7 @@ pub(super) fn collect(
                 "NTFS scan cancelled",
             ));
         }
-        let slot = usize::try_from(base & 0x0000_ffff_ffff_ffff).map_err(io::Error::other)?;
+        let slot = usize::try_from(record_number(base)).map_err(io::Error::other)?;
         let index = positions.get(slot).copied().unwrap_or(usize::MAX);
         if index != usize::MAX && entries[index].file_reference.get() == base {
             let entry = &mut entries[index];
@@ -589,7 +585,7 @@ mod tests {
         let (records, evidence) =
             collect(&volume, &mft, 0, |_, _| ControlFlow::Continue(())).unwrap();
         assert_eq!(records.entries.len(), evidence.len());
-        let paths = super::super::ntfs::paths_under(
+        let paths = super::super::paths_under(
             &records.entries,
             std::fs::metadata(root.path()).unwrap().ino(),
             root.path(),

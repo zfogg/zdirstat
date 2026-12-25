@@ -7,7 +7,7 @@ use zdirstat::{
     api::direct_mft::{Checkpoint, DirectContinuity, Guarded, Raw, children},
     scan::{
         direct_mft::{RecordSource, read_reference},
-        ntfs_index::DirectoryIndex,
+        ntfs::index::DirectoryIndex,
     },
 };
 
