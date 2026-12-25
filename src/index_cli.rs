@@ -115,6 +115,7 @@ impl IndexerControl for IndexerBridgeControl {
 pub fn command() -> Command {
     Command::new("index")
         .arg(crate::ntfs_flag(true))
+        .arg(crate::daemon_cli::database_size_max_arg())
         .about("Run the filesystem indexer without the API server")
         .arg(
             Arg::new("root")
@@ -263,6 +264,9 @@ pub fn data_dir_for_index(
 
 pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let observation_rate = crate::daemon_cli::foreground_observation_rate()?;
+    let database_size_max = crate::daemon_cli::foreground_database_size_max(
+        matches.get_one::<u64>("database-size-max").copied(),
+    )?;
     let requested = matches
         .get_one::<PathBuf>("root")
         .cloned()
@@ -297,6 +301,8 @@ pub fn run(matches: &ArgMatches) -> Result<(), FrameError> {
     let (lease, database) = WriterLease::acquire_for_index(&data, &requested_database)?;
     let lease = Arc::new(lease);
     let index = Index::open(&database)?;
+    index.set_max_database_bytes(Some(database_size_max));
+    index.check_database_size_limit()?;
     let roots = vec![root.clone()];
     let configured = RefreshHandle::new(roots.clone())?.roots();
     let internal_paths = Some(

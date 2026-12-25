@@ -497,29 +497,13 @@ struct Committed {
 
 type InternalCommitResult = Result<(Option<Committed>, Vec<super::RejectedUpdate>), Error>;
 
-pub(super) fn commit<'a>(
-    database: &Path,
-    updates: impl IntoIterator<Item = (u64, &'a Update)>,
-    isolate_rejections: bool,
-) -> CommitResult {
-    commit_with_cancel(database, updates, isolate_rejections, None)
-}
-
-pub(super) fn commit_with_cancel<'a>(
-    database: &Path,
-    updates: impl IntoIterator<Item = (u64, &'a Update)>,
-    isolate_rejections: bool,
-    cancelled: Option<Arc<AtomicBool>>,
-) -> CommitResult {
-    commit_with_activity(database, updates, isolate_rejections, cancelled, None)
-}
-
-pub(super) fn commit_with_activity<'a>(
+pub(super) fn commit_with_activity_limited<'a>(
     database: &Path,
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<AtomicU64>>,
+    max_database_bytes: Option<u64>,
 ) -> CommitResult {
     let result = commit_inner(
         database,
@@ -528,6 +512,7 @@ pub(super) fn commit_with_activity<'a>(
         true,
         cancelled.clone(),
         activity,
+        max_database_bytes,
     );
     if result.is_err() {
         check_cancelled(cancelled.as_deref())?;
@@ -543,29 +528,13 @@ pub(super) fn commit_with_activity<'a>(
     Ok((commit, rejected))
 }
 
-pub(super) fn commit_revision<'a>(
-    database: &Path,
-    updates: impl IntoIterator<Item = (u64, &'a Update)>,
-    isolate_rejections: bool,
-) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
-    commit_revision_with_cancel(database, updates, isolate_rejections, None)
-}
-
-pub(super) fn commit_revision_with_cancel<'a>(
-    database: &Path,
-    updates: impl IntoIterator<Item = (u64, &'a Update)>,
-    isolate_rejections: bool,
-    cancelled: Option<Arc<AtomicBool>>,
-) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
-    commit_revision_with_activity(database, updates, isolate_rejections, cancelled, None)
-}
-
-pub(super) fn commit_revision_with_activity<'a>(
+pub(super) fn commit_revision_with_activity_limited<'a>(
     database: &Path,
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<AtomicU64>>,
+    max_database_bytes: Option<u64>,
 ) -> Result<(Option<Revision>, Vec<super::RejectedUpdate>), Error> {
     let result = commit_inner(
         database,
@@ -574,6 +543,7 @@ pub(super) fn commit_revision_with_activity<'a>(
         false,
         cancelled.clone(),
         activity,
+        max_database_bytes,
     );
     if result.is_err() {
         check_cancelled(cancelled.as_deref())?;
@@ -582,10 +552,11 @@ pub(super) fn commit_revision_with_activity<'a>(
     Ok((committed.map(|value| value.revision), rejected))
 }
 
-pub(super) fn commit_revision_cancellable<'a>(
+pub(super) fn commit_revision_cancellable_limited<'a>(
     database: &Path,
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     cancelled: Arc<AtomicBool>,
+    max_database_bytes: Option<u64>,
 ) -> Result<Option<Revision>, Error> {
     let result = commit_inner(
         database,
@@ -594,6 +565,7 @@ pub(super) fn commit_revision_cancellable<'a>(
         false,
         Some(Arc::clone(&cancelled)),
         None,
+        max_database_bytes,
     );
     if result.is_err() && cancelled.load(Ordering::Acquire) {
         check_cancelled(Some(&cancelled))?;
@@ -608,9 +580,11 @@ fn commit_inner<'a>(
     materialize: bool,
     cancelled: Option<Arc<AtomicBool>>,
     activity: Option<Arc<AtomicU64>>,
+    max_database_bytes: Option<u64>,
 ) -> InternalCommitResult {
     measured("sqlite.commit", || {
         check_cancelled(cancelled.as_deref())?;
+        super::check_database_path_size_limit(database, max_database_bytes)?;
         let mut connection = connect(database, true, false)?;
         if let Some(flag) = &cancelled {
             // SQLite's ordinary busy timeout does not invoke its progress
@@ -652,19 +626,23 @@ fn commit_inner<'a>(
         if !telemetry::enabled() {
             return commit_transaction(
                 tx,
+                database,
                 updates,
                 isolate_rejections,
                 materialize,
                 cancelled.as_deref(),
+                max_database_bytes,
             );
         }
         let mut count = 0;
         let result = commit_transaction(
             tx,
+            database,
             updates.into_iter().inspect(|_| count += 1),
             isolate_rejections,
             materialize,
             cancelled.as_deref(),
+            max_database_bytes,
         );
         BATCH_SIZE.record(count, &[]);
         match &result {
@@ -705,10 +683,12 @@ fn record_rejection(error: &Error) {
 
 fn commit_transaction<'a>(
     tx: Transaction<'_>,
+    database: &Path,
     updates: impl IntoIterator<Item = (u64, &'a Update)>,
     isolate_rejections: bool,
     materialize: bool,
     cancelled: Option<&AtomicBool>,
+    max_database_bytes: Option<u64>,
 ) -> InternalCommitResult {
     check_cancelled(cancelled)?;
     queries::batch(
@@ -807,8 +787,34 @@ fn commit_transaction<'a>(
         None
     };
     check_cancelled(cancelled)?;
+    check_tx_database_size_limit(&tx, database, max_database_bytes)?;
     tx.commit()?;
     Ok((Some(Committed { revision, full }), rejected))
+}
+
+fn check_tx_database_size_limit(
+    tx: &Connection,
+    database: &Path,
+    max_bytes: Option<u64>,
+) -> Result<(), Error> {
+    let Some(limit_bytes) = max_bytes else {
+        return Ok(());
+    };
+    let page_count: u64 = tx
+        .pragma_query_value(None, "page_count", |row| row.get::<_, i64>(0))?
+        .max(0) as u64;
+    let page_size: u64 = tx
+        .pragma_query_value(None, "page_size", |row| row.get::<_, i64>(0))?
+        .max(0) as u64;
+    let sqlite_bytes = page_count.saturating_mul(page_size);
+    let current_bytes = sqlite_bytes.max(super::database_on_disk_bytes(database));
+    if current_bytes > limit_bytes {
+        return Err(Error::DatabaseSizeLimitExceeded {
+            current_bytes,
+            limit_bytes,
+        });
+    }
+    Ok(())
 }
 
 fn prepare_update<'a>(

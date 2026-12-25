@@ -60,6 +60,90 @@ pub(crate) use crate::snapshot::ROOT_IDENTITY_UNVERIFIED_ISSUE;
 )]
 pub struct Revision(pub u64);
 
+/// Default SQLite database size cap (8 GiB).
+pub const DEFAULT_DATABASE_SIZE_MAX: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Parse a human-readable byte size such as `"1 b"`, `"2.8 MiB"`, `"4.2 TB"`,
+/// `"2.0 gigabytes"`, `"1.1 gb"`, `"2GB"`, or `"2GiB"`.
+pub fn parse_byte_size(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("database size limit cannot be empty".to_owned());
+    }
+    let split = trimmed
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '.')
+        .unwrap_or(trimmed.len());
+    let (number_str, unit_str) = trimmed.split_at(split);
+    if number_str.is_empty() || number_str == "." || number_str.starts_with('-') {
+        return Err(format!("invalid database size {raw:?}"));
+    }
+    let unit = unit_str.trim().to_ascii_lowercase();
+    let multiplier: u64 = match unit.as_str() {
+        "" | "b" | "byte" | "bytes" => 1,
+        "k" | "kb" | "kilobyte" | "kilobytes" => 1_000,
+        "m" | "mb" | "megabyte" | "megabytes" => 1_000_000,
+        "g" | "gb" | "gigabyte" | "gigabytes" => 1_000_000_000,
+        "t" | "tb" | "terabyte" | "terabytes" => 1_000_000_000_000,
+        "p" | "pb" | "petabyte" | "petabytes" => 1_000_000_000_000_000,
+        "ki" | "kib" | "kibibyte" | "kibibytes" => 1024,
+        "mi" | "mib" | "mebibyte" | "mebibytes" => 1024 * 1024,
+        "gi" | "gib" | "gibibyte" | "gibibytes" => 1024 * 1024 * 1024,
+        "ti" | "tib" | "tebibyte" | "tebibytes" => 1024_u64.pow(4),
+        "pi" | "pib" | "pebibyte" | "pebibytes" => 1024_u64.pow(5),
+        _ => return Err(format!("unrecognized size unit {unit_str:?} in {raw:?}")),
+    };
+    if !number_str.contains('.') {
+        let value: u128 = number_str
+            .parse()
+            .map_err(|_| format!("invalid database size {raw:?}"))?;
+        let bytes = value
+            .checked_mul(u128::from(multiplier))
+            .ok_or_else(|| format!("database size {raw:?} overflows u64"))?;
+        if bytes == 0 || bytes > u128::from(u64::MAX) {
+            return Err(format!(
+                "database size {raw:?} must be between 1 byte and u64::MAX"
+            ));
+        }
+        return Ok(bytes as u64);
+    }
+    let value: f64 = number_str
+        .parse()
+        .map_err(|_| format!("invalid database size {raw:?}"))?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err(format!("database size {raw:?} must be positive"));
+    }
+    let bytes = (value * (multiplier as f64)).round();
+    if !bytes.is_finite() || bytes < 1.0 || bytes >= (u64::MAX as f64) {
+        return Err(format!("database size {raw:?} is out of range"));
+    }
+    Ok(bytes as u64)
+}
+
+pub(crate) fn database_on_disk_bytes(database: &Path) -> u64 {
+    let mut total = std::fs::metadata(database).map_or(0, |meta| meta.len());
+    let mut wal = database.as_os_str().to_owned();
+    wal.push("-wal");
+    total = total.saturating_add(std::fs::metadata(Path::new(&wal)).map_or(0, |meta| meta.len()));
+    total
+}
+
+pub(crate) fn check_database_path_size_limit(
+    database: &Path,
+    max_bytes: Option<u64>,
+) -> Result<(), Error> {
+    let Some(limit_bytes) = max_bytes else {
+        return Ok(());
+    };
+    let current_bytes = database_on_disk_bytes(database);
+    if current_bytes > limit_bytes {
+        return Err(Error::DatabaseSizeLimitExceeded {
+            current_bytes,
+            limit_bytes,
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum Error {
     Database(rusqlite::Error),
@@ -71,6 +155,10 @@ pub enum Error {
         operation: &'static str,
         limit: u32,
         unit: &'static str,
+    },
+    DatabaseSizeLimitExceeded {
+        current_bytes: u64,
+        limit_bytes: u64,
     },
     Conflict {
         expected: Revision,
@@ -93,6 +181,15 @@ impl fmt::Display for Error {
                 unit,
             } => {
                 write!(f, "{operation} exceeded the index limit of {limit} {unit}")
+            }
+            Self::DatabaseSizeLimitExceeded {
+                current_bytes,
+                limit_bytes,
+            } => {
+                write!(
+                    f,
+                    "index database size ({current_bytes} bytes) exceeds the --database-size-max limit ({limit_bytes} bytes); restart with a smaller or absent sqlite file to resume indexing"
+                )
             }
             Self::Conflict { expected, actual } => {
                 write!(
@@ -357,12 +454,13 @@ impl IndexWriter {
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit_with_activity(
+                match writer::commit_with_activity_limited(
                     &self.index.database,
                     updates,
                     true,
                     cancelled,
                     activity,
+                    self.index.max_database_bytes(),
                 ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
@@ -464,12 +562,13 @@ impl RevisionIndexWriter {
             clock,
             |submissions| {
                 let updates = submissions.iter().map(|item| (item.ticket, &item.update));
-                match writer::commit_revision_with_activity(
+                match writer::commit_revision_with_activity_limited(
                     &self.index.database,
                     updates,
                     true,
                     cancelled,
                     activity,
+                    self.index.max_database_bytes(),
                 ) {
                     Ok((commit, failures)) => {
                         rejected = failures;
@@ -503,6 +602,7 @@ impl RevisionIndexWriter {
 pub struct Index {
     database: PathBuf,
     pinned: Option<std::sync::Arc<PinnedDatabase>>,
+    max_database_bytes: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 struct PinnedDatabase {
@@ -534,7 +634,26 @@ impl Index {
         Ok(Self {
             database: database.to_owned(),
             pinned: None,
+            max_database_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                DEFAULT_DATABASE_SIZE_MAX,
+            )),
         })
+    }
+
+    pub fn set_max_database_bytes(&self, limit: Option<u64>) {
+        self.max_database_bytes
+            .store(limit.unwrap_or(0), std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn max_database_bytes(&self) -> Option<u64> {
+        let value = self
+            .max_database_bytes
+            .load(std::sync::atomic::Ordering::Acquire);
+        (value != 0).then_some(value)
+    }
+
+    pub fn check_database_size_limit(&self) -> Result<(), Error> {
+        check_database_path_size_limit(&self.database, self.max_database_bytes())
     }
 
     /// Open an existing index and reject subsequent reads if its file is replaced.
@@ -559,6 +678,9 @@ impl Index {
                 identity,
                 _owner: owner,
             })),
+            max_database_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                DEFAULT_DATABASE_SIZE_MAX,
+            )),
         };
         drop(index.read()?);
         Ok(index)
@@ -890,10 +1012,14 @@ impl Index {
     /// Apply one ordered transaction. Returns None for a no-op and never returns a
     /// watermark for a failed or rolled-back transaction.
     pub fn commit(&self, updates: &[Update]) -> Result<Option<Commit>, Error> {
-        writer::commit(
+        self.check_database_size_limit()?;
+        writer::commit_with_activity_limited(
             &self.database,
             updates.iter().map(|update| (0, update)),
             false,
+            None,
+            None,
+            self.max_database_bytes(),
         )
         .map(|(commit, _)| commit)
     }
@@ -903,10 +1029,14 @@ impl Index {
     /// replay consumers after the transaction commits.
     pub fn commit_revision(&self, updates: &[Update]) -> Result<Option<Revision>, Error> {
         self.check_pinned()?;
-        let (revision, _) = writer::commit_revision(
+        self.check_database_size_limit()?;
+        let (revision, _) = writer::commit_revision_with_activity_limited(
             &self.database,
             updates.iter().map(|update| (0, update)),
             false,
+            None,
+            None,
+            self.max_database_bytes(),
         )?;
         self.check_pinned()?;
         Ok(revision)
@@ -918,10 +1048,12 @@ impl Index {
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<Option<Revision>, Error> {
         self.check_pinned()?;
-        let revision = writer::commit_revision_cancellable(
+        self.check_database_size_limit()?;
+        let revision = writer::commit_revision_cancellable_limited(
             &self.database,
             updates.iter().map(|update| (0, update)),
             cancelled,
+            self.max_database_bytes(),
         )?;
         self.check_pinned()?;
         Ok(revision)
@@ -1577,12 +1709,13 @@ mod staged_scan_tests {
             .scan_with_method(&root, false, |_| ControlFlow::Continue(()))
             .unwrap();
         let activity = Arc::new(AtomicU64::new(0));
-        let (revision, rejected) = writer::commit_revision_with_activity(
+        let (revision, rejected) = writer::commit_revision_with_activity_limited(
             &database,
             [(0, &update)],
             true,
             None,
             Some(activity.clone()),
+            None,
         )
         .unwrap();
         assert!(activity.load(Ordering::Relaxed) > 0);
@@ -1624,11 +1757,28 @@ mod staged_scan_tests {
                         update
                     });
             let result = match mode {
-                0 => writer::commit_revision_cancellable(&database, updates, cancelled).map(|_| ()),
-                1 => writer::commit_revision_with_cancel(&database, updates, true, Some(cancelled))
-                    .map(|_| ()),
-                _ => writer::commit_with_cancel(&database, updates, true, Some(cancelled))
-                    .map(|_| ()),
+                0 => {
+                    writer::commit_revision_cancellable_limited(&database, updates, cancelled, None)
+                        .map(|_| ())
+                }
+                1 => writer::commit_revision_with_activity_limited(
+                    &database,
+                    updates,
+                    true,
+                    Some(cancelled),
+                    None,
+                    None,
+                )
+                .map(|_| ()),
+                _ => writer::commit_with_activity_limited(
+                    &database,
+                    updates,
+                    true,
+                    Some(cancelled),
+                    None,
+                    None,
+                )
+                .map(|_| ()),
             };
             assert!(
                 matches!(result, Err(Error::Scan(ref error)) if error.kind() == io::ErrorKind::Interrupted)
@@ -1664,11 +1814,13 @@ mod staged_scan_tests {
         let (done, result) = mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
             started.send(()).unwrap();
-            let value = writer::commit_revision_with_cancel(
+            let value = writer::commit_revision_with_activity_limited(
                 &database,
                 [(0, &update)],
                 true,
                 Some(worker_flag),
+                None,
+                None,
             );
             done.send(value).unwrap();
         });
@@ -1694,11 +1846,13 @@ mod staged_scan_tests {
         lock.execute_batch("BEGIN IMMEDIATE").unwrap();
         let database = index.database_path().to_owned();
         let worker = std::thread::spawn(move || {
-            writer::commit_revision_with_cancel(
+            writer::commit_revision_with_activity_limited(
                 &database,
                 [(0, &update)],
                 true,
                 Some(Arc::new(AtomicBool::new(false))),
+                None,
+                None,
             )
         });
         std::thread::sleep(std::time::Duration::from_millis(150));
@@ -2012,5 +2166,62 @@ mod staged_scan_tests {
         let child = read.by_path(&root, &file).unwrap().unwrap().entry;
         assert!(child.stale);
         assert_eq!(child.coverage, Coverage::Unobserved);
+    }
+
+    #[test]
+    fn parse_byte_size_accepts_si_iec_and_decimal_variants() {
+        assert_eq!(parse_byte_size("1 b").unwrap(), 1);
+        assert_eq!(parse_byte_size("1 byte").unwrap(), 1);
+        assert_eq!(parse_byte_size("1 bytes").unwrap(), 1);
+        assert_eq!(parse_byte_size("2.8 MiB").unwrap(), 2_936_013);
+        assert_eq!(parse_byte_size("4.2 TB").unwrap(), 4_200_000_000_000);
+        assert_eq!(parse_byte_size("2.0 gigabytes").unwrap(), 2_000_000_000);
+        assert_eq!(parse_byte_size("1.1 gb").unwrap(), 1_100_000_000);
+        assert_eq!(parse_byte_size("2GB").unwrap(), 2_000_000_000);
+        assert_eq!(parse_byte_size("2gb").unwrap(), 2_000_000_000);
+        assert_eq!(parse_byte_size("2GiB").unwrap(), 2_147_483_648);
+        assert_eq!(parse_byte_size("4 GiB").unwrap(), 4_294_967_296);
+        assert_eq!(parse_byte_size("8 GiB").unwrap(), DEFAULT_DATABASE_SIZE_MAX);
+
+        assert!(parse_byte_size("").is_err());
+        assert!(parse_byte_size("0").is_err());
+        assert!(parse_byte_size("0 GiB").is_err());
+        assert!(parse_byte_size("-1 GiB").is_err());
+        assert!(parse_byte_size("2 XB").is_err());
+    }
+
+    #[test]
+    fn database_size_cap_rejects_commit_and_resumes_when_raised_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.sqlite3");
+        let root = dir.path().join("root");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("a.txt"), b"hello").unwrap();
+
+        let index = Index::open(&db_path).unwrap();
+        let first = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let rev1 = index.commit_revision(&[first]).unwrap().unwrap();
+        assert_eq!(index.read().unwrap().watermark(), rev1);
+
+        // Enforce a limit smaller than the existing SQLite database.
+        index.set_max_database_bytes(Some(1024));
+        fs::write(root.join("b.txt"), b"world").unwrap();
+        let second = index
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let err = index.commit_revision(&[second]).unwrap_err();
+        assert!(matches!(err, Error::DatabaseSizeLimitExceeded { .. }));
+        assert_eq!(index.read().unwrap().watermark(), rev1);
+
+        // Restarting with a larger limit allows commits to resume.
+        let reopened = Index::open(&db_path).unwrap();
+        reopened.set_max_database_bytes(Some(DEFAULT_DATABASE_SIZE_MAX));
+        let retry = reopened
+            .prepare_scan_mode(&root, None, 2, false, |_| ControlFlow::Continue(()))
+            .unwrap();
+        let rev2 = reopened.commit_revision(&[retry]).unwrap().unwrap();
+        assert!(rev2 > rev1);
     }
 }

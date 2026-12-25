@@ -88,6 +88,8 @@ pub struct Settings {
     pub state_directory: Option<PathBuf>,
     /// Index files can be outside the state directory, including under a root.
     pub index_file: Option<PathBuf>,
+    /// Maximum allowed SQLite database size in bytes before halting indexing.
+    pub database_size_max: Option<u64>,
 }
 
 /// Registers service-owned storage and log paths as internal for scanning.
@@ -142,6 +144,7 @@ impl Default for Settings {
             resumable_initial_walk: false,
             state_directory: None,
             index_file: None,
+            database_size_max: Some(crate::index::DEFAULT_DATABASE_SIZE_MAX),
         }
     }
 }
@@ -181,7 +184,7 @@ pub enum RefreshRequest {
     Stopping,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Progress {
     pub root: PathBuf,
     pub path: PathBuf,
@@ -388,6 +391,7 @@ struct Shared {
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<Thread>>,
     managed_walk: AtomicBool,
+    halted_by_size_cap: AtomicBool,
     #[cfg(test)]
     test_forced_scan_locks: std::sync::atomic::AtomicUsize,
 }
@@ -534,6 +538,7 @@ impl RefreshHandle {
             stop: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
             managed_walk: AtomicBool::new(false),
+            halted_by_size_cap: AtomicBool::new(false),
             #[cfg(test)]
             test_forced_scan_locks: std::sync::atomic::AtomicUsize::new(0),
         })))
@@ -1819,6 +1824,29 @@ fn work(
         progress(status);
     };
     let progress = report_progress;
+    index.set_max_database_bytes(settings.database_size_max);
+    if let Err(error) = index.check_database_size_limit()
+        && !shared.halted_by_size_cap.swap(true, Ordering::AcqRel)
+    {
+        let message = error.to_string();
+        eprintln!("{message}");
+        let roots: Vec<PathBuf> = shared
+            .roots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, state)| state.configured)
+            .map(|(root, _)| root.clone())
+            .collect();
+        for root in roots {
+            progress(Progress {
+                root: root.clone(),
+                path: root,
+                error: Some(message.clone()),
+                ..Progress::default()
+            });
+        }
+    }
     let checkpoint_directory = if settings.resumable_initial_walk && !settings.ntfs_mft {
         crate::index::initial_scan::lease_directory(index.database_path())
             .and_then(|path| {
@@ -1966,22 +1994,24 @@ fn work(
                     }
                 });
             }
-            #[cfg(windows)]
-            for (id, watch) in watches.iter_mut().enumerate() {
-                watch.poll_journal(
-                    &sender,
-                    id,
-                    shared,
-                    settings.state_directory.as_deref(),
-                    settings.index_file.as_deref(),
-                );
+            if !shared.halted_by_size_cap.load(Ordering::Acquire) {
+                #[cfg(windows)]
+                for (id, watch) in watches.iter_mut().enumerate() {
+                    watch.poll_journal(
+                        &sender,
+                        id,
+                        shared,
+                        settings.state_directory.as_deref(),
+                        settings.index_file.as_deref(),
+                    );
+                }
+                apply_events(index, &events, &mut watches, shared);
             }
-            apply_events(index, &events, &mut watches, shared);
             for (slot, class) in [ScanClass::Reconcile, ScanClass::Changed, ScanClass::Demand]
                 .into_iter()
                 .enumerate()
             {
-                if active[slot].is_some() {
+                if active[slot].is_some() || shared.halted_by_size_cap.load(Ordering::Acquire) {
                     continue;
                 }
                 let Some((started, parent, generation)) = take_job(
@@ -2299,13 +2329,21 @@ fn finish_scan(
     status.active = false;
     status.committing = false;
     let now = Instant::now();
+    let mut emit_error = true;
     if let Err(error) = result {
+        if matches!(
+            error.downcast_ref::<Error>(),
+            Some(Error::DatabaseSizeLimitExceeded { .. })
+        ) {
+            emit_error = !shared.halted_by_size_cap.swap(true, Ordering::AcqRel);
+        }
         status.error = Some(error.to_string());
         retries.insert(status.path.clone());
     } else if status.error.is_none() {
         status.last_completed = Some(SystemTime::now());
     }
-    if let Some(error) = &status.error
+    if emit_error
+        && let Some(error) = &status.error
         && !shared.stopping()
     {
         eprintln!("refresh of {:?} failed: {error}", status.path);
@@ -3222,6 +3260,15 @@ fn submit(
             activity.clone(),
         ) {
             Ok(()) => {}
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<crate::index::Error>(),
+                    Some(crate::index::Error::DatabaseSizeLimitExceeded { .. })
+                ) =>
+            {
+                writer.discard_uncommitted();
+                return Err(error);
+            }
             Err(error) if writer.next_deadline().is_some() && !shared.stopping() => {
                 eprintln!("index commit failed, retrying: {error}");
                 if let Some(retry) = retry {
@@ -6539,5 +6586,87 @@ mod tests {
         let read = index.read().unwrap();
         assert!(read.by_path(root, &marker).unwrap().is_none());
         assert!(read.by_path(root, &replacement).unwrap().is_some());
+    }
+
+    #[test]
+    fn database_size_cap_errors_once_and_halts_indexing_until_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("index.sqlite3");
+        let root = dir.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a.txt"), b"hello").unwrap();
+
+        let index = Index::open(&db_path).unwrap();
+        let handle = RefreshHandle::new(vec![root.clone()]).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: false,
+            resumable_initial_walk: false,
+            index_file: Some(db_path.clone()),
+            database_size_max: Some(1024),
+            reconcile_interval: Duration::from_millis(20),
+            ..Settings::default()
+        };
+        let runtime = Runtime::start_revisions_with_preview(
+            index,
+            settings,
+            handle.clone(),
+            |_| Ok(()),
+            move |p| {
+                let _ = tx.send(p);
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        let first_err = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            first_err
+                .error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("--database-size-max")),
+            "expected database size limit error, got {first_err:?}"
+        );
+        assert!(handle.0.halted_by_size_cap.load(Ordering::Acquire));
+
+        // Additional reconcile ticks must not spam more errors while halted.
+        std::thread::sleep(Duration::from_millis(100));
+        let extra: Vec<_> = rx.try_iter().collect();
+        assert!(
+            extra.is_empty(),
+            "expected no repeated errors after halting, got {extra:?}"
+        );
+        drop(runtime);
+
+        // Removing the oversized sqlite file and restarting resumes indexing.
+        std::fs::remove_file(&db_path).unwrap();
+        let fresh_index = Index::open(&db_path).unwrap();
+        let fresh_handle = RefreshHandle::new(vec![root.clone()]).unwrap();
+        let (ok_tx, ok_rx) = mpsc::channel();
+        let resumed = Runtime::start_revisions_with_preview(
+            fresh_index.clone(),
+            Settings {
+                roots: vec![root.clone()],
+                ntfs_mft: false,
+                resumable_initial_walk: false,
+                index_file: Some(db_path),
+                database_size_max: Some(crate::index::DEFAULT_DATABASE_SIZE_MAX),
+                ..Settings::default()
+            },
+            fresh_handle,
+            |_| Ok(()),
+            move |p| {
+                if p.last_completed.is_some() {
+                    let _ = ok_tx.send(p);
+                }
+            },
+            |_| {},
+        )
+        .unwrap();
+        let completed = ok_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(completed.error.is_none());
+        assert!(fresh_index.read().unwrap().watermark().0 >= 1);
+        drop(resumed);
     }
 }

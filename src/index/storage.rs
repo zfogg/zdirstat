@@ -114,6 +114,9 @@ pub(super) fn open(path: &Path) -> Result<Index, Error> {
     Ok(Index {
         database,
         pinned: None,
+        max_database_bytes: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            super::DEFAULT_DATABASE_SIZE_MAX,
+        )),
     })
 }
 

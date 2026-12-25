@@ -29,10 +29,21 @@ fn path_arg(name: &'static str, help: &'static str) -> Arg {
         .help(help)
 }
 
+pub(crate) fn database_size_max_arg() -> Arg {
+    Arg::new("database-size-max")
+        .long("database-size-max")
+        .value_name("SIZE")
+        .value_parser(zdirstat::index::parse_byte_size)
+        .help(
+            "Maximum SQLite index database size before halting indexing (e.g. '4 GiB', '2.8 MiB') [default: 8 GiB]",
+        )
+}
+
 pub fn command() -> Command {
     Command::new("daemon")
         .about("Run the managed filesystem index and its API")
         .arg(crate::ntfs_flag(false))
+        .arg(database_size_max_arg())
         .arg(path_arg("config", "Managed TOML file"))
         .arg(path_arg("log-dir", "Directory for per-process service logs").hide(true))
         .arg(Arg::new("config-sha256").long("config-sha256").hide(true))
@@ -89,6 +100,7 @@ struct RefreshConfig {
     ntfs_mft: Option<bool>,
     reconcile_seconds: Option<NonZeroU32>,
     observations_per_second: Option<NonZeroU32>,
+    database_size_max: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -170,11 +182,17 @@ impl FileConfig {
             .with_dotenv(&dotenv)
             .map_err(|error| format!("managed environment file {dotenv:?}: {error}"))?;
         let rate = observation_rate(&environment)?;
+        let database_size_max = Some(resolve_database_size_max(
+            &environment,
+            None,
+            self.daemon.database_size_max.as_deref(),
+        )?);
         Ok(Settings {
             roots: self.daemon.roots.clone(),
             ntfs_mft: self.daemon.ntfs_mft.unwrap_or(defaults.ntfs_mft),
             state_directory: Some(dunce::canonicalize(data_dir)?),
             index_file: None,
+            database_size_max,
             reconcile_interval: self
                 .daemon
                 .reconcile_seconds
@@ -217,6 +235,41 @@ pub(super) fn foreground_observation_rate() -> Result<Option<NonZeroU32>, RunErr
         .with_dotenv(&dotenv)
         .map_err(|error| format!("foreground environment file {dotenv:?}: {error}"))?;
     observation_rate(&environment)
+}
+
+pub(crate) fn resolve_database_size_max(
+    environment: &Environment,
+    cli_limit: Option<u64>,
+    toml_limit: Option<&str>,
+) -> Result<u64, RunError> {
+    if let Some(limit) = cli_limit {
+        return Ok(limit);
+    }
+    let name = "ZDIRSTAT_DATABASE_SIZE_MAX";
+    if let Some(value) = environment.process(name) {
+        let text = value
+            .to_str()
+            .ok_or_else(|| format!("{name} in the process environment is not valid UTF-8"))?;
+        return zdirstat::index::parse_byte_size(text)
+            .map_err(|error| format!("{name} in the process environment: {error}").into());
+    }
+    if let Some((value, source)) = environment.dotenv(name) {
+        return zdirstat::index::parse_byte_size(value)
+            .map_err(|error| format!("{name} in {source:?}: {error}").into());
+    }
+    if let Some(value) = toml_limit {
+        return zdirstat::index::parse_byte_size(value)
+            .map_err(|error| format!("daemon.database_size_max in config: {error}").into());
+    }
+    Ok(zdirstat::index::DEFAULT_DATABASE_SIZE_MAX)
+}
+
+pub(super) fn foreground_database_size_max(cli_limit: Option<u64>) -> Result<u64, RunError> {
+    let dotenv = std::env::current_dir()?.join(".env");
+    let environment = Environment::capture()
+        .with_dotenv(&dotenv)
+        .map_err(|error| format!("foreground environment file {dotenv:?}: {error}"))?;
+    resolve_database_size_max(&environment, cli_limit, None)
 }
 
 pub(super) fn validate_managed_config(path: &Path) -> RunResult {
@@ -1289,6 +1342,7 @@ pub(super) fn select_configured_root(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn serve(
     shutdown: Shutdown,
     config_path: &Path,
@@ -1297,6 +1351,7 @@ async fn serve(
     label: &str,
     config_mode: (Option<&str>, bool),
     ntfs_mft: Option<bool>,
+    database_size_max: Option<u64>,
 ) -> RunResult {
     let config = FileConfig::read_or_default(config_path, config_mode.0, config_mode.1).map_err(
         |error| {
@@ -1311,6 +1366,9 @@ async fn serve(
         .map_err(|error| format!("could not resolve service settings: {error}"))?;
     if let Some(ntfs_mft) = ntfs_mft {
         settings.ntfs_mft = ntfs_mft;
+    }
+    if let Some(limit) = database_size_max {
+        settings.database_size_max = Some(limit);
     }
     let listener = config.api.listener()?;
     // Validate the endpoint and client trust options before claiming readiness.
@@ -1588,6 +1646,7 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
     let scm_name = (manager == "windows" && system).then(|| name.clone());
     let parent = zdirstat::telemetry::Context::current();
     let ntfs_mft = matches.get_one::<String>("scan-method").map(|v| v == "mft");
+    let database_size_max = matches.get_one::<u64>("database-size-max").copied();
     #[cfg(windows)]
     let managed_user = scope == "user"
         && matches.value_source("service-manager")
@@ -1629,6 +1688,7 @@ fn run_mode(matches: &ArgMatches, service: bool) -> RunResult {
             &label,
             (config_hash.as_deref(), allow_default_config),
             ntfs_mft,
+            database_size_max,
         ));
         if let Err(error) = &result {
             eprintln!("zdirstat {label} failed: {error}");
@@ -3368,6 +3428,52 @@ mod tests {
         assert_eq!(
             config.daemon.index_file.unwrap(),
             dir.path().join("indexes/custom.sqlite3")
+        );
+    }
+
+    #[test]
+    fn database_size_max_flag_and_env_precedence() {
+        use super::{command, resolve_database_size_max};
+        use zdirstat::util::env::Environment;
+
+        let matches = command()
+            .try_get_matches_from(["zdirstat", "--database-size-max", "2.8 MiB"])
+            .unwrap();
+        assert_eq!(
+            matches.get_one::<u64>("database-size-max").copied(),
+            Some(2_936_013)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(&dotenv, "ZDIRSTAT_DATABASE_SIZE_MAX=\"1.1 gb\"\n").unwrap();
+        let environment = Environment::from_process([(
+            std::ffi::OsString::from("ZDIRSTAT_DATABASE_SIZE_MAX"),
+            std::ffi::OsString::from("4 GiB"),
+        )])
+        .with_dotenv(&dotenv)
+        .unwrap();
+        assert_eq!(
+            resolve_database_size_max(&environment, Some(2_000_000_000), Some("2GiB")).unwrap(),
+            2_000_000_000
+        );
+        assert_eq!(
+            resolve_database_size_max(&environment, None, Some("2GiB")).unwrap(),
+            4_294_967_296
+        );
+        let empty_env = Environment::from_process([]).with_dotenv(&dotenv).unwrap();
+        assert_eq!(
+            resolve_database_size_max(&empty_env, None, Some("2GiB")).unwrap(),
+            1_100_000_000
+        );
+        let no_env = Environment::from_process([]);
+        assert_eq!(
+            resolve_database_size_max(&no_env, None, Some("2GiB")).unwrap(),
+            2_147_483_648
+        );
+        assert_eq!(
+            resolve_database_size_max(&no_env, None, None).unwrap(),
+            zdirstat::index::DEFAULT_DATABASE_SIZE_MAX
         );
     }
 }
