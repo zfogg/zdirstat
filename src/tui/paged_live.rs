@@ -2198,6 +2198,20 @@ pub(super) async fn follow(
                     if requests.has_changed().unwrap_or(true) { continue; }
                     match result.expect("a loading task produced the result") {
                         Ok(Ok(frame)) => {
+                            if acknowledgements.has_changed().unwrap_or(false) {
+                                let acknowledged = *acknowledgements.borrow_and_update();
+                                if acknowledged
+                                    == view
+                                        .transition_revision
+                                        .map(|revision| (revision, view.transition_epoch))
+                                {
+                                    view.identity_changes.clear();
+                                    if let Some((revision, _)) = acknowledged {
+                                        reducer.acknowledge_identity_changes_at(revision);
+                                    }
+                                    view.transition_revision = None;
+                                }
+                            }
                             let displayed = frame.page.watermark;
                             view.problem = None;
                             if displayed == observed && view.identity_changes.is_empty() {
