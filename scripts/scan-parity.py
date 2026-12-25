@@ -40,6 +40,8 @@ def build_dust(source):
     assert run([*git, "rev-parse", "HEAD"]).stdout.decode().strip() == DUST_REVISION
     assert not run([*git, "status", "--porcelain", "--untracked-files=no"]).stdout
     target = source / "target"
+    env = os.environ.copy()
+    env.setdefault("RUSTC_WRAPPER", "sccache")
     subprocess.run(
         [
             "cargo",
@@ -51,10 +53,9 @@ def build_dust(source):
             "--target-dir",
             target,
             "--config",
-            'build.rustc-wrapper="sccache"',
-            "--config",
             "build.incremental=false",
         ],
+        env=env,
         check=True,
     )
     return target / "release" / ("dust.exe" if WINDOWS else "dust")
