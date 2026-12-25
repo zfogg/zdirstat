@@ -2925,6 +2925,8 @@ mod tests {
                         error.as_str(),
                         "API returned 409: index watermark changed; restart the query"
                             | "selection start rejected: API returned 409: index watermark changed; restart the query"
+                            | "API returned 409: index watermark changed; restart the query; close: None"
+                            | "selection start rejected: API returned 409: index watermark changed; restart the query; close: None"
                     ) =>
                 {
                     assert!(
