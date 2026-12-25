@@ -284,12 +284,15 @@ where
     })
 }
 
+#[cfg(any(windows, all(test, target_os = "linux")))]
 enum ShardMessage<S> {
     Done(S),
     Failed(io::Error),
 }
 
+#[cfg(any(windows, all(test, target_os = "linux")))]
 type ShardInit<S> = dyn Fn(u64, u64) -> io::Result<S> + Sync;
+#[cfg(any(windows, all(test, target_os = "linux")))]
 type ShardRecordFn<S> = dyn Fn(
         &mut S,
         &ntfs_mft::RawMft<'_>,
@@ -301,6 +304,7 @@ type ShardRecordFn<S> = dyn Fn(
 
 /// Read and aggregate disjoint MFT record ranges in parallel across worker
 /// threads, computing in-memory sparse/compressed allocation where available.
+#[cfg(any(windows, all(test, target_os = "linux")))]
 #[allow(
     clippy::too_many_arguments,
     reason = "shard range, verification, and progress callbacks are independent"

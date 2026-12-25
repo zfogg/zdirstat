@@ -278,6 +278,7 @@ pub(crate) fn with_test_batch_inspection<T>(
     run()
 }
 
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) fn has_batch_inspection_hook() -> bool {
     #[cfg(all(test, windows))]
     {
@@ -291,6 +292,7 @@ pub(super) fn has_batch_inspection_hook() -> bool {
 
 /// Compute allocation evidence from the in-memory fixed-up base record when
 /// `MftStream::read_record` already holds the complete unnamed `$DATA` runlist.
+#[cfg(any(windows, all(test, target_os = "linux")))]
 pub(super) fn in_memory_evidence<R: std::io::Read + std::io::Seek>(
     stream: &ntfs_mft::MftStream<R>,
     entry: &RawMftEntry,
