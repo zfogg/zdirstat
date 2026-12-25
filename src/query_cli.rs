@@ -429,6 +429,7 @@ pub fn run(
         .then(|| crate::api_cli::client(config.as_ref().expect("managed configuration"), args))
         .transpose()?;
     let mut direct_backend: Option<Box<dyn Backend>> = None;
+    let mut provisional_direct = false;
     let refreshed_root = if args.get_flag("refresh-index") {
         let requested = match &query.scope {
             Some(scope) => scope.clone(),
@@ -446,6 +447,7 @@ pub fn run(
                     && crate::api_cli::direct_service_supports(client, &canonical))
             {
                 if interactive {
+                    provisional_direct = true;
                     direct_backend = Some(Box::new(LiveDirectBackend::start(
                         client.clone(),
                         canonical,
@@ -525,7 +527,7 @@ pub fn run(
             map_options,
             palette,
             vim,
-            client,
+            if provisional_direct { None } else { client },
             fps,
         );
     }
