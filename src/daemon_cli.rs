@@ -1463,10 +1463,9 @@ async fn serve(
         }
     }
     let refresh = RefreshHandle::new(walk_roots)?;
-    // The persistent index is the walk backend. An MFT request is handled by
-    // the direct source above; if that source cannot be used, fall back to
-    // walk rather than persisting a second copy of MFT file records.
-    settings.ntfs_mft = false;
+    // Preserve settings.ntfs_mft so any root that falls back from the direct
+    // source (e.g. a live C:\ volume with continuous OS writes) still uses
+    // NTFS MFT in the persistent indexer instead of falling back to slow walk.
     let refresh_api: Arc<dyn Refresh> = if classify {
         Arc::new(ClassifiedRefresh {
             roots: configured.clone(),
