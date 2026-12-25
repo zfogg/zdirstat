@@ -50,6 +50,7 @@ struct LiveDirectShared {
     state: Mutex<LiveDirectState>,
     ready: Condvar,
     generation: Arc<AtomicU64>,
+    invalidation: Arc<AtomicU64>,
     cancelled: Arc<AtomicBool>,
     progress: query::LiveProgress,
 }
@@ -67,6 +68,7 @@ impl LiveDirectBackend {
             state: Mutex::new(LiveDirectState::default()),
             ready: Condvar::new(),
             generation: Arc::new(AtomicU64::new(0)),
+            invalidation: Arc::new(AtomicU64::new(0)),
             cancelled: cancelled.clone(),
             progress: query::LiveProgress {
                 tracker: Arc::new(zdirstat::loading::LoadingTracker::with_cancellation(
@@ -90,6 +92,9 @@ impl LiveDirectBackend {
                             worker_shared.progress.tracker.as_ref(),
                             &mut |page| {
                                 if let Ok(mut state) = worker_shared.state.lock() {
+                                    if page.is_none() {
+                                        worker_shared.invalidation.fetch_add(1, Ordering::Release);
+                                    }
                                     worker_shared.progress.active.store(
                                         page.as_ref().is_some_and(|page| !page.finished),
                                         Ordering::Release,
@@ -111,6 +116,7 @@ impl LiveDirectBackend {
                         .active
                         .store(false, Ordering::Release);
                     state.page = None;
+                    worker_shared.invalidation.fetch_add(1, Ordering::Release);
                     if !worker_shared.cancelled.load(Ordering::Acquire) {
                         state.error = Some(result.err().map_or_else(
                             || "direct refresh ended".into(),
@@ -145,7 +151,10 @@ impl LiveDirectBackend {
                 return Err(query::Error::Source(error.clone().into()));
             }
             if let Some(page) = &state.page {
-                return Ok((page.clone(), self.shared.generation.load(Ordering::Acquire)));
+                return Ok((
+                    page.clone(),
+                    self.shared.invalidation.load(Ordering::Acquire),
+                ));
             }
             state = self
                 .shared
@@ -171,7 +180,7 @@ impl LiveDirectBackend {
                     .verify_direct_mft_root(&page.root, &page.instance),
             )
             .map_err(|error| query::Error::Source(Box::new(error)))?;
-        if self.shared.generation.load(Ordering::Acquire) != generation {
+        if self.shared.invalidation.load(Ordering::Acquire) != generation {
             return Err(query::Error::Restart);
         }
         Ok(())
@@ -188,6 +197,10 @@ impl Drop for LiveDirectBackend {
 impl Backend for LiveDirectBackend {
     fn changes(&self) -> Option<Arc<AtomicU64>> {
         Some(self.shared.generation.clone())
+    }
+
+    fn invalidations(&self) -> Option<Arc<AtomicU64>> {
+        Some(self.shared.invalidation.clone())
     }
 
     fn live_progress(&self) -> Option<query::LiveProgress> {
@@ -270,6 +283,10 @@ impl Backend for FreshDirectBackend {
 impl Backend for RefreshedRootBackend {
     fn changes(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
         self.inner.changes()
+    }
+
+    fn invalidations(&self) -> Option<Arc<AtomicU64>> {
+        self.inner.invalidations()
     }
 
     fn live_progress(&self) -> Option<query::LiveProgress> {

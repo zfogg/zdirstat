@@ -123,6 +123,11 @@ pub trait Backend: Send {
         None
     }
 
+    /// Advances only when previously published views are no longer usable.
+    fn invalidations(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
+
     /// Optional progress for a source still producing queryable results.
     fn live_progress(&self) -> Option<LiveProgress> {
         None

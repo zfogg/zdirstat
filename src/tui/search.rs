@@ -95,18 +95,20 @@ enum Reply {
 }
 
 struct Worker {
-    jobs: Option<Sender<(Request, TraceContext, u64)>>,
-    results: Receiver<(Reply, u64)>,
+    jobs: Option<Sender<(Request, TraceContext, u64, u64)>>,
+    results: Receiver<(Reply, u64, u64)>,
     cancelled: Arc<AtomicBool>,
     changes: Option<Arc<AtomicU64>>,
+    invalidations: Option<Arc<AtomicU64>>,
     progress: Option<query::LiveProgress>,
 }
 
 impl Worker {
     fn start(backend: Box<dyn Backend>) -> io::Result<Self> {
         let changes = backend.changes();
+        let invalidations = backend.invalidations();
         let progress = backend.live_progress();
-        let (jobs, next) = mpsc::channel::<(Request, TraceContext, u64)>();
+        let (jobs, next) = mpsc::channel::<(Request, TraceContext, u64, u64)>();
         let (done, results) = mpsc::channel();
         let cancelled = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&cancelled);
@@ -114,7 +116,7 @@ impl Worker {
             .name("zdirstat-query".into())
             .spawn(move || {
                 let cancelled = || stop.load(Ordering::Relaxed);
-                while let Ok((job, context, generation)) = next.recv() {
+                while let Ok((job, context, generation, invalidation)) = next.recv() {
                     let _attached = context.attach();
                     let reply = match job {
                         Request::Page(query, limit, cursor) => {
@@ -128,7 +130,7 @@ impl Worker {
                             }))
                         }
                     };
-                    if done.send((reply, generation)).is_err() {
+                    if done.send((reply, generation, invalidation)).is_err() {
                         break;
                     }
                 }
@@ -138,6 +140,7 @@ impl Worker {
             results,
             cancelled,
             changes,
+            invalidations,
             progress,
         })
     }
@@ -147,7 +150,12 @@ impl Worker {
         self.jobs
             .as_ref()
             .expect("the search worker is open until drop")
-            .send((command, TraceContext::current(), self.generation()))
+            .send((
+                command,
+                TraceContext::current(),
+                self.generation(),
+                self.invalidation(),
+            ))
             .map_err(io::Error::other)
     }
 
@@ -161,7 +169,13 @@ impl Worker {
             .map_or(0, |changes| changes.load(Ordering::Acquire))
     }
 
-    fn reply(&self) -> io::Result<Option<(Reply, u64)>> {
+    fn invalidation(&self) -> u64 {
+        self.invalidations
+            .as_ref()
+            .map_or_else(|| self.generation(), |value| value.load(Ordering::Acquire))
+    }
+
+    fn reply(&self) -> io::Result<Option<(Reply, u64, u64)>> {
         match self.results.try_recv() {
             Ok(reply) => Ok(Some(reply)),
             Err(TryRecvError::Empty) => Ok(None),
@@ -242,6 +256,7 @@ pub(super) struct SearchPane {
     flag_pending: bool,
     flag: Option<(Revision, EntryId, Snapshot)>,
     seen_generation: u64,
+    seen_invalidation: u64,
 }
 
 impl SearchPane {
@@ -274,6 +289,7 @@ impl SearchPane {
         }
         let worker = Worker::start(backend)?;
         let seen_generation = worker.generation();
+        let seen_invalidation = worker.invalidation();
         let mut view = Search::new(query, filters, limit, vim);
         if workspace {
             view.loading.update(LoadingKind::RemoteIndex, 0, None);
@@ -291,6 +307,7 @@ impl SearchPane {
             flag_pending: false,
             flag: None,
             seen_generation,
+            seen_invalidation,
         })
     }
 
@@ -339,6 +356,7 @@ impl SearchPane {
             .spawn(move || drop(retired));
         self.view.query.scope = Some(scope);
         self.seen_generation = self.worker.generation();
+        self.seen_invalidation = self.worker.invalidation();
         self.view.scope_blocked = false;
         self.view.source_active = false;
         self.view.pending = false;
@@ -374,8 +392,13 @@ impl SearchPane {
         }
         let generation = self.worker.generation();
         let changed = generation != self.seen_generation;
+        let invalidation = self.worker.invalidation();
+        let invalidated = invalidation != self.seen_invalidation;
         if changed {
             self.seen_generation = generation;
+        }
+        if invalidated {
+            self.seen_invalidation = invalidation;
             self.view.page = None;
             self.view.cursor = None;
             self.view.previous.clear();
@@ -384,15 +407,30 @@ impl SearchPane {
             self.flag_pending = false;
             if self.view.pending {
                 self.worker.cancel();
-            } else if self.view.has_searched {
-                self.view.submit(&self.worker, None, false);
             }
         }
-        let Some((reply, requested_generation)) = self.worker.reply()? else {
-            return Ok(progress_changed || changed || self.view.animate_loading(Instant::now()));
+        if (changed || invalidated) && !self.view.pending && self.view.has_searched {
+            self.view.submit(&self.worker, None, false);
+        }
+        let Some((reply, requested_generation, requested_invalidation)) = self.worker.reply()?
+        else {
+            return Ok(progress_changed
+                || changed
+                || invalidated
+                || self.view.animate_loading(Instant::now()));
         };
+        if requested_invalidation != self.worker.invalidation() {
+            self.view.pending = false;
+            if self.view.has_searched {
+                self.view.submit(&self.worker, None, false);
+            }
+            return Ok(true);
+        }
         if requested_generation != self.worker.generation() {
             self.view.pending = false;
+            if matches!(&reply, Reply::Page(Ok(_))) {
+                self.view.receive(reply);
+            }
             if self.view.has_searched {
                 self.view.submit(&self.worker, None, false);
             }
@@ -1124,6 +1162,86 @@ mod tests {
     }
 
     #[test]
+    fn live_preview_updates_do_not_starve_a_slow_query() {
+        struct Slow {
+            generation: Arc<AtomicU64>,
+            invalidation: Arc<AtomicU64>,
+            started: Sender<u64>,
+            release: std::sync::Mutex<Receiver<()>>,
+        }
+        impl Backend for Slow {
+            fn changes(&self) -> Option<Arc<AtomicU64>> {
+                Some(self.generation.clone())
+            }
+            fn invalidations(&self) -> Option<Arc<AtomicU64>> {
+                Some(self.invalidation.clone())
+            }
+            fn page(
+                &self,
+                _: &Query,
+                _: u32,
+                _: Option<&str>,
+                _: &dyn Fn() -> bool,
+            ) -> Result<Page> {
+                let generation = self.generation.load(Ordering::Acquire);
+                self.started.send(generation).unwrap();
+                self.release.lock().unwrap().recv().unwrap();
+                Ok(Page {
+                    revision: Revision(generation),
+                    reference_at: std::time::SystemTime::UNIX_EPOCH,
+                    hits: Vec::new(),
+                    next: None,
+                })
+            }
+            fn jump(&self, _: &Hit, _: Revision, _: &dyn Fn() -> bool) -> Result<Snapshot> {
+                unreachable!()
+            }
+        }
+        let generation = Arc::new(AtomicU64::new(0));
+        let invalidation = Arc::new(AtomicU64::new(0));
+        let (started, waiting) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let mut pane = SearchPane::open(
+            Box::new(Slow {
+                generation: generation.clone(),
+                invalidation,
+                started,
+                release: std::sync::Mutex::new(blocked),
+            }),
+            Query {
+                view: View::List,
+                text: Default::default(),
+                scope: None,
+                metric: ByteMetric::Apparent,
+                filters: Filters::default(),
+            },
+            String::new(),
+            10,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(waiting.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+        generation.store(1, Ordering::Release);
+        pane.poll().unwrap();
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while pane.view.page.is_none() {
+            pane.poll().unwrap();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(pane.view.page.as_ref().unwrap().revision, Revision(0));
+        assert_eq!(waiting.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        release.send(()).unwrap();
+        while pane.view.page.as_ref().unwrap().revision != Revision(1) {
+            pane.poll().unwrap();
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
     fn gap_suspends_stale_results_but_preserves_editor_caret_and_help() {
         let temp = tempfile::tempdir().unwrap();
         let database = temp.path().join("index.sqlite");
@@ -1170,7 +1288,7 @@ mod tests {
     fn wait(worker: &Worker) -> Reply {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some((reply, _)) = worker.reply().unwrap() {
+            if let Some((reply, _, _)) = worker.reply().unwrap() {
                 return reply;
             }
             assert!(Instant::now() < deadline, "query worker did not reply");
