@@ -116,12 +116,7 @@ function Set-AdminOwner([string] $Path, [bool] $File = $false) {
     }
     $acl.SetOwner($admin)
     if ($current -and ($current.Value -notin $trusted)) {
-        foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
-            if ($rule.IdentityReference.Value -eq $current.Value -and
-                $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow) {
-                [void] $acl.RemoveAccessRuleSpecific($rule)
-            }
-        }
+        $acl.PurgeAccessRules($current)
     }
     if ($PSVersionTable.PSVersion.Major -ge 6) {
         [IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)
@@ -143,14 +138,16 @@ function Ensure-Directory([string] $Path, [switch] $AdminOwned) {
             $cursor = $parent
         }
     }
-    [void] [IO.Directory]::CreateDirectory($Path)
-    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw "Service directory '$Path' is a reparse point."
-    }
     if ($AdminOwned) {
         for ($i = $missing.Count - 1; $i -ge 0; $i--) {
+            [void] [IO.Directory]::CreateDirectory($missing[$i])
             Set-AdminOwner $missing[$i]
         }
+    } else {
+        [void] [IO.Directory]::CreateDirectory($Path)
+    }
+    if ((Get-Item -LiteralPath $Path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw "Service directory '$Path' is a reparse point."
     }
 }
 

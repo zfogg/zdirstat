@@ -2167,6 +2167,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("root");
             std::fs::create_dir(&root).unwrap();
+            let root = dunce::canonicalize(root).unwrap();
             let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
             let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
             let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();

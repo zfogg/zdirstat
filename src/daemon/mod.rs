@@ -1280,7 +1280,7 @@ impl RootWatch {
             #[cfg(target_os = "linux")]
             let partial_exclusions = (state_directory.clone(), index_file.clone());
             #[cfg(windows)]
-            let journal = ntfs_mft
+            let journal = (ntfs_mft && self.path.parent().is_none())
                 .then(|| ntfs_journal::JournalWatch::open(&self.path))
                 .transpose()
                 .ok()
@@ -3462,23 +3462,21 @@ mod tests {
             (inspect_root, true, false, None, PREVIEW_ENTRY_LIMIT),
         )
         .unwrap();
-        if crate::util::elevation::is_elevated().unwrap() {
-            assert!(
-                (status.provider == Some("ntfs-mft") && status.fallback_reason.is_none())
-                    || (status.provider == Some("walk") && status.fallback_reason.is_some()),
-                "{status:?}"
-            );
-        } else {
-            assert_eq!(status.fallback_reason, Some("raw volume access was denied"));
-            assert_eq!(status.provider, Some("walk"));
-            assert!(
-                reports
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|value| value.fallback_reason == status.fallback_reason)
-            );
-        }
+        assert!(
+            matches!(
+                status.fallback_reason,
+                Some("raw volume access was denied" | "volume or capability is unsupported")
+            ),
+            "{status:?}"
+        );
+        assert_eq!(status.provider, Some("walk"));
+        assert!(
+            reports
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|value| value.fallback_reason == status.fallback_reason)
+        );
         index.commit_revision(&[update]).unwrap();
     }
 

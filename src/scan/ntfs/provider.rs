@@ -3464,6 +3464,16 @@ pub(in crate::scan) fn scan_staged(
     staging_directory: &Path,
     on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
 ) -> io::Result<StagedScan> {
+    #[cfg(windows)]
+    {
+        let normalized = absolute_root(root)?;
+        if normalized.parent().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "staged MFT scan is only used for volume roots on Windows",
+            ));
+        }
+    }
     scan_staged_verified(root, worker_limit, staging_directory, on_event)
 }
 
@@ -3499,12 +3509,6 @@ fn scan_staged_verified(
     let mut scoped_problem = None;
     let mut missing = Vec::new();
     let scoped = if cfg!(windows) {
-        if root_number != super::ROOT_DIRECTORY_RECORD {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "staged MFT scan is only used for volume roots on Windows",
-            ));
-        }
         false
     } else if root_number != super::ROOT_DIRECTORY_RECORD {
         match stage_scoped(&mut staged, &root, root_object, &volume, &mut on_event) {
