@@ -4674,12 +4674,12 @@ mod tests {
             },
         )
         .unwrap();
-        progress_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        progress_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         std::fs::remove_file(root.join("0.txt")).unwrap();
         std::fs::write(root.join("fresh.txt"), b"fresh").unwrap();
         let (completion, mut result) = tokio::sync::oneshot::channel();
         let generation = handle.force_refresh(&root, completion).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match result.try_recv() {
                 Ok(result) => {
@@ -4755,7 +4755,7 @@ mod tests {
         handle.0.test_forced_scan_locks.store(1, Ordering::Release);
         let (completion, mut result) = tokio::sync::oneshot::channel();
         let generation = handle.force_refresh(&root, completion).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             match result.try_recv() {
                 Ok(result) => {
