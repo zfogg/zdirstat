@@ -178,11 +178,11 @@ try {
         "$_" -like '*test cloned_ntfs_root_binding_rejects_cross_volume ... ok*'
     }).Count -eq 1
     if ($proofExit -ne 0 -or !$proofPassed) { throw 'Focused cloned-volume proof did not pass exactly once.' }
-    $testOutput = & cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_rejects_cloned_volume -- --exact --ignored --nocapture 2>&1
+    $testOutput = & cargo test --locked --lib scan::ntfs::provider::tests::live_root_device_proof_rejects_cloned_volume -- --exact --ignored --nocapture 2>&1
     $testExit = $LASTEXITCODE
     $testOutput | ForEach-Object { Write-Host "$_" }
     $passed = @($testOutput | Where-Object {
-        "$_" -like '*test scan::ntfs_provider::tests::live_root_device_proof_rejects_cloned_volume ... ok*'
+        "$_" -like '*test scan::ntfs::provider::tests::live_root_device_proof_rejects_cloned_volume ... ok*'
     }).Count -eq 1
     if ($testExit -ne 0 -or !$passed) { throw 'Cloned-volume identity test did not pass exactly once.' }
 } catch {

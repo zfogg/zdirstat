@@ -9,7 +9,7 @@ use std::{
 use ntfs_mft::{FileNameNamespace, RawMft, RawMftEntry, Volume};
 
 use super::{
-    FIRST_USER_RECORD, MftEvidence, MftInspector, RECORD_MASK,
+    FIRST_USER_RECORD, MftEvidence, MftInspector,
     index::{Child, DirectoryIndex, Namespace},
     provider, record_number,
 };
@@ -70,6 +70,7 @@ pub(super) enum ScanOutput {
 
 #[cfg(any(windows, test))]
 fn ordered_slots(ordered: &mut [(u64, usize)]) -> io::Result<(Vec<u64>, Vec<usize>)> {
+    use super::RECORD_MASK;
     ordered.sort_unstable_by_key(|(reference, _)| reference & RECORD_MASK);
     let mut references = Vec::new();
     let mut offsets = Vec::new();
@@ -1065,7 +1066,7 @@ mod tests {
     }
 
     fn compare_image_snapshots(root: &std::path::Path, image: &std::path::Path) -> (usize, u64) {
-        use super::super::{NativeSnapshotProvider, Scan, native};
+        use crate::scan::{NativeSnapshotProvider, Scan, ScanEvent, native};
         use crate::snapshot::{Coverage, ObjectId};
         assert!(
             std::process::Command::new("sync")
@@ -1092,7 +1093,7 @@ mod tests {
         });
         let started = std::time::SystemTime::now();
         let timer = std::time::Instant::now();
-        let mut callback = |_: super::super::ScanEvent<'_>| ControlFlow::Continue(());
+        let mut callback = |_: ScanEvent<'_>| ControlFlow::Continue(());
         let mut scan = Scan::new(&mut callback);
         scan.add(None, root_observation, issues);
         let mut parents = std::collections::HashMap::from([(root.to_owned(), 0usize)]);

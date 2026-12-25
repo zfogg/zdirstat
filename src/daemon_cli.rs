@@ -1828,6 +1828,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api = zdirstat::api::Api::new(index, Arc::new(super::ManagedRefresh(walk))).unwrap();
@@ -1921,6 +1922,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk.clone()))).unwrap();
@@ -2048,6 +2050,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
         let walk = zdirstat::daemon::RefreshHandle::new(Vec::new()).unwrap();
         let api = api::Api::new(index, Arc::new(super::ManagedRefresh(walk))).unwrap();
@@ -2326,6 +2329,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         std::fs::write(root.join("file"), b"a").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
@@ -2756,6 +2760,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         std::fs::write(root.join("keep"), b"keep").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();
@@ -2879,6 +2884,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
         std::fs::write(root.join("old"), b"old").unwrap();
         let root = dunce::canonicalize(root).unwrap();
         let index = zdirstat::index::Index::open(temp.path().join("index.sqlite")).unwrap();

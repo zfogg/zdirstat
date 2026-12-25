@@ -100,18 +100,34 @@ function Test-Elevated {
 
 function Set-AdminOwner([string] $Path, [bool] $File = $false) {
     $admin = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+    $trusted = @(
+        'S-1-5-18',
+        'S-1-5-32-544',
+        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
+    )
+    $current = [Security.Principal.WindowsIdentity]::GetCurrent().User
     $item = Get-Item -LiteralPath $Path -Force
+    $acl = if ($PSVersionTable.PSVersion.Major -ge 6) {
+        [IO.FileSystemAclExtensions]::GetAccessControl($item)
+    } elseif ($File) {
+        [IO.File]::GetAccessControl($item.FullName)
+    } else {
+        [IO.Directory]::GetAccessControl($item.FullName)
+    }
+    $acl.SetOwner($admin)
+    if ($current -and ($current.Value -notin $trusted)) {
+        foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+            if ($rule.IdentityReference.Value -eq $current.Value -and
+                $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow) {
+                [void] $acl.RemoveAccessRuleSpecific($rule)
+            }
+        }
+    }
     if ($PSVersionTable.PSVersion.Major -ge 6) {
-        $acl = [IO.FileSystemAclExtensions]::GetAccessControl($item)
-        $acl.SetOwner($admin)
         [IO.FileSystemAclExtensions]::SetAccessControl($item, $acl)
     } elseif ($File) {
-        $acl = [IO.File]::GetAccessControl($item.FullName)
-        $acl.SetOwner($admin)
         [IO.File]::SetAccessControl($item.FullName, $acl)
     } else {
-        $acl = [IO.Directory]::GetAccessControl($item.FullName)
-        $acl.SetOwner($admin)
         [IO.Directory]::SetAccessControl($item.FullName, $acl)
     }
 }

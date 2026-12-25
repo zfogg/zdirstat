@@ -3499,8 +3499,14 @@ fn scan_staged_verified(
     let mut scoped_problem = None;
     let mut missing = Vec::new();
     let scoped = if cfg!(windows) {
+        if root_number != super::ROOT_DIRECTORY_RECORD {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "staged MFT scan is only used for volume roots on Windows",
+            ));
+        }
         false
-    } else if root_number != 5 {
+    } else if root_number != super::ROOT_DIRECTORY_RECORD {
         match stage_scoped(&mut staged, &root, root_object, &volume, &mut on_event) {
             Ok((value, issues)) => {
                 incomplete = value;

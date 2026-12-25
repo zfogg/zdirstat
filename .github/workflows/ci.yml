@@ -33,8 +33,8 @@ jobs:
         env:
           ZDIRSTAT_NTFS_TEST_ROOT: ${{ runner.temp }}
         run: |
-          cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --list | grep -F 'scan::ntfs_provider::tests::live_root_device_proof_matches_pinned_volume: test'
-          cargo test --locked --lib scan::ntfs_provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --nocapture
+          cargo test --locked --lib scan::ntfs::provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --list | grep -F 'scan::ntfs::provider::tests::live_root_device_proof_matches_pinned_volume: test'
+          cargo test --locked --lib scan::ntfs::provider::tests::live_root_device_proof_matches_pinned_volume -- --exact --ignored --nocapture
       - name: Check Windows root binding against a disposable NTFS clone
         if: ${{ runner.os == 'Windows' && !cancelled() && steps.lint.outcome == 'success' }}
         shell: pwsh
