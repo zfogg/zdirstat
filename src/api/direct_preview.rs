@@ -192,6 +192,113 @@ pub async fn load_fresh_direct_with_preview(
     result
 }
 
+/// One pinned, provisional publication from a freshly restarted direct scan.
+/// The instance must be revalidated before and after consuming a publication.
+#[derive(Clone, Debug)]
+pub struct FreshDirectPage {
+    pub root: PathBuf,
+    pub instance: String,
+    pub handle: crate::index::preview::PreviewHandle,
+}
+
+/// Stream disk-backed publications without materializing the entire tree.
+/// An error invalidates every previously published page.
+pub async fn stream_fresh_direct_pages(
+    client: &super::Client,
+    requested: &Path,
+    progress: &dyn crate::loading::LoadingProgressReporter,
+    publish: &mut dyn FnMut(Option<FreshDirectPage>) -> std::ops::ControlFlow<()>,
+) -> Result<FreshDirectPage, super::Error> {
+    let result = stream_fresh_direct_pages_inner(client, requested, progress, &mut *publish).await;
+    if result.is_err() {
+        let _ = publish(None);
+    }
+    result
+}
+
+async fn stream_fresh_direct_pages_inner(
+    client: &super::Client,
+    requested: &Path,
+    progress: &dyn crate::loading::LoadingProgressReporter,
+    publish: &mut dyn FnMut(Option<FreshDirectPage>) -> std::ops::ControlFlow<()>,
+) -> Result<FreshDirectPage, super::Error> {
+    use super::{direct_live::DirectLiveEvent, direct_mft::DirectContinuity};
+    use crate::flow::{InputFlowThrottle, TimedGate};
+
+    let (root, scope, mut stream) = client
+        .start_fresh_direct_mft(requested, progress, || progress.is_cancelled())
+        .await?;
+    if stream.continuity() == DirectContinuity::Unknown {
+        return Err(super::Error::DirectUnavailable);
+    }
+    let instance = stream.instance().to_owned();
+    let mut preview = DirectPreview::new(root.clone(), scope).map_err(preview_error)?;
+    let mut gate = TimedGate::new(
+        std::time::Duration::from_millis(500),
+        std::time::Instant::now(),
+    );
+    loop {
+        if progress.is_cancelled() {
+            return Err(super::Error::Cancelled);
+        }
+        let event = tokio::select! {
+            result = stream.recv() => result?,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => continue,
+        };
+        match event {
+            DirectLiveEvent::Batch {
+                entries,
+                directories,
+                ..
+            } => {
+                preview
+                    .ingest(&entries, &directories)
+                    .map_err(preview_error)?;
+                progress.report(crate::loading::LoadingProgress {
+                    kind: crate::loading::LoadingKind::Files,
+                    completed: preview.files(),
+                    total: None,
+                });
+                gate.changed();
+                if gate.take_ready(std::time::Instant::now())
+                    && let Some(handle) = preview.pinned().map_err(preview_error)?
+                {
+                    client.verify_direct_mft_root(&root, &instance).await?;
+                    if publish(Some(FreshDirectPage {
+                        root: root.clone(),
+                        instance: instance.clone(),
+                        handle,
+                    }))
+                    .is_break()
+                    {
+                        return Err(super::Error::Cancelled);
+                    }
+                }
+            }
+            DirectLiveEvent::Finished { .. } => {
+                client.verify_direct_mft_root(&root, &instance).await?;
+                let handle = preview.pinned().map_err(preview_error)?.ok_or_else(|| {
+                    super::Error::Protocol(
+                        "requested directory was not observed during the refresh".into(),
+                    )
+                })?;
+                client.verify_direct_mft_root(&root, &instance).await?;
+                progress.report(crate::loading::LoadingProgress {
+                    kind: crate::loading::LoadingKind::Files,
+                    completed: preview.files(),
+                    total: Some(preview.files()),
+                });
+                return Ok(FreshDirectPage {
+                    root,
+                    instance,
+                    handle,
+                });
+            }
+            DirectLiveEvent::Invalidated { .. } => return Err(super::Error::DirectResnapshot),
+        }
+    }
+}
+
 async fn load_fresh_direct_inner(
     client: &super::Client,
     requested: &Path,

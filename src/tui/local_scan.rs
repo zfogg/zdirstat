@@ -4227,6 +4227,46 @@ mod tests {
                 .iter()
                 .any(|issue| issue.message.contains("provisional"))
         );
+        let mut publications = Vec::new();
+        let fresh = api::stream_fresh_direct_pages(
+            &api::Client::in_process(api.clone()),
+            &root,
+            &tracker,
+            &mut |publication| {
+                publications.push(publication);
+                ControlFlow::Continue(())
+            },
+        )
+        .await
+        .unwrap();
+        use crate::query::Backend;
+        let backend = crate::query::Preview(fresh.handle);
+        let page = backend
+            .page(
+                &crate::query::Query {
+                    view: crate::query::View::List,
+                    text: Default::default(),
+                    scope: Some(root.clone()),
+                    metric: crate::snapshot::ByteMetric::Apparent,
+                    filters: Default::default(),
+                },
+                50,
+                None,
+                &|| false,
+            )
+            .unwrap();
+        assert!(
+            page.hits
+                .iter()
+                .any(|hit| hit.indexed.entry.path.ends_with("fresh"))
+        );
+        assert!(
+            !page
+                .hits
+                .iter()
+                .any(|hit| hit.indexed.entry.path.ends_with("old"))
+        );
+        assert!(publications.iter().all(Option::is_some));
         let retained = index.read().unwrap();
         assert!(
             retained

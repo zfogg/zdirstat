@@ -26,6 +26,60 @@ struct RefreshedRootBackend {
     root: PathBuf,
 }
 
+/// Fence the private fresh preview against the direct service generation.
+struct FreshDirectBackend {
+    inner: query::Preview,
+    client: zdirstat::api::Client,
+    runtime: tokio::runtime::Runtime,
+    root: PathBuf,
+    instance: String,
+}
+
+impl FreshDirectBackend {
+    fn verify(&self, cancel: &dyn Fn() -> bool) -> Result<(), query::Error> {
+        if cancel() {
+            return Err(query::Error::Cancelled);
+        }
+        self.runtime
+            .block_on(
+                self.client
+                    .verify_direct_mft_root(&self.root, &self.instance),
+            )
+            .map_err(|error| query::Error::Source(Box::new(error)))?;
+        if cancel() {
+            return Err(query::Error::Cancelled);
+        }
+        Ok(())
+    }
+}
+
+impl Backend for FreshDirectBackend {
+    fn page(
+        &self,
+        query: &Query,
+        limit: u32,
+        cursor: Option<&str>,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Page, query::Error> {
+        self.verify(cancel)?;
+        let result = self.inner.page(query, limit, cursor, cancel)?;
+        self.verify(cancel)?;
+        Ok(result)
+    }
+
+    fn jump(
+        &self,
+        hit: &Hit,
+        revision: zdirstat::index::Revision,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<zdirstat::snapshot::Snapshot, query::Error> {
+        self.verify(cancel)?;
+        let result = self.inner.jump(hit, revision, cancel)?;
+        self.verify(cancel)?;
+        Ok(result)
+    }
+}
+
 impl Backend for RefreshedRootBackend {
     fn page(
         &self,
@@ -179,6 +233,7 @@ pub fn run(
         .is_none()
         .then(|| crate::api_cli::client(config.as_ref().expect("managed configuration"), args))
         .transpose()?;
+    let mut direct_backend: Option<Box<dyn Backend>> = None;
     let refreshed_root = if args.get_flag("refresh-index") {
         let requested = match &query.scope {
             Some(scope) => scope.clone(),
@@ -195,13 +250,36 @@ pub fn run(
                 || (canonical != requested
                     && crate::api_cli::direct_service_supports(client, &canonical))
             {
-                return Err("refreshing a direct-MFT search is not yet supported; use a walk-indexed scope for search".into());
+                if interactive {
+                    return Err("interactive direct-MFT search refresh is not yet supported".into());
+                }
+                let (progress, animation) =
+                    crate::api_cli::loading(args, zdirstat::loading::LoadingKind::RemoteIndex);
+                let runtime = crate::api_cli::runtime()?;
+                let publication = runtime.block_on(zdirstat::api::stream_fresh_direct_pages(
+                    client,
+                    &canonical,
+                    progress.as_ref(),
+                    &mut |_| std::ops::ControlFlow::Continue(()),
+                ))?;
+                zdirstat::loading::LoadingReporter::finish(progress.as_ref());
+                drop(animation);
+                let root = publication.root.clone();
+                direct_backend = Some(Box::new(FreshDirectBackend {
+                    inner: query::Preview(publication.handle),
+                    client: client.clone(),
+                    runtime,
+                    root: root.clone(),
+                    instance: publication.instance,
+                }));
+                Some(root)
+            } else {
+                Some(crate::api_cli::refresh_server_search(
+                    config.as_ref().expect("managed configuration"),
+                    args,
+                    &requested,
+                )?)
             }
-            Some(crate::api_cli::refresh_server_search(
-                config.as_ref().expect("managed configuration"),
-                args,
-                &requested,
-            )?)
         } else {
             crate::api_cli::refresh_local_search(args, &requested)?;
             Some(crate::local_input::resolve_directory(&requested)?)
@@ -209,7 +287,9 @@ pub fn run(
     } else {
         None
     };
-    let backend: Box<dyn Backend> = if let Some(database) = database {
+    let backend: Box<dyn Backend> = if let Some(direct) = direct_backend {
+        direct
+    } else if let Some(database) = database {
         Box::new(query::Local(database.clone()))
     } else if interactive && explicit == Some(true) {
         tui::managed_existing_paged_search(client.clone().expect("managed client"))?
