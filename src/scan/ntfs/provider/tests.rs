@@ -1399,7 +1399,6 @@ mod tests {
 
 #[cfg(all(test, target_os = "linux"))]
 mod scoped_identity_tests {
-    use super::identity::*;
     use super::*;
     use std::{io::BufReader, os::unix::fs::MetadataExt};
 
@@ -1501,7 +1500,7 @@ mod scoped_identity_tests {
             .unwrap()
             .file_reference
             .get();
-        let reader = super::super::volume::open(&volume).unwrap();
+        let reader = crate::scan::ntfs::volume::open(&volume).unwrap();
         let index = crate::scan::ntfs::index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
         let tree = scan_scoped(
             index,
@@ -1536,7 +1535,7 @@ mod scoped_identity_tests {
         );
 
         let (observation, issues) = native::observe(&root).unwrap();
-        let reader = super::super::volume::open(&volume).unwrap();
+        let reader = crate::scan::ntfs::volume::open(&volume).unwrap();
         let index = crate::scan::ntfs::index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
         let mut observations = 0;
         let mut finished = false;
@@ -1584,7 +1583,7 @@ mod scoped_identity_tests {
             .unwrap()
             .file_reference
             .get();
-        let reader = super::super::volume::open(&volume).unwrap();
+        let reader = crate::scan::ntfs::volume::open(&volume).unwrap();
         let mut index =
             crate::scan::ntfs::index::DirectoryIndex::new(BufReader::new(reader)).unwrap();
         verify_scoped_root(&mut index, &root, &mount, reference, object, || {

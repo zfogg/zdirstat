@@ -1,5 +1,7 @@
 //! Volume binding, root identity verification, and pinned NTFS index handles.
-use std::{io, num::NonZeroUsize, ops::ControlFlow, path::Path};
+#[cfg(windows)]
+use std::num::NonZeroUsize;
+use std::{io, ops::ControlFlow, path::Path};
 
 use ntfs_mft::{MftError, Volume};
 

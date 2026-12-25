@@ -14,14 +14,17 @@ mod staged;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use identity::PinnedScopedIndex;
 #[cfg(not(windows))]
 use identity::verify_scoped_root;
-pub(crate) use identity::{DirectRootSelection, PinnedScopedIndex, full_volume_record_capacity};
+use identity::volume_for;
+#[cfg(windows)]
+pub(crate) use identity::{DirectRootSelection, full_volume_record_capacity};
 #[cfg(all(windows, feature = "ntfs-root-proof-tests"))]
 pub use identity::{probe_windows_retained_root_path, probe_windows_root_volume_binding};
+#[cfg(windows)]
 use identity::{
     should_use_bulk_for_scoped_windows, verify_windows_root_path, verify_windows_root_volume,
-    volume_for,
 };
 pub(in crate::scan::ntfs) use observation::*;
 use scoped::*;
