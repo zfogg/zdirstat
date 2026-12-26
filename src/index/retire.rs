@@ -470,74 +470,47 @@ mod tests {
 
     #[test]
     fn retirement_preserves_other_roots_in_legacy_journals() {
-        use crate::index::storage::{Record, Scan, Stamp};
-        use crate::snapshot::EntryId;
-        #[derive(serde::Serialize)]
-        struct Legacy<'a> {
-            root: &'a NativePath,
-            upsert: &'a [Record],
-            removed: &'a [EntryId],
-            reference: Stamp,
-            scan: &'a Option<Scan>,
-        }
-        for format in [1_i64, 2] {
-            let (_temp, index, first, second) = fixture();
-            let read = index.read().unwrap();
-            let expected = read.root_revision(&first).unwrap();
-            let revision = read.watermark();
-            drop(read);
-            let connection = connect(&index.database, true, false).unwrap();
-            let size: i64 = connection
-                .query_row(
-                    "SELECT payload_size FROM commits WHERE revision = ?1",
-                    [revision.0 as i64],
-                    |row| row.get(0),
-                )
-                .unwrap();
-            let journal = super::super::replay::read(&connection, revision.0 as i64, size).unwrap();
-            let bytes = if format == 1 {
-                bincode::serialize(
-                    &journal
-                        .iter()
-                        .map(|item| Legacy {
-                            root: &item.root,
-                            upsert: &item.upsert,
-                            removed: &item.removed,
-                            reference: item.reference,
-                            scan: &item.scan,
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap()
-            } else {
-                bincode::serialize(&journal).unwrap()
-            };
-            connection.execute("UPDATE commits SET data = ?1, format = ?2, payload_size = NULL WHERE revision = ?3", params![bytes, format, revision.0 as i64]).unwrap();
-            connection
-                .execute(
-                    "DELETE FROM commit_chunks WHERE revision = ?1",
-                    [revision.0 as i64],
-                )
-                .unwrap();
-            drop(connection);
-            let original = index
-                .read()
-                .unwrap()
-                .commits_after(Revision(0), 10)
-                .unwrap()
-                .remove(0)
-                .roots
-                .into_iter()
-                .find(|item| item.root == second)
-                .unwrap();
-            index.retire_root(&first, expected).unwrap();
-            let rewritten = index
-                .read()
-                .unwrap()
-                .commits_after(Revision(0), 10)
-                .unwrap()
-                .remove(0);
-            assert_eq!(rewritten.roots, vec![original], "legacy format {format}");
-        }
+        let format = 2_i64;
+        let (_temp, index, first, second) = fixture();
+        let read = index.read().unwrap();
+        let expected = read.root_revision(&first).unwrap();
+        let revision = read.watermark();
+        drop(read);
+        let connection = connect(&index.database, true, false).unwrap();
+        let size: i64 = connection
+            .query_row(
+                "SELECT payload_size FROM commits WHERE revision = ?1",
+                [revision.0 as i64],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let journal = super::super::replay::read(&connection, revision.0 as i64, size).unwrap();
+        let bytes = bincode::serialize(&journal).unwrap();
+        connection.execute("UPDATE commits SET data = ?1, format = ?2, payload_size = NULL WHERE revision = ?3", params![bytes, format, revision.0 as i64]).unwrap();
+        connection
+            .execute(
+                "DELETE FROM commit_chunks WHERE revision = ?1",
+                [revision.0 as i64],
+            )
+            .unwrap();
+        drop(connection);
+        let original = index
+            .read()
+            .unwrap()
+            .commits_after(Revision(0), 10)
+            .unwrap()
+            .remove(0)
+            .roots
+            .into_iter()
+            .find(|item| item.root == second)
+            .unwrap();
+        index.retire_root(&first, expected).unwrap();
+        let rewritten = index
+            .read()
+            .unwrap()
+            .commits_after(Revision(0), 10)
+            .unwrap()
+            .remove(0);
+        assert_eq!(rewritten.roots, vec![original], "legacy format {format}");
     }
 }

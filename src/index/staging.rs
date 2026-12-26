@@ -29,6 +29,17 @@ pub(crate) fn staging_dir(parent: &Path) -> std::path::PathBuf {
     parent.join("staging")
 }
 
+pub(super) fn is_exact_dir(
+    candidate: &Path,
+    stage_dir: &Path,
+    canonical_stage_dir: Option<&Path>,
+) -> bool {
+    dunce::simplified(candidate) == dunce::simplified(stage_dir)
+        || canonical_stage_dir.is_some_and(|directory| {
+            dunce::canonicalize(candidate).is_ok_and(|path| path == directory)
+        })
+}
+
 impl DiskTree {
     pub(crate) fn new(directory: &Path) -> io::Result<Self> {
         let stage_dir = staging_dir(directory);
@@ -75,6 +86,13 @@ impl DiskTree {
         if crate::scan::internal_paths::contains(path) {
             return true;
         }
+        let stage_path: &Path = self._file.as_ref();
+        let Some(stage_dir) = stage_path.parent() else {
+            return false;
+        };
+        if is_exact_dir(path, stage_dir, self.canonical_directory.as_deref()) {
+            return true;
+        }
         if !path
             .file_name()
             .is_some_and(|name| self.internal_names.iter().any(|internal| internal == name))
@@ -84,16 +102,7 @@ impl DiskTree {
         let Some(parent) = path.parent() else {
             return false;
         };
-        let stage_path: &Path = self._file.as_ref();
-        if stage_path
-            .parent()
-            .is_some_and(|directory| dunce::simplified(directory) == dunce::simplified(parent))
-        {
-            return true;
-        }
-        self.canonical_directory.as_ref().is_some_and(|directory| {
-            dunce::canonicalize(parent).is_ok_and(|parent| &parent == directory)
-        })
+        is_exact_dir(parent, stage_dir, self.canonical_directory.as_deref())
     }
 
     pub(crate) fn len(&self) -> usize {

@@ -72,6 +72,12 @@ impl MftStage {
             return true;
         }
         let stage: &Path = self.file.as_ref();
+        let Some(stage_dir) = stage.parent() else {
+            return false;
+        };
+        if super::staging::is_exact_dir(path, stage_dir, self.canonical_directory.as_deref()) {
+            return true;
+        }
         let Some(base) = stage.file_name() else {
             return false;
         };
@@ -91,12 +97,7 @@ impl MftStage {
         let Some(parent) = path.parent() else {
             return false;
         };
-        stage
-            .parent()
-            .is_some_and(|directory| dunce::simplified(directory) == dunce::simplified(parent))
-            || self.canonical_directory.as_ref().is_some_and(|directory| {
-                dunce::canonicalize(parent).is_ok_and(|parent| &parent == directory)
-            })
+        super::staging::is_exact_dir(parent, stage_dir, self.canonical_directory.as_deref())
     }
 
     pub fn insert_record(

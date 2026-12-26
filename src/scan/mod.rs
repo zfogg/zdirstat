@@ -1952,11 +1952,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(temp.path()).unwrap();
         let user_file = root.join("zdirstat-scan-user.sqlite");
+        let user_staging = root.join("nested").join("staging");
         std::fs::write(&user_file, b"keep").unwrap();
+        std::fs::create_dir_all(&user_staging).unwrap();
         let scan = NativeSnapshotProvider
             .scan_walk_staged(&root, &[], 2, &root, |_| ControlFlow::Continue(()))
             .unwrap();
         assert!(scan.stage.find(&user_file).unwrap().is_some());
+        assert!(scan.stage.find(&user_staging).unwrap().is_some());
         let mut paths = Vec::new();
         scan.stage
             .visit_nodes(|node| {
@@ -1964,7 +1967,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        assert_eq!(paths.len(), 2, "unexpected staged entries: {paths:?}");
+        assert_eq!(paths.len(), 4, "unexpected staged entries: {paths:?}");
     }
 
     #[test]
