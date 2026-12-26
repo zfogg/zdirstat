@@ -91,10 +91,13 @@ impl WriterLease {
         create_private_directories(data_dir)?;
         let file = open_private_file(&data_dir.join("writer.lock"))?;
         match file.try_lock() {
-            Ok(()) => Ok(Self {
-                _files: vec![file],
-                _database: None,
-            }),
+            Ok(()) => {
+                crate::index::staging::sweep_stale(data_dir);
+                Ok(Self {
+                    _files: vec![file],
+                    _database: None,
+                })
+            }
             Err(TryLockError::WouldBlock) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 format!("another zdirstat writer owns {data_dir:?}"),

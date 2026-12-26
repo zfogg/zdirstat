@@ -188,6 +188,19 @@ impl MftStage {
             .transpose()
     }
 
+    pub fn has_path(&self, path: &Path) -> io::Result<bool> {
+        use rusqlite::OptionalExtension;
+        let native = NativePath::new(path);
+        Ok(self
+            .connection
+            .prepare_cached("SELECT 1 FROM mft_paths WHERE path = ?1")
+            .map_err(io::Error::other)?
+            .query_row([&native.0], |row| row.get::<_, i64>(0))
+            .optional()
+            .map_err(io::Error::other)?
+            .is_some())
+    }
+
     pub fn append_path(
         &mut self,
         record: i64,

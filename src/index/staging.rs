@@ -251,3 +251,75 @@ fn path_order(path: &Path) -> Vec<u8> {
     }
     key
 }
+
+fn is_stale_staging_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix("zdirstat-scan-")
+        .or_else(|| name.strip_prefix("zdirstat-mft-"))
+    else {
+        return false;
+    };
+    rest.ends_with(".sqlite")
+        || rest.ends_with(".sqlite-journal")
+        || rest.ends_with(".sqlite-wal")
+        || rest.ends_with(".sqlite-shm")
+}
+
+/// Remove unowned scan/MFT SQLite staging files left behind by a crashed or
+/// aborted writer. Call only while holding the exclusive writer lock for
+/// `directory`.
+pub(crate) fn sweep_stale(directory: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return 0;
+    };
+    let mut removed = 0_usize;
+    for entry in entries.flatten() {
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if !kind.is_file() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if is_stale_staging_name(name) && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sweep_stale_removes_only_staging_sqlite_files_and_sidecars() {
+        let temp = tempfile::tempdir().unwrap();
+        let remove = [
+            "zdirstat-scan-abc123.sqlite",
+            "zdirstat-scan-abc123.sqlite-journal",
+            "zdirstat-scan-xyz.sqlite-wal",
+            "zdirstat-mft-999.sqlite",
+            "zdirstat-mft-999.sqlite-shm",
+        ];
+        let keep = [
+            "index.sqlite3",
+            "index.sqlite3-wal",
+            "writer.lock",
+            "zdirstat-scan-notes.txt",
+        ];
+        for name in remove.iter().chain(keep.iter()) {
+            std::fs::write(temp.path().join(name), b"x").unwrap();
+        }
+        assert_eq!(sweep_stale(temp.path()), remove.len());
+        for name in remove {
+            assert!(!temp.path().join(name).exists(), "{name} should be removed");
+        }
+        for name in keep {
+            assert!(temp.path().join(name).exists(), "{name} should be kept");
+        }
+    }
+}

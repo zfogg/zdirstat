@@ -71,7 +71,7 @@ fn stage_paths(
                         return Err(io::Error::other("invalid NTFS path component"));
                     }
                     let path = parent.path.join(name);
-                    if staged.owns_path(&path) {
+                    if staged.owns_path(&path) || staged.has_path(&path)? {
                         continue;
                     }
                     let child = staged
@@ -254,6 +254,10 @@ fn stage_scoped(
                         }
                         let path = parent.path.join(name);
                         if staged.owns_path(&path) {
+                            return Ok(());
+                        }
+                        if staged.has_path(&path)? {
+                            incomplete = true;
                             return Ok(());
                         }
                         let entry = match inspector.read_reference(&mft, child.reference) {
