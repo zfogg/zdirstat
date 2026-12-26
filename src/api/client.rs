@@ -1552,12 +1552,12 @@ impl Client {
 
     /// Reconnect by passing the last revision the consumer successfully applied.
     pub async fn subscribe(&self, after: Revision) -> Result<Subscription, Error> {
-        self.subscribe_mode(after, false, false).await
+        self.subscribe_mode(after, false, false, None).await
     }
 
     /// Also receive explicitly provisional scan frames.
     pub async fn subscribe_preview(&self, after: Revision) -> Result<Subscription, Error> {
-        self.subscribe_mode(after, false, true).await
+        self.subscribe_mode(after, false, true, None).await
     }
 
     /// Preview consumers without a committed replica can acknowledge large
@@ -1566,13 +1566,26 @@ impl Client {
         &self,
         after: Revision,
     ) -> Result<Subscription, Error> {
-        self.subscribe_mode(after, true, true).await
+        self.subscribe_mode(after, true, true, None).await
     }
 
     /// Subscribe with oversized commits announced for bounded semantic replay.
     /// Use `recv_deferred` and acknowledge only after applying each revision.
     pub async fn subscribe_semantic(&self, after: Revision) -> Result<Subscription, Error> {
-        self.subscribe_mode(after, true, false).await
+        self.subscribe_mode(after, true, false, None).await
+    }
+
+    /// Subscribe only if the stream belongs to the expected service instance.
+    pub async fn subscribe_semantic_bound(
+        &self,
+        after: Revision,
+        instance: &str,
+    ) -> Result<Subscription, Error> {
+        if instance.len() != 32 || !instance.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(Error::Protocol("invalid stream instance".into()));
+        }
+        self.subscribe_mode(after, true, false, Some(instance))
+            .await
     }
 
     /// Subscribe before fetching direct-MFT pages; buffer events while the
@@ -1679,6 +1692,7 @@ impl Client {
         after: Revision,
         semantic: bool,
         preview: bool,
+        expected_instance: Option<&str>,
     ) -> Result<Subscription, Error> {
         let operation = telemetry::operation_with_kind(
             "http.client.upgrade",
@@ -1707,10 +1721,19 @@ impl Client {
                 .max_message_size(Some(MAX_STREAM_MESSAGE))
                 .max_frame_size(Some(MAX_STREAM_MESSAGE))
                 .max_write_buffer_size(256 * 1024);
-            let (stream, _) =
+            let (stream, response) =
                 client_async_with_config(request, self.connect().await?, Some(config))
                     .await
                     .map_err(websocket_error)?;
+            if let Some(expected) = expected_instance
+                && response
+                    .headers()
+                    .get(super::STREAM_INSTANCE_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    != Some(expected)
+            {
+                return Err(Error::Protocol("stream service instance changed".into()));
+            }
             Ok(Subscription {
                 stream,
                 received: after,

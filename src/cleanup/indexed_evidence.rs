@@ -54,7 +54,11 @@ impl NativeCleanupRoot {
 
     /// Check that a frozen indexed source still describes this captured root.
     pub fn matches_indexed(&self, root: &Entry) -> bool {
-        self.path == root.path
+        // Canonical Windows paths may retain the verbatim prefix while the
+        // indexed source uses its equivalent ordinary spelling. Do not resolve
+        // links or broaden the path: the captured native identity still has to
+        // match, and reconciliation retains the indexed source's exact path.
+        dunce::simplified(&self.path) == dunce::simplified(&root.path)
             && Some(self.object) == root.object
             && self.created == root.created_at
             && root.parent.is_none()
@@ -66,6 +70,37 @@ impl NativeCleanupRoot {
 const PAGE_LIMIT: usize = 512;
 const MAX_REASONS_PER_PATH: usize = 32;
 pub(crate) const MAX_REASON_BYTES: usize = 1024;
+
+pub(super) fn same_frozen_ancestor(a: &Entry, b: &Entry) -> bool {
+    a.id == b.id
+        && a.parent == b.parent
+        && a.path == b.path
+        && a.kind == b.kind
+        && a.object.is_some()
+        && a.object == b.object
+        && a.created_at == b.created_at
+        && a.coverage == b.coverage
+        && !a.stale
+        && !b.stale
+}
+
+pub(super) fn same_frozen_member(
+    a: &crate::index::IndexedEntry,
+    b: &crate::index::IndexedEntry,
+) -> bool {
+    // Observation timestamps may advance during a harmless rescan; compare
+    // the identity, contents and coverage instead. Continuity must still be
+    // proved separately, including changes that occurred between snapshots.
+    same_frozen_ancestor(&a.entry, &b.entry)
+        && a.entry.modified_at == b.entry.modified_at
+        && a.entry.observed_bytes == b.entry.observed_bytes
+        && a.entry.subtree_bytes == b.entry.subtree_bytes
+        && a.entry.descendants == b.entry.descendants
+        && a.links == b.links
+        && a.direct_coverage == b.direct_coverage
+        && a.newest_file_mtime == b.newest_file_mtime
+        && a.earliest_file_birth == b.earliest_file_birth
+}
 
 /// One displayable filesystem name in the frozen indexed review.
 #[derive(Debug, Clone)]
@@ -1044,19 +1079,19 @@ impl ConfirmedIndexedReview {
     }
 }
 
-fn error(message: &'static str) -> io::Error {
+pub(super) fn error(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
-fn database(error: rusqlite::Error) -> io::Error {
+pub(super) fn database(error: rusqlite::Error) -> io::Error {
     io::Error::other(error)
 }
-fn encode<T: serde::Serialize>(value: &T) -> io::Result<Vec<u8>> {
+pub(super) fn encode<T: serde::Serialize>(value: &T) -> io::Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(io::Error::other)
 }
-fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> io::Result<T> {
+pub(super) fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> io::Result<T> {
     serde_json::from_slice(value).map_err(io::Error::other)
 }
-fn key(id: EntryId) -> [u8; 8] {
+pub(super) fn key(id: EntryId) -> [u8; 8] {
     id.0.to_be_bytes()
 }
 
@@ -1376,6 +1411,18 @@ impl IndexedEvidence {
         self.watermark
     }
 
+    pub(super) fn frozen_root(&self) -> Option<&Entry> {
+        self.root.as_ref()
+    }
+
+    pub(super) fn frozen_mark_count(&self) -> u64 {
+        self.expected_marks
+    }
+
+    pub(super) fn frozen_source(&self) -> Option<&(Client, SelectionSession)> {
+        self.source.as_ref()
+    }
+
     fn append_source_measurements(
         &mut self,
         expected: &InventoryPage,
@@ -1625,6 +1672,105 @@ impl IndexedEvidence {
 
     pub fn complete(&self) -> bool {
         self.marks_complete && self.inventory_complete
+    }
+
+    /// Compare two complete, disk-backed inventories without expanding either
+    /// one into memory. This is only a necessary check for carrying a frozen
+    /// review forward: callers must also prove uninterrupted identity history
+    /// and fence the new session through every mutation.
+    pub fn has_matching_frozen_inventory(&self, candidate: &Self) -> io::Result<bool> {
+        self.has_matching_frozen_inventory_cancellable(candidate, &|| false)
+    }
+
+    /// Compare frozen inventories while allowing the owning worker to stop.
+    /// A match remains insufficient to authorize execution by itself.
+    pub fn has_matching_frozen_inventory_cancellable(
+        &self,
+        candidate: &Self,
+        cancelled: &impl Fn() -> bool,
+    ) -> io::Result<bool> {
+        check_cancelled(cancelled)?;
+        if !self.complete() || !candidate.complete() {
+            return Err(error("review evidence is incomplete"));
+        }
+        if candidate.watermark.0 < self.watermark.0
+            || self.expected_marks != candidate.expected_marks
+            || self.summary.files != candidate.summary.files
+            || self.summary.directories != candidate.summary.directories
+            || self.summary.other != candidate.summary.other
+            || self.summary.sizes != candidate.summary.sizes
+            || !self
+                .root
+                .as_ref()
+                .zip(candidate.root.as_ref())
+                .is_some_and(|(a, b)| same_frozen_ancestor(a, b))
+        {
+            return Ok(false);
+        }
+
+        let mut offset = 0u64;
+        loop {
+            check_cancelled(cancelled)?;
+            let original = self.marks_page(offset, PAGE_LIMIT as u32)?;
+            let refreshed = candidate.marks_page(offset, PAGE_LIMIT as u32)?;
+            if original.len() != refreshed.len() {
+                return Ok(false);
+            }
+            if original.is_empty() {
+                if offset != self.expected_marks {
+                    return Err(error("review mark count changed"));
+                }
+                break;
+            }
+            for (a, b) in original.iter().zip(&refreshed) {
+                check_cancelled(cancelled)?;
+                if a.mark.path != b.mark.path
+                    || a.mark.object != b.mark.object
+                    || a.mark.kind != b.mark.kind
+                    || a.mark.created != b.mark.created
+                    || !a
+                        .indexed
+                        .as_ref()
+                        .zip(b.indexed.as_ref())
+                        .is_some_and(|(a, b)| same_frozen_member(a, b))
+                    || a.ancestry.len() != b.ancestry.len()
+                {
+                    return Ok(false);
+                }
+                for (a, b) in a.ancestry.iter().zip(&b.ancestry) {
+                    check_cancelled(cancelled)?;
+                    if a.direct_coverage != b.direct_coverage
+                        || !same_frozen_ancestor(&a.entry, &b.entry)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            offset = offset
+                .checked_add(original.len() as u64)
+                .ok_or_else(|| error("review mark count overflow"))?;
+        }
+
+        let mut after = None;
+        loop {
+            check_cancelled(cancelled)?;
+            let original = self.inventory_page(after, PAGE_LIMIT as u32)?;
+            let refreshed = candidate.inventory_page(after, PAGE_LIMIT as u32)?;
+            if original.len() != refreshed.len() {
+                return Ok(false);
+            }
+            if original.is_empty() {
+                check_cancelled(cancelled)?;
+                return Ok(true);
+            }
+            for (a, b) in original.iter().zip(&refreshed) {
+                check_cancelled(cancelled)?;
+                if a.owner != b.owner || !same_frozen_member(&a.indexed, &b.indexed) {
+                    return Ok(false);
+                }
+            }
+            after = original.last().map(|entry| entry.indexed.entry.id);
+        }
     }
 
     /// Read a bounded page of frozen marks after all inventory evidence arrives.

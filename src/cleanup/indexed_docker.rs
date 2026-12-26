@@ -719,6 +719,7 @@ mod tests {
             tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
         let stalled_session = crate::api::SelectionSession {
             session: "fixture".into(),
+            instance: None,
         };
         let cancelled = tokio::time::timeout(
             std::time::Duration::from_secs(5),

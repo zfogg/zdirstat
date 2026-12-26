@@ -159,3 +159,38 @@ fn combined_cohorts_and_tree_marks_share_one_frozen_cleanup_plan() {
     assert_eq!((ccc.files, ccc.sizes.apparent), (1, Bytes::Known(11)));
     assert!(panel.index().row(&key("three.eee")).is_none());
 }
+
+#[test]
+fn frozen_folder_plan_refuses_a_new_child() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("disk");
+    let folder = root.join("selected");
+    fs::create_dir_all(&folder).unwrap();
+    let original = folder.join("original.aaa");
+    fs::write(&original, b"original").unwrap();
+
+    let snapshot = NativeSnapshotProvider.open(&root).unwrap();
+    let entry = snapshot
+        .entries()
+        .find(|entry| entry.path == folder)
+        .unwrap();
+    let mut selection = CleanupSelection::default();
+    selection.flag_filesystem(
+        FilesystemMark::from_snapshot(&snapshot, entry.id, vec!["User mark".into()]).unwrap(),
+    );
+    let plan = selection.plan(Some(&snapshot), CleanupMode::Permanent);
+
+    let late = folder.join("late.aaa");
+    fs::write(&late, b"late").unwrap();
+    let results = plan
+        .confirm("DELETE PERMANENTLY")
+        .unwrap()
+        .execute(&DockerEngine::default(), |_| Ok(()));
+
+    assert!(matches!(
+        results.items[0].outcome,
+        CleanupOutcome::Changed(_)
+    ));
+    assert_eq!(fs::read(original).unwrap(), b"original");
+    assert_eq!(fs::read(late).unwrap(), b"late");
+}

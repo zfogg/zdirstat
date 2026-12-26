@@ -74,6 +74,7 @@ use crate::{
 };
 
 pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8118";
+pub(crate) const STREAM_INSTANCE_HEADER: &str = "x-zdirstat-instance";
 pub const DEFAULT_PORT: u16 = 8118;
 pub const MAX_QUERY_PAGE: u32 = 512;
 const PATH_FORMAT_HEADER: &str = "x-zdirstat-path-format";
@@ -521,6 +522,9 @@ pub struct SemanticReplayPage {
     pub ordinal: u64,
     pub events: Vec<crate::index::SemanticEvent>,
     pub next: Option<String>,
+    /// Service instance that produced this page, when supported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<String>,
 }
 
 /// A ranked query evaluated against one committed database read.

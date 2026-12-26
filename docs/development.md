@@ -105,6 +105,14 @@ an already-running managed service and checks file creation, resize, rename, and
 deletion. Use a disposable indexed root containing `sample.txt`; the test creates
 and removes `managed-live-update.bin` and `managed-live-renamed.bin` and refuses
 to overwrite an existing file.
+Add `--cleanup` to create a unique disposable selection under that root, mark a
+directory, a separate file and three file-type cohorts (including an overlap),
+and exercise a frozen Trash review against a later indexed file. The selected test files are moved to the OS Trash/Recycle
+Bin. For an isolated foreground-service fixture, run
+`uv run tests/managed_cleanup_local_smoke.py BINARY`. The requested frozen-review
+behavior currently fails when the late file advances the indexed revision; add
+`--expect-frozen-block` to verify the current fail-closed behavior without
+moving the targets.
 `uv run tests/separate_index_server_smoke.py BINARY --preview --reconnect`
 exercises separate indexer/server live updates, forced refresh, and recovery.
 On a fixture volume where raw MFT is unavailable, add `--expect-mft-fallback`

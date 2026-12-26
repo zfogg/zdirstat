@@ -97,6 +97,7 @@ struct Shared {
     preview_pages: crate::index::preview::PreviewRegistry,
     forced: Mutex<BTreeMap<u64, ForceRefreshStatus>>,
     force_instance: String,
+    stream_instance: String,
     shutdown: watch::Sender<bool>,
     streams: Arc<Semaphore>,
     stream_lags: Mutex<[Option<(u64, u64)>; MAX_CLIENTS]>,
@@ -283,6 +284,8 @@ impl Api {
             .secure_random
             .fill(&mut force_instance)
             .map_err(|_| index::Error::Invalid("could not initialize refresh instance"))?;
+        let stream_instance = direct_instance()
+            .map_err(|_| index::Error::Invalid("could not initialize stream instance"))?;
         Ok(Self {
             inner: Arc::new(Shared {
                 index,
@@ -296,6 +299,7 @@ impl Api {
                 preview_pages: crate::index::preview::PreviewRegistry::default(),
                 forced: Mutex::new(BTreeMap::new()),
                 force_instance: hex::encode(force_instance),
+                stream_instance,
                 shutdown: watch::channel(false).0,
                 streams: Arc::new(Semaphore::new(MAX_CLIENTS)),
                 stream_lags: Mutex::new([None; MAX_CLIENTS]),
@@ -2548,6 +2552,7 @@ async fn selection_start(
         .await?;
     Ok(Json(super::SelectionSession {
         session: api.inner.selections.insert(stage)?,
+        instance: Some(api.inner.stream_instance.clone()),
     }))
 }
 async fn selection_append(
@@ -3441,6 +3446,7 @@ async fn semantic_replay_version(
         ordinal,
         events,
         next,
+        instance: Some(api.inner.stream_instance.clone()),
     }))
 }
 
@@ -4364,7 +4370,9 @@ async fn upgrade(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let parent = Context::current();
-    ws.max_message_size(1024)
+    let instance = api.inner.stream_instance.clone();
+    let mut response = ws
+        .max_message_size(1024)
         .max_frame_size(1024)
         .max_write_buffer_size(MAX_STREAM_MESSAGE + 1024)
         .on_upgrade(move |socket| async move {
@@ -4384,7 +4392,14 @@ async fn upgrade(
                 }
             }
             operation.finish_result(&result);
-        })
+        });
+    let Ok(instance) = axum::http::HeaderValue::from_str(&instance) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    response
+        .headers_mut()
+        .insert(super::STREAM_INSTANCE_HEADER, instance);
+    response
 }
 
 #[derive(Debug, thiserror::Error)]
