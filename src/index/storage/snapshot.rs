@@ -269,17 +269,16 @@ impl Read {
         )
     }
 
-    fn snapshot_impl(
+    /// Read scan times and overlaid issues independently of the entry count.
+    pub fn snapshot_report(
         &self,
         root: &Path,
-        mut inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
-    ) -> Result<Option<Snapshot>, Error> {
+    ) -> Result<Option<(SnapshotTimes, Vec<ScanIssue>)>, Error> {
         let root = NativePath::new(&normalized(root)?);
-        let Some(entry) = by_path(&self.connection, &root, &root)? else {
+        if by_path(&self.connection, &root, &root)?.is_none() {
             return Ok(None);
-        };
+        }
         let scan = self.completed_scan(&root.decode()?)?;
-        let initial_without_report = scan.is_none();
         let reference_at = decode_reference(
             ReadRootReference::builder()
                 .path(&root.0)
@@ -311,6 +310,22 @@ impl Read {
             issues.retain(|issue| !issue.path.starts_with(&scan.path));
             issues.extend(scan.scan.issues);
         }
+        Ok(Some((times, issues)))
+    }
+
+    fn snapshot_impl(
+        &self,
+        root: &Path,
+        mut inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
+    ) -> Result<Option<Snapshot>, Error> {
+        let root = NativePath::new(&normalized(root)?);
+        let Some(entry) = by_path(&self.connection, &root, &root)? else {
+            return Ok(None);
+        };
+        let initial_without_report = self.completed_scan(&root.decode()?)?.is_none();
+        let (times, mut issues) = self
+            .snapshot_report(&root.decode()?)?
+            .ok_or(Error::Invalid("indexed root disappeared"))?;
         let mut resolver = PathResolver::default();
         let entries = ListRootEntries::builder()
             .root(&root.0)

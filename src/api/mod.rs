@@ -382,6 +382,28 @@ impl SnapshotData {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RootQueryRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub revision: Revision,
+    pub query: Query,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexReportRequest {
+    #[serde(with = "codec::path")]
+    pub root: PathBuf,
+    pub revision: Revision,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexReport {
+    pub watermark: Revision,
+    pub times: crate::snapshot::SnapshotTimes,
+    pub issues: Vec<crate::snapshot::ScanIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueryRequest {
     #[serde(with = "codec::path")]
     pub root: PathBuf,
