@@ -38,10 +38,12 @@ pub(crate) struct QueuedPath {
 
 impl MftStage {
     pub fn new(directory: &Path) -> io::Result<Self> {
+        let stage_dir = super::staging::staging_dir(directory);
+        std::fs::create_dir_all(&stage_dir)?;
         let file = tempfile::Builder::new()
             .prefix("zdirstat-mft-")
             .suffix(".sqlite")
-            .tempfile_in(directory)?
+            .tempfile_in(&stage_dir)?
             .into_temp_path();
         let connection = Connection::open(&file).map_err(io::Error::other)?;
         queries::batch(
@@ -59,7 +61,7 @@ impl MftStage {
         Ok(Self {
             connection,
             file,
-            canonical_directory: dunce::canonicalize(directory).ok(),
+            canonical_directory: dunce::canonicalize(&stage_dir).ok(),
             paths: 0,
             records: 0,
         })

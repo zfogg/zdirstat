@@ -25,12 +25,18 @@ pub(crate) struct DiskTree {
     canonical_directory: Option<std::path::PathBuf>,
 }
 
+pub(crate) fn staging_dir(parent: &Path) -> std::path::PathBuf {
+    parent.join("staging")
+}
+
 impl DiskTree {
     pub(crate) fn new(directory: &Path) -> io::Result<Self> {
+        let stage_dir = staging_dir(directory);
+        std::fs::create_dir_all(&stage_dir)?;
         let file = tempfile::Builder::new()
             .prefix("zdirstat-scan-")
             .suffix(".sqlite")
-            .tempfile_in(directory)?
+            .tempfile_in(&stage_dir)?
             .into_temp_path();
         let connection = Connection::open(&file).map_err(io::Error::other)?;
         let stage_path: &Path = file.as_ref();
@@ -43,7 +49,7 @@ impl DiskTree {
             name.push(suffix);
             internal_names.push(name);
         }
-        let canonical_directory = dunce::canonicalize(directory).ok();
+        let canonical_directory = dunce::canonicalize(&stage_dir).ok();
         queries::batch(
             &connection,
             "CreateScanStage",
@@ -265,11 +271,56 @@ fn is_stale_staging_name(name: &str) -> bool {
         || rest.ends_with(".sqlite-shm")
 }
 
-/// Remove unowned scan/MFT SQLite staging files left behind by a crashed or
-/// aborted writer. Call only while holding the exclusive writer lock for
-/// `directory`.
-pub(crate) fn sweep_stale(directory: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(directory) else {
+fn is_protected_file(candidate: &Path, protected_db: Option<&Path>) -> bool {
+    let Some(db) = protected_db else {
+        return false;
+    };
+    let Some(db_parent) = db.parent() else {
+        return false;
+    };
+    let Some(cand_parent) = candidate.parent() else {
+        return false;
+    };
+    if dunce::simplified(cand_parent) != dunce::simplified(db_parent)
+        && dunce::canonicalize(cand_parent).ok() != dunce::canonicalize(db_parent).ok()
+    {
+        return false;
+    }
+    let Some(db_name) = db.file_name() else {
+        return false;
+    };
+    let Some(cand_name) = candidate.file_name() else {
+        return false;
+    };
+    let eq = |a: &std::ffi::OsStr, b: &std::ffi::OsStr| {
+        #[cfg(windows)]
+        {
+            a.to_string_lossy()
+                .eq_ignore_ascii_case(&b.to_string_lossy())
+        }
+        #[cfg(not(windows))]
+        {
+            a == b
+        }
+    };
+    if eq(cand_name, db_name) {
+        return true;
+    }
+    ["-journal", "-wal", "-shm"].iter().any(|suffix| {
+        let mut sidecar = db_name.to_os_string();
+        sidecar.push(suffix);
+        eq(cand_name, &sidecar)
+    })
+}
+
+/// Remove unowned scan/MFT SQLite staging files left behind in the dedicated
+/// `data_dir/staging` subdirectory by a crashed or aborted writer. Call only
+/// while holding the exclusive writer lock for `data_dir`.
+///
+/// Never sweeps `data_dir` itself or any configured database parent directory.
+pub(crate) fn sweep_stale_excluding(data_dir: &Path, protected_db: Option<&Path>) -> usize {
+    let stage_dir = staging_dir(data_dir);
+    let Ok(entries) = std::fs::read_dir(&stage_dir) else {
         return 0;
     };
     let mut removed = 0_usize;
@@ -284,11 +335,22 @@ pub(crate) fn sweep_stale(directory: &Path) -> usize {
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if is_stale_staging_name(name) && std::fs::remove_file(entry.path()).is_ok() {
+        if !is_stale_staging_name(name) {
+            continue;
+        }
+        let path = entry.path();
+        if is_protected_file(&path, protected_db) {
+            continue;
+        }
+        if std::fs::remove_file(path).is_ok() {
             removed += 1;
         }
     }
     removed
+}
+
+pub(crate) fn sweep_stale(data_dir: &Path) -> usize {
+    sweep_stale_excluding(data_dir, None)
 }
 
 #[cfg(test)]
@@ -296,8 +358,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sweep_stale_removes_only_staging_sqlite_files_and_sidecars() {
+    fn sweep_stale_removes_only_staging_subdir_files_and_protects_db() {
         let temp = tempfile::tempdir().unwrap();
+        let stage = staging_dir(temp.path());
+        std::fs::create_dir_all(&stage).unwrap();
+
+        // Files directly in data_dir must never be touched even if they match staging names.
+        let top_level_keep = [
+            "zdirstat-scan-user.sqlite",
+            "zdirstat-scan-user.sqlite-wal",
+            "zdirstat-mft-user.sqlite",
+            "index.sqlite3",
+        ];
+        for name in top_level_keep {
+            std::fs::write(temp.path().join(name), b"keep").unwrap();
+        }
+
+        // Files inside staging/ matching staging names are swept unless protected.
         let remove = [
             "zdirstat-scan-abc123.sqlite",
             "zdirstat-scan-abc123.sqlite-journal",
@@ -305,21 +382,32 @@ mod tests {
             "zdirstat-mft-999.sqlite",
             "zdirstat-mft-999.sqlite-shm",
         ];
-        let keep = [
-            "index.sqlite3",
-            "index.sqlite3-wal",
-            "writer.lock",
-            "zdirstat-scan-notes.txt",
-        ];
-        for name in remove.iter().chain(keep.iter()) {
-            std::fs::write(temp.path().join(name), b"x").unwrap();
+        let protected = stage.join("zdirstat-scan-protected.sqlite");
+        let protected_wal = stage.join("zdirstat-scan-protected.sqlite-wal");
+        let stage_keep = ["notes.txt", "zdirstat-scan-notes.txt"];
+        for name in remove.iter().chain(stage_keep.iter()) {
+            std::fs::write(stage.join(name), b"x").unwrap();
         }
-        assert_eq!(sweep_stale(temp.path()), remove.len());
+        std::fs::write(&protected, b"db").unwrap();
+        std::fs::write(&protected_wal, b"wal").unwrap();
+
+        assert_eq!(
+            sweep_stale_excluding(temp.path(), Some(&protected)),
+            remove.len()
+        );
         for name in remove {
-            assert!(!temp.path().join(name).exists(), "{name} should be removed");
+            assert!(!stage.join(name).exists(), "{name} should be removed");
         }
-        for name in keep {
-            assert!(temp.path().join(name).exists(), "{name} should be kept");
+        for name in stage_keep {
+            assert!(stage.join(name).exists(), "{name} should be kept");
+        }
+        assert!(protected.exists(), "protected db should be kept");
+        assert!(protected_wal.exists(), "protected db wal should be kept");
+        for name in top_level_keep {
+            assert!(
+                temp.path().join(name).exists(),
+                "top-level {name} should be kept"
+            );
         }
     }
 }

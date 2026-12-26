@@ -87,23 +87,26 @@ impl WriterLease {
         }
     }
 
-    pub fn acquire(data_dir: &Path) -> io::Result<Self> {
-        create_private_directories(data_dir)?;
-        let file = open_private_file(&data_dir.join("writer.lock"))?;
+    fn acquire_dir_lock(dir: &Path) -> io::Result<File> {
+        create_private_directories(dir)?;
+        let file = open_private_file(&dir.join("writer.lock"))?;
         match file.try_lock() {
-            Ok(()) => {
-                crate::index::staging::sweep_stale(data_dir);
-                Ok(Self {
-                    _files: vec![file],
-                    _database: None,
-                })
-            }
+            Ok(()) => Ok(file),
             Err(TryLockError::WouldBlock) => Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                format!("another zdirstat writer owns {data_dir:?}"),
+                format!("another zdirstat writer owns {dir:?}"),
             )),
             Err(TryLockError::Error(error)) => Err(error),
         }
+    }
+
+    pub fn acquire(data_dir: &Path) -> io::Result<Self> {
+        let file = Self::acquire_dir_lock(data_dir)?;
+        crate::index::staging::sweep_stale(data_dir);
+        Ok(Self {
+            _files: vec![file],
+            _database: None,
+        })
     }
 
     /// Lock both the state directory and the database's canonical parent.
@@ -132,12 +135,12 @@ impl WriterLease {
                 "index file needs a parent directory",
             )
         })?;
-        let mut dirs = vec![data_dir, db_parent.to_path_buf()];
+        let mut dirs = vec![data_dir.clone(), db_parent.to_path_buf()];
         dirs.sort();
         dirs.dedup();
         let mut files = Vec::new();
         for dir in dirs {
-            files.extend(Self::acquire(&dir)?._files);
+            files.push(Self::acquire_dir_lock(&dir)?);
         }
         let file = open_private_file(&resolved)?;
         if dunce::canonicalize(&candidate)? != resolved {
@@ -151,6 +154,7 @@ impl WriterLease {
                 "index database has multiple hard links; remove the aliases before opening it",
             ));
         }
+        crate::index::staging::sweep_stale_excluding(&data_dir, Some(&resolved));
         Ok((
             Self {
                 _files: files,
@@ -649,6 +653,62 @@ mod writer_lease_tests {
             .unwrap();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read(alias).unwrap(), b"keep me");
+    }
+
+    #[test]
+    fn acquire_for_index_preserves_matching_files_in_db_parent_and_selected_db() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_dir = temp.path().join("state");
+        let db_dir = temp.path().join("user-dbs");
+        let stage_dir = crate::index::staging::staging_dir(&data_dir);
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::create_dir_all(&db_dir).unwrap();
+
+        let selected_db = db_dir.join("zdirstat-scan-primary.sqlite");
+        let selected_wal = db_dir.join("zdirstat-scan-primary.sqlite-wal");
+        let unrelated_db = db_dir.join("zdirstat-scan-unrelated.sqlite");
+        let unrelated_mft = db_dir.join("zdirstat-mft-unrelated.sqlite-journal");
+        let top_level_data = data_dir.join("zdirstat-scan-user.sqlite");
+        let stale_in_stage = stage_dir.join("zdirstat-scan-old.sqlite");
+        let stale_mft_in_stage = stage_dir.join("zdirstat-mft-old.sqlite-wal");
+
+        for path in [
+            &selected_db,
+            &selected_wal,
+            &unrelated_db,
+            &unrelated_mft,
+            &top_level_data,
+            &stale_in_stage,
+            &stale_mft_in_stage,
+        ] {
+            fs::write(path, b"payload").unwrap();
+        }
+
+        let (lease, resolved) = WriterLease::acquire_for_index(&data_dir, &selected_db).unwrap();
+        assert!(resolved.ends_with("zdirstat-scan-primary.sqlite"));
+        assert!(selected_db.exists(), "selected DB must survive");
+        assert!(selected_wal.exists(), "selected DB WAL must survive");
+        assert!(
+            unrelated_db.exists(),
+            "unrelated matching DB in db_parent must survive"
+        );
+        assert!(
+            unrelated_mft.exists(),
+            "unrelated matching file in db_parent must survive"
+        );
+        assert!(
+            top_level_data.exists(),
+            "matching file directly in data_dir must survive"
+        );
+        assert!(
+            !stale_in_stage.exists(),
+            "stale scan file in staging subdir should be swept"
+        );
+        assert!(
+            !stale_mft_in_stage.exists(),
+            "stale MFT file in staging subdir should be swept"
+        );
+        drop(lease);
     }
 }
 
