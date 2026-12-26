@@ -1,0 +1,6 @@
+{
+  "name": "zdirstat-mcp",
+  "displayName": "zdirstat MCP",
+  "version": "1.0.0",
+  "description": "Project-scoped Spaniel MCP server for zdirstat."
+}
