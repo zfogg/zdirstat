@@ -694,6 +694,8 @@ struct LoopObservation {
     type_pending: bool,
     input_context: Option<String>,
     types_marked: usize,
+    unresolved_types: usize,
+    retained_types: usize,
     type_mark_revisions: Vec<Option<Revision>>,
     review_reasons: Vec<String>,
     review_docker: Option<u64>,
@@ -5945,6 +5947,8 @@ where
                     .as_ref()
                     .and_then(|map| map.types.as_ref())
                     .map_or(0, |types| types.marked_keys().count()),
+                unresolved_types: app.as_ref().map_or(0, |map| map.type_recovery.unresolved_count()),
+                retained_types: workspace.type_marks.len(),
                 type_mark_revisions: workspace.type_marks.revisions(),
                 review_reasons: workspace
                     .indexed_review

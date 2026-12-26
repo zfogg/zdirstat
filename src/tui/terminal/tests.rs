@@ -7182,6 +7182,128 @@ mod paged_host_races {
     }
 
     #[test]
+    fn event_loop_clears_recovered_types_but_keeps_unrelated_mark() {
+        use crate::tui::paged_projection::IdentityChange;
+        use crate::tui::panels::Pane;
+        let old = snapshot(true);
+        let initial = frame(&old, EntryId(1), 1);
+        let (feed, _, updates) = PagedFeed::fixture(request(EntryId(1)));
+        let (events, input) = mpsc::channel();
+        let (observations, output) = mpsc::channel();
+        let (finished, done) = mpsc::channel();
+        let ui_initial = initial.clone();
+        let palette = TerminalPalette {
+            theme: Theme::Dark,
+            depth: ColorDepth::TrueColor,
+        };
+        let ui = std::thread::spawn(move || {
+            let mut map = app(old.clone());
+            let index = crate::file_type::FileTypeIndex::from_snapshot(
+                &old,
+                EntryId(1),
+                Some(Revision(1)),
+                crate::file_type::SuffixRules,
+            )
+            .unwrap();
+            let mut panel = crate::tui::types::TypePanel::new(index, ByteMetric::Apparent);
+            panel.action(Action::ToggleMark, false, Rect::new(0, 0, 40, 15));
+            let marked = panel.marked_keys().cloned().collect();
+            map.types = Some(panel);
+            map.panels.toggle(Pane::Types);
+            map.panels.set_focus(Pane::Types);
+            let mut workspace = Workspace {
+                paged: Some(feed),
+                paged_view: view(ui_initial.clone()),
+                ..Workspace::default()
+            };
+            workspace
+                .type_marks
+                .update(
+                    &old.root().path,
+                    &old.root().path,
+                    &Default::default(),
+                    &marked,
+                    Some(&ui_initial),
+                    EntryId(1),
+                )
+                .unwrap();
+            toggle_path(&mut workspace.selection, &old, EntryId(3), vec![]);
+            workspace.observer = Some(observations);
+            let mut terminal = Terminal::new(IoTestBackend(TestBackend::new(120, 40))).unwrap();
+            let mut session = Session::default();
+            let mut reader = Some(MapInput::from_test(input));
+            let result = event_loop_inner(
+                &mut terminal,
+                &mut session,
+                &mut reader,
+                Some(map),
+                Options::default(),
+                None,
+                Some((workspace, None, palette)),
+                false,
+                NonZeroU16::new(60).unwrap(),
+            );
+            let _ = finished.send(result.map_err(|error| error.to_string()));
+        });
+        let wait = |predicate: &dyn Fn(&LoopObservation) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let mut last = None;
+            loop {
+                let state = output
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|error| panic!("event loop: {error}; last {last:?}"));
+                if predicate(&state) {
+                    break;
+                }
+                last = Some(state);
+            }
+        };
+        wait(&|state| state.types_marked == 1 && state.marks == 1);
+        updates.send_replace(PagedView {
+            frame: Some(initial),
+            observed: Some(Revision(1)),
+            transition_revision: Some(Revision(1)),
+            transition_epoch: 7,
+            identity_changes: vec![IdentityChange {
+                id: EntryId(1),
+                disappeared: false,
+                replaced: false,
+                moved: false,
+                unresolved: true,
+            }],
+            ..PagedView::default()
+        });
+        wait(&|state| state.unresolved_types == 1 && state.quarantined == 1);
+        events
+            .send(key(KeyCode::Char('U'), KeyModifiers::SHIFT))
+            .unwrap();
+        wait(&|state| {
+            state.unresolved_types == 0
+                && state.retained_types == 0
+                && state.marks == 1
+                && state.quarantined == 1
+                && state
+                    .message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("Cleared 1"))
+        });
+        events
+            .send(key(KeyCode::Delete, KeyModifiers::NONE))
+            .unwrap();
+        wait(&|state| {
+            state.processed_inputs >= 2
+                && state.marks == 1
+                && state.quarantined == 1
+                && !state.capture_open
+        });
+        events
+            .send(key(KeyCode::Char('q'), KeyModifiers::NONE))
+            .unwrap();
+        done.recv_timeout(Duration::from_secs(10)).unwrap().unwrap();
+        ui.join().unwrap();
+    }
+
+    #[test]
     fn history_gap_discards_saved_pages_before_ack_with_or_without_map() {
         use crate::tui::paged_projection::IdentityChange;
         for has_map in [false, true] {
