@@ -40,6 +40,7 @@ mod local_input;
 mod process_log;
 mod query_cli;
 mod service_cli;
+mod tree_cli;
 
 pub(crate) fn ntfs_flag(default: bool) -> Arg {
     let arg = Arg::new("scan-method")
@@ -101,6 +102,7 @@ fn command() -> Command {
         .subcommand(service_cli::command())
         .subcommand(index_cli::command())
         .subcommand(cleanup_cli::command())
+        .subcommand(tree_cli::command())
         .subcommand_precedence_over_arg(true)
         .args(query_cli::args())
         .args([
@@ -216,7 +218,7 @@ fn command() -> Command {
         ])
         .args(api_cli::indexed_args())
         .group(ArgGroup::new("indexed-selection").args(["indexed", "view", "refresh-index"]).multiple(true))
-        .after_help("Examples:\n  zdirstat .\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat cleanup --candidates ~/src")
+        .after_help("Examples:\n  zdirstat .\n  zdirstat tree ~/src\n  zdirstat --tui ~/src\n  zdirstat . --output-file disk-map.png\n  zdirstat --indexed [--tui] ~/src\n  zdirstat --view search --query report\n  zdirstat --volumes [--tui] [--disk-image PATH]\n  zdirstat cleanup --candidates ~/src")
 }
 
 const SUBCOMMAND_NAMES: &[&str] = &[
@@ -1224,6 +1226,7 @@ fn route(matches: &ArgMatches) -> (Mode, &'static str) {
                 "cleanup"
             },
         ),
+        Some(("tree", _)) => (Mode::Cli, "tree"),
         _ => {
             let interactive = matches.get_flag("tui");
             let mode = if interactive { Mode::Tui } else { Mode::Cli };
@@ -1377,6 +1380,9 @@ fn dispatch(
             return finish(result, appearance);
         }
         return finish(cleanup_cli::run(cleanup, &mut stdout.lock()), appearance);
+    }
+    if let Some(("tree", tree)) = matches.subcommand() {
+        return finish(tree_cli::run(tree, appearance), appearance);
     }
     let options = matches;
     let root = options
@@ -2553,23 +2559,6 @@ mod automatic_index_tests {
         );
     }
 
-    fn command_with_mock_tree() -> Command {
-        command().subcommand(
-            Command::new("tree")
-                .arg(Arg::new("path").value_parser(PathBufValueParser::new()))
-                .arg(
-                    Arg::new("depth")
-                        .long("depth")
-                        .value_parser(clap_builder::value_parser!(usize)),
-                )
-                .arg(
-                    Arg::new("limit")
-                        .long("limit")
-                        .value_parser(clap_builder::value_parser!(usize)),
-                ),
-        )
-    }
-
     fn normalize(args: &[&str]) -> Vec<OsString> {
         let mut owned: Vec<OsString> = args.iter().map(OsString::from).collect();
         normalize_compatibility(&mut owned);
@@ -2582,9 +2571,7 @@ mod automatic_index_tests {
         // Subcommand invocations are NOT rewritten.
         let tree_dot = normalize(&["zdirstat", "tree", "."]);
         assert_eq!(tree_dot, ["zdirstat", "tree", "."]);
-        let parsed = command_with_mock_tree()
-            .try_get_matches_from(&tree_dot)
-            .unwrap();
+        let parsed = command().try_get_matches_from(&tree_dot).unwrap();
         let (sub_name, sub) = parsed.subcommand().expect("tree subcommand");
         assert_eq!(sub_name, "tree");
         assert_eq!(sub.get_one::<PathBuf>("path"), Some(&PathBuf::from(".")));
@@ -2594,9 +2581,7 @@ mod automatic_index_tests {
             tree_flags,
             ["zdirstat", "tree", "--depth", "3", "--limit", "20"]
         );
-        let parsed = command_with_mock_tree()
-            .try_get_matches_from(&tree_flags)
-            .unwrap();
+        let parsed = command().try_get_matches_from(&tree_flags).unwrap();
         let (sub_name, sub) = parsed.subcommand().expect("tree subcommand");
         assert_eq!(sub_name, "tree");
         assert_eq!(sub.get_one::<usize>("depth"), Some(&3));
@@ -2605,9 +2590,7 @@ mod automatic_index_tests {
         // Shared presentation flags before a subcommand are NOT rewritten and still parse cleanly.
         let color_tree = normalize(&["zdirstat", "--color", "always", "tree", "."]);
         assert_eq!(color_tree, ["zdirstat", "--color", "always", "tree", "."]);
-        let parsed = command_with_mock_tree()
-            .try_get_matches_from(&color_tree)
-            .unwrap();
+        let parsed = command().try_get_matches_from(&color_tree).unwrap();
         assert_eq!(
             parsed.get_one::<String>("color").map(String::as_str),
             Some("always")
@@ -2630,7 +2613,7 @@ mod automatic_index_tests {
             vec!["zdirstat", "--tui", "tree", "--colorscheme", "light"],
         ] {
             let normalized = normalize(&args);
-            let parsed = command_with_mock_tree()
+            let parsed = command()
                 .try_get_matches_from(&normalized)
                 .unwrap_or_else(|error| panic!("failed for {args:?} -> {normalized:?}: {error}"));
             assert!(
@@ -2648,9 +2631,7 @@ mod automatic_index_tests {
         // so `.subcommand_precedence_over_arg(true)` does not intercept the value.
         let value_collision = normalize(&["zdirstat", "--output-file", "tree"]);
         assert_eq!(value_collision, ["zdirstat", "--output-file=tree"]);
-        let parsed = command_with_mock_tree()
-            .try_get_matches_from(&value_collision)
-            .unwrap();
+        let parsed = command().try_get_matches_from(&value_collision).unwrap();
         assert!(parsed.subcommand().is_none());
         assert_eq!(
             parsed.get_one::<PathBuf>("output-file"),
@@ -2664,9 +2645,7 @@ mod automatic_index_tests {
             both_collision,
             ["zdirstat", "--output-file=tree", "--", "tree"]
         );
-        let parsed = command_with_mock_tree()
-            .try_get_matches_from(&both_collision)
-            .unwrap();
+        let parsed = command().try_get_matches_from(&both_collision).unwrap();
         assert!(parsed.subcommand().is_none());
         assert_eq!(
             parsed.get_one::<PathBuf>("output-file"),
