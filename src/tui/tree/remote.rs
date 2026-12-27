@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use crate::file_type::{EntryIcon, ProbePolicy, resolve_entry};
 use crate::index::Revision;
 use crate::snapshot::{ByteMetric, Entry, EntryId, EntryKind, ObjectId};
 use crate::tui::paged_projection::{IdentityChange, MAX_TRACKED};
@@ -1953,10 +1954,18 @@ impl RemoteTreeWidget<'_> {
                 EntryKind::Directory => '+',
                 _ => ' ',
             };
-            let icon = match (entry.kind, self.glyphs) {
-                (EntryKind::Directory, Glyphs::Utf8) => "📁 ",
-                (EntryKind::Directory, Glyphs::Ascii) => "[D] ",
-                _ => "",
+            let (icon, icon_space) = match (entry.kind, self.glyphs) {
+                (EntryKind::Directory, Glyphs::Utf8) => {
+                    (EntryIcon::for_directory(expanded).utf8(), " ")
+                }
+                (kind, Glyphs::Utf8) => (
+                    resolve_entry(&entry.path, kind, ProbePolicy::NameOnly)
+                        .icon
+                        .utf8(),
+                    " ",
+                ),
+                (EntryKind::Directory, Glyphs::Ascii) => ("[D]", " "),
+                (_, Glyphs::Ascii) => ("", ""),
             };
             let label = escape_label(
                 entry.path.file_name().unwrap_or(entry.path.as_os_str()),
@@ -1966,7 +1975,7 @@ impl RemoteTreeWidget<'_> {
                 .saturating_mul(2)
                 .min(usize::from(name.width.saturating_sub(10)) / 2);
             let title = format!(
-                "{cursor}{mark}{highlight} {:indent$}{branch} {icon}{label}",
+                "{cursor}{mark}{highlight} {:indent$}{branch} {icon}{icon_space}{label}",
                 ""
             );
             let mut style = if marked {

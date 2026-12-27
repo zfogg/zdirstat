@@ -10,6 +10,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::{
+    file_type::{EntryIcon, ProbePolicy, resolve_entry},
     map::{Glyphs, escape_label},
     snapshot::{ByteMetric, Entry, EntryId, EntryKind, Snapshot},
     util::format::{ByteUnits, format_byte_measure, format_local_timestamp},
@@ -60,12 +61,18 @@ impl TreeWidget<'_> {
             EntryKind::Directory => '+',
             _ => ' ',
         };
-        let icon = match (row.entry.kind, self.glyphs) {
-            (EntryKind::Directory, Glyphs::Utf8) => "📁 ",
-            (EntryKind::Directory, Glyphs::Ascii) => "[D] ",
-            _ => "",
-        };
         let path = self.snapshot.display_path(row.entry);
+        let (icon, icon_space) = match (row.entry.kind, self.glyphs) {
+            (EntryKind::Directory, Glyphs::Utf8) => {
+                (EntryIcon::for_directory(row.expanded).utf8(), " ")
+            }
+            (kind, Glyphs::Utf8) => (
+                resolve_entry(path, kind, ProbePolicy::NameOnly).icon.utf8(),
+                " ",
+            ),
+            (EntryKind::Directory, Glyphs::Ascii) => ("[D]", " "),
+            (_, Glyphs::Ascii) => ("", ""),
+        };
         let name = escape_label(path.file_name().unwrap_or(path.as_os_str()), self.glyphs);
         let style = if marked {
             self.base.add_modifier(Modifier::REVERSED)
@@ -85,7 +92,7 @@ impl TreeWidget<'_> {
             .saturating_mul(2)
             .min(usize::from(name_col.width.saturating_sub(10)) / 2);
         let title = format!(
-            "{cursor}{mark}{highlight} {:indent$}{branch} {icon}{name}",
+            "{cursor}{mark}{highlight} {:indent$}{branch} {icon}{icon_space}{name}",
             ""
         );
         write(buf, name_col, &title, style);
