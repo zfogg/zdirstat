@@ -7,14 +7,14 @@ services:
       wud.trigger.docker.automated.enabled: "true"
       wud.watch.digest: "true"
     image: ${ZDIRSTAT_SPANIEL_IMAGE:-ghcr.io/zfogg/spaniel:latest}
+    entrypoint: ["/bin/sh", "-ec"]
     command:
-      - --db-path
-      - /data/spaniel.duckdb
-      - --no-browser
-      - --dashboards-dir
-      - /etc/spaniel/dashboards
-      - --alerts-dir
-      - /etc/spaniel/alerts
+      # Spaniel canonicalizes/adds IDs to YAML on load. Stage writable copies away from the read-only host bind mounts.
+      - |
+        cp -R /etc/spaniel/dashboards /etc/spaniel/alerts /run/zdirstat-spaniel/
+        exec /usr/local/bin/spaniel --db-path /data/spaniel.duckdb --no-browser \
+          --dashboards-dir /run/zdirstat-spaniel/dashboards \
+          --alerts-dir /run/zdirstat-spaniel/alerts
     restart: unless-stopped
     ports:
       - "127.0.0.1:29461:8080"
@@ -24,6 +24,8 @@ services:
       - spaniel-data:/data
       - ${ZDIRSTAT_SPANIEL_CONFIG_DIR:-./.spaniel}/dashboards:/etc/spaniel/dashboards:ro
       - ${ZDIRSTAT_SPANIEL_CONFIG_DIR:-./.spaniel}/alerts:/etc/spaniel/alerts:ro
+    tmpfs:
+      - /run/zdirstat-spaniel:mode=1777
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/health"]
       interval: 10s
