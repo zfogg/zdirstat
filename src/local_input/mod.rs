@@ -1,8 +1,8 @@
 use std::{
-    env, fs,
+    fs,
     io::{self, IsTerminal},
     ops::ControlFlow,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use zdirstat::{
@@ -260,13 +260,7 @@ impl Drop for ScanProgress {
 }
 
 pub(super) fn expand_home(path: &Path) -> io::Result<PathBuf> {
-    let mut components = path.components();
-    if components.next() == Some(Component::Normal("~".as_ref())) {
-        let home = env::home_dir()
-            .ok_or_else(|| io::Error::other("could not find the current user's home directory"))?;
-        return Ok(home.join(components.as_path()));
-    }
-    Ok(path.to_owned())
+    zdirstat::util::path::normalize_input_path(path)
 }
 
 pub(super) fn is_elevated() -> io::Result<bool> {
@@ -322,7 +316,7 @@ fn check_root_access(
     is_elevated: impl FnOnce() -> io::Result<bool>,
 ) -> Result<(), FrameError> {
     if volume_root {
-        let simplified = zdirstat::util::format::simplify_windows_verbatim_path(path);
+        let simplified = zdirstat::util::path::clean_path(path);
         let path = simplified.display();
         let elevated = is_elevated().map_err(|error| {
             format!("scan \"{path}\": could not check process elevation: {error}")
@@ -631,7 +625,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn process_token_applies_the_root_gate_to_the_system_drive() {
-        let current = fs::canonicalize(env::current_dir().unwrap()).unwrap();
+        let current = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
         let root = current.ancestors().last().unwrap();
         let metadata = fs::metadata(root).unwrap();
         assert!(platform::is_volume_root(root, &metadata).unwrap());

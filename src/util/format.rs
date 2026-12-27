@@ -1,7 +1,6 @@
 //! Human-readable presentation for measurements and timestamps.
 
 use std::{
-    borrow::Cow,
     fmt,
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -11,23 +10,7 @@ use std::{
 use chrono::{DateTime, Local};
 
 use crate::snapshot::Bytes;
-
-/// Format a Windows extended-length path for display, not filesystem operations.
-pub fn simplify_windows_verbatim_path(path: &Path) -> Cow<'_, Path> {
-    #[cfg(windows)]
-    if let Some(std::path::Component::Prefix(prefix)) = path.components().next()
-        && let std::path::Prefix::VerbatimUNC(server, share) = prefix.kind()
-    {
-        let mut unc = std::ffi::OsString::from(r"\\");
-        unc.push(server);
-        unc.push(r"\");
-        unc.push(share);
-        let mut normal = PathBuf::from(unc);
-        normal.extend(path.components().skip(2).map(|part| part.as_os_str()));
-        return Cow::Owned(normal);
-    }
-    Cow::Borrowed(dunce::simplified(path))
-}
+pub use crate::util::path::simplify_windows_verbatim_path;
 
 /// Abbreviate a path underneath the supplied home directory for display.
 pub fn abbreviate_home_path(path: &Path, home: Option<&Path>) -> PathBuf {

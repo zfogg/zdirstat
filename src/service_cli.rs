@@ -174,9 +174,27 @@ struct InstallApi {
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct InstallDaemon {
-    roots: Vec<PathBuf>,
+    roots: Option<Vec<PathBuf>>,
     ntfs_mft: Option<bool>,
     index_file: Option<PathBuf>,
+}
+
+fn configured_install_roots(
+    configured: Option<&[PathBuf]>,
+    user: bool,
+) -> Result<Vec<PathBuf>, RunError> {
+    match configured {
+        Some(roots) => roots
+            .iter()
+            .map(|root| {
+                let normalized = zdirstat::util::path::normalize_input_path(root)?;
+                crate::local_input::resolve_directory(&normalized)
+            })
+            .collect(),
+        None => Ok(vec![crate::local_input::resolve_directory(
+            &zdirstat::util::path::default_root(!user)?,
+        )?]),
+    }
 }
 
 fn index_matches_config(
@@ -186,12 +204,7 @@ fn index_matches_config(
     let text = std::fs::read_to_string(path)?;
     let config: InstallConfig = toml_edit::de::from_str(&text)
         .map_err(|_| format!("invalid expected service config at {path:?}"))?;
-    let mut expected = config
-        .daemon
-        .roots
-        .iter()
-        .map(|root| crate::local_input::resolve_directory(root))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut expected = configured_install_roots(config.daemon.roots.as_deref(), false)?;
     let actual_roots = zdirstat::index::Index::open_existing_pinned(database)?
         .read()?
         .roots()?;
@@ -367,23 +380,22 @@ fn validate_install_config(options: &ArgMatches) -> RunResult {
     let user = options
         .get_one::<String>("scope")
         .is_some_and(|scope| scope == "user");
-    let mut roots = Vec::with_capacity(existing.daemon.roots.len());
-    for root in &existing.daemon.roots {
-        let root = crate::local_input::resolve_directory(root)?;
-        if user && crate::local_input::is_filesystem_root(&root)? {
+    let roots = configured_install_roots(existing.daemon.roots.as_deref(), user)?;
+    for root in &roots {
+        if user && crate::local_input::is_filesystem_root(root)? {
             return Err(
                 "A user service cannot index a filesystem root; use an elevated system service."
                     .into(),
             );
         }
-        crate::local_input::check_scan_root(&root)?;
-        roots.push(root);
+        crate::local_input::check_scan_root(root)?;
     }
     if options.get_flag("check-root") {
         let requested = candidate
             .daemon
             .roots
-            .first()
+            .as_deref()
+            .and_then(|roots| roots.first())
             .ok_or("requested root is missing")?;
         if roots.len() != 1 || roots[0] != crate::local_input::resolve_directory(requested)? {
             return Err("Existing service roots differ from the explicitly requested root; update the configuration before reinstalling.".into());
@@ -444,23 +456,10 @@ pub fn run(matches: &ArgMatches) -> RunResult {
         return Err("Install a user service from the intended unelevated user account so its root can be checked with the same permissions.".into());
     }
     if verb == "install" {
-        let root = options
-            .get_one::<PathBuf>("root")
-            .cloned()
-            .unwrap_or_else(|| {
-                if scope == "system" {
-                    #[cfg(windows)]
-                    {
-                        PathBuf::from(r"C:\")
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        PathBuf::from("/")
-                    }
-                } else {
-                    std::env::home_dir().unwrap_or_default()
-                }
-            });
+        let root = match options.get_one::<PathBuf>("root") {
+            Some(root) => root.clone(),
+            None => zdirstat::util::path::default_root(scope == "system")?,
+        };
         let root = crate::local_input::resolve_directory(&root)?;
         // User services run without elevation even when their installer is elevated.
         if scope == "user" && crate::local_input::is_filesystem_root(&root)? {
@@ -470,7 +469,8 @@ pub fn run(matches: &ArgMatches) -> RunResult {
             );
         }
         crate::local_input::check_scan_root(&root)?;
-        let root = root
+        let clean_root = zdirstat::util::path::clean_path(&root);
+        let root = clean_root
             .to_str()
             .ok_or("service root must be representable in TOML")?;
         let mut file = tempfile::NamedTempFile::new()?;
@@ -768,5 +768,19 @@ mod scope_tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn install_config_roots_clean_verbatim_and_default_when_unset() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let cleaned = zdirstat::util::path::clean_path(&canonical);
+        #[cfg(windows)]
+        assert!(!cleaned.to_string_lossy().starts_with(r"\\?\"));
+        let resolved =
+            super::configured_install_roots(Some(&[cleaned.into_owned()]), true).unwrap();
+        assert_eq!(resolved, vec![canonical]);
+        let defaulted = super::configured_install_roots(None, true).unwrap();
+        assert_eq!(defaulted.len(), 1);
     }
 }

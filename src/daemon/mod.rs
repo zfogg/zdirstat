@@ -467,6 +467,7 @@ impl RefreshHandle {
 
     fn new_with_mode(roots: &mut Vec<PathBuf>, on_demand: bool) -> io::Result<Self> {
         for root in roots.iter_mut() {
+            *root = crate::util::path::clean_path(root).into_owned();
             if !root.is_absolute() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,

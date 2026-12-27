@@ -73,11 +73,11 @@ pub(super) fn protected(path: &Path) -> bool {
 fn matches_root(path: &Path, root: &Path) -> bool {
     #[cfg(target_os = "windows")]
     {
+        let path = crate::util::path::clean_path(path);
+        let root = crate::util::path::clean_path(root);
         let path = path.to_string_lossy().to_lowercase().replace('/', "\\");
         let root = root.to_string_lossy().to_lowercase().replace('/', "\\");
-        let path = Path::new(path.trim_start_matches(r"\\?\"));
-        let root = Path::new(root.trim_start_matches(r"\\?\"));
-        overlaps(path, root)
+        overlaps(Path::new(&path), Path::new(&root))
     }
     #[cfg(not(target_os = "windows"))]
     {

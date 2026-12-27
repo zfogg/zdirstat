@@ -143,17 +143,9 @@ pub fn command() -> Command {
 }
 
 pub fn default_root() -> Result<PathBuf, FrameError> {
-    if crate::local_input::is_elevated()? {
-        #[cfg(windows)]
-        {
-            return Ok(PathBuf::from(r"C:\"));
-        }
-        #[cfg(not(windows))]
-        {
-            return Ok(PathBuf::from("/"));
-        }
-    }
-    env::home_dir().ok_or_else(|| "cannot resolve the current user's home; supply --root".into())
+    Ok(zdirstat::util::path::default_root(
+        crate::local_input::is_elevated()?,
+    )?)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]

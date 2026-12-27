@@ -95,12 +95,21 @@ struct FileConfig {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RefreshConfig {
-    roots: Vec<PathBuf>,
+    roots: Option<Vec<PathBuf>>,
     index_file: Option<PathBuf>,
     ntfs_mft: Option<bool>,
     reconcile_seconds: Option<NonZeroU32>,
     observations_per_second: Option<NonZeroU32>,
     database_size_max: Option<String>,
+}
+
+impl RefreshConfig {
+    fn resolved_roots(&self) -> Result<Vec<PathBuf>, RunError> {
+        match &self.roots {
+            Some(roots) => Ok(roots.clone()),
+            None => Ok(vec![crate::index_cli::default_root()?]),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -138,6 +147,11 @@ impl FileConfig {
             // TOML parse and value errors may quote the original setting.
             format!("invalid managed TOML at {path:?} line {line}. Check field names and types in docs/service.md")
         })?;
+        if let Some(roots) = &mut config.daemon.roots {
+            for root in roots.iter_mut() {
+                *root = zdirstat::util::path::normalize_input_path(root)?;
+            }
+        }
         let directory = path.parent().expect("absolute TOML file has a parent");
         for value in [
             &mut config.daemon.index_file,
@@ -150,6 +164,7 @@ impl FileConfig {
         .into_iter()
         .flatten()
         {
+            *value = zdirstat::util::path::normalize_input_path(value)?;
             if value.is_relative() {
                 *value = directory.join(&*value);
             }
@@ -166,7 +181,7 @@ impl FileConfig {
             match fs::symlink_metadata(path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let mut config = Self::default();
-                    config.daemon.roots.push(crate::index_cli::default_root()?);
+                    config.daemon.roots = Some(vec![crate::index_cli::default_root()?]);
                     return Ok(config);
                 }
                 _ => {}
@@ -188,7 +203,7 @@ impl FileConfig {
             self.daemon.database_size_max.as_deref(),
         )?);
         Ok(Settings {
-            roots: self.daemon.roots.clone(),
+            roots: self.daemon.resolved_roots()?,
             ntfs_mft: self.daemon.ntfs_mft.unwrap_or(defaults.ntfs_mft),
             state_directory: Some(dunce::canonicalize(data_dir)?),
             index_file: None,
@@ -1778,19 +1793,49 @@ mod tests {
         let path = temp.path().join("config.toml");
         let config = FileConfig::read_or_default(&path, None, true).unwrap();
         assert_eq!(
-            config.daemon.roots,
+            config.daemon.resolved_roots().unwrap(),
             vec![crate::index_cli::default_root().unwrap()]
         );
         assert!(FileConfig::read_or_default(&path, None, false).is_err());
         assert!(FileConfig::read_or_default(&path, Some("expected"), true).is_err());
+        std::fs::write(&path, "[api]\nport = 8118\n").unwrap();
+        assert_eq!(
+            FileConfig::read(&path)
+                .unwrap()
+                .daemon
+                .resolved_roots()
+                .unwrap(),
+            vec![crate::index_cli::default_root().unwrap()]
+        );
         std::fs::write(&path, "[daemon]\nroots = []\n").unwrap();
         assert!(
             FileConfig::read_or_default(&path, None, true)
                 .unwrap()
                 .daemon
-                .roots
+                .resolved_roots()
+                .unwrap()
                 .is_empty()
         );
+        #[cfg(windows)]
+        {
+            std::fs::write(
+                &path,
+                "daemon = { roots = ['C:', 'C:\\', '\\\\?\\C:\\'] }\n",
+            )
+            .unwrap();
+            assert_eq!(
+                FileConfig::read(&path)
+                    .unwrap()
+                    .daemon
+                    .resolved_roots()
+                    .unwrap(),
+                vec![
+                    std::path::PathBuf::from(r"C:\"),
+                    std::path::PathBuf::from(r"C:\"),
+                    std::path::PathBuf::from(r"C:\"),
+                ]
+            );
+        }
         std::fs::write(&path, "[daemon\n").unwrap();
         assert!(FileConfig::read_or_default(&path, None, true).is_err());
         #[cfg(unix)]
