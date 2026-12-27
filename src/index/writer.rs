@@ -592,51 +592,67 @@ fn commit_inner<'a>(
     max_database_bytes: Option<u64>,
 ) -> InternalCommitResult {
     measured("sqlite.commit", || {
-        check_cancelled(cancelled.as_deref())?;
-        super::check_database_path_size_limit(database, max_database_bytes)?;
-        let mut connection = connect(database, true, false)?;
-        if let Some(flag) = &cancelled {
-            // SQLite's ordinary busy timeout does not invoke its progress
-            // handler. Check shutdown while waiting for a writer lock too.
-            let busy_flag = Arc::clone(flag);
-            let mut started = std::time::Instant::now();
-            connection.busy_handler(Some(move |attempt| {
-                if attempt == 0 {
-                    started = std::time::Instant::now();
-                }
-                if busy_flag.load(Ordering::Acquire)
-                    || started.elapsed() >= std::time::Duration::from_secs(5)
-                {
-                    return false;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-                !busy_flag.load(Ordering::Acquire)
-            }))?;
-        }
-        if cancelled.is_some() || activity.is_some() {
-            let flag = cancelled.clone();
-            connection.progress_handler(
-                1000,
-                Some(move || {
-                    if let Some(activity) = &activity {
-                        activity.fetch_add(1, Ordering::Relaxed);
+        queries::without_tracing(|| {
+            check_cancelled(cancelled.as_deref())?;
+            super::check_database_path_size_limit(database, max_database_bytes)?;
+            let mut connection = connect(database, true, false)?;
+            if let Some(flag) = &cancelled {
+                // SQLite's ordinary busy timeout does not invoke its progress
+                // handler. Check shutdown while waiting for a writer lock too.
+                let busy_flag = Arc::clone(flag);
+                let mut started = std::time::Instant::now();
+                connection.busy_handler(Some(move |attempt| {
+                    if attempt == 0 {
+                        started = std::time::Instant::now();
                     }
-                    flag.as_ref()
-                        .is_some_and(|flag| flag.load(Ordering::Acquire))
-                }),
+                    if busy_flag.load(Ordering::Acquire)
+                        || started.elapsed() >= std::time::Duration::from_secs(5)
+                    {
+                        return false;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    !busy_flag.load(Ordering::Acquire)
+                }))?;
+            }
+            if cancelled.is_some() || activity.is_some() {
+                let flag = cancelled.clone();
+                connection.progress_handler(
+                    1000,
+                    Some(move || {
+                        if let Some(activity) = &activity {
+                            activity.fetch_add(1, Ordering::Relaxed);
+                        }
+                        flag.as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    }),
+                )?;
+            }
+            queries::batch(
+                &connection,
+                "CommitTempStore",
+                include_str!("../../sql/commit_temp_store.sql"),
             )?;
-        }
-        queries::batch(
-            &connection,
-            "CommitTempStore",
-            include_str!("../../sql/commit_temp_store.sql"),
-        )?;
-        let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !telemetry::enabled() {
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if !telemetry::enabled() {
+                let result = commit_transaction(
+                    tx,
+                    database,
+                    updates,
+                    isolate_rejections,
+                    materialize,
+                    cancelled.as_deref(),
+                    max_database_bytes,
+                );
+                if result.is_ok() {
+                    let _ = connection.execute_batch("PRAGMA incremental_vacuum(2048);");
+                }
+                return result;
+            }
+            let mut count = 0;
             let result = commit_transaction(
                 tx,
                 database,
-                updates,
+                updates.into_iter().inspect(|_| count += 1),
                 isolate_rejections,
                 materialize,
                 cancelled.as_deref(),
@@ -645,46 +661,32 @@ fn commit_inner<'a>(
             if result.is_ok() {
                 let _ = connection.execute_batch("PRAGMA incremental_vacuum(2048);");
             }
-            return result;
-        }
-        let mut count = 0;
-        let result = commit_transaction(
-            tx,
-            database,
-            updates.into_iter().inspect(|_| count += 1),
-            isolate_rejections,
-            materialize,
-            cancelled.as_deref(),
-            max_database_bytes,
-        );
-        if result.is_ok() {
-            let _ = connection.execute_batch("PRAGMA incremental_vacuum(2048);");
-        }
-        BATCH_SIZE.record(count, &[]);
-        match &result {
-            Ok((commit, rejected)) => {
-                for rejection in rejected {
-                    record_rejection(&rejection.error);
+            BATCH_SIZE.record(count, &[]);
+            match &result {
+                Ok((commit, rejected)) => {
+                    for rejection in rejected {
+                        record_rejection(&rejection.error);
+                    }
+                    if !rejected.is_empty() {
+                        ROLLBACKS.add(
+                            rejected.len() as u64,
+                            &[KeyValue::new("rollback.scope", "savepoint")],
+                        );
+                    }
+                    if let Some(commit) = commit {
+                        COMMITS.add(1, &[]);
+                        REVISION.record(commit.revision.0, &[]);
+                    }
                 }
-                if !rejected.is_empty() {
-                    ROLLBACKS.add(
-                        rejected.len() as u64,
-                        &[KeyValue::new("rollback.scope", "savepoint")],
-                    );
-                }
-                if let Some(commit) = commit {
-                    COMMITS.add(1, &[]);
-                    REVISION.record(commit.revision.0, &[]);
+                Err(error) => {
+                    ROLLBACKS.add(1, &[KeyValue::new("rollback.scope", "transaction")]);
+                    if error.is_rejected_update() {
+                        record_rejection(error);
+                    }
                 }
             }
-            Err(error) => {
-                ROLLBACKS.add(1, &[KeyValue::new("rollback.scope", "transaction")]);
-                if error.is_rejected_update() {
-                    record_rejection(error);
-                }
-            }
-        }
-        result
+            result
+        })
     })
 }
 

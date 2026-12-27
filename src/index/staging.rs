@@ -111,53 +111,60 @@ impl DiskTree {
 
     pub(crate) fn append(&mut self, node: &Node, pending: bool) -> io::Result<()> {
         let bytes = bincode::serialize(node).map_err(io::Error::other)?;
-        AppendScanNode::builder()
-            .position(self.len as i64)
-            .pending(i64::from(pending))
-            .path(&super::storage::NativePath::new(node.path()).0)
-            .path_order(&path_order(node.path()))
-            .node(&bytes)
-            .build()
-            .execute(&self.connection)
-            .map_err(io::Error::other)?;
+        queries::without_tracing(|| {
+            AppendScanNode::builder()
+                .position(self.len as i64)
+                .pending(i64::from(pending))
+                .path(&super::storage::NativePath::new(node.path()).0)
+                .path_order(&path_order(node.path()))
+                .node(&bytes)
+                .build()
+                .execute(&self.connection)
+        })
+        .map_err(io::Error::other)?;
         self.len += 1;
         if self.len.is_multiple_of(STAGE_BATCH) {
-            queries::batch(
-                &self.connection,
-                "FlushScanStage",
-                include_str!("../../sql/flush_scan_stage.sql"),
-            )
+            queries::without_tracing(|| {
+                queries::batch(
+                    &self.connection,
+                    "FlushScanStage",
+                    include_str!("../../sql/flush_scan_stage.sql"),
+                )
+            })
             .map_err(io::Error::other)?;
         }
         Ok(())
     }
 
     pub(crate) fn get(&self, position: usize) -> io::Result<Node> {
-        let row = ReadScanNode::builder()
-            .position(position as i64)
-            .build()
-            .one(&self.connection)
-            .map_err(io::Error::other)?;
+        let row = queries::without_tracing(|| {
+            ReadScanNode::builder()
+                .position(position as i64)
+                .build()
+                .one(&self.connection)
+        })
+        .map_err(io::Error::other)?;
         bincode::deserialize(&row.node).map_err(io::Error::other)
     }
 
     pub(crate) fn find(&self, path: &Path) -> io::Result<Option<(usize, Node)>> {
-        FindScanNodeByPath::builder()
-            .path(&super::storage::NativePath::new(path).0)
-            .build()
-            .optional(&self.connection)
-            .map_err(io::Error::other)?
-            .map(|row| {
-                let position = usize::try_from(row.position).map_err(io::Error::other)?;
-                let node = bincode::deserialize(&row.node).map_err(io::Error::other)?;
-                Ok((position, node))
-            })
-            .transpose()
+        queries::without_tracing(|| {
+            FindScanNodeByPath::builder()
+                .path(&super::storage::NativePath::new(path).0)
+                .build()
+                .optional(&self.connection)
+        })
+        .map_err(io::Error::other)?
+        .map(|row| {
+            let position = usize::try_from(row.position).map_err(io::Error::other)?;
+            let node = bincode::deserialize(&row.node).map_err(io::Error::other)?;
+            Ok((position, node))
+        })
+        .transpose()
     }
 
     pub(crate) fn next_directory(&self) -> io::Result<Option<(usize, Node)>> {
-        NextScanDirectory
-            .optional(&self.connection)
+        queries::without_tracing(|| NextScanDirectory.optional(&self.connection))
             .map_err(io::Error::other)?
             .map(|row| {
                 let node = bincode::deserialize(&row.node).map_err(io::Error::other)?;
@@ -168,21 +175,25 @@ impl DiskTree {
 
     pub(crate) fn finish_directory(&self, position: usize, node: &Node) -> io::Result<()> {
         let bytes = bincode::serialize(node).map_err(io::Error::other)?;
-        StoreScannedDirectory::builder()
-            .position(position as i64)
-            .node(&bytes)
-            .build()
-            .execute(&self.connection)
-            .map_err(io::Error::other)?;
+        queries::without_tracing(|| {
+            StoreScannedDirectory::builder()
+                .position(position as i64)
+                .node(&bytes)
+                .build()
+                .execute(&self.connection)
+        })
+        .map_err(io::Error::other)?;
         Ok(())
     }
 
     pub(crate) fn rewind(&mut self, first: usize) -> io::Result<()> {
-        RewindScanNodes::builder()
-            .first(first as i64)
-            .build()
-            .execute(&self.connection)
-            .map_err(io::Error::other)?;
+        queries::without_tracing(|| {
+            RewindScanNodes::builder()
+                .first(first as i64)
+                .build()
+                .execute(&self.connection)
+        })
+        .map_err(io::Error::other)?;
         self.len = first;
         Ok(())
     }
@@ -200,12 +211,14 @@ impl DiskTree {
         let mut visited = 0;
         let mut after = -1;
         while visited < self.len {
-            let page = PageScanNodes::builder()
-                .after(after)
-                .limit(STAGE_BATCH as i64)
-                .build()
-                .map(&self.connection, Ok::<_, rusqlite::Error>)
-                .map_err(io::Error::other)?;
+            let page = queries::without_tracing(|| {
+                PageScanNodes::builder()
+                    .after(after)
+                    .limit(STAGE_BATCH as i64)
+                    .build()
+                    .map(&self.connection, Ok::<_, rusqlite::Error>)
+            })
+            .map_err(io::Error::other)?;
             if page.is_empty() {
                 return Err(io::Error::other("incomplete index scan staging data").into());
             }
@@ -225,12 +238,14 @@ impl DiskTree {
         let mut visited = 0;
         let mut after = Vec::new();
         while visited < self.len {
-            let page = PageScanNodesByPath::builder()
-                .after(&after)
-                .limit(STAGE_BATCH as i64)
-                .build()
-                .map(&self.connection, Ok::<_, rusqlite::Error>)
-                .map_err(io::Error::other)?;
+            let page = queries::without_tracing(|| {
+                PageScanNodesByPath::builder()
+                    .after(&after)
+                    .limit(STAGE_BATCH as i64)
+                    .build()
+                    .map(&self.connection, Ok::<_, rusqlite::Error>)
+            })
+            .map_err(io::Error::other)?;
             if page.is_empty() {
                 return Err(io::Error::other("incomplete index scan path index").into());
             }

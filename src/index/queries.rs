@@ -2,15 +2,24 @@ use gotel::{Query, SqlTracer, process, sequel::Dialect};
 use rusqlite::{Connection, OptionalExtension, Row, Statement, ToSql};
 use std::{ops::ControlFlow, sync::OnceLock};
 
-use crate::telemetry::Context;
+use crate::telemetry::{self, Context};
 
 static TRACER: OnceLock<SqlTracer> = OnceLock::new();
+
+/// Suppresses per-query SQL spans on the current thread for bulk loops
+/// (e.g. scan/MFT staging and index commits) while keeping outer operation spans.
+pub(super) fn without_tracing<T>(run: impl FnOnce() -> T) -> T {
+    telemetry::without_tracing(run)
+}
 
 fn traced<T, E>(
     name: &'static str,
     sql: &'static str,
     run: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
+    if telemetry::tracing_suppressed() {
+        return run();
+    }
     if let Some(app) = process::application() {
         if TRACER.get().is_none()
             && let Ok(tracer) = app.application_database(Dialect::Sqlite, "index")
@@ -43,6 +52,9 @@ pub(super) fn batch(
     name: &'static str,
     sql: &'static str,
 ) -> rusqlite::Result<()> {
+    if telemetry::tracing_suppressed() {
+        return connection.execute_batch(sql);
+    }
     if let Some(traced) = crate::telemetry::sqlite(connection) {
         traced.execute_batch(&Context::current(), name, sql)
     } else {

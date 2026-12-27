@@ -2537,18 +2537,25 @@ fn apply_events(
     watches: &mut [RootWatch],
     shared: &Shared,
 ) {
+    static SAMPLE: AtomicU64 = AtomicU64::new(0);
     // Keep making progress toward a scan during a sustained event burst.
     let mut batch = events.try_iter().take(256).peekable();
-    let read = if cfg!(windows) && batch.peek().is_some() {
-        index.read().ok()
-    } else {
-        None
-    };
-    let mut total = 0;
-    for (id, event) in batch {
-        total += 1;
-        watches[id].record(event, shared, read.as_ref());
+    if batch.peek().is_none() {
+        return;
     }
+    let total = telemetry::sample_tracing(&SAMPLE, 20, || {
+        let read = if cfg!(windows) {
+            index.read().ok()
+        } else {
+            None
+        };
+        let mut total = 0;
+        for (id, event) in batch {
+            total += 1;
+            watches[id].record(event, shared, read.as_ref());
+        }
+        total
+    });
     if total > 0 {
         WATCHED.add(total, &[]);
     }

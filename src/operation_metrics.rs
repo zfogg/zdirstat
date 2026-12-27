@@ -99,5 +99,8 @@ pub(crate) fn measured_as<T, E>(
     run: impl FnOnce() -> Result<T, E>,
     outcome: impl FnOnce(&Result<T, E>) -> Outcome,
 ) -> Result<T, E> {
+    if crate::telemetry::tracing_suppressed() {
+        return run();
+    }
     INSTRUMENTATION.measure(name, run, outcome)
 }

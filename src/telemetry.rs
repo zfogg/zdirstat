@@ -1,6 +1,11 @@
 //! zdirstat telemetry policy and public instrumentation facade.
 
-use std::{borrow::Borrow, time::Duration};
+use std::{
+    borrow::Borrow,
+    cell::Cell,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use gotel::{
     ApplicationConfig, DeliveryConfig,
@@ -28,6 +33,39 @@ const HTTP_LOCAL: &str = "http://127.0.0.1:29462";
 const GRPC_LOCAL: &str = "http://127.0.0.1:29463";
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(2500);
+
+thread_local! {
+    static SUPPRESS_TRACING: Cell<u32> = const { Cell::new(0) };
+}
+
+pub(crate) fn tracing_suppressed() -> bool {
+    SUPPRESS_TRACING.with(|depth| depth.get() > 0)
+}
+
+/// Suppresses per-operation and per-query trace spans on the current thread
+/// while keeping outer spans and explicit metrics intact.
+pub(crate) fn without_tracing<T>(run: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SUPPRESS_TRACING.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        }
+    }
+    SUPPRESS_TRACING.with(|depth| depth.set(depth.get() + 1));
+    let _guard = Guard;
+    run()
+}
+
+/// Traces 1 in `every` calls on high-frequency indexing-service polling loops
+/// and suppresses spans on the remaining calls without mutating process env.
+pub(crate) fn sample_tracing<T>(counter: &AtomicU64, every: u64, run: impl FnOnce() -> T) -> T {
+    let count = counter.fetch_add(1, Ordering::Relaxed);
+    if every <= 1 || count.is_multiple_of(every) {
+        run()
+    } else {
+        without_tracing(run)
+    }
+}
 
 // OTLP defaults to HTTP. If a protocol override is present, retain both
 // probes because signals can select their transports independently.
@@ -187,5 +225,37 @@ mod collector_defaults_tests {
             let environment = Environment::from_process([(key.into(), "grpc".into())]);
             assert_eq!(collector_defaults(&environment), &[HTTP_LOCAL, GRPC_LOCAL]);
         }
+    }
+
+    #[test]
+    fn without_tracing_nests_and_recovers_after_panic() {
+        assert!(!tracing_suppressed());
+        without_tracing(|| {
+            assert!(tracing_suppressed());
+            let _ = std::panic::catch_unwind(|| {
+                without_tracing(|| {
+                    assert!(tracing_suppressed());
+                    panic!("unwind inside without_tracing");
+                });
+            });
+            assert!(tracing_suppressed());
+        });
+        assert!(!tracing_suppressed());
+    }
+
+    #[test]
+    fn sample_tracing_traces_one_in_every_n_calls() {
+        let counter = AtomicU64::new(0);
+        let mut traced = 0;
+        for _ in 0..40 {
+            sample_tracing(&counter, 20, || {
+                if !tracing_suppressed() {
+                    traced += 1;
+                }
+            });
+        }
+        assert_eq!(traced, 2);
+        assert!(!tracing_suppressed());
+        sample_tracing(&counter, 1, || assert!(!tracing_suppressed()));
     }
 }

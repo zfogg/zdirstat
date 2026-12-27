@@ -110,22 +110,26 @@ impl MftStage {
     ) -> io::Result<()> {
         let number = i64::try_from(number).map_err(io::Error::other)?;
         let data = bincode::serialize(observation).map_err(io::Error::other)?;
-        MftInsertRecord::builder()
-            .number(number)
-            .reference(reference as i64)
-            .directory(i64::from(directory))
-            .reparse(i64::from(reparse))
-            .observation(&data)
-            .build()
-            .execute(&self.connection)
-            .map_err(io::Error::other)?;
+        queries::without_tracing(|| {
+            MftInsertRecord::builder()
+                .number(number)
+                .reference(reference as i64)
+                .directory(i64::from(directory))
+                .reparse(i64::from(reparse))
+                .observation(&data)
+                .build()
+                .execute(&self.connection)
+        })
+        .map_err(io::Error::other)?;
         self.records += 1;
         if self.records.is_multiple_of(1024) {
-            queries::batch(
-                &self.connection,
-                "FlushMftStage",
-                include_str!("../../sql/flush_scan_stage.sql"),
-            )
+            queries::without_tracing(|| {
+                queries::batch(
+                    &self.connection,
+                    "FlushMftStage",
+                    include_str!("../../sql/flush_scan_stage.sql"),
+                )
+            })
             .map_err(io::Error::other)?;
         }
         Ok(())
@@ -133,62 +137,70 @@ impl MftStage {
 
     pub fn insert_link(&self, parent: u64, record: u64, name: &[u16]) -> io::Result<()> {
         let data = bincode::serialize(name).map_err(io::Error::other)?;
-        MftInsertLink::builder()
-            .parent(parent as i64)
-            .record(i64::try_from(record).map_err(io::Error::other)?)
-            .name(&data)
-            .build()
-            .execute(&self.connection)
-            .map_err(io::Error::other)?;
+        queries::without_tracing(|| {
+            MftInsertLink::builder()
+                .parent(parent as i64)
+                .record(i64::try_from(record).map_err(io::Error::other)?)
+                .name(&data)
+                .build()
+                .execute(&self.connection)
+                .map_err(io::Error::other)
+        })?;
         Ok(())
     }
 
     pub fn insert_expected_link(&self, parent: u64, record: u64, name: &[u16]) -> io::Result<()> {
         let data = bincode::serialize(name).map_err(io::Error::other)?;
-        MftInsertExpectedLink::builder()
-            .parent(parent as i64)
-            .record(i64::try_from(record).map_err(io::Error::other)?)
-            .name(&data)
-            .build()
-            .execute(&self.connection)
-            .map_err(io::Error::other)?;
+        queries::without_tracing(|| {
+            MftInsertExpectedLink::builder()
+                .parent(parent as i64)
+                .record(i64::try_from(record).map_err(io::Error::other)?)
+                .name(&data)
+                .build()
+                .execute(&self.connection)
+                .map_err(io::Error::other)
+        })?;
         Ok(())
     }
 
     pub fn has_missing_expected_link(&self) -> io::Result<bool> {
-        Ok(MftFindMissingExpectedLink
-            .optional(&self.connection)
-            .map_err(io::Error::other)?
-            .map(|row| row.record)
-            .is_some())
+        Ok(
+            queries::without_tracing(|| MftFindMissingExpectedLink.optional(&self.connection))
+                .map_err(io::Error::other)?
+                .map(|row| row.record)
+                .is_some(),
+        )
     }
 
     pub fn has_record(&self, number: i64) -> io::Result<bool> {
-        Ok(MftHasRecord::builder()
-            .number(number)
-            .build()
-            .optional(&self.connection)
-            .map_err(io::Error::other)?
-            .map(|row| row.number)
-            .is_some())
+        Ok(queries::without_tracing(|| {
+            MftHasRecord::builder()
+                .number(number)
+                .build()
+                .optional(&self.connection)
+        })
+        .map_err(io::Error::other)?
+        .map(|row| row.number)
+        .is_some())
     }
 
     pub fn record(&self, number: i64) -> io::Result<Option<Record>> {
-        MftGetRecord::builder()
-            .number(number)
-            .build()
-            .optional(&self.connection)
-            .map_err(io::Error::other)?
-            .map(|row| {
-                Ok(Record {
-                    reference: row.reference as u64,
-                    directory: row.directory != 0,
-                    reparse: row.reparse != 0,
-                    observation: bincode::deserialize(&row.observation)
-                        .map_err(io::Error::other)?,
-                })
+        queries::without_tracing(|| {
+            MftGetRecord::builder()
+                .number(number)
+                .build()
+                .optional(&self.connection)
+        })
+        .map_err(io::Error::other)?
+        .map(|row| {
+            Ok(Record {
+                reference: row.reference as u64,
+                directory: row.directory != 0,
+                reparse: row.reparse != 0,
+                observation: bincode::deserialize(&row.observation).map_err(io::Error::other)?,
             })
-            .transpose()
+        })
+        .transpose()
     }
 
     pub fn has_path(&self, path: &Path) -> io::Result<bool> {
@@ -212,14 +224,16 @@ impl MftStage {
     ) -> io::Result<i64> {
         let position = self.paths;
         let native = NativePath::new(path);
-        MftInsertPath::builder()
-            .position(position)
-            .record(record)
-            .path(&native.0)
-            .parent(parent)
-            .build()
-            .execute(&self.connection)
-            .map_err(io::Error::other)?;
+        queries::without_tracing(|| {
+            MftInsertPath::builder()
+                .position(position)
+                .record(record)
+                .path(&native.0)
+                .parent(parent)
+                .build()
+                .execute(&self.connection)
+        })
+        .map_err(io::Error::other)?;
         self.paths = self
             .paths
             .checked_add(1)
@@ -242,26 +256,29 @@ impl MftStage {
     }
 
     pub fn next_path(&self) -> io::Result<Option<QueuedPath>> {
-        MftNextPath
-            .optional(&self.connection)
+        queries::without_tracing(|| MftNextPath.optional(&self.connection))
             .map_err(io::Error::other)?
             .map(|row| Self::decode_path(row.position, row.record, row.path, row.parent))
             .transpose()
     }
     pub fn finish_path(&self, position: i64) -> io::Result<()> {
-        MftFinishPath::builder()
-            .position(position)
-            .build()
-            .execute(&self.connection)
-            .map_err(io::Error::other)?;
+        queries::without_tracing(|| {
+            MftFinishPath::builder()
+                .position(position)
+                .build()
+                .execute(&self.connection)
+        })
+        .map_err(io::Error::other)?;
         Ok(())
     }
     pub fn visit_directory(&self, reference: u64) -> io::Result<()> {
-        MftVisitDirectory::builder()
-            .reference(reference as i64)
-            .build()
-            .execute(&self.connection)
-            .map_err(|_| io::Error::other("NTFS directory cycle or alias"))?;
+        queries::without_tracing(|| {
+            MftVisitDirectory::builder()
+                .reference(reference as i64)
+                .build()
+                .execute(&self.connection)
+        })
+        .map_err(|_| io::Error::other("NTFS directory cycle or alias"))?;
         Ok(())
     }
     pub fn links(
@@ -270,27 +287,31 @@ impl MftStage {
         after_record: i64,
         after_name: &[u8],
     ) -> io::Result<Vec<(i64, Vec<u8>)>> {
-        MftPageLinks::builder()
-            .parent(parent as i64)
-            .after_record(after_record)
-            .after_name(after_name)
-            .limit(PAGE)
-            .build()
-            .map(&self.connection, |row| {
-                Ok::<_, rusqlite::Error>((row.record, row.name))
-            })
-            .map_err(io::Error::other)
+        queries::without_tracing(|| {
+            MftPageLinks::builder()
+                .parent(parent as i64)
+                .after_record(after_record)
+                .after_name(after_name)
+                .limit(PAGE)
+                .build()
+                .map(&self.connection, |row| {
+                    Ok::<_, rusqlite::Error>((row.record, row.name))
+                })
+        })
+        .map_err(io::Error::other)
     }
     pub fn paths(&self, after: i64) -> io::Result<Vec<QueuedPath>> {
-        MftPagePaths::builder()
-            .after(after)
-            .limit(PAGE)
-            .build()
-            .map(&self.connection, Ok::<_, rusqlite::Error>)
-            .map_err(io::Error::other)?
-            .into_iter()
-            .map(|row| Self::decode_path(row.position, row.record, row.path, row.parent))
-            .collect()
+        queries::without_tracing(|| {
+            MftPagePaths::builder()
+                .after(after)
+                .limit(PAGE)
+                .build()
+                .map(&self.connection, Ok::<_, rusqlite::Error>)
+        })
+        .map_err(io::Error::other)?
+        .into_iter()
+        .map(|row| Self::decode_path(row.position, row.record, row.path, row.parent))
+        .collect()
     }
 }
 

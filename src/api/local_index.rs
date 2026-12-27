@@ -102,11 +102,14 @@ impl LocalIndex {
         let worker = thread::Builder::new()
             .name("zdirstat-local-index-follow".into())
             .spawn(move || {
+                static SAMPLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 while !cancelled.load(Ordering::Acquire) {
-                    let watermark = match worker_index.read() {
-                        Ok(read) => read.watermark(),
-                        Err(_) => break,
-                    };
+                    let watermark =
+                        match crate::telemetry::sample_tracing(&SAMPLE, 20, || worker_index.read())
+                        {
+                            Ok(read) => read.watermark(),
+                            Err(_) => break,
+                        };
                     if watermark.0 < cursor.0 {
                         break;
                     }
