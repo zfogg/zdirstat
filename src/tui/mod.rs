@@ -14,6 +14,8 @@ pub use direct_map::{
     layout_direct_fresh_with_preview,
 };
 mod direct_totals;
+mod direct_tree;
+pub use direct_tree::build_direct_mft_tree;
 mod file_editor;
 mod file_target;
 pub mod input;
