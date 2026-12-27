@@ -555,7 +555,9 @@ pub fn build_tree<S: TreeDirectorySource>(
         || (options.summarize && options.limit == 0)
         || root.kind != EntryKind::Directory
     {
-        let child_count = if root.kind == EntryKind::Directory {
+        let child_count = if root.kind == EntryKind::Directory
+            && root.coverage != crate::snapshot::Coverage::Unobserved
+        {
             Some(source.child_count(root.id, selection_sort, effective)?)
         } else {
             None
@@ -587,7 +589,7 @@ pub fn build_tree<S: TreeDirectorySource>(
     let mut selected_children: HashMap<EntryId, Vec<(Entry, PathBuf)>> = HashMap::new();
     let mut selected_count = 0usize;
 
-    if options.summarize {
+    if options.summarize && options.limit < usize::MAX {
         let mut frontier: BTreeSet<BestFirstCandidate> = BTreeSet::new();
 
         let root_page = source.children(
@@ -717,7 +719,10 @@ pub fn build_tree<S: TreeDirectorySource>(
                 let entry = *entry;
                 let child_count = (entry.kind == EntryKind::Directory)
                     .then(|| total_children.get(&entry.id).copied())
-                    .flatten();
+                    .flatten()
+                    .filter(|&count| {
+                        count > 0 || entry.coverage != crate::snapshot::Coverage::Unobserved
+                    });
                 let mut children = selected_children.remove(&entry.id).unwrap_or_default();
                 children.sort_unstable_by(|left, right| {
                     options.sort.compare_entries(&left.0, &right.0, effective)
@@ -729,6 +734,7 @@ pub fn build_tree<S: TreeDirectorySource>(
                     .unwrap_or(0)
                     .saturating_sub(shown as u64);
                 let emit_more = options.summarize
+                    && options.limit < usize::MAX
                     && omitted > 0
                     && (shown > 0 || (entry.id == root_id && options.max_depth > 0));
                 let expanded = shown > 0 || emit_more;

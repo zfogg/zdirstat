@@ -37,10 +37,9 @@ All presentation, scan, TUI, and `tree` flags follow the same precedence (`CLI f
 | `readOnly`          | `ZDIRSTAT_READ_ONLY`          | boolean (`--read-only`)                                                                                   | `false`       |
 | `fps`               | `ZDIRSTAT_FPS`                | integer `1..=65535` (`--fps`)                                                                             | `20`          |
 | `vimBindings`       | `ZDIRSTAT_VIM_KEYS`           | boolean (`--vim-bindings`)                                                                                | `false`       |
-| `tree.depth`        | `ZDIRSTAT_TREE_DEPTH`         | integer `1..=64` (`--depth`)                                                                              | unset         |
-| `tree.displayDepth` | `ZDIRSTAT_TREE_DISPLAY_DEPTH` | integer `0..=64` (`--display-depth`)                                                                      | `4`           |
+| `tree.depth`        | `ZDIRSTAT_TREE_DEPTH`         | integer `1..=64` or `"infinity"` (`--depth`, recursion limit)                                             | `"infinity"`  |
+| `tree.displayDepth` | `ZDIRSTAT_TREE_DISPLAY_DEPTH` | integer `0..=64` or `"infinity"` (`--display-depth`, rendered levels)                                     | `4`           |
 | `tree.summarize`    | `ZDIRSTAT_TREE_SUMMARIZE`     | boolean (`--summarize`)                                                                                   | `false`       |
-| `tree.limit`        | `ZDIRSTAT_TREE_LIMIT`         | integer `1..=10000` (`--limit`)                                                                           | `20`          |
 | `tree.sort`         | `ZDIRSTAT_TREE_SORT`          | `"size"`, `"size-asc"`, `"name"`, `"modified"`, `"modified-asc"`, `"created"`, `"created-asc"` (`--sort`) | `"size-asc"`  |
 | `tree.bars`         | `ZDIRSTAT_TREE_BARS`          | boolean (`--no-bars`)                                                                                     | `true`        |
 

@@ -792,6 +792,26 @@ impl NativeSnapshotProvider {
         .map(|tree| tree.snapshot)
     }
 
+    /// Scan `root` while stopping directory recursion once `max_depth` levels
+    /// below `root` have been reached (`None` recurses to unlimited depth).
+    pub fn scan_with_max_depth(
+        &self,
+        root: &Path,
+        max_depth: Option<usize>,
+        on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
+    ) -> io::Result<Snapshot> {
+        self.scan_impl(
+            root,
+            PriorSnapshot::Ready(None),
+            &[],
+            MAX_WORKERS,
+            None,
+            max_depth,
+            on_event,
+        )
+        .map(|tree| tree.snapshot)
+    }
+
     pub(crate) fn scan_with_ancestors(
         &self,
         root: &Path,
@@ -808,6 +828,7 @@ impl NativeSnapshotProvider {
                 ancestors,
                 worker_limit,
                 staging_directory,
+                None,
                 on_event,
             );
         }
@@ -828,6 +849,7 @@ impl NativeSnapshotProvider {
             ancestors,
             worker_limit,
             staging_directory,
+            None,
             |event| {
                 match &event {
                     ScanEvent::Observed(observation) => {
@@ -866,6 +888,7 @@ impl NativeSnapshotProvider {
         result
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_impl(
         &self,
         root: &Path,
@@ -873,6 +896,7 @@ impl NativeSnapshotProvider {
         ancestors: &[Entry],
         worker_limit: usize,
         staging_directory: Option<&Path>,
+        max_depth: Option<usize>,
         mut on_event: impl FnMut(ScanEvent<'_>) -> ControlFlow<()>,
     ) -> io::Result<ScanTree> {
         let started_at = SystemTime::now();
@@ -889,6 +913,7 @@ impl NativeSnapshotProvider {
         }
         let mut scan = Scan::new(&mut on_event);
         scan.enclosing = ancestors;
+        scan.max_depth = max_depth;
         scan.stage = staging_directory.map(DiskTree::new).transpose()?;
         scan.emit(ScanEvent::Started(&root));
         let mut root_error = None;
@@ -1023,6 +1048,7 @@ pub fn check_directory_access(path: &Path) -> io::Result<()> {
 struct Scan<'a, F> {
     on_event: &'a mut F,
     enclosing: &'a [Entry],
+    max_depth: Option<usize>,
     cancelled: bool,
     nodes: Vec<Node>,
     stage: Option<DiskTree>,
@@ -1037,6 +1063,7 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         Self {
             on_event,
             enclosing: &[],
+            max_depth: None,
             cancelled: false,
             nodes: Vec::new(),
             stage: None,
@@ -1045,6 +1072,18 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
             issues: Vec::new(),
             failed_paths: HashSet::new(),
         }
+    }
+
+    fn node_depth(&self, mut parent: Option<usize>) -> io::Result<usize> {
+        let mut depth = 0usize;
+        while let Some(index) = parent {
+            depth = depth.saturating_add(1);
+            parent = match &self.stage {
+                Some(stage) => stage.get(index)?.parent,
+                None => self.nodes[index].parent,
+            };
+        }
+        Ok(depth)
     }
 
     fn emit(&mut self, event: ScanEvent<'_>) {
@@ -1087,23 +1126,41 @@ impl<'a, F: FnMut(ScanEvent<'_>) -> ControlFlow<()>> Scan<'a, F> {
         let mut pending = false;
         if entry.kind == EntryKind::Directory {
             entry.coverage = Coverage::Unobserved;
-            let reason = match self.directory_boundary(parent, entry.object) {
-                Ok(reason) => reason,
-                Err(error) => {
-                    self.stage_error = Some(error);
-                    self.cancelled = true;
-                    return;
-                }
+            let depth_capped = match self.max_depth {
+                Some(limit) => match self.node_depth(parent) {
+                    Ok(depth) => depth >= limit,
+                    Err(error) => {
+                        self.stage_error = Some(error);
+                        self.cancelled = true;
+                        return;
+                    }
+                },
+                None => false,
             };
-            if let Some(reason) = reason {
-                self.issue(&entry.path, &io::Error::other(reason));
+            if depth_capped {
                 self.emit(ScanEvent::DirectoryFinished {
                     path: &entry.path,
                     coverage: Coverage::Unobserved,
                 });
             } else {
-                retain_missing = true;
-                pending = true;
+                let reason = match self.directory_boundary(parent, entry.object) {
+                    Ok(reason) => reason,
+                    Err(error) => {
+                        self.stage_error = Some(error);
+                        self.cancelled = true;
+                        return;
+                    }
+                };
+                if let Some(reason) = reason {
+                    self.issue(&entry.path, &io::Error::other(reason));
+                    self.emit(ScanEvent::DirectoryFinished {
+                        path: &entry.path,
+                        coverage: Coverage::Unobserved,
+                    });
+                } else {
+                    retain_missing = true;
+                    pending = true;
+                }
             }
         }
         let node = Node {

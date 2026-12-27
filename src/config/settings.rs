@@ -156,6 +156,93 @@ impl IconPreference {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TreeDepth {
+    #[default]
+    Infinity,
+    Levels(usize),
+}
+
+impl TreeDepth {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("infinity") || trimmed.eq_ignore_ascii_case("inf") {
+            Some(Self::Infinity)
+        } else {
+            parse_ranged_usize(trimmed, 1, 64).map(Self::Levels)
+        }
+    }
+
+    pub fn as_option(self) -> Option<usize> {
+        match self {
+            Self::Infinity => None,
+            Self::Levels(levels) => Some(levels),
+        }
+    }
+
+    pub fn to_toml_value(self) -> Value {
+        match self {
+            Self::Infinity => Value::from("infinity"),
+            Self::Levels(levels) => Value::from(levels as i64),
+        }
+    }
+}
+
+impl std::fmt::Display for TreeDepth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Infinity => f.write_str("infinity"),
+            Self::Levels(levels) => write!(f, "{levels}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DisplayDepth {
+    Infinity,
+    Levels(usize),
+}
+
+impl Default for DisplayDepth {
+    fn default() -> Self {
+        Self::Levels(4)
+    }
+}
+
+impl DisplayDepth {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("infinity") || trimmed.eq_ignore_ascii_case("inf") {
+            Some(Self::Infinity)
+        } else {
+            parse_ranged_usize(trimmed, 0, 64).map(Self::Levels)
+        }
+    }
+
+    pub fn as_usize(self) -> usize {
+        match self {
+            Self::Infinity => usize::MAX,
+            Self::Levels(levels) => levels,
+        }
+    }
+
+    pub fn to_toml_value(self) -> Value {
+        match self {
+            Self::Infinity => Value::from("infinity"),
+            Self::Levels(levels) => Value::from(levels as i64),
+        }
+    }
+}
+
+impl std::fmt::Display for DisplayDepth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Infinity => f.write_str("infinity"),
+            Self::Levels(levels) => write!(f, "{levels}"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AppSettings {
     pub output: OutputFormat,
@@ -169,10 +256,9 @@ pub struct AppSettings {
     pub mouse: bool,
     pub read_only: bool,
     pub fps: NonZeroU16,
-    pub tree_depth: Option<usize>,
-    pub tree_display_depth: usize,
+    pub tree_depth: TreeDepth,
+    pub tree_display_depth: DisplayDepth,
     pub tree_summarize: bool,
-    pub tree_limit: usize,
     pub tree_sort: TreeSort,
     pub tree_bars: bool,
 }
@@ -191,10 +277,9 @@ impl Default for AppSettings {
             mouse: true,
             read_only: false,
             fps: NonZeroU16::new(20).expect("20 is non-zero"),
-            tree_depth: None,
-            tree_display_depth: 4,
+            tree_depth: TreeDepth::Infinity,
+            tree_display_depth: DisplayDepth::default(),
             tree_summarize: false,
-            tree_limit: 20,
             tree_sort: TreeSort::SizeAscending,
             tree_bars: true,
         }
@@ -215,7 +300,6 @@ pub(super) const ENV_FPS: &str = "ZDIRSTAT_FPS";
 pub(super) const ENV_TREE_DEPTH: &str = "ZDIRSTAT_TREE_DEPTH";
 pub(super) const ENV_TREE_DISPLAY_DEPTH: &str = "ZDIRSTAT_TREE_DISPLAY_DEPTH";
 pub(super) const ENV_TREE_SUMMARIZE: &str = "ZDIRSTAT_TREE_SUMMARIZE";
-pub(super) const ENV_TREE_LIMIT: &str = "ZDIRSTAT_TREE_LIMIT";
 pub(super) const ENV_TREE_SORT: &str = "ZDIRSTAT_TREE_SORT";
 pub(super) const ENV_TREE_BARS: &str = "ZDIRSTAT_TREE_BARS";
 
@@ -381,6 +465,38 @@ fn validate_bool(doc: &DocumentMut, path: &[&str]) -> Result<(), Error> {
         .map(|_| ())
 }
 
+fn validate_int_or_infinity(
+    doc: &DocumentMut,
+    path: &[&str],
+    min: i64,
+    max: i64,
+) -> Result<(), Error> {
+    let Some(item) = item_at(doc.as_table(), path) else {
+        return Ok(());
+    };
+    let key = key_path(path);
+    if let Some(value) = item.as_integer() {
+        if !(min..=max).contains(&value) {
+            return Err(Error::message(format!(
+                "{key} must be an integer between {min} and {max} or \"infinity\""
+            )));
+        }
+        return Ok(());
+    }
+    if let Some(value) = item.as_str() {
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("infinity") || trimmed.eq_ignore_ascii_case("inf") {
+            return Ok(());
+        }
+        return Err(Error::message(format!(
+            "{key} must be an integer between {min} and {max} or \"infinity\""
+        )));
+    }
+    Err(Error::message(format!(
+        "{key} must be a TOML integer ({min}..={max}) or \"infinity\""
+    )))
+}
+
 fn validate_int_range(doc: &DocumentMut, path: &[&str], min: i64, max: i64) -> Result<(), Error> {
     let Some(item) = item_at(doc.as_table(), path) else {
         return Ok(());
@@ -435,10 +551,9 @@ pub(super) fn validate_document(doc: &DocumentMut) -> Result<(), Error> {
     validate_bool(doc, &["mouse"])?;
     validate_bool(doc, &["readOnly"])?;
     validate_int_range(doc, &["fps"], 1, i64::from(u16::MAX))?;
-    validate_int_range(doc, &["tree", "depth"], 1, 64)?;
-    validate_int_range(doc, &["tree", "displayDepth"], 0, 64)?;
+    validate_int_or_infinity(doc, &["tree", "depth"], 1, 64)?;
+    validate_int_or_infinity(doc, &["tree", "displayDepth"], 0, 64)?;
     validate_bool(doc, &["tree", "summarize"])?;
-    validate_int_range(doc, &["tree", "limit"], 1, 10_000)?;
     validate_string(
         doc,
         &["tree", "sort"],
@@ -515,6 +630,35 @@ fn layer_bool(layers: &[(super::Scope, ConfigFile)], path: &[&str]) -> Option<bo
         .iter()
         .rev()
         .find_map(|(_, file)| item_at(file.document.as_table(), path)?.as_bool())
+}
+
+fn layer_tree_depth(layers: &[(super::Scope, ConfigFile)], path: &[&str]) -> Option<TreeDepth> {
+    layers.iter().rev().find_map(|(_, file)| {
+        let item = item_at(file.document.as_table(), path)?;
+        if let Some(v) = item.as_integer() {
+            return usize::try_from(v)
+                .ok()
+                .filter(|&n| (1..=64).contains(&n))
+                .map(TreeDepth::Levels);
+        }
+        item.as_str().and_then(TreeDepth::parse)
+    })
+}
+
+fn layer_display_depth(
+    layers: &[(super::Scope, ConfigFile)],
+    path: &[&str],
+) -> Option<DisplayDepth> {
+    layers.iter().rev().find_map(|(_, file)| {
+        let item = item_at(file.document.as_table(), path)?;
+        if let Some(v) = item.as_integer() {
+            return usize::try_from(v)
+                .ok()
+                .filter(|&n| n <= 64)
+                .map(DisplayDepth::Levels);
+        }
+        item.as_str().and_then(DisplayDepth::parse)
+    })
 }
 
 fn layer_int(layers: &[(super::Scope, ConfigFile)], path: &[&str]) -> Option<i64> {
@@ -598,30 +742,28 @@ pub(super) fn resolve_all(
                 .and_then(NonZeroU16::new)
         })
         .unwrap_or(defaults.fps);
-    let tree_depth = env_string(env, ENV_TREE_DEPTH, "an integer between 1 and 64", |s| {
-        parse_ranged_usize(s, 1, 64)
-    })?
+    let tree_depth = env_string(
+        env,
+        ENV_TREE_DEPTH,
+        "an integer between 1 and 64 or infinity",
+        TreeDepth::parse,
+    )?
     .map(|(v, _)| v)
-    .or_else(|| layer_int(layers, &["tree", "depth"]).and_then(|v| usize::try_from(v).ok()));
+    .or_else(|| layer_tree_depth(layers, &["tree", "depth"]))
+    .unwrap_or(defaults.tree_depth);
     let tree_display_depth = env_string(
         env,
         ENV_TREE_DISPLAY_DEPTH,
-        "an integer between 0 and 64",
-        |s| parse_ranged_usize(s, 0, 64),
+        "an integer between 0 and 64 or infinity",
+        DisplayDepth::parse,
     )?
     .map(|(v, _)| v)
-    .or_else(|| layer_int(layers, &["tree", "displayDepth"]).and_then(|v| usize::try_from(v).ok()))
+    .or_else(|| layer_display_depth(layers, &["tree", "displayDepth"]))
     .unwrap_or(defaults.tree_display_depth);
     let tree_summarize = env_bool(env, ENV_TREE_SUMMARIZE)?
         .map(|(v, _)| v)
         .or_else(|| layer_bool(layers, &["tree", "summarize"]))
         .unwrap_or(defaults.tree_summarize);
-    let tree_limit = env_string(env, ENV_TREE_LIMIT, "an integer between 1 and 10000", |s| {
-        parse_ranged_usize(s, 1, 10_000)
-    })?
-    .map(|(v, _)| v)
-    .or_else(|| layer_int(layers, &["tree", "limit"]).and_then(|v| usize::try_from(v).ok()))
-    .unwrap_or(defaults.tree_limit);
     let tree_sort = env_string(
         env,
         ENV_TREE_SORT,
@@ -651,7 +793,6 @@ pub(super) fn resolve_all(
         tree_depth,
         tree_display_depth,
         tree_summarize,
-        tree_limit,
         tree_sort,
         tree_bars,
     })
@@ -784,15 +925,16 @@ pub(super) fn env_overlays(env: &Environment) -> Result<Vec<(KeyPath, Located)>,
             },
         ));
     }
-    if let Some((v, origin)) =
-        env_string(env, ENV_TREE_DEPTH, "an integer between 1 and 64", |s| {
-            parse_ranged_usize(s, 1, 64)
-        })?
-    {
+    if let Some((v, origin)) = env_string(
+        env,
+        ENV_TREE_DEPTH,
+        "an integer between 1 and 64 or infinity",
+        TreeDepth::parse,
+    )? {
         out.push((
             key_path(&["tree", "depth"]),
             Located {
-                value: Value::from(v as i64),
+                value: v.to_toml_value(),
                 origin,
             },
         ));
@@ -800,13 +942,13 @@ pub(super) fn env_overlays(env: &Environment) -> Result<Vec<(KeyPath, Located)>,
     if let Some((v, origin)) = env_string(
         env,
         ENV_TREE_DISPLAY_DEPTH,
-        "an integer between 0 and 64",
-        |s| parse_ranged_usize(s, 0, 64),
+        "an integer between 0 and 64 or infinity",
+        DisplayDepth::parse,
     )? {
         out.push((
             key_path(&["tree", "displayDepth"]),
             Located {
-                value: Value::from(v as i64),
+                value: v.to_toml_value(),
                 origin,
             },
         ));
@@ -816,19 +958,6 @@ pub(super) fn env_overlays(env: &Environment) -> Result<Vec<(KeyPath, Located)>,
             key_path(&["tree", "summarize"]),
             Located {
                 value: Value::from(v),
-                origin,
-            },
-        ));
-    }
-    if let Some((v, origin)) =
-        env_string(env, ENV_TREE_LIMIT, "an integer between 1 and 10000", |s| {
-            parse_ranged_usize(s, 1, 10_000)
-        })?
-    {
-        out.push((
-            key_path(&["tree", "limit"]),
-            Located {
-                value: Value::from(v as i64),
                 origin,
             },
         ));
@@ -878,9 +1007,9 @@ pub(super) fn default_located(key: &KeyPath) -> Option<Located> {
             _ => return None,
         },
         [first, second] if first == "tree" => match second.as_str() {
-            "displayDepth" => Value::from(defaults.tree_display_depth as i64),
+            "depth" => defaults.tree_depth.to_toml_value(),
+            "displayDepth" => defaults.tree_display_depth.to_toml_value(),
             "summarize" => Value::from(defaults.tree_summarize),
-            "limit" => Value::from(defaults.tree_limit as i64),
             "sort" => Value::from(tree_sort_str(defaults.tree_sort)),
             "bars" => Value::from(defaults.tree_bars),
             _ => return None,

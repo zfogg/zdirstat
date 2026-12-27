@@ -388,12 +388,14 @@ fn build_header_spans(
     let metric = metric_label(tree.requested_metric, tree.effective_metric);
     let sort = sort_label(tree.sort);
 
+    let depth_text = if tree.max_depth == usize::MAX {
+        "infinity".to_owned()
+    } else {
+        tree.max_depth.to_string()
+    };
     let mut suffix_spans = vec![Span::new(
         muted_style,
-        format!(
-            "{sep}{metric}{sep}sort: {sort}{sep}depth {}",
-            tree.max_depth
-        ),
+        format!("{sep}{metric}{sep}sort: {sort}{sep}depth {depth_text}"),
     )];
 
     if tree.root.coverage != Coverage::Complete {

@@ -2884,16 +2884,22 @@ mod automatic_index_tests {
         assert_eq!(sub_name, "tree");
         assert_eq!(sub.get_one::<PathBuf>("path"), Some(&PathBuf::from(".")));
 
-        let tree_flags = normalize(&["zdirstat", "tree", "--depth", "3", "--limit", "20"]);
+        let tree_flags = normalize(&["zdirstat", "tree", "--depth", "3", "--display-depth", "2"]);
         assert_eq!(
             tree_flags,
-            ["zdirstat", "tree", "--depth", "3", "--limit", "20"]
+            ["zdirstat", "tree", "--depth", "3", "--display-depth", "2"]
         );
         let parsed = command().try_get_matches_from(&tree_flags).unwrap();
         let (sub_name, sub) = parsed.subcommand().expect("tree subcommand");
         assert_eq!(sub_name, "tree");
-        assert_eq!(sub.get_one::<usize>("depth"), Some(&3));
-        assert_eq!(sub.get_one::<usize>("limit"), Some(&20));
+        assert_eq!(
+            sub.get_one::<zdirstat::config::TreeDepth>("depth"),
+            Some(&zdirstat::config::TreeDepth::Levels(3))
+        );
+        assert_eq!(
+            sub.get_one::<zdirstat::config::DisplayDepth>("display-depth"),
+            Some(&zdirstat::config::DisplayDepth::Levels(2))
+        );
 
         // Shared presentation flags before a subcommand are NOT rewritten and still parse cleanly.
         let color_tree = normalize(&["zdirstat", "--color", "always", "tree", "."]);

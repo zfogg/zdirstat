@@ -202,6 +202,11 @@ pub(crate) fn write_tree_json(out: &mut impl Write, tree: &BoundedTree) -> Resul
             }),
         })
         .collect();
+    let max_depth = if tree.max_depth == usize::MAX {
+        json!("infinity")
+    } else {
+        json!(tree.max_depth)
+    };
     write_json_line(
         out,
         &json!({
@@ -210,8 +215,7 @@ pub(crate) fn write_tree_json(out: &mut impl Write, tree: &BoundedTree) -> Resul
             "requested_metric": metric_str(tree.requested_metric),
             "effective_metric": metric_str(tree.effective_metric),
             "sort": sort_str(tree.sort),
-            "max_depth": tree.max_depth,
-            "limit": tree.limit,
+            "max_depth": max_depth,
             "summarize": tree.summarize,
             "coverage": tree.root.coverage.as_str(),
             "stale": tree.root.stale,

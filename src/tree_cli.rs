@@ -7,13 +7,16 @@ use std::{
 
 use clap_builder::{
     Arg, ArgAction, ArgMatches, Command,
-    builder::{PathBufValueParser, PossibleValuesParser, RangedU64ValueParser},
+    builder::{PathBufValueParser, PossibleValuesParser},
     parser::ValueSource,
 };
 use zdirstat::{
     api,
     appearance::Appearance,
-    config::{AppSettings, Config, IconPreference, OutputFormat, ScanMethodPreference},
+    config::{
+        AppSettings, Config, DisplayDepth, IconPreference, OutputFormat, ScanMethodPreference,
+        TreeDepth,
+    },
     file_type::IconStyle,
     loading::{LoadingKind, LoadingSource},
     map::{Glyphs, StyleRole},
@@ -128,12 +131,12 @@ pub(crate) fn merge_root_options<'a>(
     let mut argv: Vec<OsString> = vec![OsString::from("zdirstat tree")];
 
     if tree.value_source("depth") == Some(ValueSource::CommandLine)
-        && let Some(depth) = tree.get_one::<usize>("depth")
+        && let Some(depth) = tree.get_one::<TreeDepth>("depth")
     {
         argv.push(format!("--depth={depth}").into());
     }
     if tree.value_source("display-depth") == Some(ValueSource::CommandLine)
-        && let Some(display_depth) = tree.get_one::<usize>("display-depth")
+        && let Some(display_depth) = tree.get_one::<DisplayDepth>("display-depth")
     {
         argv.push(format!("--display-depth={display_depth}").into());
     }
@@ -141,11 +144,6 @@ pub(crate) fn merge_root_options<'a>(
         && let Some(&summarize) = tree.get_one::<bool>("summarize")
     {
         argv.push(format!("--summarize={summarize}").into());
-    }
-    if tree.value_source("limit") == Some(ValueSource::CommandLine)
-        && let Some(limit) = tree.get_one::<usize>("limit")
-    {
-        argv.push(format!("--limit={limit}").into());
     }
     for id in ["sort", "icons"] {
         if tree.value_source(id) == Some(ValueSource::CommandLine)
@@ -235,15 +233,16 @@ pub(crate) fn command() -> Command {
                 .help("Directory, file, or archive to display"),
             Arg::new("depth")
                 .long("depth")
-                .value_name("N")
-                .value_parser(RangedU64ValueParser::<usize>::new().range(1..=64))
-                .help("Maximum directory depth to recurse (> 0; also caps display depth)"),
+                .value_name("N|infinity")
+                .value_parser(parse_depth_arg)
+                .default_value("infinity")
+                .help("Maximum directory depth to recurse during local scans (1..=64 or infinity; also caps display depth)"),
             Arg::new("display-depth")
                 .long("display-depth")
-                .value_name("N")
-                .value_parser(RangedU64ValueParser::<usize>::new().range(0..=64))
+                .value_name("N|infinity")
+                .value_parser(parse_display_depth_arg)
                 .default_value("4")
-                .help("Maximum directory levels to display below PATH (0 shows only PATH)"),
+                .help("Maximum directory levels to render below PATH (0..=64 or infinity; 0 shows only PATH)"),
             Arg::new("summarize")
                 .long("summarize")
                 .value_name("true|false")
@@ -252,13 +251,7 @@ pub(crate) fn command() -> Command {
                 .require_equals(true)
                 .default_missing_value("true")
                 .default_value("false")
-                .help("Summarize output to at most --limit entries and show '... N more' rows"),
-            Arg::new("limit")
-                .long("limit")
-                .value_name("N")
-                .value_parser(RangedU64ValueParser::<usize>::new().range(1..=10_000))
-                .default_value("20")
-                .help("Maximum descendant entries to display below PATH when --summarize=true"),
+                .help("Summarize output to the largest entries and show '... N more' rows"),
             Arg::new("metric")
                 .long("metric")
                 .value_parser(PossibleValuesParser::new(["allocated", "apparent"]))
@@ -307,22 +300,27 @@ pub(crate) fn run(
     let root = options
         .get_one::<PathBuf>("path")
         .map_or_else(|| Path::new("."), PathBuf::as_path);
-    let cli_depth = crate::cli_value_present(options, "depth")
-        .then(|| options.get_one::<usize>("depth").copied())
-        .flatten();
-    let cli_display_depth = crate::cli_value_present(options, "display-depth")
-        .then(|| options.get_one::<usize>("display-depth").copied())
-        .flatten();
-    let max_depth = match (cli_depth, cli_display_depth) {
-        (Some(d), Some(dd)) => d.min(dd),
-        (Some(d), None) => d,
-        (None, Some(dd)) => dd,
-        (None, None) => settings
-            .tree_depth
-            .map_or(settings.tree_display_depth, |d| {
-                settings.tree_display_depth.min(d)
-            }),
+    let depth = if crate::cli_value_present(options, "depth") {
+        options
+            .get_one::<TreeDepth>("depth")
+            .copied()
+            .unwrap_or(TreeDepth::Infinity)
+    } else {
+        settings.tree_depth
     };
+    let display_depth = if crate::cli_value_present(options, "display-depth") {
+        options
+            .get_one::<DisplayDepth>("display-depth")
+            .copied()
+            .unwrap_or_default()
+    } else {
+        settings.tree_display_depth
+    };
+    let recur_depth = depth.as_option();
+    let max_depth = recur_depth.map_or_else(
+        || display_depth.as_usize(),
+        |d| display_depth.as_usize().min(d),
+    );
     let summarize = if crate::cli_value_present(options, "summarize") {
         options
             .get_one::<bool>("summarize")
@@ -330,11 +328,6 @@ pub(crate) fn run(
             .unwrap_or(false)
     } else {
         settings.tree_summarize
-    };
-    let limit = if crate::cli_value_present(options, "limit") {
-        options.get_one::<usize>("limit").copied().unwrap_or(20)
-    } else {
-        settings.tree_limit
     };
     let metric = if crate::cli_value_present(options, "metric") {
         parse_metric(options.get_one::<String>("metric").map(String::as_str))
@@ -355,6 +348,7 @@ pub(crate) fn run(
 
     let stdout = io::stdout();
     let is_tty = stdout.is_terminal();
+    let limit = summarize_limit(is_tty);
     let glyphs = crate::resolve_effective_glyphs(options, settings.glyphs, is_tty);
     let icons = resolve_icon_mode(
         crate::cli_value_present(options, "icons")
@@ -405,6 +399,7 @@ pub(crate) fn run(
             glyphs,
             metric,
             tree_options,
+            recur_depth,
             resolved_appearance,
             settings.scan_method,
         )?,
@@ -429,6 +424,7 @@ pub(crate) fn run(
                             glyphs,
                             metric,
                             tree_options,
+                            recur_depth,
                             resolved_appearance,
                             settings.scan_method,
                         )?
@@ -451,6 +447,7 @@ pub(crate) fn run(
                 glyphs,
                 metric,
                 tree_options,
+                recur_depth,
                 resolved_appearance,
                 mode,
                 explicit_remote,
@@ -575,6 +572,7 @@ fn open_server_tree(
     glyphs: Glyphs,
     metric: ByteMetric,
     tree_options: TreeOptions,
+    recur_depth: Option<usize>,
     appearance: Appearance,
     mode: ScanMode,
     explicit_remote: bool,
@@ -608,6 +606,7 @@ fn open_server_tree(
                 glyphs,
                 metric,
                 tree_options,
+                recur_depth,
                 appearance,
                 configured_scan_method,
             )
@@ -629,6 +628,7 @@ fn open_server_tree(
                             glyphs,
                             metric,
                             tree_options,
+                            recur_depth,
                             appearance,
                             configured_scan_method,
                         )
@@ -652,6 +652,7 @@ fn open_server_tree(
                 glyphs,
                 metric,
                 tree_options,
+                recur_depth,
                 appearance,
                 configured_scan_method,
             )
@@ -660,16 +661,25 @@ fn open_server_tree(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_local_tree(
     options: &ArgMatches,
     root: &Path,
     glyphs: Glyphs,
     metric: ByteMetric,
     tree_options: TreeOptions,
+    recur_depth: Option<usize>,
     appearance: Appearance,
     configured_scan_method: ScanMethodPreference,
 ) -> Result<(BoundedTree, bool, Option<api_cli::CatchUp>), FrameError> {
-    let snapshot = open_local_snapshot(options, root, glyphs, metric, configured_scan_method)?;
+    let snapshot = open_local_snapshot(
+        options,
+        root,
+        glyphs,
+        metric,
+        recur_depth,
+        configured_scan_method,
+    )?;
     crate::report_scan(&snapshot, appearance);
     let probe_local = snapshot.archive().is_none();
     let tree = build_snapshot_tree(&snapshot, tree_options)?;
@@ -742,6 +752,35 @@ fn build_remote_mft_tree(
 
 fn startup_config(options: &ArgMatches) -> Result<Config, FrameError> {
     config_cli::startup(options)
+}
+
+const DEFAULT_SUMMARIZE_LIMIT: usize = 20;
+
+fn summarize_limit(is_tty: bool) -> usize {
+    if is_tty {
+        crossterm::terminal::size()
+            .ok()
+            .map(|(_, rows)| usize::from(rows).saturating_sub(4).clamp(10, 100))
+            .unwrap_or(DEFAULT_SUMMARIZE_LIMIT)
+    } else {
+        DEFAULT_SUMMARIZE_LIMIT
+    }
+}
+
+fn parse_depth_arg(raw: &str) -> Result<TreeDepth, String> {
+    TreeDepth::parse(raw).ok_or_else(|| {
+        format!(
+            "invalid value '{raw}' for '--depth': expected an integer between 1 and 64 or 'infinity'"
+        )
+    })
+}
+
+fn parse_display_depth_arg(raw: &str) -> Result<DisplayDepth, String> {
+    DisplayDepth::parse(raw).ok_or_else(|| {
+        format!(
+            "invalid value '{raw}' for '--display-depth': expected an integer between 0 and 64 or 'infinity'"
+        )
+    })
 }
 
 fn parse_metric(value: Option<&str>) -> ByteMetric {
@@ -861,6 +900,7 @@ fn open_local_snapshot(
     root: &Path,
     glyphs: Glyphs,
     metric: ByteMetric,
+    recur_depth: Option<usize>,
     configured_scan_method: ScanMethodPreference,
 ) -> Result<Snapshot, FrameError> {
     let expanded = local_input::expand_home(root)?;
@@ -883,7 +923,7 @@ fn open_local_snapshot(
             Err(error) => Err(format!("open {canonical:?}: {error}").into()),
         };
     }
-    local_input::open_with_options(
+    local_input::open_with_max_depth(
         root,
         crate::resolve_requested_scan_method_mft_with_default(
             options,
@@ -892,6 +932,7 @@ fn open_local_snapshot(
         ),
         glyphs == Glyphs::Utf8,
         metric == ByteMetric::Apparent,
+        recur_depth,
     )
 }
 
@@ -1152,10 +1193,15 @@ mod tests {
             matches.get_one::<PathBuf>("path"),
             Some(&PathBuf::from("."))
         );
-        assert_eq!(matches.get_one::<usize>("depth"), None);
-        assert_eq!(matches.get_one::<usize>("display-depth"), Some(&4));
+        assert_eq!(
+            matches.get_one::<TreeDepth>("depth"),
+            Some(&TreeDepth::Infinity)
+        );
+        assert_eq!(
+            matches.get_one::<DisplayDepth>("display-depth"),
+            Some(&DisplayDepth::Levels(4))
+        );
         assert_eq!(matches.get_one::<bool>("summarize"), Some(&false));
-        assert_eq!(matches.get_one::<usize>("limit"), Some(&20));
         assert_eq!(
             parse_metric(matches.get_one::<String>("metric").map(String::as_str)),
             ByteMetric::Allocated
@@ -1198,8 +1244,6 @@ mod tests {
                 "--display-depth",
                 "3",
                 "--summarize=true",
-                "--limit",
-                "100",
                 "--metric",
                 "apparent",
                 "--sort",
@@ -1226,10 +1270,15 @@ mod tests {
             matches.get_one::<PathBuf>("path"),
             Some(&PathBuf::from("/tmp/sample"))
         );
-        assert_eq!(matches.get_one::<usize>("depth"), Some(&5));
-        assert_eq!(matches.get_one::<usize>("display-depth"), Some(&3));
+        assert_eq!(
+            matches.get_one::<TreeDepth>("depth"),
+            Some(&TreeDepth::Levels(5))
+        );
+        assert_eq!(
+            matches.get_one::<DisplayDepth>("display-depth"),
+            Some(&DisplayDepth::Levels(3))
+        );
         assert_eq!(matches.get_one::<bool>("summarize"), Some(&true));
-        assert_eq!(matches.get_one::<usize>("limit"), Some(&100));
         assert_eq!(
             parse_metric(matches.get_one::<String>("metric").map(String::as_str)),
             ByteMetric::Apparent
@@ -1268,8 +1317,8 @@ mod tests {
     }
 
     #[test]
-    fn depth_and_limit_bounds_are_enforced() {
-        for depth in ["1", "4", "64"] {
+    fn depth_and_display_depth_bounds_are_enforced() {
+        for depth in ["1", "4", "64", "infinity", "INF"] {
             assert!(
                 standalone_command()
                     .try_get_matches_from(["tree", "--depth", depth])
@@ -1286,7 +1335,7 @@ mod tests {
             );
         }
 
-        for display_depth in ["0", "1", "4", "64"] {
+        for display_depth in ["0", "1", "4", "64", "infinity", "inf"] {
             assert!(
                 standalone_command()
                     .try_get_matches_from(["tree", "--display-depth", display_depth])
@@ -1312,6 +1361,13 @@ mod tests {
             );
         }
 
+        // Removed --limit flag must be rejected.
+        assert!(
+            standalone_command()
+                .try_get_matches_from(["tree", "--limit", "20"])
+                .is_err()
+        );
+
         // Mutually exclusive flags reject combinations cleanly.
         assert!(
             standalone_command()
@@ -1328,23 +1384,6 @@ mod tests {
                 .try_get_matches_from(["tree", "--utf8", "--glyphs", "ascii"])
                 .is_err()
         );
-
-        for limit in ["1", "20", "10000"] {
-            assert!(
-                standalone_command()
-                    .try_get_matches_from(["tree", "--limit", limit])
-                    .is_ok(),
-                "limit {limit} should be valid"
-            );
-        }
-        for limit in ["0", "10001", "-5", "abc"] {
-            assert!(
-                standalone_command()
-                    .try_get_matches_from(["tree", "--limit", limit])
-                    .is_err(),
-                "limit {limit} should be rejected"
-            );
-        }
     }
 
     #[test]
@@ -1623,6 +1662,7 @@ mod tests {
             temp.path(),
             Glyphs::Utf8,
             ByteMetric::Allocated,
+            None,
             ScanMethodPreference::Auto,
         )
         .unwrap();
@@ -1636,6 +1676,7 @@ mod tests {
             &file,
             Glyphs::Utf8,
             ByteMetric::Allocated,
+            None,
             ScanMethodPreference::Auto,
         )
         .unwrap();
@@ -1658,6 +1699,7 @@ mod tests {
             &log_gz,
             Glyphs::Utf8,
             ByteMetric::Allocated,
+            None,
             ScanMethodPreference::Auto,
         )
         .unwrap();
@@ -1672,6 +1714,7 @@ mod tests {
             &zst_file,
             Glyphs::Utf8,
             ByteMetric::Allocated,
+            None,
             ScanMethodPreference::Auto,
         )
         .unwrap();
@@ -1687,6 +1730,7 @@ mod tests {
                 &corrupt_zip,
                 Glyphs::Utf8,
                 ByteMetric::Allocated,
+                None,
                 ScanMethodPreference::Auto,
             )
             .is_err(),
@@ -1717,6 +1761,7 @@ mod tests {
                     &unreadable,
                     Glyphs::Utf8,
                     ByteMetric::Allocated,
+                    None,
                     ScanMethodPreference::Auto,
                 )
                 .unwrap();
@@ -1744,6 +1789,7 @@ mod tests {
                         &locked_archive,
                         Glyphs::Utf8,
                         ByteMetric::Allocated,
+                        None,
                         ScanMethodPreference::Auto,
                     )
                     .unwrap_err();
@@ -1768,6 +1814,7 @@ mod tests {
             &dir,
             Glyphs::Utf8,
             ByteMetric::Allocated,
+            None,
             ScanMethodPreference::Auto,
         )
         .unwrap()
@@ -1903,6 +1950,7 @@ mod tests {
             temp.path(),
             Glyphs::Utf8,
             ByteMetric::Apparent,
+            None,
             ScanMethodPreference::Auto,
         )
         .unwrap();
@@ -1982,8 +2030,8 @@ mod tests {
             "tree",
             "--depth",
             "2",
-            "--limit",
-            "15",
+            "--display-depth",
+            "2",
             "--sort",
             "name",
             "--icons",
@@ -2017,8 +2065,14 @@ mod tests {
             merged.get_one::<String>("colorscheme").map(String::as_str),
             Some("light")
         );
-        assert_eq!(merged.get_one::<usize>("depth"), Some(&2));
-        assert_eq!(merged.get_one::<usize>("limit"), Some(&15));
+        assert_eq!(
+            merged.get_one::<TreeDepth>("depth"),
+            Some(&TreeDepth::Levels(2))
+        );
+        assert_eq!(
+            merged.get_one::<DisplayDepth>("display-depth"),
+            Some(&DisplayDepth::Levels(2))
+        );
         assert_eq!(
             merged.get_one::<String>("sort").map(String::as_str),
             Some("name")
@@ -2438,6 +2492,7 @@ mod tests {
             Glyphs::Utf8,
             ByteMetric::Apparent,
             TreeOptions::default(),
+            None,
             Appearance::default(),
             ScanMode::ServerLive,
             false,

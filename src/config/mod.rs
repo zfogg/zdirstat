@@ -8,7 +8,8 @@ mod settings;
 pub use document::{Change, Draft, Entry, Located, Origin, Review, ValueKind};
 pub use key::KeyPath;
 pub use settings::{
-    AppSettings, GlyphPreference, IconPreference, OutputFormat, ScanMethodPreference,
+    AppSettings, DisplayDepth, GlyphPreference, IconPreference, OutputFormat, ScanMethodPreference,
+    TreeDepth,
 };
 
 use std::{

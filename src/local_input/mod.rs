@@ -37,6 +37,16 @@ pub(super) fn open_with_options(
     unicode: bool,
     apparent_only: bool,
 ) -> Result<Snapshot, FrameError> {
+    open_with_max_depth(requested, ntfs_mft, unicode, apparent_only, None)
+}
+
+pub(super) fn open_with_max_depth(
+    requested: &Path,
+    ntfs_mft: bool,
+    unicode: bool,
+    apparent_only: bool,
+    max_depth: Option<usize>,
+) -> Result<Snapshot, FrameError> {
     open_input(
         requested,
         open_supported_archive,
@@ -45,6 +55,7 @@ pub(super) fn open_with_options(
         ntfs_mft,
         unicode,
         apparent_only,
+        max_depth,
     )
 }
 
@@ -114,6 +125,7 @@ pub(super) fn open_observed(
         false,
         true,
         false,
+        None,
     )
 }
 
@@ -127,6 +139,7 @@ fn open_supported_archive(path: &Path) -> Result<Option<Snapshot>, FrameError> {
 
 /// #40 supplies the regular-file provider. It receives the resolved native
 /// path. None identifies an ordinary file; provider errors remain distinct.
+#[allow(clippy::too_many_arguments)]
 fn open_input(
     requested: &Path,
     open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
@@ -135,6 +148,7 @@ fn open_input(
     ntfs_mft: bool,
     unicode: bool,
     apparent_only: bool,
+    max_depth: Option<usize>,
 ) -> Result<Snapshot, FrameError> {
     let expanded =
         expand_home(requested).map_err(|error| format!("open {requested:?}: {error}"))?;
@@ -149,7 +163,7 @@ fn open_input(
         let scan_started = std::time::Instant::now();
         let mut used_dust = false;
         let result = directory_scan(&path, cfg!(windows) && volume_root, |on_event| {
-            if !observed && !ntfs_mft {
+            if !observed && !ntfs_mft && max_depth.is_none() {
                 used_dust = true;
                 let provider = DustSnapshotProvider;
                 let snapshot = if progress.enabled {
@@ -185,8 +199,10 @@ fn open_input(
                 }
                 on_event(event)
             };
-            if ntfs_mft {
+            if ntfs_mft && max_depth.is_none() {
                 NativeSnapshotProvider.scan_with_ntfs(&path, None, &mut visit)
+            } else if max_depth.is_some() {
+                NativeSnapshotProvider.scan_with_max_depth(&path, max_depth, &mut visit)
             } else {
                 NativeSnapshotProvider.scan(&path, None, &mut visit)
             }
@@ -486,7 +502,16 @@ mod tests {
         requested: &Path,
         open_archive: impl FnOnce(&Path) -> Result<Option<Snapshot>, FrameError>,
     ) -> Result<Snapshot, FrameError> {
-        open_input(requested, open_archive, |_| {}, false, false, true, false)
+        open_input(
+            requested,
+            open_archive,
+            |_| {},
+            false,
+            false,
+            true,
+            false,
+            None,
+        )
     }
 
     #[test]

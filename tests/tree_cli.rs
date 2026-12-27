@@ -73,7 +73,6 @@ fn binary(cwd: &Path) -> Command {
         .env_remove("ZDIRSTAT_TREE_DEPTH")
         .env_remove("ZDIRSTAT_TREE_DISPLAY_DEPTH")
         .env_remove("ZDIRSTAT_TREE_SUMMARIZE")
-        .env_remove("ZDIRSTAT_TREE_LIMIT")
         .env_remove("ZDIRSTAT_TREE_SORT")
         .env_remove("ZDIRSTAT_TREE_BARS")
         .env_remove("EZA_ICONS_AUTO")
@@ -545,10 +544,8 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -627,10 +624,8 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
             "apparent",
             "--glyphs",
             "ascii",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -655,10 +650,8 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
             "allocated",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "1",
-            "--limit",
-            "20",
         ],
         root,
     );
@@ -696,14 +689,9 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
         }
     }
 
-    // --- Depth sweep: --display-depth 0 and --depth 1, 2, 3, 4 ---
+    // --- Display depth sweep: --display-depth 0..=4 and infinity ---
     for depth in 0..=4usize {
         let depth_str = depth.to_string();
-        let depth_flag = if depth == 0 {
-            "--display-depth"
-        } else {
-            "--depth"
-        };
         let out = run_tree_with_path(
             cwd,
             &[
@@ -714,7 +702,7 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
                 "apparent",
                 "--glyphs",
                 "utf8",
-                depth_flag,
+                "--display-depth",
                 &depth_str,
             ],
             root,
@@ -740,6 +728,12 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
                 assert!(body.contains("src/"));
                 assert!(!body.contains("core/"));
                 assert!(!body.contains("pack.tar.gz"));
+                // Default --depth infinity still accounts for nested files inside src/!
+                assert!(
+                    !find_line(&body, "src/").contains("unavailable"),
+                    "unlimited recursion depth must account for src/ contents:\n{body}"
+                );
+                assert!(!body.lines().next().unwrap().contains("partial coverage"));
             }
             2 => {
                 assert!(body.contains("core/"));
@@ -758,54 +752,146 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
         }
     }
 
-    // --- Limit sweep with --summarize=true: 1, 5, 20 on `many/` (12 files) in UTF-8 and ASCII ---
+    // --display-depth infinity renders all levels and shows `depth infinity` in the header.
+    let inf_display = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "utf8",
+            "--display-depth",
+            "infinity",
+        ],
+        root,
+    );
+    assert_success(&inf_display);
+    let inf_body = stdout_str(&inf_display);
+    assert!(
+        inf_body.lines().next().unwrap().ends_with("depth infinity"),
+        "expected depth infinity header:\n{inf_body}"
+    );
+    assert!(inf_body.contains("leaf.rs"));
+
+    // Finite --depth 1 genuinely stops local filesystem recursion at depth 1.
+    let recur_depth_1 = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--glyphs",
+            "utf8",
+            "--depth",
+            "1",
+        ],
+        root,
+    );
+    assert!(
+        recur_depth_1.status.success(),
+        "finite --depth 1 failed: {recur_depth_1:?}"
+    );
+    let recur_stderr = String::from_utf8_lossy(&recur_depth_1.stderr);
+    assert!(
+        recur_stderr.contains("partial coverage"),
+        "expected partial coverage warning on stderr: {recur_stderr:?}",
+    );
+    let recur_body = stdout_str(&recur_depth_1);
+    assert!(recur_body.lines().next().unwrap().contains("depth 1"));
+    assert!(
+        recur_body
+            .lines()
+            .next()
+            .unwrap()
+            .contains("partial coverage"),
+        "finite --depth 1 over subdirectories must report partial coverage:\n{recur_body}"
+    );
+    assert!(
+        find_line(&recur_body, "src/").contains("unavailable"),
+        "untraversed depth-1 directory must show unavailable size:\n{recur_body}"
+    );
+    assert!(
+        !find_line(&recur_body, "src/").contains("(0)"),
+        "untraversed depth-1 directory must not falsely show (0) children:\n{recur_body}"
+    );
+
+    // --- Summarize toggle on a directory exceeding the default 20-entry non-TTY budget ---
     let many = root.join("many");
-    for (limit, expected_omitted) in [(1usize, Some(11usize)), (5, Some(7)), (20, None)] {
-        let limit_str = limit.to_string();
-        for (glyphs, marker_prefix) in [("utf8", "… "), ("ascii", "... ")] {
-            let out = run_tree_with_path(
-                cwd,
-                &[
-                    "--indexed=false",
-                    "--scan-method",
-                    "walk",
-                    "--metric",
-                    "apparent",
-                    "--glyphs",
-                    glyphs,
-                    "--depth",
-                    "1",
-                    "--summarize=true",
-                    "--limit",
-                    &limit_str,
-                ],
-                &many,
-            );
-            assert_success(&out);
-            let body = stdout_str(&out);
-            assert_plain(&body, glyphs == "ascii");
-            let file_rows = body
+    let bulk_dir = fixture.temp.path().join("bulk_summarize");
+    fs::create_dir_all(&bulk_dir).unwrap();
+    for idx in 1..=25u64 {
+        write_sized_file(
+            &bulk_dir.join(format!("bulk_{idx:02}.txt")),
+            (100 * idx) as usize,
+            b'b',
+            day_time(20),
+        )
+        .unwrap();
+    }
+    for (glyphs, marker_prefix) in [("utf8", "… "), ("ascii", "... ")] {
+        let sum_out = run_tree_with_path(
+            cwd,
+            &[
+                "--indexed=false",
+                "--scan-method",
+                "walk",
+                "--metric",
+                "apparent",
+                "--glyphs",
+                glyphs,
+                "--display-depth",
+                "1",
+                "--summarize=true",
+            ],
+            &bulk_dir,
+        );
+        assert_success(&sum_out);
+        let body = stdout_str(&sum_out);
+        assert_plain(&body, glyphs == "ascii");
+        let file_rows = body
+            .lines()
+            .filter(|line| line.contains("bulk_") && line.contains(".txt"))
+            .count();
+        assert_eq!(file_rows, 20, "summarize=true glyphs={glyphs}\n{body}");
+        let expected = format!("{marker_prefix}5 more");
+        assert!(
+            body.contains(&expected),
+            "expected {expected:?} in:\n{body}"
+        );
+        assert!(body.contains("bulk_25.txt"));
+        assert!(!body.contains("bulk_01.txt"));
+
+        let full_out = run_tree_with_path(
+            cwd,
+            &[
+                "--indexed=false",
+                "--scan-method",
+                "walk",
+                "--metric",
+                "apparent",
+                "--glyphs",
+                glyphs,
+                "--display-depth",
+                "1",
+                "--summarize=false",
+            ],
+            &bulk_dir,
+        );
+        assert_success(&full_out);
+        let full_body = stdout_str(&full_out);
+        assert_eq!(
+            full_body
                 .lines()
-                .filter(|line| line.contains("item_") && line.contains(".txt"))
-                .count();
-            assert_eq!(
-                file_rows,
-                limit.min(12),
-                "limit={limit} glyphs={glyphs}\n{body}"
-            );
-            match expected_omitted {
-                Some(n) => {
-                    let expected = format!("{marker_prefix}{n} more");
-                    assert!(
-                        body.contains(&expected),
-                        "expected {expected:?} in:\n{body}"
-                    );
-                }
-                None => {
-                    assert!(!body.contains("more"), "unexpected truncation:\n{body}");
-                }
-            }
-        }
+                .filter(|line| line.contains("bulk_") && line.contains(".txt"))
+                .count(),
+            25
+        );
+        assert!(!full_body.contains("more"));
     }
 
     // --- All 7 `--sort` variants on `many/` ---
@@ -820,10 +906,8 @@ fn walk_covers_metrics_glyphs_depths_limits_sorts_hardlinks_and_sparse() {
                 "apparent",
                 "--glyphs",
                 "utf8",
-                "--depth",
+                "--display-depth",
                 "1",
-                "--limit",
-                "20",
                 "--sort",
                 sort,
             ],
@@ -898,14 +982,25 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
         (
             root,
             vec![
-                "--metric", "apparent", "--glyphs", "utf8", "--icons", "never", "--depth", "4",
-                "--limit", "50",
+                "--metric",
+                "apparent",
+                "--glyphs",
+                "utf8",
+                "--icons",
+                "never",
+                "--display-depth",
+                "4",
             ],
         ),
         (
             root,
             vec![
-                "--metric", "apparent", "--glyphs", "ascii", "--depth", "4", "--limit", "20",
+                "--metric",
+                "apparent",
+                "--glyphs",
+                "ascii",
+                "--display-depth",
+                "4",
             ],
         ),
         (
@@ -917,10 +1012,8 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
                 "utf8",
                 "--icons",
                 "never",
-                "--depth",
+                "--display-depth",
                 "3",
-                "--limit",
-                "20",
             ],
         ),
         (
@@ -932,11 +1025,9 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
                 "utf8",
                 "--icons",
                 "never",
-                "--depth",
+                "--display-depth",
                 "1",
                 "--summarize=true",
-                "--limit",
-                "5",
             ],
         ),
     ];
@@ -966,11 +1057,9 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
                 "utf8",
                 "--icons",
                 "never",
-                "--depth",
+                "--display-depth",
                 "1",
                 "--summarize=true",
-                "--limit",
-                "5",
                 "--sort",
                 sort,
             ],
@@ -994,10 +1083,8 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
             "utf8",
             "--icons",
             "always",
-            "--depth",
+            "--display-depth",
             "1",
-            "--limit",
-            "20",
         ],
         root,
     );
@@ -1035,11 +1122,9 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
                 "utf8",
                 "--icons",
                 "never",
-                "--depth",
+                "--display-depth",
                 "1",
                 "--summarize=true",
-                "--limit",
-                "5",
                 "--sort",
                 sort,
             ],
@@ -1066,10 +1151,8 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
             "utf8",
             "--icons",
             "always",
-            "--depth",
+            "--display-depth",
             "1",
-            "--limit",
-            "20",
         ],
         root,
     );
@@ -1090,10 +1173,8 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "2",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -1119,10 +1200,8 @@ fn local_sqlite_index_matches_walk_reads_cache_and_refreshes_mutations() {
             "utf8",
             "--icons",
             "never",
-            "--depth",
+            "--display-depth",
             "2",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -1162,10 +1241,8 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
                     "utf8",
                     "--icons",
                     "never",
-                    "--depth",
+                    "--display-depth",
                     "4",
-                    "--limit",
-                    "50",
                 ],
                 &root,
             );
@@ -1190,10 +1267,8 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
                     "allocated",
                     "--glyphs",
                     "ascii",
-                    "--depth",
+                    "--display-depth",
                     "3",
-                    "--limit",
-                    "20",
                 ],
                 &root,
             );
@@ -1221,10 +1296,8 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
                     "utf8",
                     "--icons",
                     "never",
-                    "--depth",
+                    "--display-depth",
                     "4",
-                    "--limit",
-                    "50",
                 ],
                 &root,
             );
@@ -1266,10 +1339,8 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
                     "utf8",
                     "--icons",
                     "never",
-                    "--depth",
+                    "--display-depth",
                     "4",
-                    "--limit",
-                    "50",
                 ],
                 &root,
             );
@@ -1300,10 +1371,8 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
                     "allocated",
                     "--glyphs",
                     "ascii",
-                    "--depth",
+                    "--display-depth",
                     "3",
-                    "--limit",
-                    "20",
                 ],
                 &root,
             );
@@ -1331,10 +1400,8 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
                     "apparent",
                     "--glyphs",
                     "ascii",
-                    "--depth",
+                    "--display-depth",
                     "1",
-                    "--limit",
-                    "5",
                     "--sort",
                     sort,
                 ],
@@ -1351,10 +1418,8 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
                     "apparent",
                     "--glyphs",
                     "ascii",
-                    "--depth",
+                    "--display-depth",
                     "1",
-                    "--limit",
-                    "5",
                     "--sort",
                     sort,
                 ],
@@ -1398,10 +1463,8 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
                     "utf8",
                     "--icons",
                     "never",
-                    "--depth",
+                    "--display-depth",
                     "4",
-                    "--limit",
-                    "50",
                 ],
                 &root,
             );
@@ -1433,10 +1496,8 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
                     "utf8",
                     "--icons",
                     "never",
-                    "--depth",
+                    "--display-depth",
                     "4",
-                    "--limit",
-                    "50",
                 ])
                 .arg(&root)
                 .output()
@@ -1767,7 +1828,7 @@ fn pre_subcommand_flags_post_tree_overrides_conflicts_collision_and_default_cwd(
             "apparent",
             "--glyphs",
             "ascii",
-            "--depth",
+            "--display-depth",
             "2",
         ],
         root,
@@ -1786,7 +1847,7 @@ fn pre_subcommand_flags_post_tree_overrides_conflicts_collision_and_default_cwd(
             "--glyphs",
             "ascii",
             "tree",
-            "--depth",
+            "--display-depth",
             "2",
         ])
         .arg(root)
@@ -1810,7 +1871,7 @@ fn pre_subcommand_flags_post_tree_overrides_conflicts_collision_and_default_cwd(
             "apparent",
             "--glyphs",
             "ascii",
-            "--depth",
+            "--display-depth",
             "2",
         ])
         .arg(root)
@@ -1881,7 +1942,7 @@ fn pre_subcommand_flags_post_tree_overrides_conflicts_collision_and_default_cwd(
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "1",
         ])
         .output()
@@ -2034,10 +2095,8 @@ fn windows_mft_matches_walk_and_indexed_on_shared_fixture() {
             "utf8",
             "--icons",
             "never",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -2056,10 +2115,8 @@ fn windows_mft_matches_walk_and_indexed_on_shared_fixture() {
             "utf8",
             "--icons",
             "never",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -2078,10 +2135,8 @@ fn windows_mft_matches_walk_and_indexed_on_shared_fixture() {
             "utf8",
             "--icons",
             "never",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -2123,10 +2178,8 @@ fn windows_mft_matches_walk_and_indexed_on_shared_fixture() {
             "allocated",
             "--glyphs",
             "ascii",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -2141,10 +2194,8 @@ fn windows_mft_matches_walk_and_indexed_on_shared_fixture() {
             "allocated",
             "--glyphs",
             "ascii",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -2212,10 +2263,8 @@ fn non_ntfs_local_mft_falls_back_cleanly_to_walk() {
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -2231,10 +2280,8 @@ fn non_ntfs_local_mft_falls_back_cleanly_to_walk() {
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -2355,10 +2402,8 @@ fn linux_mounted_ntfs_tree_matches_walk() {
             "apparent",
             "--glyphs",
             "ascii",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         &root,
     );
@@ -2374,10 +2419,8 @@ fn linux_mounted_ntfs_tree_matches_walk() {
             "apparent",
             "--glyphs",
             "ascii",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         &root,
     );
@@ -2420,7 +2463,7 @@ fn color_policies_no_color_and_colorschemes() {
             "utf8",
             "--color",
             "never",
-            "--depth",
+            "--display-depth",
             "2",
         ],
         root,
@@ -2441,7 +2484,7 @@ fn color_policies_no_color_and_colorschemes() {
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "2",
         ])
         .arg(root)
@@ -2469,7 +2512,7 @@ fn color_policies_no_color_and_colorschemes() {
             "always",
             "--colorscheme",
             "dark",
-            "--depth",
+            "--display-depth",
             "2",
         ])
         .arg(root)
@@ -2498,7 +2541,7 @@ fn color_policies_no_color_and_colorschemes() {
             "always",
             "--colorscheme",
             "light",
-            "--depth",
+            "--display-depth",
             "2",
         ])
         .arg(root)
@@ -2529,7 +2572,7 @@ fn color_policies_no_color_and_colorschemes() {
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "2",
         ])
         .arg(root)
@@ -2559,10 +2602,8 @@ fn icon_modes_across_utf8_and_ascii_and_no_bars() {
                 "utf8",
                 "--icons",
                 mode,
-                "--depth",
+                "--display-depth",
                 "2",
-                "--limit",
-                "50",
             ],
             root,
         );
@@ -2584,10 +2625,8 @@ fn icon_modes_across_utf8_and_ascii_and_no_bars() {
             "utf8",
             "--icons",
             "never",
-            "--depth",
+            "--display-depth",
             "2",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -2614,10 +2653,8 @@ fn icon_modes_across_utf8_and_ascii_and_no_bars() {
                 "ascii",
                 "--icons",
                 mode,
-                "--depth",
+                "--display-depth",
                 "2",
-                "--limit",
-                "50",
             ],
             root,
         );
@@ -2645,10 +2682,8 @@ fn icon_modes_across_utf8_and_ascii_and_no_bars() {
             "ascii",
             "--icons",
             "always",
-            "--depth",
+            "--display-depth",
             "4",
-            "--limit",
-            "50",
         ],
         root,
     );
@@ -2674,7 +2709,7 @@ fn icon_modes_across_utf8_and_ascii_and_no_bars() {
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "1",
         ],
         root,
@@ -2690,7 +2725,7 @@ fn icon_modes_across_utf8_and_ascii_and_no_bars() {
             "--glyphs",
             "utf8",
             "--no-bars",
-            "--depth",
+            "--display-depth",
             "1",
         ],
         root,
@@ -2713,7 +2748,7 @@ fn icon_modes_across_utf8_and_ascii_and_no_bars() {
             "apparent",
             "--glyphs",
             "ascii",
-            "--depth",
+            "--display-depth",
             "1",
         ],
         root,
@@ -2729,7 +2764,7 @@ fn icon_modes_across_utf8_and_ascii_and_no_bars() {
             "--glyphs",
             "ascii",
             "--no-bars",
-            "--depth",
+            "--display-depth",
             "1",
         ],
         root,
@@ -2799,10 +2834,8 @@ fn eza_nerd_emoji_ascii_icon_modes_colors_and_env_override() {
             "utf8",
             "--icons",
             "nerd",
-            "--depth",
+            "--display-depth",
             "3",
-            "--limit",
-            "50",
         ],
         &root,
     );
@@ -2838,10 +2871,8 @@ fn eza_nerd_emoji_ascii_icon_modes_colors_and_env_override() {
             "utf8",
             "--icons",
             "emoji",
-            "--depth",
+            "--display-depth",
             "3",
-            "--limit",
-            "50",
         ])
         .arg(&root)
         .output()
@@ -2867,10 +2898,8 @@ fn eza_nerd_emoji_ascii_icon_modes_colors_and_env_override() {
             "utf8",
             "--icons",
             "ascii",
-            "--depth",
+            "--display-depth",
             "3",
-            "--limit",
-            "50",
         ],
         &root,
     );
@@ -2904,10 +2933,8 @@ fn eza_nerd_emoji_ascii_icon_modes_colors_and_env_override() {
                 "always",
                 "--colorscheme",
                 scheme,
-                "--depth",
+                "--display-depth",
                 "3",
-                "--limit",
-                "50",
             ],
             &root,
         );
@@ -2945,10 +2972,8 @@ fn eza_nerd_emoji_ascii_icon_modes_colors_and_env_override() {
             "ascii",
             "--icons",
             "nerd",
-            "--depth",
+            "--display-depth",
             "3",
-            "--limit",
-            "50",
         ],
         &root,
     );
@@ -2972,10 +2997,8 @@ fn eza_nerd_emoji_ascii_icon_modes_colors_and_env_override() {
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "3",
-            "--limit",
-            "50",
         ])
         .arg(&root)
         .output()
@@ -2995,10 +3018,8 @@ fn eza_nerd_emoji_ascii_icon_modes_colors_and_env_override() {
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "3",
-            "--limit",
-            "50",
         ])
         .arg(&root)
         .output()
@@ -3116,7 +3137,13 @@ fn single_regular_file_empty_dir_nonexistent_and_zip_archive_inputs() {
 
     let zip_out = run_tree_with_path(
         temp.path(),
-        &["--indexed=false", "--glyphs", "utf8", "--depth", "3"],
+        &[
+            "--indexed=false",
+            "--glyphs",
+            "utf8",
+            "--display-depth",
+            "3",
+        ],
         &archive_path,
     );
     assert_success(&zip_out);
@@ -3173,10 +3200,8 @@ fn hostile_control_chars_wide_unicode_and_non_utf8_filenames_are_safely_escaped(
             "apparent",
             "--glyphs",
             "utf8",
-            "--depth",
+            "--display-depth",
             "2",
-            "--limit",
-            "20",
         ],
         &root,
     );
@@ -3202,10 +3227,8 @@ fn hostile_control_chars_wide_unicode_and_non_utf8_filenames_are_safely_escaped(
             "apparent",
             "--glyphs",
             "ascii",
-            "--depth",
+            "--display-depth",
             "2",
-            "--limit",
-            "20",
         ],
         &root,
     );
@@ -3295,6 +3318,24 @@ fn global_text_json_utf8_ascii_color_env_and_config_flags() {
         "default summarize=false must emit zero more rows"
     );
 
+    let inf_json = run_tree_with_path(
+        cwd,
+        &[
+            "--indexed=false",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            "--display-depth",
+            "infinity",
+            "--json",
+        ],
+        root,
+    );
+    assert_success(&inf_json);
+    let parsed_inf: Value = serde_json::from_str(&stdout_str(&inf_json)).unwrap();
+    assert_eq!(parsed_inf["max_depth"], "infinity");
+
     let pre_tree_json = binary(cwd)
         .args([
             "--json",
@@ -3311,7 +3352,7 @@ fn global_text_json_utf8_ascii_color_env_and_config_flags() {
     assert_success(&pre_tree_json);
     assert_eq!(stdout_str(&pre_tree_json), stdout_str(&tree_json));
 
-    // 3. `zdirstat tree --summarize=true --limit 3` selects biggest items and puts them at the bottom
+    // 3. `zdirstat tree --summarize=true` selects biggest items and puts them at the bottom
     let summarized = run_tree_with_path(
         cwd,
         &[
@@ -3321,27 +3362,26 @@ fn global_text_json_utf8_ascii_color_env_and_config_flags() {
             "--metric",
             "apparent",
             "--utf8",
-            "--depth",
-            "1",
+            "--display-depth",
+            "2",
             "--summarize=true",
-            "--limit",
-            "3",
         ],
-        &root.join("many"),
+        root,
     );
     assert_success(&summarized);
     let sum_text = stdout_str(&summarized);
-    assert!(sum_text.contains("… 9 more"), "got:\n{sum_text}");
     assert!(
-        sum_text.contains("item_12.txt"),
+        sum_text.contains("… ") && sum_text.contains(" more"),
+        "got:\n{sum_text}"
+    );
+    assert!(
+        sum_text.contains("sparse.bin"),
         "biggest file must be kept:\n{sum_text}"
     );
     assert!(
-        !sum_text.contains("item_01.txt"),
-        "smallest file must be omitted:\n{sum_text}"
+        line_index(&sum_text, "… ") < line_index(&sum_text, "sparse.bin"),
+        "omitted marker must appear above the largest item at the bottom:\n{sum_text}"
     );
-    assert!(line_index(&sum_text, "… 9 more") < line_index(&sum_text, "item_10.txt"));
-    assert!(line_index(&sum_text, "item_10.txt") < line_index(&sum_text, "item_12.txt"));
 
     // 4. `zdirstat --volumes --json`, `zdirstat --view list --json`, `zdirstat cleanup --candidates --json`, `zdirstat config list --json/--text`
     let vol_json = binary(cwd).args(["--volumes", "--json"]).output().unwrap();
@@ -3403,7 +3443,7 @@ fn global_text_json_utf8_ascii_color_env_and_config_flags() {
             "--scan-method",
             "walk",
             "--ascii",
-            "--depth",
+            "--display-depth",
             "1",
         ],
         root,
@@ -3446,9 +3486,9 @@ glyphs = "ascii"
 metric = "apparent"
 
 [tree]
+depth = "infinity"
 displayDepth = 2
 summarize = true
-limit = 4
 sort = "size"
 bars = false
 "#,
@@ -3456,7 +3496,7 @@ bars = false
     .unwrap();
     let cfg_str = custom_cfg.to_str().unwrap();
 
-    // Config file sets output="json", metric="apparent", tree.displayDepth=2, tree.summarize=true, tree.limit=4, tree.sort="size".
+    // Config file sets output="json", metric="apparent", tree.depth="infinity", tree.displayDepth=2, tree.summarize=true, tree.sort="size".
     let from_cfg = run_tree_with_path(
         cwd,
         &[
@@ -3474,7 +3514,6 @@ bars = false
     assert_eq!(parsed_from_cfg["effective_metric"], "apparent");
     assert_eq!(parsed_from_cfg["max_depth"], 2);
     assert_eq!(parsed_from_cfg["summarize"], true);
-    assert_eq!(parsed_from_cfg["limit"], 4);
     assert_eq!(parsed_from_cfg["sort"], "size");
 
     // CLI `--text` overrides config `output = "json"`, and config `color = "always"` + `glyphs = "ascii"` + `tree.bars = false` apply!

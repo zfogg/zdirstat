@@ -214,6 +214,7 @@ fn dust_open(root: &Path, include_allocation: bool) -> io::Result<Snapshot> {
                 &[],
                 MAX_WORKERS,
                 None,
+                None,
                 |event| {
                     match event {
                         ScanEvent::Observed(observation) => {
