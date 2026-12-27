@@ -852,6 +852,8 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         colors.panel = self.style(StyleRole::Panel, colors.panel);
         if colors.panel.fg == Some(Color::Reset) && colors.panel.bg == Some(Color::Reset) {
             colors.theme = Theme::Monochrome;
+        } else if let Some(palette) = self.renderer.palette() {
+            colors.theme = palette.theme.into();
         }
         colors.focus = self
             .style(StyleRole::Focus, colors.focus)
@@ -1080,7 +1082,13 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
             );
         } else {
             let icon_style = self.options.resolved_icon_style();
-            let icon_palette = palette_for_colors(colors);
+            let icon_palette = if colors.theme == Theme::Monochrome {
+                palette_for_colors(colors)
+            } else {
+                self.renderer
+                    .palette()
+                    .unwrap_or_else(|| palette_for_colors(colors))
+            };
             self.draw_map(buf, &regions, colors, &mut painted);
             if let Some(tree) = &self.remote_tree
                 && !regions.tree.is_empty()
@@ -1229,7 +1237,7 @@ impl<'a, R: FrameSource> MapApp<'a, R> {
         let key_style = if colors.theme == Theme::Monochrome {
             Style::new()
         } else {
-            Style::new().fg(super::colors::help_accent(self.options.theme))
+            Style::new().fg(super::colors::help_accent(colors.theme))
         };
         self.help.set_key_style(key_style);
         let help_area = Rect::new(

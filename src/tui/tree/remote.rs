@@ -1997,7 +1997,7 @@ impl RemoteTreeWidget<'_> {
             write_time(buf, modified, entry.modified_at, reference, style);
             write_time(buf, created, entry.created_at, reference, style);
             buf.set_style(row_area, style);
-            if !selected && !marked {
+            if !(selected && self.focused) && !marked {
                 paint_row_icon_style(buf, name, &prefix, icon, icon_color, self.base, palette);
             }
         }

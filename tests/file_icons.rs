@@ -397,6 +397,11 @@ fn windows_symlinks_are_never_followed_or_probed() {
             if error.kind() == io::ErrorKind::PermissionDenied
                 || error.raw_os_error() == Some(1314) =>
         {
+            let in_windows_ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
+                && std::env::var("RUNNER_OS").as_deref() == Ok("Windows");
+            if in_windows_ci {
+                panic!("expected symlink creation on elevated Windows CI runner, got: {error}");
+            }
             eprintln!("symlink creation unavailable: {error}");
             return;
         }
@@ -1784,6 +1789,33 @@ fn tui_file_types_panel_renders_per_extension_nerd_font_icons() {
             .all(|cell| cell.symbol().is_ascii()),
         "TypePanel(nerd_font=false) must render pure ASCII tags"
     );
+
+    // Glyphs::Ascii + nerd_font: true must stay pure ASCII (ASCII-purity guard).
+    let mut ascii_glyphs_terminal =
+        Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    ascii_glyphs_terminal
+        .draw(|frame| {
+            panel.draw(
+                frame,
+                area,
+                TypePaint {
+                    focused: true,
+                    glyphs: Glyphs::Ascii,
+                    nerd_font: true,
+                    panel: Style::default(),
+                    focus: Style::default(),
+                },
+            );
+        })
+        .unwrap();
+    let ascii_glyphs_buf = ascii_glyphs_terminal.backend().buffer();
+    assert!(
+        ascii_glyphs_buf
+            .content()
+            .iter()
+            .all(|cell| cell.symbol().is_ascii()),
+        "TypePanel(glyphs=Ascii, nerd_font=true) must render pure ASCII"
+    );
 }
 
 #[test]
@@ -1875,5 +1907,337 @@ fn tui_map_app_wires_icon_style_into_tree_panel_and_defaults_to_emoji() {
         nerd_buf[(logo_x, logo_y)].fg,
         palette.icon_ratatui(IconColor::Magenta).fg.unwrap(),
         "MapApp(Nerd) should pass palette into TreeWidget::render_with_icons"
+    );
+}
+
+#[test]
+fn tui_map_app_uses_renderer_light_palette_for_nerd_icons_even_with_default_options() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::style::Color;
+
+    let fixture = nerd_tree_fixture();
+    let light_palette = TerminalPalette {
+        theme: Theme::Light,
+        depth: ColorDepth::TrueColor,
+    };
+    let dark_palette = TerminalPalette {
+        theme: Theme::Dark,
+        depth: ColorDepth::TrueColor,
+    };
+    let area = Rect::new(0, 0, 140, 26);
+    let press = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+    // Options::default() leaves options.theme == Dark, matching `--colorscheme light` before sync.
+    // FrameSource::palette() must supply light_palette so Light panels get Light icon colors.
+    let mut app = MapApp::new(
+        &fixture.snapshot,
+        Options {
+            icon_style: Some(IconStyle::Nerd),
+            ..Options::default()
+        },
+        TerminalMapSource::new(light_palette),
+    );
+    app.event(press(KeyCode::F(2)), area, 2.0).unwrap();
+    let mut term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    term.draw(|frame| app.draw(frame, 2.0).unwrap()).unwrap();
+    let buf = term.backend().buffer();
+    let lines = buffer_lines(buf, area);
+
+    for (name, glyph, color) in [
+        (".git", "\u{e5fb}", IconColor::Orange),
+        ("Cargo.toml", "\u{e68b}", IconColor::Orange),
+        ("logo.png", "\u{f1c5}", IconColor::Magenta),
+        ("release.tar.gz", "\u{f410}", IconColor::Red),
+        ("latest-link", "\u{f0c1}", IconColor::Cyan),
+    ] {
+        let y = find_row_y(&lines, name, "MapApp(Light+Nerd)");
+        let x = find_symbol_x(buf, area, y, glyph, "MapApp(Light+Nerd)");
+        let expected_light = light_palette.icon_ratatui(color).fg.unwrap();
+        let dark_fg = dark_palette.icon_ratatui(color).fg.unwrap();
+        assert_ne!(
+            expected_light, dark_fg,
+            "Light and Dark TrueColor palettes should differ for {color:?}"
+        );
+        assert_eq!(
+            buf[(x, y)].fg,
+            expected_light,
+            "MapApp with Light TerminalMapSource must paint Light {color:?} icon for {name:?}"
+        );
+        assert_eq!(
+            buf[(x, y)].bg,
+            light_palette.ratatui(StyleRole::Panel).bg.unwrap(),
+            "MapApp with Light TerminalMapSource must preserve Light panel bg for {name:?}"
+        );
+    }
+
+    // Explicit Theme::Monochrome must still suppress icon colors even with a TrueColor source.
+    let mut mono_app = MapApp::new(
+        &fixture.snapshot,
+        Options {
+            icon_style: Some(IconStyle::Nerd),
+            theme: zdirstat::tui::Theme::Monochrome,
+            ..Options::default()
+        },
+        TerminalMapSource::new(light_palette),
+    );
+    mono_app.event(press(KeyCode::F(2)), area, 2.0).unwrap();
+    let mut mono_term = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    mono_term
+        .draw(|frame| mono_app.draw(frame, 2.0).unwrap())
+        .unwrap();
+    let mono_buf = mono_term.backend().buffer();
+    let mono_lines = buffer_lines(mono_buf, area);
+    let logo_y = find_row_y(&mono_lines, "logo.png", "MapApp(Monochrome+Nerd)");
+    let logo_x = find_symbol_x(
+        mono_buf,
+        area,
+        logo_y,
+        "\u{f1c5}",
+        "MapApp(Monochrome+Nerd)",
+    );
+    assert_eq!(
+        mono_buf[(logo_x, logo_y)].fg,
+        Color::Reset,
+        "Theme::Monochrome must keep icon fg reset"
+    );
+}
+
+#[test]
+fn tui_tree_and_remote_tree_unfocused_cursor_row_retains_icon_color() {
+    let fixture = nerd_tree_fixture();
+    let area = Rect::new(0, 0, 100, 14);
+    let palette = TerminalPalette {
+        theme: Theme::Light,
+        depth: ColorDepth::TrueColor,
+    };
+    let base = palette.ratatui(StyleRole::Panel);
+    let focus = palette.ratatui(StyleRole::Focus);
+
+    // 1. Local TreeWidget with cursor on `src` (expanded, IconColor::Green).
+    let mut local_tree = TreeState::new(
+        &fixture.snapshot,
+        fixture.snapshot.root().id,
+        ByteMetric::Allocated,
+    );
+    local_tree
+        .action(&fixture.snapshot, TreeAction::Reveal(fixture.src_dir), 12)
+        .unwrap();
+    local_tree
+        .action(
+            &fixture.snapshot,
+            TreeAction::SetExpanded(Expansion::Expand),
+            12,
+        )
+        .unwrap();
+
+    let src_resolved = resolve_entry(
+        Path::new("project/src"),
+        EntryKind::Directory,
+        ProbePolicy::NameOnly,
+    );
+    let expected_src_color = resolve_nerd_icon(
+        Path::new("project/src"),
+        EntryKind::Directory,
+        true,
+        &src_resolved,
+    )
+    .color;
+    let expected_src_fg = palette.icon_ratatui(expected_src_color).fg.unwrap();
+    assert_ne!(
+        expected_src_fg,
+        focus.fg.unwrap(),
+        "test requires distinct icon fg vs focus fg"
+    );
+
+    let mut local_unfocused = Buffer::empty(area);
+    TreeWidget {
+        state: &local_tree,
+        snapshot: &fixture.snapshot,
+        glyphs: Glyphs::Utf8,
+        focused: false,
+        base,
+        focus,
+        marked: &|_| false,
+        highlighted: &|_| false,
+    }
+    .render_with_icons(
+        area,
+        &mut local_unfocused,
+        fixture.reference,
+        IconStyle::Nerd,
+        Some(palette),
+    );
+    let local_unfocused_lines = buffer_lines(&local_unfocused, area);
+    let src_y = find_row_y(&local_unfocused_lines, "src", "TreeWidget(unfocused)");
+    let src_x = find_symbol_x(
+        &local_unfocused,
+        area,
+        src_y,
+        "\u{f08de}",
+        "TreeWidget(unfocused)",
+    );
+    assert_eq!(
+        local_unfocused[(src_x, src_y)].fg,
+        expected_src_fg,
+        "unfocused TreeWidget cursor row should retain icon color"
+    );
+    assert_eq!(
+        local_unfocused[(src_x, src_y)].bg,
+        base.bg.unwrap(),
+        "unfocused TreeWidget cursor row should preserve base bg"
+    );
+
+    let mut local_focused = Buffer::empty(area);
+    TreeWidget {
+        state: &local_tree,
+        snapshot: &fixture.snapshot,
+        glyphs: Glyphs::Utf8,
+        focused: true,
+        base,
+        focus,
+        marked: &|_| false,
+        highlighted: &|_| false,
+    }
+    .render_with_icons(
+        area,
+        &mut local_focused,
+        fixture.reference,
+        IconStyle::Nerd,
+        Some(palette),
+    );
+    let local_focused_lines = buffer_lines(&local_focused, area);
+    let src_y = find_row_y(&local_focused_lines, "src", "TreeWidget(focused)");
+    let src_x = find_symbol_x(
+        &local_focused,
+        area,
+        src_y,
+        "\u{f08de}",
+        "TreeWidget(focused)",
+    );
+    assert_eq!(
+        local_focused[(src_x, src_y)].fg,
+        focus.fg.unwrap(),
+        "focused TreeWidget cursor row should use focus fg"
+    );
+
+    // 2. RemoteTreeWidget with cursor on `src` (expanded, IconColor::Green).
+    let root = fixture.snapshot.root().clone();
+    let root_children: Vec<Entry> = fixture
+        .snapshot
+        .entries()
+        .filter(|entry| entry.parent == Some(root.id))
+        .cloned()
+        .collect();
+    let src_dir = fixture.snapshot.entry(fixture.src_dir).unwrap().clone();
+    let src_children: Vec<Entry> = fixture
+        .snapshot
+        .entries()
+        .filter(|entry| entry.parent == Some(src_dir.id))
+        .cloned()
+        .collect();
+
+    let mut remote_tree = RemoteTree::new(root.clone(), Revision(1), ByteMetric::Allocated);
+    let root_req = remote_tree.pending_requests().pop().unwrap();
+    remote_tree
+        .accept_page(
+            &root_req,
+            DirectoryResult {
+                revision: Revision(1),
+                directory: root,
+                total: root_children.len() as u64,
+                children: root_children,
+                previous: None,
+                next: None,
+            },
+        )
+        .unwrap();
+    remote_tree.action(TreeAction::Reveal(src_dir.id), 12);
+    remote_tree.action(TreeAction::SetExpanded(Expansion::Expand), 12);
+    let src_req = remote_tree.pending_requests().pop().unwrap();
+    remote_tree
+        .accept_page(
+            &src_req,
+            DirectoryResult {
+                revision: Revision(1),
+                directory: src_dir,
+                total: src_children.len() as u64,
+                children: src_children,
+                previous: None,
+                next: None,
+            },
+        )
+        .unwrap();
+
+    let mut remote_unfocused = Buffer::empty(area);
+    RemoteTreeWidget {
+        state: &remote_tree,
+        glyphs: Glyphs::Utf8,
+        focused: false,
+        base,
+        focus,
+        marked: &|_| false,
+        highlighted: &|_| false,
+    }
+    .render_with_icons(
+        area,
+        &mut remote_unfocused,
+        fixture.reference,
+        IconStyle::Nerd,
+        Some(palette),
+    );
+    let remote_unfocused_lines = buffer_lines(&remote_unfocused, area);
+    let src_y = find_row_y(
+        &remote_unfocused_lines,
+        "src",
+        "RemoteTreeWidget(unfocused)",
+    );
+    let src_x = find_symbol_x(
+        &remote_unfocused,
+        area,
+        src_y,
+        "\u{f08de}",
+        "RemoteTreeWidget(unfocused)",
+    );
+    assert_eq!(
+        remote_unfocused[(src_x, src_y)].fg,
+        expected_src_fg,
+        "unfocused RemoteTreeWidget cursor row should retain icon color"
+    );
+    assert_eq!(
+        remote_unfocused[(src_x, src_y)].bg,
+        base.bg.unwrap(),
+        "unfocused RemoteTreeWidget cursor row should preserve base bg"
+    );
+
+    let mut remote_focused = Buffer::empty(area);
+    RemoteTreeWidget {
+        state: &remote_tree,
+        glyphs: Glyphs::Utf8,
+        focused: true,
+        base,
+        focus,
+        marked: &|_| false,
+        highlighted: &|_| false,
+    }
+    .render_with_icons(
+        area,
+        &mut remote_focused,
+        fixture.reference,
+        IconStyle::Nerd,
+        Some(palette),
+    );
+    let remote_focused_lines = buffer_lines(&remote_focused, area);
+    let src_y = find_row_y(&remote_focused_lines, "src", "RemoteTreeWidget(focused)");
+    let src_x = find_symbol_x(
+        &remote_focused,
+        area,
+        src_y,
+        "\u{f08de}",
+        "RemoteTreeWidget(focused)",
+    );
+    assert_eq!(
+        remote_focused[(src_x, src_y)].fg,
+        focus.fg.unwrap(),
+        "focused RemoteTreeWidget cursor row should use focus fg"
     );
 }

@@ -306,6 +306,10 @@ pub trait FrameSource {
     fn size_style(&self, _color: colors::SizeColor) -> Option<Style> {
         None
     }
+
+    fn palette(&self) -> Option<crate::palette::TerminalPalette> {
+        None
+    }
 }
 
 impl<F> FrameSource for F

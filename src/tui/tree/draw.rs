@@ -107,7 +107,7 @@ impl TreeWidget<'_> {
         write_time(buf, created, row.entry.created_at, reference, style);
         // Wide glyphs reset their continuation cells during text rendering.
         buf.set_style(area, style);
-        if !selected && !marked {
+        if !(selected && self.focused) && !marked {
             paint_row_icon_style(buf, name_col, &prefix, icon, icon_color, self.base, palette);
         }
     }
