@@ -12,7 +12,10 @@ Verifies:
 
 from __future__ import annotations
 
+import concurrent.futures
+import json
 import time
+import urllib.request
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -20,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from conftest import RunResult, ServerHandle, TreeSpec
+from conftest import NtfsFixture, RunResult, ServerHandle, TreeSpec
 
 
 def test_o1_cached_directory_scaling_small_vs_large(
@@ -348,7 +351,7 @@ def test_watched_server_root_mutation_accuracy_and_return_to_o1(
             if attempt.profile.o1_fast_path:
                 settled = attempt
                 break
-            time.sleep(0.1)
+            time.sleep(0.02)
 
         assert settled is not None, "Watched server did not settle back to O(1) path"
         assert settled.profile.mode == "server_o1_dir"
@@ -399,7 +402,8 @@ def test_empty_sqlite_fixture_db_falls_back_to_full_local_work(
     assert res_empty.profile.apparent_bytes == tree.total_apparent_bytes
     assert res_cached.profile.apparent_bytes == tree.total_apparent_bytes
 
-    # Empty DB caused 100% local fallback work with zero cache reuse.
+    # Empty DB caused 100% local fallback work with zero cache reuse and did NOT
+    # mutate the read-only fixture database.
     ep = res_empty.profile
     assert ep.db_hit is False
     assert ep.o1_fast_path is False
@@ -409,6 +413,8 @@ def test_empty_sqlite_fixture_db_falls_back_to_full_local_work(
     assert ep.files_stat == tree.files
     assert ep.dirs_enumerated == tree.dirs + 1
     assert ep.local_scan_ms > 0.0
+    assert ep.writeback_attempted is True
+    assert ep.writeback_committed is False
 
     # Cached server did zero local crawling.
     cp = res_cached.profile
@@ -540,15 +546,16 @@ def test_auto_scan_method_on_non_ntfs_picks_walk_cleanly(
 
 
 def test_ntfs_mft_auto_default_and_speedup_over_walk(
-    ntfs_test_dir: Path | None,
+    ntfs_fixture: NtfsFixture | None,
     run_zdirstat: Callable[..., RunResult],
 ) -> None:
     """On a real mounted NTFS partition, `auto` defaults to MFT and beats `walk`."""
-    if ntfs_test_dir is None:
+    if ntfs_fixture is None:
         pytest.skip(
             "No mounted NTFS test directory with passwordless sudo on this host"
         )
 
+    target = str(ntfs_fixture.mount_path)
     res_auto = run_zdirstat(
         [
             "--indexed=false",
@@ -556,7 +563,7 @@ def test_ntfs_mft_auto_default_and_speedup_over_walk(
             "auto",
             "--metric",
             "apparent",
-            str(ntfs_test_dir),
+            target,
         ],
         use_sudo=True,
         timeout=120.0,
@@ -570,7 +577,7 @@ def test_ntfs_mft_auto_default_and_speedup_over_walk(
             "mft",
             "--metric",
             "apparent",
-            str(ntfs_test_dir),
+            target,
         ],
         use_sudo=True,
         timeout=120.0,
@@ -584,7 +591,7 @@ def test_ntfs_mft_auto_default_and_speedup_over_walk(
             "walk",
             "--metric",
             "apparent",
-            str(ntfs_test_dir),
+            target,
         ],
         use_sudo=True,
         timeout=120.0,
@@ -594,15 +601,23 @@ def test_ntfs_mft_auto_default_and_speedup_over_walk(
     # Verify `auto` defaulted to NTFS MFT, while `walk` used Dust walk.
     assert res_auto.profile.scan_method == "mft", res_auto.profile
     assert res_auto.profile.mode == "local_mft", res_auto.profile
+    assert res_auto.profile.dirs_enumerated == 0
+    assert res_auto.profile.files_stat == 0
     assert res_mft.profile.scan_method == "mft", res_mft.profile
     assert res_mft.profile.mode == "local_mft", res_mft.profile
     assert res_walk.profile.scan_method == "walk", res_walk.profile
     assert res_walk.profile.mode == "local_walk_dust", res_walk.profile
+    assert res_walk.profile.files_stat > 0
 
-    # Both scan methods must observe non-zero apparent bytes on the NTFS directory.
-    assert (res_auto.profile.apparent_bytes or 0) > 0
-    assert (res_mft.profile.apparent_bytes or 0) > 0
-    assert (res_walk.profile.apparent_bytes or 0) > 0
+    # Verify exact bytes on the fixture image (or non-zero on host NTFS mount).
+    if ntfs_fixture.expected_apparent_bytes is not None:
+        assert res_auto.profile.apparent_bytes == ntfs_fixture.expected_apparent_bytes
+        assert res_mft.profile.apparent_bytes == ntfs_fixture.expected_apparent_bytes
+        assert res_walk.profile.apparent_bytes == ntfs_fixture.expected_apparent_bytes
+    else:
+        assert (res_auto.profile.apparent_bytes or 0) > 0
+        assert (res_mft.profile.apparent_bytes or 0) > 0
+        assert (res_walk.profile.apparent_bytes or 0) > 0
 
     # Verify MFT is faster than filesystem walk on the NTFS partition.
     assert res_auto.profile.local_scan_ms < res_walk.profile.local_scan_ms, (
@@ -613,3 +628,327 @@ def test_ntfs_mft_auto_default_and_speedup_over_walk(
         f"Expected NTFS MFT ({res_mft.profile.local_scan_ms:.1f}ms) "
         f"< walk ({res_walk.profile.local_scan_ms:.1f}ms)"
     )
+
+
+def test_writeback_unindexed_root_to_server_makes_next_query_o1(
+    make_tree: Callable[..., TreeSpec],
+    start_server: Callable[..., AbstractContextManager[ServerHandle]],
+    run_zdirstat: Callable[..., RunResult],
+) -> None:
+    """Scanning an unindexed dir on a writable server writes back so next is O(1)."""
+    initial_root = make_tree("wb_init", num_dirs=2, files_per_dir=5, base_size=256)
+    new_tree = make_tree("wb_new", num_dirs=20, files_per_dir=50, base_size=512)
+
+    with start_server(roots=[initial_root.root], run_indexer=True) as server:
+        server.wait_indexed(initial_root.root)
+
+        # Run 1: `new_tree` is not in the server's DB yet -> client scans locally and
+        # writes the verified snapshot back to the server under its single writer.
+        res1 = run_zdirstat(
+            [
+                "--indexed=true",
+                "--server",
+                server.endpoint,
+                "--metric",
+                "apparent",
+                str(new_tree.root),
+            ]
+        )
+        assert res1.returncode == 0, res1.stderr
+        assert res1.profile.apparent_bytes == new_tree.total_apparent_bytes
+        assert res1.profile.db_hit is False
+        assert res1.profile.o1_fast_path is False
+        assert res1.profile.files_stat == new_tree.files
+        assert res1.profile.writeback_attempted is True
+        assert res1.profile.writeback_committed is True
+        assert res1.profile.writeback_entries == new_tree.total_entries
+
+        # Run 2: IMMEDIATELY after writeback, querying the directory hits true O(1)!
+        res2 = run_zdirstat(
+            [
+                "--indexed=true",
+                "--server",
+                server.endpoint,
+                "--metric",
+                "apparent",
+                str(new_tree.root),
+            ]
+        )
+        assert res2.returncode == 0, res2.stderr
+        p2 = res2.profile
+        assert p2.apparent_bytes == new_tree.total_apparent_bytes
+        assert p2.mode == "server_o1_dir", p2
+        assert p2.db_hit is True
+        assert p2.o1_fast_path is True
+        assert p2.dirs_enumerated == 0
+        assert p2.files_stat == 0
+        assert p2.files_reused == new_tree.files
+        assert p2.server_entries_transferred < new_tree.total_entries // 5
+
+        # Run 3: querying a single file inside the written-back root also hits O(1)!
+        res3 = run_zdirstat(
+            [
+                "--indexed=true",
+                "--server",
+                server.endpoint,
+                "--metric",
+                "apparent",
+                str(new_tree.sample_file),
+            ]
+        )
+        assert res3.returncode == 0, res3.stderr
+        p3 = res3.profile
+        assert p3.apparent_bytes == new_tree.sample_file_bytes
+        assert p3.mode == "server_o1_file", p3
+        assert p3.o1_fast_path is True
+        assert p3.server_entries_transferred == 1
+
+        # Run 4: mutate the written-back tree and verify the live watcher catches it.
+        extra = 16_384
+        (new_tree.root / "post_wb_file.bin").write_bytes(b"W" * extra)
+        expected_after = new_tree.total_apparent_bytes + extra
+
+        res4 = run_zdirstat(
+            [
+                "--indexed=true",
+                "--server",
+                server.endpoint,
+                "--metric",
+                "apparent",
+                str(new_tree.root),
+            ]
+        )
+        assert res4.returncode == 0, res4.stderr
+        assert res4.profile.apparent_bytes == expected_after
+
+        # And subsequent query settles back to O(1) with the updated total!
+        settled = False
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            probe = run_zdirstat(
+                [
+                    "--indexed=true",
+                    "--server",
+                    server.endpoint,
+                    "--metric",
+                    "apparent",
+                    str(new_tree.root),
+                ]
+            )
+            assert probe.returncode == 0, probe.stderr
+            assert probe.profile.apparent_bytes == expected_after
+            if probe.profile.o1_fast_path:
+                settled = True
+                break
+            time.sleep(0.05)
+        assert settled, "Written-back watched root did not settle back to O(1)"
+
+
+def test_writeback_offline_local_fallback_makes_next_query_o1(
+    make_tree: Callable[..., TreeSpec],
+    run_zdirstat: Callable[..., RunResult],
+) -> None:
+    """Offline bare `--indexed=true` writes local scan back so next run is O(1)."""
+    tree = make_tree("wb_offline", num_dirs=15, files_per_dir=40, base_size=512)
+
+    # Run 1: no server/DB -> local scan + writeback to default local SQLite DB.
+    res1 = run_zdirstat(
+        [
+            "--indexed=true",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            str(tree.root),
+        ]
+    )
+    assert res1.returncode == 0, res1.stderr
+    assert res1.profile.apparent_bytes == tree.total_apparent_bytes
+    assert res1.profile.mode == "local_walk_dust", res1.profile
+    assert res1.profile.db_hit is False
+    assert res1.profile.files_stat == tree.files
+    assert res1.profile.writeback_attempted is True
+    assert res1.profile.writeback_committed is True
+    assert res1.profile.writeback_entries == tree.total_entries
+
+    # Run 2: immediately reads the written-back local SQLite DB in O(1)!
+    res2 = run_zdirstat(
+        [
+            "--indexed=true",
+            "--scan-method",
+            "walk",
+            "--metric",
+            "apparent",
+            str(tree.root),
+        ]
+    )
+    assert res2.returncode == 0, res2.stderr
+    p2 = res2.profile
+    assert p2.apparent_bytes == tree.total_apparent_bytes
+    assert p2.mode == "local_index_o1", p2
+    assert p2.db_hit is True
+    assert p2.o1_fast_path is True
+    assert p2.dirs_enumerated == 0
+    assert p2.files_stat == 0
+    assert p2.files_reused == tree.files
+    assert p2.server_entries_transferred < tree.total_entries // 5
+
+
+def test_writeback_concurrent_cli_and_indexer_race_safety(
+    make_tree: Callable[..., TreeSpec],
+    start_server: Callable[..., AbstractContextManager[ServerHandle]],
+    run_zdirstat: Callable[..., RunResult],
+) -> None:
+    """Concurrent CLI writebacks and live filesystem mutations stay race-free."""
+    anchor = make_tree("race_anchor", num_dirs=2, files_per_dir=5, base_size=256)
+    shared_tree = make_tree("race_shared", num_dirs=12, files_per_dir=30, base_size=512)
+
+    with start_server(roots=[anchor.root], run_indexer=True) as server:
+        server.wait_indexed(anchor.root)
+
+        # Phase 1: 4 concurrent CLI clients scan & push the same unindexed root at once.
+        def query_once() -> RunResult:
+            return run_zdirstat(
+                [
+                    "--indexed=true",
+                    "--server",
+                    server.endpoint,
+                    "--metric",
+                    "apparent",
+                    str(shared_tree.root),
+                ]
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = [pool.submit(query_once) for _ in range(4)]
+            results = [f.result() for f in futs]
+
+        for res in results:
+            assert res.returncode == 0, res.stderr
+            assert res.profile.apparent_bytes == shared_tree.total_apparent_bytes
+        assert any(r.profile.writeback_committed for r in results)
+
+        # After concurrent ingest, a follow-up query must be a clean O(1) hit.
+        after_ingest = query_once()
+        assert after_ingest.returncode == 0, after_ingest.stderr
+        assert after_ingest.profile.o1_fast_path is True
+        assert after_ingest.profile.mode == "server_o1_dir"
+
+        # Phase 2: mutate files across dirs while firing concurrent CLI reads.
+        added_total = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            query_futs: list[concurrent.futures.Future[RunResult]] = []
+            for idx in range(6):
+                payload = b"M" * (4096 * (idx + 1))
+                (shared_tree.dir_paths[idx] / f"race_{idx}.bin").write_bytes(payload)
+                added_total += len(payload)
+                query_futs.append(pool.submit(query_once))
+                time.sleep(0.02)
+            for fut in query_futs:
+                res = fut.result()
+                assert res.returncode == 0, res.stderr
+                assert (res.profile.apparent_bytes or 0) >= (
+                    shared_tree.total_apparent_bytes
+                )
+
+        # Phase 3: once mutations stop, server & CLI must agree on the EXACT final
+        # live total (no stale overwrite!) and settle cleanly into O(1).
+        expected_final = shared_tree.total_apparent_bytes + added_total
+        settled: RunResult | None = None
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            res = query_once()
+            assert res.returncode == 0, res.stderr
+            assert res.profile.apparent_bytes == expected_final
+            if res.profile.o1_fast_path:
+                settled = res
+                break
+            time.sleep(0.05)
+
+        assert settled is not None, "Did not settle to O(1) after concurrent mutations"
+        assert settled.profile.mode == "server_o1_dir"
+        assert settled.profile.dirs_enumerated == 0
+        assert settled.profile.files_stat == 0
+
+
+def test_ingest_rejects_stale_timestamp_upsert_race(
+    make_tree: Callable[..., TreeSpec],
+    start_server: Callable[..., AbstractContextManager[ServerHandle]],
+    run_zdirstat: Callable[..., RunResult],
+) -> None:
+    """A stale client upsert (older observed_at) must never overwrite newer DB data."""
+    tree = make_tree("stale_race", num_dirs=4, files_per_dir=10, base_size=1024)
+
+    with start_server(roots=[tree.root], run_indexer=True) as server:
+        server.wait_indexed(tree.root)
+
+        # Craft a stale POST /v1/ingest payload with an ancient timestamp (epoch + 1s)
+        # trying to overwrite `sample_file` with a bogus smaller size (1 byte).
+        sample_stat = tree.sample_file.stat()
+        stale_payload = {
+            "kind": "delta",
+            "scope": "unix:" + str(tree.sample_file).encode().hex(),
+            "changes": [
+                {
+                    "op": "put",
+                    "observation": {
+                        "path": "unix:" + str(tree.sample_file).encode().hex(),
+                        "kind": "File",
+                        "object": {
+                            "volume": sample_stat.st_dev,
+                            "file": str(sample_stat.st_ino),
+                        },
+                        "links": sample_stat.st_nlink,
+                        "bytes": {
+                            "apparent": {"Known": 1},
+                            "allocated": {"Known": 1},
+                        },
+                        "observed_at": "1000000000",
+                        "modified_at": "1000000000",
+                        "created_at": None,
+                    },
+                    "coverage": "Complete",
+                }
+            ],
+        }
+        req = urllib.request.Request(
+            f"{server.endpoint}/v1/ingest",
+            data=json.dumps(stale_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            ingest_reply = json.loads(resp.read().decode("utf-8"))
+
+        # Server must accept cleanly as a no-op with 0 committed changes!
+        assert ingest_reply["accepted"] is True
+        assert ingest_reply["committed_changes"] == 0
+
+        # Querying the tree & file must still return the exact real byte counts in O(1).
+        res_file = run_zdirstat(
+            [
+                "--indexed=true",
+                "--server",
+                server.endpoint,
+                "--metric",
+                "apparent",
+                str(tree.sample_file),
+            ]
+        )
+        assert res_file.returncode == 0, res_file.stderr
+        assert res_file.profile.o1_fast_path is True
+        assert res_file.profile.apparent_bytes == tree.sample_file_bytes
+
+        res_dir = run_zdirstat(
+            [
+                "--indexed=true",
+                "--server",
+                server.endpoint,
+                "--metric",
+                "apparent",
+                str(tree.root),
+            ]
+        )
+        assert res_dir.returncode == 0, res_dir.stderr
+        assert res_dir.profile.o1_fast_path is True
+        assert res_dir.profile.apparent_bytes == tree.total_apparent_bytes

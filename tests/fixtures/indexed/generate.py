@@ -6,6 +6,7 @@ Run from the repository root:
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
 import shutil
@@ -75,6 +76,7 @@ def index_tree(binary: Path, tree_root: Path, db_path: Path, state_dir: Path) ->
         db_path.unlink()
     env = os.environ.copy()
     env["ZDIRSTAT_ENDPOINT"] = "http://127.0.0.1:1"
+    env["OTEL_SDK_DISABLED"] = "true"
     env["HOME"] = str(state_dir)
     env["XDG_STATE_HOME"] = str(state_dir / "state")
     env["XDG_CONFIG_HOME"] = str(state_dir / "config")
@@ -148,6 +150,62 @@ def create_empty_db(template_db: Path, empty_db: Path) -> None:
             sidecar.unlink()
 
 
+def create_ntfs_fixture(tmp_path: Path, out_gz: Path) -> dict[str, Any] | None:
+    """Build a compact gzip-compressed loopback NTFS fixture (25 dirs x 100 files)."""
+    if shutil.which("mkfs.ntfs") is None or shutil.which("ntfs-3g") is None:
+        return None
+    sudo_ok = subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False)
+    if sudo_ok.returncode != 0:
+        return None
+
+    num_dirs = 25
+    files_per_dir = 100
+    file_size = 256
+    img = tmp_path / "ntfs_fixture.img"
+    mnt = tmp_path / "ntfs_mnt"
+    mnt.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["truncate", "-s", "32M", str(img)], check=True)
+    subprocess.run(
+        ["mkfs.ntfs", "-F", "-Q", str(img)],
+        check=True,
+        capture_output=True,
+    )
+    loop = subprocess.run(
+        ["sudo", "-n", "losetup", "--find", "--show", str(img)],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    try:
+        subprocess.run(
+            ["sudo", "-n", "mount", "-t", "ntfs-3g", loop, str(mnt)],
+            check=True,
+        )
+        try:
+            for d_idx in range(num_dirs):
+                sub = mnt / f"dir_{d_idx:03d}"
+                sub.mkdir()
+                for f_idx in range(files_per_dir):
+                    (sub / f"file_{f_idx:03d}.bin").write_bytes(b"n" * file_size)
+            subprocess.run(["sync"], check=True)
+        finally:
+            subprocess.run(["sudo", "-n", "umount", str(mnt)], check=False)
+    finally:
+        subprocess.run(["sudo", "-n", "losetup", "-d", loop], check=False)
+
+    with img.open("rb") as src, gzip.open(out_gz, "wb", compresslevel=9) as dst:
+        shutil.copyfileobj(src, dst)
+
+    total_files = num_dirs * files_per_dir
+    return {
+        "image_gz": out_gz.name,
+        "dirs": num_dirs,
+        "files": total_files,
+        "total_entries": 1 + num_dirs + total_files,
+        "apparent_bytes": total_files * file_size,
+    }
+
+
 def main() -> None:
     binary = find_zdirstat_binary()
     FIXTURES_DIR.mkdir(parents=True, exist_ok=True)
@@ -176,18 +234,31 @@ def main() -> None:
         empty_db = FIXTURES_DIR / "empty.sqlite3"
         create_empty_db(small_db, empty_db)
 
-    manifest = {
+        ntfs_gz = FIXTURES_DIR / "ntfs.img.gz"
+        ntfs_meta = create_ntfs_fixture(tmp_path, ntfs_gz)
+
+    manifest: dict[str, Any] = {
         "small": small_meta,
         "large": large_meta,
         "empty": {"db": "empty.sqlite3"},
     }
+    if ntfs_meta is not None:
+        manifest["ntfs"] = ntfs_meta
     (FIXTURES_DIR / "manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
     )
+    # Remove any writer lock / staging artifacts created alongside the fixture DBs.
+    for artifact in ("writer.lock", "staging"):
+        target = FIXTURES_DIR / artifact
+        if target.is_dir():
+            shutil.rmtree(target)
+        elif target.exists():
+            target.unlink()
     print(f"Generated fixtures in {FIXTURES_DIR}:")
-    for name in ("empty.sqlite3", "small.sqlite3", "large.sqlite3"):
+    for name in ("empty.sqlite3", "small.sqlite3", "large.sqlite3", "ntfs.img.gz"):
         path = FIXTURES_DIR / name
-        print(f"  {name}: {path.stat().st_size:,} bytes")
+        if path.exists():
+            print(f"  {name}: {path.stat().st_size:,} bytes")
 
 
 if __name__ == "__main__":

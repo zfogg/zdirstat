@@ -1,7 +1,7 @@
 {
   "small": {
-    "root": "/tmp/zdirstat-fixture-gen-xp7gspzl/small_tree",
-    "sample_file": "/tmp/zdirstat-fixture-gen-xp7gspzl/small_tree/dir_000/file_0000.dat",
+    "root": "/tmp/zdirstat-fixture-gen-2lxoib_a/small_tree",
+    "sample_file": "/tmp/zdirstat-fixture-gen-2lxoib_a/small_tree/dir_000/file_0000.dat",
     "sample_file_apparent_bytes": 512,
     "dirs": 12,
     "files": 144,
@@ -9,8 +9,8 @@
     "apparent_bytes": 111744
   },
   "large": {
-    "root": "/tmp/zdirstat-fixture-gen-xp7gspzl/large_tree",
-    "sample_file": "/tmp/zdirstat-fixture-gen-xp7gspzl/large_tree/dir_000/file_0000.dat",
+    "root": "/tmp/zdirstat-fixture-gen-2lxoib_a/large_tree",
+    "sample_file": "/tmp/zdirstat-fixture-gen-2lxoib_a/large_tree/dir_000/file_0000.dat",
     "sample_file_apparent_bytes": 256,
     "dirs": 40,
     "files": 4000,
@@ -19,5 +19,12 @@
   },
   "empty": {
     "db": "empty.sqlite3"
+  },
+  "ntfs": {
+    "image_gz": "ntfs.img.gz",
+    "dirs": 25,
+    "files": 2500,
+    "total_entries": 2526,
+    "apparent_bytes": 640000
   }
 }

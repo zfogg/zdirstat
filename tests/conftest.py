@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import gzip
+import itertools
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import urllib.error
@@ -54,6 +57,10 @@ class ProfileStats:
     total_entries: int
     apparent_bytes: int | None
     allocated_bytes: int | None
+    writeback_attempted: bool
+    writeback_committed: bool
+    writeback_entries: int
+    writeback_ms: float
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> ProfileStats:
@@ -87,6 +94,10 @@ class ProfileStats:
                 if data.get("allocated_bytes") is not None
                 else None
             ),
+            writeback_attempted=bool(data.get("writeback_attempted", False)),
+            writeback_committed=bool(data.get("writeback_committed", False)),
+            writeback_entries=int(data.get("writeback_entries", 0)),
+            writeback_ms=float(data.get("writeback_ms", 0.0)),
         )
 
 
@@ -152,7 +163,7 @@ class ServerHandle:
                     return status
             except (urllib.error.URLError, TimeoutError, OSError):
                 pass
-            time.sleep(0.05)
+            time.sleep(0.01)
         raise TimeoutError(
             f"Timed out waiting for server to finish indexing {target}; "
             f"last status: {last_status}"
@@ -214,6 +225,8 @@ def isolated_env(tmp_path: Path) -> dict[str, str]:
 
     env = os.environ.copy()
     env["ZDIRSTAT_ENDPOINT"] = "http://127.0.0.1:1"
+    env["OTEL_SDK_DISABLED"] = "true"
+    env["ZDIRSTAT_DAEMON_OBSERVATIONS_PER_SECOND"] = "100000"
     env["HOME"] = str(home)
     env["XDG_STATE_HOME"] = str(state)
     env["XDG_CONFIG_HOME"] = str(config)
@@ -227,7 +240,7 @@ def run_zdirstat(
     isolated_env: dict[str, str],
     tmp_path: Path,
 ) -> Callable[..., RunResult]:
-    counter = 0
+    counter = itertools.count(1)
 
     def _run(
         args: list[str],
@@ -236,9 +249,8 @@ def run_zdirstat(
         use_sudo: bool = False,
         timeout: float = 120.0,
     ) -> RunResult:
-        nonlocal counter
-        counter += 1
-        profile_path = tmp_path / f"profile_{counter:03d}.json"
+        run_id = next(counter)
+        profile_path = tmp_path / f"profile_{run_id:03d}.json"
         if profile_path.exists():
             profile_path.unlink()
 
@@ -251,6 +263,7 @@ def run_zdirstat(
             cmd = [
                 "sudo",
                 "-n",
+                "OTEL_SDK_DISABLED=true",
                 f"ZDIRSTAT_PROFILE_OUTPUT={profile_path}",
                 f"ZDIRSTAT_ENDPOINT={env['ZDIRSTAT_ENDPOINT']}",
                 str(zdirstat_bin),
@@ -409,18 +422,86 @@ def start_server(
     return _start
 
 
-@pytest.fixture(scope="session")
-def ntfs_test_dir() -> Path | None:
-    """Return a real mounted NTFS subdirectory when readable via sudo -n, else None."""
+@dataclass(frozen=True)
+class NtfsFixture:
+    mount_path: Path
+    expected_apparent_bytes: int | None
+    expected_entries: int | None
+
+
+@pytest.fixture
+def ntfs_fixture(
+    fixtures_dir: Path,
+    fixture_manifest: dict[str, Any],
+    tmp_path: Path,
+) -> Generator[NtfsFixture | None]:
+    """Mount the compact loopback NTFS fixture (~0.15s) or fall back to host NTFS."""
     sudo_check = subprocess.run(
         ["sudo", "-n", "true"], capture_output=True, check=False
     )
     if sudo_check.returncode != 0:
-        return None
+        yield None
+        return
+
+    ntfs_gz = fixtures_dir / "ntfs.img.gz"
+    ntfs_meta = fixture_manifest.get("ntfs")
+    if (
+        ntfs_gz.is_file()
+        and isinstance(ntfs_meta, dict)
+        and shutil.which("ntfs-3g") is not None
+        and shutil.which("losetup") is not None
+    ):
+        img = tmp_path / "ntfs.img"
+        mnt = tmp_path / "ntfs_mnt"
+        mnt.mkdir(parents=True, exist_ok=True)
+        with gzip.open(ntfs_gz, "rb") as src, img.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        loop_proc = subprocess.run(
+            ["sudo", "-n", "losetup", "--find", "--show", str(img)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if loop_proc.returncode == 0:
+            loop = loop_proc.stdout.strip()
+            try:
+                mount_proc = subprocess.run(
+                    [
+                        "sudo",
+                        "-n",
+                        "mount",
+                        "-t",
+                        "ntfs-3g",
+                        "-o",
+                        "ro",
+                        loop,
+                        str(mnt),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                if mount_proc.returncode == 0:
+                    try:
+                        yield NtfsFixture(
+                            mount_path=mnt,
+                            expected_apparent_bytes=int(ntfs_meta["apparent_bytes"]),
+                            expected_entries=int(ntfs_meta["total_entries"]),
+                        )
+                        return
+                    finally:
+                        subprocess.run(["sudo", "-n", "umount", str(mnt)], check=False)
+            finally:
+                subprocess.run(["sudo", "-n", "losetup", "-d", loop], check=False)
+
     for candidate in (
         Path("/mnt/windows/Windows"),
         Path("/mnt/windows/Program Files"),
     ):
         if candidate.is_dir():
-            return candidate
-    return None
+            yield NtfsFixture(
+                mount_path=candidate,
+                expected_apparent_bytes=None,
+                expected_entries=None,
+            )
+            return
+    yield None
