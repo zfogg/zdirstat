@@ -396,7 +396,7 @@ pub struct IndexReportRequest {
     pub revision: Revision,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexReport {
     pub watermark: Revision,
     pub times: crate::snapshot::SnapshotTimes,

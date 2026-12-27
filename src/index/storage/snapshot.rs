@@ -274,11 +274,22 @@ impl Read {
         &self,
         root: &Path,
     ) -> Result<Option<(SnapshotTimes, Vec<ScanIssue>)>, Error> {
-        let root = NativePath::new(&normalized(root)?);
+        let decoded = normalized(root)?;
+        let root = NativePath::new(&decoded);
         if by_path(&self.connection, &root, &root)?.is_none() {
             return Ok(None);
         }
-        let scan = self.completed_scan(&root.decode()?)?;
+        let (times, issues, _) = self.snapshot_report_for(&root, &decoded)?;
+        Ok(Some((times, issues)))
+    }
+
+    fn snapshot_report_for(
+        &self,
+        root: &NativePath,
+        decoded: &Path,
+    ) -> Result<(SnapshotTimes, Vec<ScanIssue>, bool), Error> {
+        let scan = self.completed_scan(decoded)?;
+        let initial_without_report = scan.is_none();
         let reference_at = decode_reference(
             ReadRootReference::builder()
                 .path(&root.0)
@@ -306,11 +317,11 @@ impl Read {
                 )
             },
         );
-        for scan in self.completed_subtree_scans(&root.decode()?)? {
+        for scan in self.completed_subtree_scans(decoded)? {
             issues.retain(|issue| !issue.path.starts_with(&scan.path));
             issues.extend(scan.scan.issues);
         }
-        Ok(Some((times, issues)))
+        Ok((times, issues, initial_without_report))
     }
 
     fn snapshot_impl(
@@ -318,14 +329,13 @@ impl Read {
         root: &Path,
         mut inspect: impl FnMut(&IndexedEntry) -> Result<(), Error>,
     ) -> Result<Option<Snapshot>, Error> {
-        let root = NativePath::new(&normalized(root)?);
+        let decoded = normalized(root)?;
+        let root = NativePath::new(&decoded);
         let Some(entry) = by_path(&self.connection, &root, &root)? else {
             return Ok(None);
         };
-        let initial_without_report = self.completed_scan(&root.decode()?)?.is_none();
-        let (times, mut issues) = self
-            .snapshot_report(&root.decode()?)?
-            .ok_or(Error::Invalid("indexed root disappeared"))?;
+        let (times, mut issues, initial_without_report) =
+            self.snapshot_report_for(&root, &decoded)?;
         let mut resolver = PathResolver::default();
         let entries = ListRootEntries::builder()
             .root(&root.0)
