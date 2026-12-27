@@ -18,6 +18,7 @@ pub mod query;
 pub mod scan;
 pub mod snapshot;
 pub mod telemetry;
+pub mod tree;
 pub mod tui;
 pub mod util;
 pub mod utils;

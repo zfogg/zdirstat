@@ -70,6 +70,34 @@ impl TreeSort {
             Self::CreatedAscending => Some(S::CreatedOldest),
         }
     }
+
+    pub fn compare_entries(
+        self,
+        left: &Entry,
+        right: &Entry,
+        metric: ByteMetric,
+    ) -> std::cmp::Ordering {
+        let order = self.order().map_or(std::cmp::Ordering::Equal, |order| {
+            crate::util::sort::compare(left, right, order, metric)
+        });
+        order
+            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| left.id.cmp(&right.id))
+    }
+}
+
+impl From<TreeSort> for crate::api::DirectorySort {
+    fn from(sort: TreeSort) -> Self {
+        match sort {
+            TreeSort::Name => Self::Name,
+            TreeSort::Size => Self::Size,
+            TreeSort::SizeAscending => Self::SizeAscending,
+            TreeSort::Modified => Self::Modified,
+            TreeSort::ModifiedAscending => Self::ModifiedAscending,
+            TreeSort::Created => Self::Created,
+            TreeSort::CreatedAscending => Self::CreatedAscending,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -599,14 +627,7 @@ fn walk(
             .children(entry.id)
             .filter(|child| included(child.id))
             .collect();
-        children.sort_unstable_by(|left, right| {
-            let order = sort.order().map_or(std::cmp::Ordering::Equal, |order| {
-                crate::util::sort::compare(*left, *right, order, metric)
-            });
-            order
-                .then_with(|| left.path.cmp(&right.path))
-                .then_with(|| left.id.cmp(&right.id))
-        });
+        children.sort_unstable_by(|left, right| sort.compare_entries(left, right, metric));
         stack.extend(children.into_iter().rev().map(|child| (child, depth + 1)));
     }
     rows

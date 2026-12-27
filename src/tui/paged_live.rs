@@ -34,10 +34,7 @@ use super::{
         InterestFence, InterestSnapshot, InterestToken, StageReceiver, StageSender, StagedRevision,
         stage_channel,
     },
-    tree::{
-        TreeSort,
-        remote::{DirectoryFetch, DirectoryResult, SearchFetch, SearchPosition, SearchResult},
-    },
+    tree::remote::{DirectoryFetch, DirectoryResult, SearchFetch, SearchPosition, SearchResult},
 };
 
 static PAGE_REQUESTS: Count = Count::new("zdirstat.tui.live.page.requests", "{request}");
@@ -729,15 +726,7 @@ pub(super) async fn tree_directory(
     client: &Client,
     request: &DirectoryFetch,
 ) -> Result<DirectoryResult, FrameError> {
-    let sort = match request.sort {
-        TreeSort::Name => DirectorySort::Name,
-        TreeSort::Size => DirectorySort::Size,
-        TreeSort::SizeAscending => DirectorySort::SizeAscending,
-        TreeSort::Modified => DirectorySort::Modified,
-        TreeSort::ModifiedAscending => DirectorySort::ModifiedAscending,
-        TreeSort::Created => DirectorySort::Created,
-        TreeSort::CreatedAscending => DirectorySort::CreatedAscending,
-    };
+    let sort = DirectorySort::from(request.sort);
     let page = client
         .sorted_directory(&SortedDirectoryRequest {
             root: request.root.clone(),
