@@ -1770,6 +1770,12 @@ fn run_with_providers<S: MftSource>(
         return Ok(false);
     };
     if completed {
+        let checkpoint_dir = crate::index::initial_scan::lease_directory(index.database_path())?;
+        crate::index::mft_staging::MftCheckpoint::cleanup_completed(
+            &checkpoint_dir,
+            root,
+            root_object,
+        )?;
         return Ok(false);
     }
     let operation = telemetry::operation("scan");
@@ -3502,5 +3508,225 @@ mod tests {
             );
             assert!(read.completed_scan(&root).unwrap().is_some());
         }
+    }
+
+    #[test]
+    fn crash_after_final_commit_cleans_up_completed_mft_checkpoint_on_restart() {
+        use crate::index::mft_staging::{
+            MftCheckpoint, MftCheckpointIdentity, RecordChunk, StagedBaseRecord,
+        };
+
+        struct CrashAfterCommitMftSource {
+            root_obs: Observation,
+            root_object: ObjectId,
+            started_at: SystemTime,
+            emitted_root: bool,
+            checkpoint: Option<MftCheckpoint>,
+        }
+
+        impl MftSource for CrashAfterCommitMftSource {
+            fn step(&mut self, _cancel: &dyn Fn() -> bool) -> io::Result<MftSourceStep> {
+                if !self.emitted_root {
+                    self.emitted_root = true;
+                    return Ok(MftSourceStep::Batch {
+                        entries: vec![MftSourceEntry {
+                            observation: self.root_obs.clone(),
+                            coverage: Coverage::Partial,
+                        }],
+                        cursor: 0,
+                        progress: MftSourceProgress {
+                            processed: 100,
+                            total: 100,
+                        },
+                    });
+                }
+                Ok(MftSourceStep::Complete(MftSourceCompletion {
+                    root_object: self.root_object,
+                    started_at: self.started_at,
+                    finished_at: SystemTime::now(),
+                    issues: Vec::new(),
+                }))
+            }
+
+            fn ack_emitted(&mut self, _cursor: i64) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn cleanup(mut self) -> io::Result<()> {
+                // Simulate process death right after final commit, before checkpoint deletion.
+                let _ = self.checkpoint.take();
+                Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated crash before checkpoint cleanup",
+                ))
+            }
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        let other_root = temp.path().join("other");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&other_root).unwrap();
+        let root = dunce::canonicalize(&root).unwrap();
+        let other_root = dunce::canonicalize(&other_root).unwrap();
+        let (root_obs, _) = observe_file(&root).unwrap();
+        let (other_obs, _) = observe_file(&other_root).unwrap();
+        let root_object = root_obs.object.unwrap();
+        let other_object = other_obs.object.unwrap();
+        let index = Index::open(temp.path().join("index.sqlite")).unwrap();
+        let checkpoint_dir =
+            crate::index::initial_scan::lease_directory(index.database_path()).unwrap();
+
+        // Real MFT checkpoint in MftScanPhase::Complete for the finalizing root.
+        let mut completed_cp = MftCheckpoint::open_or_create(
+            &checkpoint_dir,
+            MftCheckpointIdentity {
+                root: root.clone(),
+                root_object,
+                volume_serial: root_object.volume,
+                total_records: 32,
+            },
+        )
+        .unwrap();
+        completed_cp
+            .commit_record_chunk(&RecordChunk {
+                bases: vec![StagedBaseRecord {
+                    number: 5,
+                    reference: 5,
+                    directory: true,
+                    reparse: false,
+                    has_unnamed_data: false,
+                    names_complete: true,
+                    observation: root_obs.clone(),
+                    links: Vec::new(),
+                }],
+                extensions: Vec::new(),
+                next_record: 32,
+                unaccounted_delta: 0,
+                unknown_bitmap_delta: 0,
+                incomplete_flag: false,
+            })
+            .unwrap();
+        completed_cp
+            .stitch_extensions_chunk(8, 5, Some(5), &|| false)
+            .unwrap();
+        completed_cp.expand_paths_chunk(8, 5, &|| false).unwrap();
+        while let Some((_, cursor)) = completed_cp.read_emit_batch(8, &root_obs).unwrap() {
+            completed_cp.ack_emitted(cursor).unwrap();
+        }
+        completed_cp.mark_complete().unwrap();
+        let completed_path = completed_cp.path().to_path_buf();
+
+        // Unfinished MFT checkpoint for another root in the same checkpoint directory.
+        let unfinished_cp = MftCheckpoint::open_or_create(
+            &checkpoint_dir,
+            MftCheckpointIdentity {
+                root: other_root.clone(),
+                root_object: other_object,
+                volume_serial: other_object.volume,
+                total_records: 32,
+            },
+        )
+        .unwrap();
+        let unfinished_path = unfinished_cp.path().to_path_buf();
+        drop(unfinished_cp);
+
+        let settings = Settings {
+            roots: vec![root.clone()],
+            ntfs_mft: true,
+            resumable_initial_walk: true,
+            observations_per_second: std::num::NonZeroU32::new(100_000).unwrap(),
+            ..Settings::default()
+        };
+        let pacer = Pacer::new(settings.observations_per_second);
+        let handle = super::super::RefreshHandle::new(vec![root.clone()]).unwrap();
+        let (sender, receiver) = mpsc::sync_channel::<CommitRequest>(2);
+        let completed_cp = std::sync::Mutex::new(Some(completed_cp));
+        std::thread::scope(|scope| {
+            let writer_index = &index;
+            scope.spawn(move || {
+                while let Ok(mut request) = receiver.recv() {
+                    let result = writer_index
+                        .read()
+                        .and_then(|read| read.root_revision(&request.root))
+                        .and_then(|revision| {
+                            writer_index.commit_revision(&[request.update(revision)])
+                        })
+                        .map(|_| ())
+                        .map_err(|error| error.to_string());
+                    request.reply.send(result).unwrap();
+                }
+            });
+
+            // Run 1: final commit succeeds, simulated crash leaves completed MFT checkpoint behind.
+            let mut status = test_progress(&root);
+            let err = run_with_providers(
+                (&index, &root, Some(root_object)),
+                (&handle.0, &pacer, &pacer, &sender, &settings),
+                &mut status,
+                &|_| {},
+                (&|_| {}, false, &|| false),
+                true,
+                &observe_file,
+                &|_, _| {
+                    Ok(CrashAfterCommitMftSource {
+                        root_obs: root_obs.clone(),
+                        root_object,
+                        started_at: SystemTime::now(),
+                        emitted_root: false,
+                        checkpoint: completed_cp.lock().unwrap().take(),
+                    })
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Scan(ref io_err) if io_err.kind() == io::ErrorKind::Interrupted)
+            );
+            assert!(completed_path.exists());
+            assert!(unfinished_path.exists());
+            assert!(
+                index
+                    .initial_scan(&root, Some(root_object))
+                    .unwrap()
+                    .is_complete()
+                    .unwrap()
+            );
+
+            // Run 2 (restart): sees is_complete(), cleans up completed checkpoint, preserves unfinished.
+            let restarted = run_with_providers(
+                (&index, &root, Some(root_object)),
+                (&handle.0, &pacer, &pacer, &sender, &settings),
+                &mut status,
+                &|_| {},
+                (&|_| {}, false, &|| false),
+                true,
+                &observe_file,
+                &|_, _| -> io::Result<crate::scan::ResumableMftScan> {
+                    panic!("completed initial scan should not reopen MFT")
+                },
+            )
+            .unwrap();
+            assert!(!restarted);
+            assert!(!completed_path.exists());
+            assert!(unfinished_path.exists());
+
+            // Run 3: idempotent when checkpoint is already gone.
+            let again = run_with_providers(
+                (&index, &root, Some(root_object)),
+                (&handle.0, &pacer, &pacer, &sender, &settings),
+                &mut status,
+                &|_| {},
+                (&|_| {}, false, &|| false),
+                true,
+                &observe_file,
+                &|_, _| -> io::Result<crate::scan::ResumableMftScan> {
+                    panic!("completed initial scan should not reopen MFT")
+                },
+            )
+            .unwrap();
+            assert!(!again);
+            assert!(unfinished_path.exists());
+            drop(sender);
+        });
     }
 }

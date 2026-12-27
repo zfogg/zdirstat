@@ -1472,6 +1472,79 @@ impl MftCheckpoint {
         drop(self.connection);
         remove_sqlite_files(&path)
     }
+
+    /// Remove a completed checkpoint owned by `(root, root_object)` inside `checkpoint_dir`.
+    ///
+    /// Returns `Ok(true)` if the checkpoint and its SQLite sidecars were removed.
+    /// Returns `Ok(false)` and leaves files intact if no checkpoint exists, the file
+    /// is not a regular file, the checkpoint belongs to a different root/object or
+    /// schema, or it has not reached `MftScanPhase::Complete`.
+    pub(crate) fn cleanup_completed(
+        checkpoint_dir: &Path,
+        root: &Path,
+        root_object: ObjectId,
+    ) -> io::Result<bool> {
+        let normalized = normalize_checkpoint_root(root);
+        let file = Self::checkpoint_path(checkpoint_dir, &normalized);
+        match std::fs::symlink_metadata(&file) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        }
+        let owned_complete = queries::without_tracing(|| -> io::Result<bool> {
+            let connection = match Connection::open_with_flags(
+                &file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            ) {
+                Ok(connection) => connection,
+                Err(_) => return Ok(false),
+            };
+            let table_exists: i64 = match connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='mft_checkpoint_meta')",
+                [],
+                |row| row.get(0),
+            ) {
+                Ok(exists) => exists,
+                Err(_) => return Ok(false),
+            };
+            if table_exists != 1 {
+                return Ok(false);
+            }
+            let row = match connection.query_row(
+                "SELECT schema_version, root, root_object, phase FROM mft_checkpoint_meta WHERE id = 1",
+                [],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            ) {
+                Ok(row) => row,
+                Err(_) => return Ok(false),
+            };
+            let (schema_version, root_bytes, object_bytes, phase_raw) = row;
+            if schema_version != MFT_CHECKPOINT_SCHEMA_VERSION {
+                return Ok(false);
+            }
+            let expected_root = NativePath::new(&normalized).0;
+            let stored_object: ObjectId = match bincode::deserialize(&object_bytes) {
+                Ok(object) => object,
+                Err(_) => return Ok(false),
+            };
+            Ok(root_bytes == expected_root
+                && stored_object == root_object
+                && MftScanPhase::from_i64(phase_raw) == Some(MftScanPhase::Complete))
+        })?;
+        if !owned_complete {
+            return Ok(false);
+        }
+        remove_sqlite_files(&file)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -2006,5 +2079,138 @@ mod tests {
         drop(cp);
         crate::index::staging::sweep_stale(temp.path());
         assert!(cp_path.exists());
+    }
+
+    #[test]
+    fn cleanup_completed_is_idempotent_owner_scoped_and_preserves_unfinished() {
+        let temp = tempfile::tempdir().unwrap();
+        let checkpoint_dir = temp.path().join("checkpoints");
+        let root = temp.path().join("root");
+        let other_root = temp.path().join("other");
+        let root_object = ObjectId { volume: 7, file: 5 };
+        let other_object = ObjectId { volume: 7, file: 6 };
+
+        // Missing checkpoint directory / file: idempotent no-op without creating dir.
+        assert!(!MftCheckpoint::cleanup_completed(&checkpoint_dir, &root, root_object).unwrap());
+        assert!(!checkpoint_dir.exists());
+
+        // Helper that advances a checkpoint to MftScanPhase::Complete.
+        let complete_checkpoint = |dir: &Path, path: &Path, object: ObjectId| {
+            let identity = MftCheckpointIdentity {
+                root: path.to_path_buf(),
+                root_object: object,
+                volume_serial: object.volume,
+                total_records: 32,
+            };
+            let mut cp = MftCheckpoint::open_or_create(dir, identity).unwrap();
+            let cp_path = cp.path().to_path_buf();
+            let root_obs = sample_obs(
+                EntryKind::Directory,
+                object.file,
+                Bytes::Unknown,
+                Bytes::Unknown,
+            );
+            cp.commit_record_chunk(&RecordChunk {
+                bases: vec![StagedBaseRecord {
+                    number: 5,
+                    reference: 5,
+                    directory: true,
+                    reparse: false,
+                    has_unnamed_data: false,
+                    names_complete: true,
+                    observation: root_obs.clone(),
+                    links: Vec::new(),
+                }],
+                extensions: Vec::new(),
+                next_record: 32,
+                unaccounted_delta: 0,
+                unknown_bitmap_delta: 0,
+                incomplete_flag: false,
+            })
+            .unwrap();
+            cp.stitch_extensions_chunk(8, 5, Some(5), &|| false)
+                .unwrap();
+            cp.expand_paths_chunk(8, 5, &|| false).unwrap();
+            while let Some((_, cursor)) = cp.read_emit_batch(8, &root_obs).unwrap() {
+                cp.ack_emitted(cursor).unwrap();
+            }
+            cp.mark_complete().unwrap();
+            let sidecars: Vec<(PathBuf, Vec<u8>)> = ["-wal", "-shm"]
+                .into_iter()
+                .filter_map(|suffix| {
+                    let mut sidecar = cp_path.as_os_str().to_os_string();
+                    sidecar.push(suffix);
+                    let sidecar_path = PathBuf::from(sidecar);
+                    std::fs::read(&sidecar_path)
+                        .ok()
+                        .map(|bytes| (sidecar_path, bytes))
+                })
+                .collect();
+            drop(cp);
+            // Restore sidecars if clean drop removed them so tests exercise
+            // crash-leftover WAL/SHM cleanup.
+            for (sidecar_path, bytes) in sidecars {
+                if !sidecar_path.exists() {
+                    std::fs::write(&sidecar_path, bytes).unwrap();
+                }
+            }
+            cp_path
+        };
+
+        // Unfinished checkpoint is kept intact.
+        let unfinished_identity = MftCheckpointIdentity {
+            root: root.clone(),
+            root_object,
+            volume_serial: root_object.volume,
+            total_records: 32,
+        };
+        let unfinished_cp =
+            MftCheckpoint::open_or_create(&checkpoint_dir, unfinished_identity).unwrap();
+        let unfinished_path = unfinished_cp.path().to_path_buf();
+        drop(unfinished_cp);
+        assert!(unfinished_path.exists());
+        assert!(!MftCheckpoint::cleanup_completed(&checkpoint_dir, &root, root_object).unwrap());
+        assert!(unfinished_path.exists());
+
+        // Completed checkpoint owned by a different root_object is kept intact.
+        let other_dir = temp.path().join("other-checkpoints");
+        let wrong_object_src = complete_checkpoint(&other_dir, &root, other_object);
+        std::fs::copy(&wrong_object_src, &unfinished_path).unwrap();
+        assert!(!MftCheckpoint::cleanup_completed(&checkpoint_dir, &root, root_object).unwrap());
+        assert!(unfinished_path.exists());
+
+        // Completed checkpoint owned by a different root path is kept intact.
+        let wrong_root_src = complete_checkpoint(&other_dir, &other_root, root_object);
+        std::fs::copy(&wrong_root_src, &unfinished_path).unwrap();
+        assert!(!MftCheckpoint::cleanup_completed(&checkpoint_dir, &root, root_object).unwrap());
+        assert!(unfinished_path.exists());
+
+        // Completed checkpoint owned by (root, root_object) is removed with sidecars.
+        let sibling_path = {
+            let sibling_identity = MftCheckpointIdentity {
+                root: other_root.clone(),
+                root_object: other_object,
+                volume_serial: other_object.volume,
+                total_records: 32,
+            };
+            let sibling = MftCheckpoint::open_or_create(&checkpoint_dir, sibling_identity).unwrap();
+            let path = sibling.path().to_path_buf();
+            drop(sibling);
+            path
+        };
+        let completed_path = complete_checkpoint(&checkpoint_dir, &root, root_object);
+        assert_eq!(completed_path, unfinished_path);
+        // Also place a stale -journal sidecar to ensure it is removed too.
+        let mut journal = completed_path.as_os_str().to_os_string();
+        journal.push("-journal");
+        std::fs::write(PathBuf::from(journal), b"").unwrap();
+        assert!(MftCheckpoint::cleanup_completed(&checkpoint_dir, &root, root_object).unwrap());
+        for candidate in sqlite_sidecar_paths(&completed_path) {
+            assert!(!candidate.exists(), "expected removed: {candidate:?}");
+        }
+        // Unrelated sibling unfinished checkpoint remains intact.
+        assert!(sibling_path.exists());
+        // Second call is an idempotent no-op.
+        assert!(!MftCheckpoint::cleanup_completed(&checkpoint_dir, &root, root_object).unwrap());
     }
 }
