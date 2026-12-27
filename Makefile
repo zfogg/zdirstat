@@ -1,4 +1,19 @@
 DEBUG ?= 1
+PREFIX ?= /usr/local
+DESTDIR ?=
+SERVICE ?=
+
+ifeq ($(origin DEBUG),file)
+INSTALL_DEBUG = 0
+else
+INSTALL_DEBUG = $(DEBUG)
+endif
+
+ifeq ($(INSTALL_DEBUG),1)
+INSTALL_BINARY = target/debug/zdirstat
+else
+INSTALL_BINARY = target/release/zdirstat
+endif
 
 ifeq ($(OS),Windows_NT)
 TEST_THREADS ?= $(shell powershell.exe -NoProfile -Command "[Math]::Max(4, [Environment]::ProcessorCount - 1)")
@@ -12,7 +27,7 @@ endif
 
 TEST_FLAGS = -Z unstable-options --test-threads $(TEST_THREADS) --shuffle --format pretty
 
-.PHONY: build format format-check setup lint test test-extensive benchmark
+.PHONY: build install uninstall format format-check setup lint test test-extensive benchmark
 
 build:
 ifeq ($(DEBUG),1)
@@ -22,6 +37,13 @@ else ifeq ($(DEBUG),0)
 else
 	$(error DEBUG must be 0 or 1)
 endif
+
+install:
+	$(MAKE) build DEBUG=$(INSTALL_DEBUG)
+	sh scripts/install.sh --prefix="$(PREFIX)" $(if $(DESTDIR),--destdir="$(DESTDIR)") --binary="$(INSTALL_BINARY)" $(if $(SERVICE),--service="$(SERVICE)")
+
+uninstall:
+	sh scripts/uninstall.sh --prefix="$(PREFIX)" $(if $(DESTDIR),--destdir="$(DESTDIR)") $(if $(SERVICE),--service="$(SERVICE)")
 
 format:
 	dprint fmt

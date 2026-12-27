@@ -551,6 +551,20 @@ impl Drop for ProvisionalChangeWatch {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn is_read_only_mount(path: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: cpath is NUL-terminated and stat points to valid writable storage.
+    if unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) } != 0 {
+        return false;
+    }
+    stat.f_flag & libc::ST_RDONLY != 0
+}
+
 impl ProvisionalChangeWatch {
     pub fn open(root: &Path) -> io::Result<Self> {
         Self::open_with_change_flag(root, None, None)
@@ -580,9 +594,18 @@ impl ProvisionalChangeWatch {
         let callback = state.clone();
         let mut watcher = notify::recommended_watcher(move |event| callback.record(event))
             .map_err(io::Error::other)?;
-        watcher
-            .watch(root, RecursiveMode::Recursive)
-            .map_err(io::Error::other)?;
+        #[cfg(target_os = "linux")]
+        let mode = if is_read_only_mount(root) {
+            // A read-only mount (such as a read-only NTFS partition on Linux)
+            // cannot be modified locally; recursive inotify would walk every
+            // directory through the mount driver before MFT scanning can begin.
+            RecursiveMode::NonRecursive
+        } else {
+            RecursiveMode::Recursive
+        };
+        #[cfg(not(target_os = "linux"))]
+        let mode = RecursiveMode::Recursive;
+        watcher.watch(root, mode).map_err(io::Error::other)?;
         Ok(Self {
             state,
             _watcher: watcher,

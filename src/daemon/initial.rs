@@ -171,16 +171,84 @@ fn should_record_child(
 struct InitialPreview<'a, F: Fn(Preview)> {
     builder: Option<crate::index::preview::PreviewIndex>,
     index: &'a Index,
+    shared: &'a Shared,
     publish: &'a F,
+    preview_wanted: &'a dyn Fn() -> bool,
+    preview_enabled: bool,
     root: &'a Path,
     generation: u64,
     next: Instant,
     published: bool,
     seeded: bool,
     root_observed: bool,
+    failed: bool,
 }
 
 impl<F: Fn(Preview)> InitialPreview<'_, F> {
+    fn open_builder(&mut self) {
+        if !self.preview_enabled || self.failed || self.builder.is_some() {
+            return;
+        }
+        let fresh = self
+            .index
+            .read()
+            .ok()
+            .and_then(|read| read.by_path(self.root, self.root).ok())
+            .flatten()
+            .is_none();
+        let result = if fresh {
+            crate::index::preview::PreviewIndex::new_in(
+                self.root.to_path_buf(),
+                self.index.staging_directory(),
+            )
+        } else {
+            crate::index::preview::PreviewIndex::from_committed(
+                self.root.to_path_buf(),
+                self.index,
+                || self.shared.stopping(),
+            )
+        };
+        match result {
+            Ok(builder) => {
+                self.seeded = !fresh;
+                self.root_observed |= !fresh;
+                self.builder = Some(builder);
+            }
+            Err(error) => {
+                eprintln!("zdirstat initial scan preview unavailable: {error}");
+                self.failed = true;
+                if !self.shared.stopping()
+                    && let Ok(read) = self.index.read()
+                {
+                    (self.publish)(Preview::Failed {
+                        generation: self.generation,
+                        base: read.watermark(),
+                        root: self.root.to_owned(),
+                        message: format!("Live preview unavailable: {error}"),
+                    });
+                }
+            }
+        }
+    }
+
+    fn sync_demand(&mut self) {
+        if !self.preview_enabled {
+            return;
+        }
+        if (self.preview_wanted)() {
+            if self.builder.is_none() {
+                self.open_builder();
+            }
+        } else if self.builder.is_some() {
+            // Drop the temporary preview database once no live client is
+            // subscribed so unattended indexing does not duplicate index.sqlite3.
+            self.clear();
+            self.builder = None;
+            self.failed = false;
+            self.generation =
+                super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     fn accept(&mut self, event: ScanEvent<'_>) {
         let Some(builder) = &mut self.builder else {
             return;
@@ -230,10 +298,15 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
     }
 
     fn publish_if_due(&mut self) {
-        if !self.root_observed || Instant::now() < self.next {
+        if Instant::now() < self.next {
+            return;
+        }
+        self.sync_demand();
+        if !self.root_observed {
             return;
         }
         let Some(builder) = &mut self.builder else {
+            self.next = Instant::now() + FLUSH_INTERVAL;
             return;
         };
         let result = self
@@ -258,6 +331,7 @@ impl<F: Fn(Preview)> InitialPreview<'_, F> {
         eprintln!("zdirstat initial scan preview stopped: {error}");
         self.clear();
         self.builder = None;
+        self.failed = true;
         if let Ok(read) = self.index.read() {
             (self.publish)(Preview::Failed {
                 generation: self.generation,
@@ -647,7 +721,7 @@ pub(super) fn run(
     ),
     status: &mut Progress,
     report: &impl Fn(Progress),
-    preview: (&impl Fn(Preview), bool),
+    preview: (&impl Fn(Preview), bool, &dyn Fn() -> bool),
 ) -> Result<bool, Error> {
     run_with_observer(scan, runtime, status, report, preview, &observe_file)
 }
@@ -663,7 +737,7 @@ fn run_with_observer(
     ),
     status: &mut Progress,
     report: &impl Fn(Progress),
-    preview: (&impl Fn(Preview), bool),
+    preview: (&impl Fn(Preview), bool, &dyn Fn() -> bool),
     observe: &impl Fn(&Path) -> io::Result<(Observation, Vec<io::Error>)>,
 ) -> Result<bool, Error> {
     let (index, root, root_object) = scan;
@@ -695,59 +769,35 @@ fn run_pending(
     ),
     status: &mut Progress,
     report: &impl Fn(Progress),
-    preview: (&impl Fn(Preview), bool),
+    preview: (&impl Fn(Preview), bool, &dyn Fn() -> bool),
     observe: &impl Fn(&Path) -> io::Result<(Observation, Vec<io::Error>)>,
     checkpoint: crate::index::initial_scan::InitialScan,
 ) -> Result<bool, Error> {
     let (index, root, root_object) = scan;
     let (shared, initial_pacer, regular_pacer, sender, settings) = runtime;
-    let (publish_preview, preview_enabled) = preview;
+    let (publish_preview, preview_enabled, preview_wanted) = preview;
     let generation = shared.active_preview_generation(root).unwrap_or_else(|| {
         super::PREVIEW_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     });
     let fresh = index.read()?.by_path(root, root)?.is_none();
-    let builder = if preview_enabled {
-        let result = if fresh {
-            crate::index::preview::PreviewIndex::new_in(
-                root.to_path_buf(),
-                index.staging_directory(),
-            )
-        } else {
-            crate::index::preview::PreviewIndex::from_committed(root.to_path_buf(), index, || {
-                shared.stopping()
-            })
-        };
-        match result {
-            Ok(builder) => Some(builder),
-            Err(error) => {
-                eprintln!("zdirstat initial scan preview unavailable: {error}");
-                if !shared.stopping()
-                    && let Ok(read) = index.read()
-                {
-                    publish_preview(Preview::Failed {
-                        generation,
-                        base: read.watermark(),
-                        root: root.to_owned(),
-                        message: format!("Live preview unavailable: {error}"),
-                    });
-                }
-                None
-            }
-        }
-    } else {
-        None
-    };
     let mut live = InitialPreview {
-        builder,
+        builder: None,
         index,
+        shared,
         publish: publish_preview,
+        preview_wanted,
+        preview_enabled,
         root,
         generation,
         next: Instant::now(),
         published: false,
         seeded: !fresh,
         root_observed: !fresh,
+        failed: false,
     };
+    if preview_enabled && preview_wanted() {
+        live.open_builder();
+    }
     #[cfg(windows)]
     let estimated_pacer = if settings.estimate_initial_walk_rate {
         crate::scan::full_volume_record_capacity(root).ok().map(|slots| {
@@ -1408,7 +1458,7 @@ mod tests {
                 (&handle.0, &pacer, &pacer, &sender, &settings),
                 &mut status,
                 &|_| {},
-                (&publish, true),
+                (&publish, true, &|| true),
                 &observer,
             )
             .unwrap();
@@ -1441,16 +1491,22 @@ mod tests {
         let publish = |preview| {
             sender.send(preview).unwrap();
         };
+        let handle = super::super::RefreshHandle::new(vec![root.clone()]).unwrap();
+        let wanted = || true;
         let mut live = InitialPreview {
             builder: None,
             index: &index,
+            shared: &handle.0,
             publish: &publish,
+            preview_wanted: &wanted,
+            preview_enabled: true,
             root: &root,
             generation: 42,
             next: Instant::now(),
             published: false,
             seeded: true,
             root_observed: true,
+            failed: false,
         };
         live.fail(io::Error::new(
             io::ErrorKind::StorageFull,
@@ -1473,16 +1529,22 @@ mod tests {
         let publish = |preview| {
             sender.send(preview).unwrap();
         };
+        let handle = super::super::RefreshHandle::new(vec![root.clone()]).unwrap();
+        let wanted = || true;
         let mut live = InitialPreview {
             builder: Some(builder),
             index: &index,
+            shared: &handle.0,
             publish: &publish,
+            preview_wanted: &wanted,
+            preview_enabled: true,
             root: &root,
             generation: 1,
             next: Instant::now(),
             published: false,
             seeded: false,
             root_observed: false,
+            failed: false,
         };
         live.publish_if_due();
         assert!(receiver.try_recv().is_err());
@@ -1509,16 +1571,22 @@ mod tests {
         let publish = |preview| {
             sender.send(preview).unwrap();
         };
+        let handle = super::super::RefreshHandle::new(vec![root.clone()]).unwrap();
+        let wanted = || true;
         let mut live = InitialPreview {
             builder: Some(builder),
             index: &index,
+            shared: &handle.0,
             publish: &publish,
+            preview_wanted: &wanted,
+            preview_enabled: true,
             root: &root,
             generation: 1,
             next: Instant::now(),
             published: false,
             seeded: false,
             root_observed: false,
+            failed: false,
         };
         let (root_observation, _) = observe_file(&root).unwrap();
         live.accept(ScanEvent::Observed(&root_observation));
@@ -1683,7 +1751,7 @@ mod tests {
                     (&handle.0, &pacer, &pacer, &sender, &settings),
                     status,
                     &|_| {},
-                    (&|_| {}, false),
+                    (&|_| {}, false, &|| false),
                     &observer,
                 )
             };

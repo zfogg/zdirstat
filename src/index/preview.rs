@@ -23,6 +23,9 @@ const BATCH: usize = 256;
 // Preview storage is disposable; leave room for the authoritative writer.
 const PREVIEW_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
 const PREVIEW_WRITE_HEADROOM: u64 = 16 * 1024 * 1024;
+// Checkpoint and truncate preview.sqlite-wal once it reaches 4 MiB so long
+// scans cannot accumulate multi-gigabyte WAL files.
+const PREVIEW_WAL_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024;
 
 pub(crate) fn require_preview_space(available: u64, remaining: u64) -> io::Result<()> {
     let required = remaining
@@ -83,7 +86,7 @@ pub struct PreviewHandle {
     pub(crate) files_sized: u64,
     pub(crate) discovery_complete: bool,
     index: Index,
-    read: Arc<Mutex<crate::index::Read>>,
+    read: Arc<Mutex<Option<crate::index::Read>>>,
 }
 
 impl std::fmt::Debug for PreviewHandle {
@@ -233,6 +236,7 @@ pub(crate) struct PreviewRegistry(Arc<Mutex<std::collections::BTreeMap<PathBuf, 
 struct PreviewSlot {
     generation: u64,
     epoch: u64,
+    published_at: Instant,
     handle: Option<PreviewHandle>,
     previous: Option<(PreviewHandle, Instant)>,
 }
@@ -249,21 +253,37 @@ impl PreviewRegistry {
             }) {
                 slot.previous = None;
             }
+            // Release idle read transactions on the latest handle too so SQLite
+            // can checkpoint and truncate preview.sqlite-wal instead of letting
+            // overlapping read marks grow the WAL unboundedly.
+            if now.saturating_duration_since(slot.published_at) >= Self::PREVIOUS_LIFETIME
+                && let Some(handle) = &slot.handle
+            {
+                handle.release_pin();
+            }
         }
     }
 
     pub fn publish(&self, handle: PreviewHandle) -> io::Result<()> {
+        self.publish_with_pin(handle, true)
+    }
+
+    pub fn publish_with_pin(&self, handle: PreviewHandle, pin: bool) -> io::Result<()> {
         if !handle.root.is_absolute() || handle.root.as_os_str().len() > 32 * 1024 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid preview root",
             ));
         }
+        let now = Instant::now();
+        if !pin {
+            handle.release_pin();
+        }
         let mut roots = self
             .0
             .lock()
             .map_err(|_| io::Error::other("preview registry unavailable"))?;
-        Self::expire_previous(&mut roots, Instant::now());
+        Self::expire_previous(&mut roots, now);
         if let Some(slot) = roots.get(&handle.root) {
             if (handle.generation, handle.epoch) < (slot.generation, slot.epoch)
                 || ((handle.generation, handle.epoch) == (slot.generation, slot.epoch)
@@ -296,17 +316,29 @@ impl PreviewRegistry {
                 "preview root limit reached",
             ));
         }
-        let previous = roots.get(&handle.root).and_then(|slot| {
-            if (slot.generation, slot.epoch) != (handle.generation, handle.epoch) {
-                return None;
-            }
-            match slot.handle.as_ref() {
-                Some(current) if current.revision < handle.revision => {
-                    Some((current.clone(), Instant::now()))
+        let previous = if pin {
+            roots.get(&handle.root).and_then(|slot| {
+                if (slot.generation, slot.epoch) != (handle.generation, handle.epoch) {
+                    return None;
                 }
-                _ => slot.previous.clone(),
+                match slot.handle.as_ref() {
+                    Some(current) if current.revision < handle.revision => {
+                        Some((current.clone(), now))
+                    }
+                    _ => slot.previous.clone(),
+                }
+            })
+        } else {
+            if let Some(slot) = roots.get(&handle.root) {
+                if let Some(current) = &slot.handle {
+                    current.release_pin();
+                }
+                if let Some((prev, _)) = &slot.previous {
+                    prev.release_pin();
+                }
             }
-        });
+            None
+        };
         if previous.is_some()
             && roots
                 .get(&handle.root)
@@ -325,12 +357,16 @@ impl PreviewRegistry {
         {
             slot.previous = None;
         }
-        let start_reaper = previous.is_some() && roots.values().all(|slot| slot.previous.is_none());
+        let had_pinned = roots.values().any(|slot| {
+            slot.previous.is_some() || slot.handle.as_ref().is_some_and(PreviewHandle::is_pinned)
+        });
+        let start_reaper = (previous.is_some() || handle.is_pinned()) && !had_pinned;
         roots.insert(
             handle.root.clone(),
             PreviewSlot {
                 generation: handle.generation,
                 epoch: handle.epoch,
+                published_at: now,
                 handle: Some(handle),
                 previous,
             },
@@ -349,7 +385,10 @@ impl PreviewRegistry {
                             break;
                         };
                         Self::expire_previous(&mut roots, Instant::now());
-                        if roots.values().all(|slot| slot.previous.is_none()) {
+                        if roots.values().all(|slot| {
+                            slot.previous.is_none()
+                                && slot.handle.as_ref().is_none_or(|h| !h.is_pinned())
+                        }) {
                             break;
                         }
                     }
@@ -359,6 +398,9 @@ impl PreviewRegistry {
                 // If a cleanup thread cannot start, do not retain a pinned reader.
                 for slot in roots.values_mut() {
                     slot.previous = None;
+                    if let Some(handle) = &slot.handle {
+                        handle.release_pin();
+                    }
                 }
             }
         }
@@ -459,6 +501,7 @@ impl PreviewRegistry {
                 *slot = PreviewSlot {
                     generation,
                     epoch,
+                    published_at: Instant::now(),
                     handle: None,
                     previous: None,
                 };
@@ -475,6 +518,7 @@ impl PreviewRegistry {
                 PreviewSlot {
                     generation,
                     epoch,
+                    published_at: Instant::now(),
                     handle: None,
                     previous: None,
                 },
@@ -485,6 +529,43 @@ impl PreviewRegistry {
 }
 
 impl PreviewHandle {
+    /// Drop the long-lived read snapshot so SQLite can checkpoint and truncate
+    /// the preview WAL while no client is actively reading this revision.
+    pub(crate) fn release_pin(&self) {
+        if let Ok(mut guard) = self.read.lock() {
+            *guard = None;
+        }
+    }
+
+    fn is_pinned(&self) -> bool {
+        self.read.lock().is_ok_and(|guard| guard.is_some())
+    }
+
+    fn with_read<T>(
+        &self,
+        op: impl FnOnce(&crate::index::Read) -> Result<T, crate::index::Error>,
+    ) -> Result<T, crate::index::Error> {
+        let guard = self.read.lock().map_err(|_| {
+            crate::index::Error::Scan(io::Error::other("preview reader unavailable"))
+        })?;
+        let ephemeral;
+        let read = match guard.as_ref() {
+            Some(read) => read,
+            None => {
+                ephemeral = self.index.read()?;
+                &ephemeral
+            }
+        };
+        let actual = read.watermark();
+        if actual != self.revision {
+            return Err(crate::index::Error::Conflict {
+                expected: self.revision,
+                actual,
+            });
+        }
+        op(read)
+    }
+
     /// Resolve an identity at this pinned preview revision.
     pub(crate) fn directory_for_path(
         &self,
@@ -495,19 +576,11 @@ impl PreviewHandle {
                 "preview path is outside the root",
             ));
         }
-        let read = self.read.lock().map_err(|_| {
-            crate::index::Error::Scan(io::Error::other("preview reader unavailable"))
-        })?;
-        let actual = read.watermark();
-        if actual != self.revision {
-            return Err(crate::index::Error::Conflict {
-                expected: self.revision,
-                actual,
-            });
-        }
-        Ok(read
-            .by_path(&self.root, path)?
-            .filter(|entry| entry.entry.kind == EntryKind::Directory))
+        self.with_read(|read| {
+            Ok(read
+                .by_path(&self.root, path)?
+                .filter(|entry| entry.entry.kind == EntryKind::Directory))
+        })
     }
 
     /// Read one directory from the pinned published preview revision.
@@ -525,53 +598,48 @@ impl PreviewHandle {
                 "invalid preview directory page",
             ));
         }
-        let read = self.read.lock().map_err(|_| {
-            crate::index::Error::Scan(io::Error::other("preview reader unavailable"))
+        let page = self.with_read(|read| {
+            let Some(reference_at) = read.root_reference(&self.root)? else {
+                return Ok(None);
+            };
+            let directory = match directory {
+                Some(id) => read.entry(&self.root, id)?,
+                None => read.by_path(&self.root, &self.root)?,
+            }
+            .filter(|entry| entry.entry.kind == EntryKind::Directory);
+            let Some(directory) = directory else {
+                return Ok(None);
+            };
+            let ancestors = read.ancestry(&self.root, directory.entry.id)?;
+            let mut children = if let Some(before) = before {
+                read.children_before(&self.root, directory.entry.id, before, limit + 1)?
+            } else {
+                read.children_after(&self.root, directory.entry.id, after, limit + 1)?
+            };
+            let overflow = children.len() > limit as usize;
+            if overflow {
+                children.pop();
+            }
+            if before.is_some() {
+                children.reverse();
+            }
+            let next = (before.is_some() || overflow)
+                .then(|| children.last().map(|child| child.entry.id))
+                .flatten();
+            let previous = (after.is_some() || (before.is_some() && overflow))
+                .then(|| children.first().map(|child| child.entry.id))
+                .flatten();
+            Ok(Some(PreviewPage {
+                reference_at,
+                directory,
+                children,
+                next,
+                previous,
+                ancestors,
+            }))
         })?;
-        let actual = read.watermark();
-        if actual != self.revision {
-            return Err(crate::index::Error::Conflict {
-                expected: self.revision,
-                actual,
-            });
-        }
-        let Some(reference_at) = read.root_reference(&self.root)? else {
+        let Some(page) = page else {
             return Ok(None);
-        };
-        let directory = match directory {
-            Some(id) => read.entry(&self.root, id)?,
-            None => read.by_path(&self.root, &self.root)?,
-        }
-        .filter(|entry| entry.entry.kind == EntryKind::Directory);
-        let Some(directory) = directory else {
-            return Ok(None);
-        };
-        let ancestors = read.ancestry(&self.root, directory.entry.id)?;
-        let mut children = if let Some(before) = before {
-            read.children_before(&self.root, directory.entry.id, before, limit + 1)?
-        } else {
-            read.children_after(&self.root, directory.entry.id, after, limit + 1)?
-        };
-        let overflow = children.len() > limit as usize;
-        if overflow {
-            children.pop();
-        }
-        if before.is_some() {
-            children.reverse();
-        }
-        let next = (before.is_some() || overflow)
-            .then(|| children.last().map(|child| child.entry.id))
-            .flatten();
-        let previous = (after.is_some() || (before.is_some() && overflow))
-            .then(|| children.first().map(|child| child.entry.id))
-            .flatten();
-        let page = PreviewPage {
-            reference_at,
-            directory,
-            children,
-            next,
-            previous,
-            ancestors,
         };
         fit_page_to_transport(
             page,
@@ -943,7 +1011,7 @@ impl PreviewIndex {
             files_sized: self.files_sized,
             discovery_complete: self.discovery_complete,
             index,
-            read: Arc::new(Mutex::new(read)),
+            read: Arc::new(Mutex::new(Some(read))),
         })
     }
     pub fn revision(&self) -> Revision {
@@ -1163,7 +1231,23 @@ impl PreviewIndex {
             self.revision = revision;
             self.root_revision = revision;
         }
+        self.checkpoint_wal_if_large();
         Ok(())
+    }
+
+    fn checkpoint_wal_if_large(&self) {
+        let mut wal = self.database().into_os_string();
+        wal.push("-wal");
+        let Ok(metadata) = std::fs::metadata(&wal) else {
+            return;
+        };
+        if metadata.len() < PREVIEW_WAL_CHECKPOINT_BYTES {
+            return;
+        }
+        if let Ok(connection) = rusqlite::Connection::open(self.database()) {
+            let _ = connection.busy_timeout(Duration::from_millis(50));
+            let _ = connection.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
     }
 
     fn finish_directory(&mut self, path: &Path, coverage: Coverage) -> io::Result<()> {

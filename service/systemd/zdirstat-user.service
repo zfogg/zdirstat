@@ -1,0 +1,24 @@
+# Reference user unit. The installer writes the effective absolute paths for
+# the active user; see scripts/service.sh for the generated definition.
+[Unit]
+Description=zdirstat index and API service (user)
+After=local-fs.target
+
+[Service]
+Type=exec
+CPUQuota=20%
+CPUWeight=10
+IOWeight=10
+WorkingDirectory=%h/.local/state/zdirstat/zdirstat
+ExecStart=%h/.local/share/zdirstat/zdirstat/bin/zdirstat service --service-manager systemd --service-scope user --service-name zdirstat --config %h/.config/zdirstat/zdirstat/config.toml --data-dir %h/.local/state/zdirstat/zdirstat --log-dir %h/.local/state/zdirstat/zdirstat/logs
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=45s
+Nice=19
+CPUSchedulingPolicy=idle
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target

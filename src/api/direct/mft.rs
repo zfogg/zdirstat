@@ -49,6 +49,17 @@ fn internal_child(parent: &Path, name: &std::ffi::OsStr) -> bool {
     crate::scan::internal_paths::contains(&parent.join(name))
 }
 
+/// NTFS directory junctions and symlinks have `child_directory == true` in the
+/// directory index while `observation()` classifies reparse points as
+/// `EntryKind::Symlink` so traversal does not descend into them.
+fn mft_child_kind_matches(kind: crate::snapshot::EntryKind, child_directory: bool) -> bool {
+    match kind {
+        crate::snapshot::EntryKind::Directory => child_directory,
+        crate::snapshot::EntryKind::Symlink => true,
+        _ => !child_directory,
+    }
+}
+
 /// Strength of the source's change detection. Observed notifications can be
 /// delayed or coalesced and do not prove a stable snapshot.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -2389,10 +2400,10 @@ impl<S: FencedMft, R: std::ops::Deref<Target = S>> DirectFileRefresh<S, R> {
                     name: child.name,
                 };
                 let item = observation(source, &self.checkpoint, &self.directory.path, &link)?;
-                if (item.kind == crate::snapshot::EntryKind::Directory) != child.directory {
+                if !mft_child_kind_matches(item.kind, child.directory) {
                     return Err(io::Error::other("MFT directory entry type changed"));
                 }
-                if child.directory {
+                if item.kind == crate::snapshot::EntryKind::Directory {
                     let existing = frontier
                         .lookup_reference(child.reference)?
                         .ok_or_else(|| io::Error::other("MFT directory topology changed"))?;
@@ -3565,13 +3576,13 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                     name: child.name,
                 };
                 let item = observation(source, &self.checkpoint, &parent.path, &link)?;
-                if (item.kind == crate::snapshot::EntryKind::Directory) != child.directory {
+                if !mft_child_kind_matches(item.kind, child.directory) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "MFT directory type changed",
                     ));
                 }
-                let child_id = if child.directory {
+                let child_id = if item.kind == crate::snapshot::EntryKind::Directory {
                     match self.frontier.lookup_reference(child.reference)? {
                         Some(existing) if existing.path == item.path => existing.id,
                         Some(_) => {
@@ -3813,13 +3824,13 @@ impl<P: Clone + Eq, Q: DirectoryFrontier> Traversal<P, Q> {
                     name: child.name,
                 };
                 let item = observation(source, &self.checkpoint, &parent.path, &link)?;
-                if (item.kind == crate::snapshot::EntryKind::Directory) != child.directory {
+                if !mft_child_kind_matches(item.kind, child.directory) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "MFT directory type changed",
                     ));
                 }
-                let id = if child.directory {
+                let id = if item.kind == crate::snapshot::EntryKind::Directory {
                     match self.frontier.lookup_reference(child.reference)? {
                         Some(existing) if existing.path == item.path => existing.id,
                         Some(_) => {

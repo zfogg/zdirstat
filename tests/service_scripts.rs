@@ -819,9 +819,28 @@ fn stage_both_scopes_and_preserve_config_on_reinstall() {
             if scope == "system" {
                 let reference = include_str!("../service/systemd/zdirstat.service");
                 for setting in [
-                    "CPUQuota=50%",
-                    "IOWeight=25",
-                    "Nice=10",
+                    "CPUQuota=20%",
+                    "CPUWeight=10",
+                    "IOWeight=10",
+                    "Nice=19",
+                    "CPUSchedulingPolicy=idle",
+                    "IOSchedulingClass=idle",
+                    "NoNewPrivileges=yes",
+                    "UMask=0077",
+                ] {
+                    assert!(
+                        reference.contains(setting) && definition.contains(setting),
+                        "{setting}"
+                    );
+                }
+            } else {
+                let reference = include_str!("../service/systemd/zdirstat-user.service");
+                for setting in [
+                    "CPUQuota=20%",
+                    "CPUWeight=10",
+                    "IOWeight=10",
+                    "Nice=19",
+                    "CPUSchedulingPolicy=idle",
                     "IOSchedulingClass=idle",
                     "NoNewPrivileges=yes",
                     "UMask=0077",
@@ -950,6 +969,94 @@ fn validated_reinstall_preserves_equivalent_and_custom_toml() {
     assert!(!run(false, false, false).status.success());
     assert_eq!(fs::read(&installed).unwrap(), b"unchanged executable");
     assert_eq!(fs::read_to_string(&config).unwrap(), "[daemon\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn install_and_uninstall_scripts_respect_prefix_arg_and_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let temporary = tempfile::tempdir().unwrap();
+    let binary = temporary.path().join("zdirstat-fake");
+    fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. --prefix CLI argument
+    let arg_prefix = temporary.path().join("arg-prefix");
+    let install = Command::new("sh")
+        .arg(root.join("scripts/install.sh"))
+        .arg(format!("--prefix={}", arg_prefix.display()))
+        .arg(format!("--binary={}", binary.display()))
+        .output()
+        .unwrap();
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    assert!(arg_prefix.join("bin/zdirstat").is_file());
+    if cfg!(target_os = "linux") {
+        let unit =
+            fs::read_to_string(arg_prefix.join("lib/systemd/system/zdirstat.service")).unwrap();
+        assert!(unit.contains(&format!("{}/lib/zdirstat", arg_prefix.display())));
+        assert!(unit.contains("CPUQuota=20%"));
+        assert!(unit.contains("CPUSchedulingPolicy=idle"));
+        assert!(
+            arg_prefix
+                .join("lib/systemd/user/zdirstat.service")
+                .is_file()
+        );
+    }
+    let uninstall = Command::new("sh")
+        .arg(root.join("scripts/uninstall.sh"))
+        .arg("--prefix")
+        .arg(&arg_prefix)
+        .output()
+        .unwrap();
+    assert!(
+        uninstall.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    assert!(!arg_prefix.join("bin/zdirstat").exists());
+    assert!(
+        !arg_prefix
+            .join("lib/systemd/system/zdirstat.service")
+            .exists()
+    );
+    assert!(
+        !arg_prefix
+            .join("lib/systemd/user/zdirstat.service")
+            .exists()
+    );
+
+    // 2. PREFIX environment variable
+    let env_prefix = temporary.path().join("env-prefix");
+    let install_env = Command::new("sh")
+        .arg(root.join("scripts/install.sh"))
+        .arg("--binary")
+        .arg(&binary)
+        .env("PREFIX", &env_prefix)
+        .output()
+        .unwrap();
+    assert!(
+        install_env.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install_env.stderr)
+    );
+    assert!(env_prefix.join("bin/zdirstat").is_file());
+    let uninstall_env = Command::new("sh")
+        .arg(root.join("scripts/uninstall.sh"))
+        .env("PREFIX", &env_prefix)
+        .output()
+        .unwrap();
+    assert!(
+        uninstall_env.status.success(),
+        "{}",
+        String::from_utf8_lossy(&uninstall_env.stderr)
+    );
+    assert!(!env_prefix.join("bin/zdirstat").exists());
 }
 
 mod extensive {

@@ -1371,6 +1371,11 @@ impl Api {
         })
     }
 
+    /// Whether any live WebSocket client is currently subscribed to scan previews.
+    pub fn has_preview_subscribers(&self) -> bool {
+        self.inner.preview.receiver_count() > 0
+    }
+
     /// Publish a bounded ephemeral frame without advancing the committed watermark.
     pub fn preview(&self, preview: crate::daemon::Preview) {
         use crate::daemon::Preview;
@@ -1391,7 +1396,11 @@ impl Api {
                     files_found,
                     discovery_complete,
                 };
-                if let Err(error) = self.inner.preview_pages.publish(handle) {
+                if let Err(error) = self
+                    .inner
+                    .preview_pages
+                    .publish_with_pin(handle, self.has_preview_subscribers())
+                {
                     eprintln!("zdirstat could not publish scan preview: {error}");
                     return;
                 }

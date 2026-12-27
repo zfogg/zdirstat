@@ -3,12 +3,13 @@ set -eu
 
 usage() {
     cat <<'EOF'
-Usage: service.sh --install=system|user [--binary=PATH] [--config=PATH] [--run-as=USER]
-       service.sh --start|--stop|--restart|--status|--remove [--scope=system|user] [--control-binary=PATH]
+Usage: service.sh --install=system|user [--binary=PATH] [--config=PATH] [--run-as=USER] [--prefix=DIR]
+       service.sh --start|--stop|--restart|--status|--remove [--scope=system|user] [--prefix=DIR] [--control-binary=PATH]
        service.sh --install=system|user --stage=DIR [install options]
 
 Lifecycle operations default to user scope. Use --name=NAME for separate instances
 (default: zdirstat). Install copies the binary and seeds an editable config.
+--prefix (or PREFIX env var) sets the Linux system install prefix (default: /usr/local).
 --stage writes an inspectable definition without registering it or requiring root.
 --remove unregisters the service and preserves its config and index.
 --control-binary supplies zdirstat for the lease check if the installed binary is missing.
@@ -22,6 +23,7 @@ set_action() {
 }
 
 action= scope= install_scope= binary= control_binary= source_config= stage= run_as= name=zdirstat
+prefix=${PREFIX:-/usr/local}
 validate_config= check_root= check_method= check_port=
 for arg in "$@"; do
     case "$arg" in
@@ -30,6 +32,7 @@ for arg in "$@"; do
         --start|--stop|--restart|--status|--remove) set_action "${arg#--}" ;;
         --scope=*) scope=${arg#*=} ;;
         --name=*) name=${arg#*=} ;;
+        --prefix=*) prefix=${arg#*=} ;;
         --binary=*) binary=${arg#*=} ;;
         --control-binary=*) control_binary=${arg#*=} ;;
         --config=*) source_config=${arg#*=} ;;
@@ -78,7 +81,9 @@ case "$(uname -s)" in
         backend=systemd
         unit=$name.service
         if [ "$scope" = system ]; then
-            program=/usr/local/lib/zdirstat/$name
+            [ -n "$prefix" ] || die "Prefix cannot be empty."
+            prefix=${prefix%/}
+            program=$prefix/lib/zdirstat/$name
             config_dir=/etc/zdirstat/$name
             data=/var/lib/zdirstat/$name
             definition=/etc/systemd/system/$unit
@@ -196,11 +201,12 @@ write_definition() {
         printf '[Unit]\nDescription=zdirstat index service (%s)\nAfter=local-fs.target\n\n' "$name"
         printf '[Service]\nType=exec\n'
         if [ "$scope" = system ]; then
-            printf 'User=%s\nCPUQuota=50%%\nIOWeight=25\n' "$identity"
+            printf 'User=%s\n' "$identity"
         fi
+        printf 'CPUQuota=20%%\nCPUWeight=10\nIOWeight=10\n'
         printf 'WorkingDirectory=%s\nExecStart=:' "$(systemd_path "$data")"
         for argument in "$@"; do systemd_quote "$argument"; printf ' '; done
-        printf '\nRestart=on-failure\nRestartSec=3s\nTimeoutStopSec=45s\nNice=10\nIOSchedulingClass=idle\nNoNewPrivileges=yes\nUMask=0077\n'
+        printf '\nRestart=on-failure\nRestartSec=3s\nTimeoutStopSec=45s\nNice=19\nCPUSchedulingPolicy=idle\nIOSchedulingClass=idle\nNoNewPrivileges=yes\nUMask=0077\n'
         if [ "$scope" = system ]; then
             printf '\n[Install]\nWantedBy=multi-user.target\n'
         else

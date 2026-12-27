@@ -516,6 +516,26 @@ fn asynchronous() -> io::Result<tokio::runtime::Runtime> {
         .build()
 }
 
+/// Two canonical paths overlap if one is an ancestor of the other on the same
+/// filesystem volume. On Unix, distinct mounted volumes (such as `/` and a
+/// mounted NTFS partition at `/mnt/windows`) do not overlap because traversal
+/// stays within the root's own volume.
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    if !(a.starts_with(b) || b.starts_with(a)) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(a_meta), Ok(b_meta)) = (fs::metadata(a), fs::metadata(b))
+            && a_meta.dev() != b_meta.dev()
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Select only a disjoint root or one uniquely matching indexed root. An
 /// unresolved alias or overlapping indexed scope must stay on the walk path.
 pub(super) fn legacy_direct_candidate(root: &Path, indexed: &[PathBuf]) -> Option<Option<PathBuf>> {
@@ -527,7 +547,7 @@ pub(super) fn legacy_direct_candidate(root: &Path, indexed: &[PathBuf]) -> Optio
             if exact.replace(existing.clone()).is_some() {
                 return None;
             }
-        } else if root.starts_with(&resolved) || resolved.starts_with(&root) {
+        } else if paths_overlap(&root, &resolved) {
             return None;
         }
     }
@@ -550,7 +570,7 @@ pub(super) fn direct_candidate(
             continue;
         }
         let resolved = dunce::canonicalize(other).ok()?;
-        if resolved_root.starts_with(&resolved) || resolved.starts_with(&resolved_root) {
+        if paths_overlap(&resolved_root, &resolved) {
             return None;
         }
     }
@@ -1506,7 +1526,8 @@ async fn serve(
     let commit_api = api.clone();
     let progress_api = api.clone();
     let preview_api = api.clone();
-    let runtime = Runtime::start_revisions_with_preview(
+    let wanted_api = api.clone();
+    let runtime = Runtime::start_revisions_with_conditional_preview(
         index,
         settings,
         refresh.clone(),
@@ -1515,6 +1536,7 @@ async fn serve(
             progress_api.progress(progress.into());
         },
         move |preview| preview_api.preview(preview),
+        move || wanted_api.has_preview_subscribers(),
     )?;
     let (classification_stop, stopped) = tokio::sync::watch::channel(false);
     let mut classifications = Vec::new();

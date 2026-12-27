@@ -996,6 +996,29 @@ pub struct Runtime {
     watch_ready: tokio::sync::watch::Receiver<bool>,
 }
 
+fn resumable_walk_supported(settings: &Settings) -> bool {
+    settings.resumable_initial_walk
+        && (!settings.ntfs_mft || cfg!(any(target_os = "linux", target_os = "macos")))
+}
+
+fn root_prefers_resumable_walk(settings: &Settings, root: &Path) -> bool {
+    if !settings.resumable_initial_walk {
+        return false;
+    }
+    if !settings.ntfs_mft {
+        return true;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        crate::scan::ntfs::probe(root).is_err()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = root;
+        false
+    }
+}
+
 impl Runtime {
     pub fn start(
         index: Index,
@@ -1012,6 +1035,7 @@ impl Runtime {
             progress,
             |_| {},
             false,
+            || false,
         )
     }
 
@@ -1031,6 +1055,7 @@ impl Runtime {
             progress,
             preview,
             true,
+            || true,
         )
     }
 
@@ -1043,6 +1068,28 @@ impl Runtime {
         progress: impl Fn(Progress) + Send + Sync + 'static,
         preview: impl Fn(Preview) + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        Self::start_revisions_with_conditional_preview(
+            index,
+            settings,
+            handle,
+            publish,
+            progress,
+            preview,
+            || true,
+        )
+    }
+
+    /// Start a preview-enabled worker that only materializes temporary walk
+    /// preview databases while `preview_wanted()` returns true.
+    pub fn start_revisions_with_conditional_preview(
+        index: Index,
+        settings: Settings,
+        handle: RefreshHandle,
+        publish: impl Fn(&[Revision]) -> RunResult + Send + 'static,
+        progress: impl Fn(Progress) + Send + Sync + 'static,
+        preview: impl Fn(Preview) + Send + Sync + 'static,
+        preview_wanted: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> io::Result<Self> {
         Self::start_internal(
             index,
             settings,
@@ -1051,9 +1098,14 @@ impl Runtime {
             progress,
             preview,
             true,
+            preview_wanted,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Worker configuration, callbacks, and preview demand gate"
+    )]
     fn start_internal(
         index: Index,
         settings: Settings,
@@ -1062,6 +1114,7 @@ impl Runtime {
         progress: impl Fn(Progress) + Send + Sync + 'static,
         preview: impl Fn(Preview) + Send + Sync + 'static,
         preview_enabled: bool,
+        preview_wanted: impl Fn() -> bool + Send + Sync + 'static,
     ) -> io::Result<Self> {
         if settings.reconcile_interval.is_zero() {
             return Err(io::Error::new(
@@ -1079,13 +1132,12 @@ impl Runtime {
         let read = index.read().map_err(io::Error::other)?;
         {
             let mut states = handle.0.roots.lock().unwrap();
-            handle.0.managed_walk.store(
-                settings.resumable_initial_walk && !settings.ntfs_mft,
-                Ordering::Release,
-            );
+            handle
+                .0
+                .managed_walk
+                .store(resumable_walk_supported(&settings), Ordering::Release);
             for (root, state) in &mut *states {
-                state.managed_initial_pending =
-                    settings.resumable_initial_walk && !settings.ntfs_mft;
+                state.managed_initial_pending = root_prefers_resumable_walk(&settings, root);
                 state.last_completed = read
                     .completed_scan(root)
                     .map_err(io::Error::other)?
@@ -1109,6 +1161,7 @@ impl Runtime {
                     progress,
                     preview,
                     preview_enabled,
+                    preview_wanted,
                     watch_ready_tx,
                 )
             })?;
@@ -1173,6 +1226,21 @@ enum WatchBackend {
 // fail for the entire root. Keep a bounded, best-effort set of nonrecursive
 // watches on readable directories; normal reconciliation still covers gaps.
 #[cfg(target_os = "linux")]
+fn is_linux_mount_root(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(parent) = path.parent() else {
+        return true;
+    };
+    let (Ok(meta), Ok(parent_meta)) = (
+        std::fs::symlink_metadata(path),
+        std::fs::symlink_metadata(parent),
+    ) else {
+        return false;
+    };
+    meta.dev() != parent_meta.dev()
+}
+
+#[cfg(target_os = "linux")]
 fn partial_watch(
     watcher: &mut RecommendedWatcher,
     directory: &Path,
@@ -1181,13 +1249,18 @@ fn partial_watch(
     watched: &mut BTreeSet<PathBuf>,
     max_entries: usize,
 ) -> notify::Result<()> {
+    use std::os::unix::fs::MetadataExt;
     const MAX_DIRECTORIES: usize = 1024;
     if watched.contains(directory) || watched.len() >= MAX_DIRECTORIES {
         return Ok(());
     }
-    if !std::fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+    let Ok(root_metadata) = std::fs::symlink_metadata(directory) else {
+        return Ok(());
+    };
+    if !root_metadata.file_type().is_dir() {
         return Ok(());
     }
+    let root_dev = root_metadata.dev();
     watcher.watch(directory, RecursiveMode::NonRecursive)?;
     watched.insert(directory.to_owned());
     let mut directories = VecDeque::from([directory.to_owned()]);
@@ -1205,6 +1278,8 @@ fn partial_watch(
             let path = entry.path();
             if is_internal_path(&path, state_directory, index_file)
                 || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                || !std::fs::symlink_metadata(&path)
+                    .is_ok_and(|metadata| metadata.dev() == root_dev)
             {
                 continue;
             }
@@ -1258,10 +1333,28 @@ impl RootWatch {
         let retry_partial = self.partial_retry_at.is_some_and(|at| Instant::now() >= at);
         #[cfg(not(target_os = "linux"))]
         let retry_partial = false;
-        if self.current.as_ref().map(|(identity, _)| *identity) == identity
-            && !self.overflow.load(Ordering::Acquire)
+        let same_identity = self.current.as_ref().map(|(identity, _)| *identity) == identity;
+        let overflowed = self.overflow.load(Ordering::Acquire);
+        if same_identity && !overflowed && !retry_partial {
+            return;
+        }
+        // A live notify watcher continues delivering events after a burst or
+        // queue overflow; tearing down and reinstalling bounded watches on
+        // every overflow causes continuous CPU churn. Record the drop and
+        // schedule reconciliation instead of rebuilding the watcher.
+        if same_identity
+            && overflowed
             && !retry_partial
+            && matches!(self.current, Some((_, WatchBackend::Notify { .. })))
         {
+            self.overflow.store(false, Ordering::Release);
+            let dropped = self.dropped.swap(0, Ordering::Relaxed);
+            if dropped > 0 {
+                DROPPED.add(dropped, &[]);
+            }
+            if initialized {
+                self.enqueue(shared, self.path.clone(), Instant::now());
+            }
             return;
         }
 
@@ -1339,7 +1432,33 @@ impl RootWatch {
                     })
                     .and_then(|mut watcher| {
                         #[cfg(target_os = "linux")]
-                        if let Err(error) = watcher.watch(&self.path, RecursiveMode::Recursive) {
+                        if is_linux_mount_root(&self.path) {
+                            // Recursive inotify on a filesystem/mount root (such as `/`
+                            // or a mounted `/home` volume) walks every directory without
+                            // bounds or pacing and can exhaust system watch limits. Use
+                            // bounded same-volume watches and periodic reconciliation.
+                            let mut paths = BTreeSet::new();
+                            partial_watch(
+                                &mut watcher,
+                                &self.path,
+                                partial_exclusions.0.as_deref(),
+                                partial_exclusions.1.as_deref(),
+                                &mut paths,
+                                16_384,
+                            )?;
+                            if paths.is_empty() {
+                                return Err(notify::Error::generic(
+                                    "partial watcher root is unavailable",
+                                ));
+                            }
+                            let count = paths.len();
+                            self.partial_paths = Some(paths);
+                            self.partial_exclusions = partial_exclusions;
+                            eprintln!(
+                                "watching mount root {:?} with bounded same-volume watches ({count} directories) and reconciliation",
+                                self.path
+                            );
+                        } else if let Err(error) = watcher.watch(&self.path, RecursiveMode::Recursive) {
                                 // The failed recursive registration may have
                                 // installed watches before reaching the error.
                                 // Remove them before building a bounded set.
@@ -1814,6 +1933,7 @@ fn work(
     progress: impl Fn(Progress) + Sync,
     preview: impl Fn(Preview) + Sync,
     preview_enabled: bool,
+    preview_wanted: impl Fn() -> bool + Sync,
     watch_ready: tokio::sync::watch::Sender<bool>,
 ) {
     let last_progress = std::sync::Mutex::new(BTreeMap::<PathBuf, Progress>::new());
@@ -1848,7 +1968,7 @@ fn work(
             });
         }
     }
-    let checkpoint_directory = if settings.resumable_initial_walk && !settings.ntfs_mft {
+    let checkpoint_directory = if resumable_walk_supported(settings) {
         crate::index::initial_scan::lease_directory(index.database_path())
             .and_then(|path| {
                 if shared
@@ -2031,7 +2151,8 @@ fn work(
                 let initial_sender = &initial_sender;
                 let resumable = checkpoint_directory.is_some()
                     && generation.is_none()
-                    && started.path == started.root;
+                    && started.path == started.root
+                    && root_prefers_resumable_walk(settings, &started.root);
                 let defer_unindexed_branch = started.path != started.root
                     && shared
                         .roots
@@ -2041,6 +2162,7 @@ fn work(
                         .is_some_and(|state| state.managed_initial_pending);
                 let progress = &progress;
                 let preview = &preview;
+                let preview_wanted = &preview_wanted;
                 let operation = telemetry::operation_with_parent("daemon.refresh", &parent);
                 let context = operation.context().clone();
                 let task = scope.spawn(move || {
@@ -2067,7 +2189,7 @@ fn work(
                                     (shared, pacer, pacer, initial_sender, settings),
                                     &mut status,
                                     progress,
-                                    (preview, preview_enabled),
+                                    (preview, preview_enabled, preview_wanted),
                                 )
                             })(),
                         }
@@ -2355,8 +2477,7 @@ fn finish_scan(
         state.active = false;
         state.active_generation = None;
         state.last_completed = status.last_completed;
-        if settings.resumable_initial_walk
-            && !settings.ntfs_mft
+        if root_prefers_resumable_walk(settings, &status.root)
             && (!state.managed_initial_pending || (status.error.is_none() && status.issues == 0))
         {
             state.finish_managed(status.path == status.root, now);
@@ -2366,8 +2487,7 @@ fn finish_scan(
         } else {
             Duration::from_secs(30)
         });
-        let initial_failure = settings.resumable_initial_walk
-            && !settings.ntfs_mft
+        let initial_failure = root_prefers_resumable_walk(settings, &status.root)
             && state.managed_initial_pending
             && status.path == status.root
             && status.error.is_some();

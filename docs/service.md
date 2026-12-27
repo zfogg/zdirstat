@@ -502,8 +502,10 @@ Each native scan uses one metadata worker. The full, changed, and priority reque
 slots share the observation budget. Individual filesystem operations can
 block and each scanner can issue a burst of up to 32 metadata reads before
 pacing. OS service settings additionally lower CPU
-and I/O priority where supported. The Linux system unit also sets a 50%
-CPU quota and reduced I/O weight. The index writer commits through the
+and I/O priority where supported. The Linux systemd units set a 20% CPU quota,
+`CPUWeight=10`, `IOWeight=10`, `Nice=19`, `CPUSchedulingPolicy=idle`, and
+`IOSchedulingClass=idle` so background indexing yields to active user workloads.
+The index writer commits through the
 shared batcher (maximum 60 commit and publication batches per second).
 Cancelled scans leave the previous snapshot visible. Complete admitted
 updates drain during shutdown when storage is available.
