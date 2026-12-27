@@ -4,7 +4,11 @@ use std::{
     ops::ControlFlow,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -1409,14 +1413,19 @@ async fn remote_api_in_process_and_spawned_server_match_walk_and_local_index() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn auto_mode_falls_back_to_local_scan_when_live_server_excludes_or_lacks_path() {
-    struct BusyRefresh(PathBuf);
+    struct BusyRefresh {
+        root: PathBuf,
+        hits: Arc<AtomicUsize>,
+    }
 
     impl Refresh for BusyRefresh {
         fn roots(&self) -> Vec<PathBuf> {
-            vec![self.0.clone()]
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            vec![self.root.clone()]
         }
 
         fn request(&self, _: &Path) -> RefreshReply {
+            self.hits.fetch_add(1, Ordering::SeqCst);
             RefreshReply::Busy
         }
     }
@@ -1429,6 +1438,7 @@ async fn auto_mode_falls_back_to_local_scan_when_live_server_excludes_or_lacks_p
     fs::create_dir_all(&indexed_root).unwrap();
     fs::create_dir_all(&unindexed_outside).unwrap();
     write_sized_file(&indexed_root.join("tracked.txt"), 4_096, b't', day_time(20)).unwrap();
+    write_png_file(&indexed_root.join("tracked_magic"), 4_096, day_time(22)).unwrap();
     write_png_file(
         &unindexed_outside.join("outside_magic"),
         8_192,
@@ -1442,13 +1452,15 @@ async fn auto_mode_falls_back_to_local_scan_when_live_server_excludes_or_lacks_p
     let db = temp.path().join("index.sqlite3");
     let index = populate_index(&indexed_root, &db);
 
-    // Create an unindexed subdirectory under the configured root AFTER committing the index so
-    // `service_is_live` returns `true` (`ServerLive`), exercising `open_server_tree`'s fallback.
-    let unindexed_child = indexed_root.join("newly_created");
-    fs::create_dir(&unindexed_child).unwrap();
-    write_png_file(&unindexed_child.join("fresh_magic"), 6_144, day_time(30)).unwrap();
-
-    let api = Api::new(index.clone(), Arc::new(BusyRefresh(indexed_root.clone()))).unwrap();
+    let server_hits = Arc::new(AtomicUsize::new(0));
+    let api = Api::new(
+        index.clone(),
+        Arc::new(BusyRefresh {
+            root: indexed_root.clone(),
+            hits: Arc::clone(&server_hits),
+        }),
+    )
+    .unwrap();
     let bound = ListenerConfig {
         port: 0,
         ..Default::default()
@@ -1459,12 +1471,13 @@ async fn auto_mode_falls_back_to_local_scan_when_live_server_excludes_or_lacks_p
     let endpoint = format!("http://{}", bound.addresses()[0]);
     let server_task = tokio::spawn(bound.serve(std::future::pending()));
 
-    // 1. Default auto-mode (`zdirstat tree <unindexed_outside>`) with neither `--indexed` nor
-    //    `--indexed=false` against a live server whose configured scope excludes the directory:
-    //    falls back cleanly to local scan with exit 0.
+    // 0. Positive control: auto-mode on fresh `indexed_root` contacts `ZDIRSTAT_ENDPOINT` and
+    //    serves the remote cached index (`probe_local = false`, so extensionless PNG
+    //    `tracked_magic` keeps the generic file icon `📄` instead of local magic-probed `📷`).
     {
+        let before = server_hits.load(Ordering::SeqCst);
         let cwd = cwd.clone();
-        let outside = unindexed_outside.clone();
+        let root = indexed_root.clone();
         let endpoint = endpoint.clone();
         tokio::task::spawn_blocking(move || {
             let out = binary(&cwd)
@@ -1478,66 +1491,221 @@ async fn auto_mode_falls_back_to_local_scan_when_live_server_excludes_or_lacks_p
                     "--glyphs",
                     "utf8",
                 ])
-                .arg(&outside)
+                .arg(&root)
                 .output()
                 .unwrap();
             assert_success(&out);
             let text = stdout_str(&out);
             assert!(
-                find_line(&text, "outside_magic").contains("📷 outside_magic"),
-                "expected local scan fallback with magic-byte icon:\n{text}"
+                find_line(&text, "tracked.txt").contains("4.0 KiB"),
+                "expected cached indexed entry tracked.txt:\n{text}"
             );
-            assert!(find_line(&text, "outside_magic").contains("8.0 KiB"));
+            assert!(
+                find_line(&text, "tracked_magic").contains("📄 tracked_magic"),
+                "positive control must serve remote cached index without local magic probing:\n{text}"
+            );
         })
         .await
         .unwrap();
+        assert!(
+            server_hits.load(Ordering::SeqCst) > before,
+            "auto-mode on indexed_root must contact ZDIRSTAT_ENDPOINT"
+        );
+    }
+
+    // Create an unindexed subdirectory under the configured root AFTER committing the index so
+    // `service_is_live` returns `true` (`ServerLive`), exercising `open_server_tree`'s fallback.
+    let unindexed_child = indexed_root.join("newly_created");
+    fs::create_dir(&unindexed_child).unwrap();
+    write_png_file(&unindexed_child.join("fresh_magic"), 6_144, day_time(30)).unwrap();
+
+    // 1. Default auto-mode (`zdirstat tree <unindexed_outside>`) with neither `--indexed` nor
+    //    `--indexed=false` against a live server whose configured scope excludes the directory:
+    //    contacts the live server first, then falls back cleanly to local scan with exit 0.
+    //    Also verify explicit `--indexed` on `unindexed_outside` fails instead of falling back.
+    {
+        let before = server_hits.load(Ordering::SeqCst);
+        {
+            let cwd = cwd.clone();
+            let outside = unindexed_outside.clone();
+            let endpoint = endpoint.clone();
+            tokio::task::spawn_blocking(move || {
+                let out = binary(&cwd)
+                    .env("ZDIRSTAT_ENDPOINT", &endpoint)
+                    .args([
+                        "tree",
+                        "--scan-method",
+                        "walk",
+                        "--metric",
+                        "apparent",
+                        "--glyphs",
+                        "utf8",
+                    ])
+                    .arg(&outside)
+                    .output()
+                    .unwrap();
+                assert_success(&out);
+                let text = stdout_str(&out);
+                assert!(
+                    find_line(&text, "outside_magic").contains("📷 outside_magic"),
+                    "expected local scan fallback with magic-byte icon:\n{text}"
+                );
+                assert!(find_line(&text, "outside_magic").contains("8.0 KiB"));
+            })
+            .await
+            .unwrap();
+        }
+        let after_auto = server_hits.load(Ordering::SeqCst);
+        assert!(
+            after_auto > before,
+            "auto-mode on unindexed_outside must contact ZDIRSTAT_ENDPOINT before falling back"
+        );
+
+        // Explicit `--indexed --endpoint <endpoint>` on `unindexed_outside` refuses to fall back.
+        {
+            let cwd = cwd.clone();
+            let outside = unindexed_outside.clone();
+            let endpoint = endpoint.clone();
+            tokio::task::spawn_blocking(move || {
+                let out = binary(&cwd)
+                    .args([
+                        "tree",
+                        "--indexed",
+                        "--endpoint",
+                        &endpoint,
+                        "--metric",
+                        "apparent",
+                        "--glyphs",
+                        "utf8",
+                    ])
+                    .arg(&outside)
+                    .output()
+                    .unwrap();
+                assert!(
+                    !out.status.success(),
+                    "explicit --indexed --endpoint on excluded path must fail instead of falling back\nstdout:\n{}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+                assert!(
+                    !out.stderr.is_empty(),
+                    "explicit --indexed --endpoint failure must explain the error on stderr"
+                );
+            })
+            .await
+            .unwrap();
+        }
+        assert!(
+            server_hits.load(Ordering::SeqCst) > after_auto,
+            "explicit --indexed --endpoint on unindexed_outside must contact the server"
+        );
     }
 
     // 2. Default auto-mode against an unindexed child INSIDE the server's configured scope
     //    (`ZDIRSTAT_ENDPOINT` -> `service_is_live` == true -> `ServerLive` -> local fallback).
     {
-        let cwd = cwd.clone();
-        let child = unindexed_child.clone();
-        let endpoint = endpoint.clone();
-        tokio::task::spawn_blocking(move || {
-            let out = binary(&cwd)
-                .env("ZDIRSTAT_ENDPOINT", &endpoint)
-                .args([
-                    "tree",
-                    "--scan-method",
-                    "walk",
-                    "--metric",
-                    "apparent",
-                    "--glyphs",
-                    "utf8",
-                ])
-                .arg(&child)
-                .output()
-                .unwrap();
-            assert_success(&out);
-            let text = stdout_str(&out);
-            assert!(
-                find_line(&text, "fresh_magic").contains("📷 fresh_magic"),
-                "expected ServerLive fallback to local scan with magic-byte icon:\n{text}"
-            );
-            assert!(find_line(&text, "fresh_magic").contains("6.0 KiB"));
+        let before = server_hits.load(Ordering::SeqCst);
+        {
+            let cwd = cwd.clone();
+            let child = unindexed_child.clone();
+            let endpoint = endpoint.clone();
+            tokio::task::spawn_blocking(move || {
+                let out = binary(&cwd)
+                    .env("ZDIRSTAT_ENDPOINT", &endpoint)
+                    .args([
+                        "tree",
+                        "--scan-method",
+                        "walk",
+                        "--metric",
+                        "apparent",
+                        "--glyphs",
+                        "utf8",
+                    ])
+                    .arg(&child)
+                    .output()
+                    .unwrap();
+                assert_success(&out);
+                let text = stdout_str(&out);
+                assert!(
+                    find_line(&text, "fresh_magic").contains("📷 fresh_magic"),
+                    "expected ServerLive fallback to local scan with magic-byte icon:\n{text}"
+                );
+                assert!(find_line(&text, "fresh_magic").contains("6.0 KiB"));
+            })
+            .await
+            .unwrap();
+        }
+        let after_walk = server_hits.load(Ordering::SeqCst);
+        assert!(
+            after_walk > before,
+            "auto-mode on unindexed_child must contact ZDIRSTAT_ENDPOINT before falling back"
+        );
 
-            // Also verify bare `zdirstat tree <unindexed_child>` with zero extra flags exits 0.
-            let bare = binary(&cwd)
-                .env("ZDIRSTAT_ENDPOINT", &endpoint)
-                .arg("tree")
-                .arg(&child)
-                .output()
-                .unwrap();
-            assert!(
-                bare.status.success(),
-                "bare auto-mode tree failed:\nstderr:\n{}",
-                String::from_utf8_lossy(&bare.stderr)
-            );
-            assert!(stdout_str(&bare).contains("fresh_magic"));
-        })
-        .await
-        .unwrap();
+        // Explicit `--indexed` against `ZDIRSTAT_ENDPOINT` for an unindexed child inside the
+        // server's configured scope fails instead of silently falling back to a local scan.
+        {
+            let cwd = cwd.clone();
+            let child = unindexed_child.clone();
+            let endpoint = endpoint.clone();
+            tokio::task::spawn_blocking(move || {
+                let out = binary(&cwd)
+                    .env("ZDIRSTAT_ENDPOINT", &endpoint)
+                    .args([
+                        "tree",
+                        "--indexed",
+                        "--metric",
+                        "apparent",
+                        "--glyphs",
+                        "utf8",
+                    ])
+                    .arg(&child)
+                    .output()
+                    .unwrap();
+                assert!(
+                    !out.status.success(),
+                    "explicit --indexed on unindexed child under live server must fail\nstdout:\n{}",
+                    String::from_utf8_lossy(&out.stdout)
+                );
+                assert!(
+                    !out.stderr.is_empty(),
+                    "explicit --indexed failure on unindexed child must report error on stderr"
+                );
+            })
+            .await
+            .unwrap();
+        }
+        let after_explicit = server_hits.load(Ordering::SeqCst);
+        assert!(
+            after_explicit > after_walk,
+            "explicit --indexed on unindexed_child must contact ZDIRSTAT_ENDPOINT"
+        );
+
+        // Also verify bare `zdirstat tree <unindexed_child>` with zero extra flags exits 0
+        // after contacting `ZDIRSTAT_ENDPOINT`.
+        {
+            let cwd = cwd.clone();
+            let child = unindexed_child.clone();
+            let endpoint = endpoint.clone();
+            tokio::task::spawn_blocking(move || {
+                let bare = binary(&cwd)
+                    .env("ZDIRSTAT_ENDPOINT", &endpoint)
+                    .arg("tree")
+                    .arg(&child)
+                    .output()
+                    .unwrap();
+                assert!(
+                    bare.status.success(),
+                    "bare auto-mode tree failed:\nstderr:\n{}",
+                    String::from_utf8_lossy(&bare.stderr)
+                );
+                assert!(stdout_str(&bare).contains("fresh_magic"));
+            })
+            .await
+            .unwrap();
+        }
+        assert!(
+            server_hits.load(Ordering::SeqCst) > after_explicit,
+            "bare auto-mode on unindexed_child must contact ZDIRSTAT_ENDPOINT before falling back"
+        );
     }
 
     server_task.abort();
