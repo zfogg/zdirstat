@@ -1,0 +1,23 @@
+{
+  "small": {
+    "root": "/tmp/zdirstat-fixture-gen-xp7gspzl/small_tree",
+    "sample_file": "/tmp/zdirstat-fixture-gen-xp7gspzl/small_tree/dir_000/file_0000.dat",
+    "sample_file_apparent_bytes": 512,
+    "dirs": 12,
+    "files": 144,
+    "total_entries": 157,
+    "apparent_bytes": 111744
+  },
+  "large": {
+    "root": "/tmp/zdirstat-fixture-gen-xp7gspzl/large_tree",
+    "sample_file": "/tmp/zdirstat-fixture-gen-xp7gspzl/large_tree/dir_000/file_0000.dat",
+    "sample_file_apparent_bytes": 256,
+    "dirs": 40,
+    "files": 4000,
+    "total_entries": 4041,
+    "apparent_bytes": 3044800
+  },
+  "empty": {
+    "db": "empty.sqlite3"
+  }
+}

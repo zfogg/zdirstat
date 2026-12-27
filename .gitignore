@@ -3,3 +3,9 @@
 
 # Local service configuration
 /.env
+
+# Python test environment
+tests/.venv/
+tests/.pytest_cache/
+tests/.ruff_cache/
+**/__pycache__/

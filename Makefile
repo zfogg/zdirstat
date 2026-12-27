@@ -27,7 +27,7 @@ endif
 
 TEST_FLAGS = -Z unstable-options --test-threads $(TEST_THREADS) --shuffle --format pretty
 
-.PHONY: build install uninstall format format-check setup lint test test-extensive benchmark
+.PHONY: build install uninstall format format-check setup lint typecheck test test-python test-extensive benchmark
 
 build:
 ifeq ($(DEBUG),1)
@@ -47,9 +47,11 @@ uninstall:
 
 format:
 	dprint fmt
+	uv run --directory tests ruff format
 
 format-check:
 	dprint check
+	uv run --directory tests ruff format --check
 
 setup:
 	rustup toolchain install nightly --profile minimal --component rustfmt --component clippy --no-self-update
@@ -62,9 +64,16 @@ endif
 
 lint:
 	cargo clippy --locked --workspace --all-targets -- -D warnings
+	uv run --directory tests ruff check
+
+typecheck:
+	uv run --directory tests ty check
 
 test:
 	cargo test --locked --workspace -- $(TEST_FLAGS)
+
+test-python:
+	uv run --directory tests pytest
 
 test-extensive:
 	cargo test --locked --workspace --lib --bins --tests -- $(TEST_FLAGS) --ignored extensive::
