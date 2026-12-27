@@ -852,4 +852,71 @@ mod tests {
         assert!(index.initial_scan(&second, object(2)).is_err());
         drop(second_scan);
     }
+
+    #[test]
+    fn external_finalization_accepts_partial_coverage_and_records_issues() {
+        use crate::index::{Change, Update};
+        use crate::snapshot::{Coverage, ScanIssue};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let root = dunce::canonicalize(root).unwrap();
+        let index = Index::open(temp.path().join("index.sqlite3")).unwrap();
+        let (root_obs, _) = crate::scan::observe_file(&root).unwrap();
+        let root_object = root_obs.object.unwrap();
+        let checkpoint = index.initial_scan(&root, Some(root_object)).unwrap();
+        let started_at = SystemTime::now();
+
+        // Root is still unobserved in index -> external finalization fails.
+        let before = index.read().unwrap().root_revision(&root).unwrap();
+        assert!(
+            index
+                .commit_revision(&[Update::finish_initial_external(
+                    root.clone(),
+                    before,
+                    root_object,
+                    started_at,
+                    started_at,
+                    Vec::new(),
+                )])
+                .is_err()
+        );
+        assert!(!checkpoint.is_complete().unwrap());
+
+        // Commit root with Partial coverage (as MFT does for directories).
+        index
+            .commit_revision(&[Update::changes(
+                root.clone(),
+                before,
+                vec![Change::Put {
+                    observation: root_obs,
+                    coverage: Coverage::Partial,
+                }],
+            )])
+            .unwrap();
+        let rev = index.read().unwrap().root_revision(&root).unwrap();
+        let issue = ScanIssue {
+            path: root.clone(),
+            kind: io::ErrorKind::Unsupported,
+            message: crate::scan::UNFENCED_NTFS_ISSUE.into(),
+        };
+        let finished_at = SystemTime::now().max(started_at);
+        index
+            .commit_revision(&[Update::finish_initial_external(
+                root.clone(),
+                rev,
+                root_object,
+                started_at,
+                finished_at,
+                vec![issue.clone()],
+            )])
+            .unwrap();
+        assert!(checkpoint.is_complete().unwrap());
+        assert!(!checkpoint.has_pending().unwrap());
+        let read = index.read().unwrap();
+        let report = read.completed_scan(&root).unwrap().unwrap();
+        assert_eq!(report.issues, vec![issue]);
+        assert!(read.root_revision(&root).unwrap() > rev);
+    }
 }
