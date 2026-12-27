@@ -87,9 +87,14 @@ PREFIX := $(DEFAULT_PREFIX)
 endif
 DESTDIR ?=
 SERVICE ?=
+SERVICE_NAME ?= zdirstat
+RUN_AS ?=
+SERVICE_CONFIG ?=
+START_SERVICE ?= 1
+BINARY ?=
 
 CARGO_PROFILE := $(if $(filter 1,$(RELEASE)),release,debug)
-INSTALL_BINARY = target/$(CARGO_PROFILE)/zdirstat$(EXE)
+INSTALL_BINARY = $(if $(strip $(BINARY)),$(BINARY),target/$(CARGO_PROFILE)/zdirstat$(EXE))
 
 ifeq ($(OS),Windows_NT)
 TEST_THREADS ?= $(shell powershell.exe -NoProfile -Command "[Math]::Max(4, [Environment]::ProcessorCount - 1)")
@@ -111,7 +116,7 @@ all: build
 
 help:
 	@echo 'Targets: all build install uninstall format format-check setup lint typecheck test test-python test-extensive benchmark help'
-	@echo 'Options: DEBUG=$(DEBUG) RELEASE=$(RELEASE) PREFIX=$(PREFIX) DESTDIR=$(DESTDIR) SERVICE=$(SERVICE)'
+	@echo 'Options: DEBUG=$(DEBUG) RELEASE=$(RELEASE) PREFIX=$(PREFIX) DESTDIR=$(DESTDIR) SERVICE=$(SERVICE) RUN_AS=$(RUN_AS)'
 
 build:
 ifeq ($(RELEASE),1)
@@ -142,44 +147,120 @@ endif
 else
 install:
 	@set -eu; \
-	if [ -z "$(strip $(PREFIX))" ]; then \
+	prefix='$(PREFIX)'; \
+	destdir='$(DESTDIR)'; \
+	service_scope='$(SERVICE)'; \
+	service_name='$(SERVICE_NAME)'; \
+	run_as='$(RUN_AS)'; \
+	service_config='$(SERVICE_CONFIG)'; \
+	start_service='$(START_SERVICE)'; \
+	binary='$(INSTALL_BINARY)'; \
+	if [ -z "$$(printf '%s' "$$prefix" | tr -d '[:space:]')" ]; then \
 		printf 'Error: PREFIX is required.\n' >&2; \
 		exit 1; \
 	fi; \
-	binary="$(INSTALL_BINARY)"; \
+	case "$$prefix" in /*) ;; *) printf 'Error: PREFIX must be an absolute path: %s\n' "$$prefix" >&2; exit 1 ;; esac; \
+	case "$$prefix" in *[[:cntrl:]]*) printf 'Error: PREFIX cannot contain control characters.\n' >&2; exit 1 ;; esac; \
+	if [ -n "$$destdir" ]; then \
+		case "$$destdir" in *[[:cntrl:]]*) printf 'Error: DESTDIR cannot contain control characters.\n' >&2; exit 1 ;; esac; \
+	fi; \
+	if [ -n "$$service_scope" ]; then \
+		case "$$service_scope" in system|user) ;; *) printf 'Error: invalid SERVICE scope: %s (expected system or user)\n' "$$service_scope" >&2; exit 1 ;; esac; \
+		if [ -n "$$destdir" ]; then \
+			printf 'Error: SERVICE cannot be combined with DESTDIR.\n' >&2; \
+			exit 1; \
+		fi; \
+	fi; \
 	elevated=0; \
 	if [ -n "$${SUDO_USER:-}" ] || [ -n "$${DOAS_USER:-}" ]; then \
 		elevated=1; \
 	elif [ "$$(id -u 2>/dev/null || echo 1)" = "0" ] && [ -x "$$binary" ]; then \
 		elevated=1; \
 	fi; \
-	if [ "$$elevated" = "1" ] && [ ! -x "$$binary" ] && [ "$(_EXPLICIT_MODE)" = "0" ]; then \
-		for candidate in target/release/zdirstat$(EXE) target/debug/zdirstat$(EXE); do \
-			if [ -x "$$candidate" ]; then \
-				binary="$$candidate"; \
-				break; \
+	if [ -z '$(strip $(BINARY))' ]; then \
+		if [ "$$elevated" = "1" ] && [ "$(_EXPLICIT_MODE)" = "0" ]; then \
+			if [ -x target/release/zdirstat$(EXE) ] && [ -x target/debug/zdirstat$(EXE) ]; then \
+				if [ target/release/zdirstat$(EXE) -nt target/debug/zdirstat$(EXE) ]; then \
+					binary="target/release/zdirstat$(EXE)"; \
+				else \
+					binary="target/debug/zdirstat$(EXE)"; \
+				fi; \
+			elif [ -x target/release/zdirstat$(EXE) ]; then \
+				binary="target/release/zdirstat$(EXE)"; \
+			elif [ -x target/debug/zdirstat$(EXE) ]; then \
+				binary="target/debug/zdirstat$(EXE)"; \
 			fi; \
-		done; \
-	fi; \
-	if [ "$$elevated" = "1" ]; then \
-		if [ ! -x "$$binary" ]; then \
-			printf 'Error: %s is not built. Run "make" first, then run "sudo make install".\n' "$$binary" >&2; \
-			exit 1; \
 		fi; \
-	else \
-		$(MAKE) build; \
+		if [ "$$elevated" = "1" ]; then \
+			if [ ! -x "$$binary" ]; then \
+				printf 'Error: %s is not built. Run "make" (or "make build") first, then run "sudo make install".\n' "$$binary" >&2; \
+				exit 1; \
+			fi; \
+		else \
+			$(MAKE) build; \
+		fi; \
 	fi; \
-	sh scripts/install.sh --prefix="$(PREFIX)" $(if $(DESTDIR),--destdir="$(DESTDIR)") --binary="$$binary" $(if $(SERVICE),--service="$(SERVICE)"); \
-	prefix_clean='$(PREFIX)'; prefix_clean=$${prefix_clean%/}; \
-	destdir_clean='$(DESTDIR)'; destdir_clean=$${destdir_clean%/}; \
-	if [ -n "$$destdir_clean" ]; then \
-		case "$$prefix_clean" in /*) install_root="$$destdir_clean$$prefix_clean" ;; *) install_root="$$destdir_clean/$$prefix_clean" ;; esac; \
-	else \
-		install_root="$$prefix_clean"; \
+	case "$$binary" in /*) ;; *) binary="$$(pwd -P)/$$binary" ;; esac; \
+	if [ ! -f "$$binary" ] || [ ! -x "$$binary" ]; then \
+		printf 'Error: built executable not found: %s. Run "make build" first.\n' "$$binary" >&2; \
+		exit 1; \
 	fi; \
-	printf '\nInstall prefix: %s\n' "$(PREFIX)"; \
-	if [ -n "$(DESTDIR)" ]; then printf 'Staging DESTDIR: %s\n' "$(DESTDIR)"; fi; \
-	printf 'Primary targets:\n  %s\n' "$$install_root/bin/zdirstat$(EXE)"
+	prefix_clean=$${prefix%/}; \
+	destdir_clean=$${destdir%/}; \
+	install_root="$${destdir_clean}$${prefix_clean}"; \
+	bindir="$${install_root}/bin"; \
+	systemd_system_dir="$${install_root}/lib/systemd/system"; \
+	systemd_user_dir="$${install_root}/lib/systemd/user"; \
+	target_binary="$${bindir}/zdirstat"; \
+	target_system_unit="$${systemd_system_dir}/zdirstat.service"; \
+	target_user_unit="$${systemd_user_dir}/zdirstat.service"; \
+	umask 022; \
+	mkdir -p "$$bindir"; \
+	tmp=$$(mktemp "$$bindir/.zdirstat.XXXXXXXX"); \
+	trap 'rm -f -- "$$tmp"' EXIT; \
+	cp -- "$$binary" "$$tmp"; \
+	chmod 755 "$$tmp"; \
+	mv -f -- "$$tmp" "$$target_binary"; \
+	trap - EXIT; \
+	printf 'Installed %s\n' "$$target_binary"; \
+	if [ "$$(uname -s)" = Linux ]; then \
+		if [ -f service/systemd/zdirstat.service ]; then \
+			mkdir -p "$$systemd_system_dir"; \
+			tmp=$$(mktemp "$$systemd_system_dir/.zdirstat.XXXXXXXX"); \
+			trap 'rm -f -- "$$tmp"' EXIT; \
+			sed "s|/usr/local/lib/zdirstat|$${prefix_clean}/lib/zdirstat|g" service/systemd/zdirstat.service > "$$tmp"; \
+			chmod 644 "$$tmp"; \
+			mv -f -- "$$tmp" "$$target_system_unit"; \
+			trap - EXIT; \
+			printf 'Installed %s\n' "$$target_system_unit"; \
+		fi; \
+		if [ -f service/systemd/zdirstat-user.service ]; then \
+			mkdir -p "$$systemd_user_dir"; \
+			tmp=$$(mktemp "$$systemd_user_dir/.zdirstat.XXXXXXXX"); \
+			trap 'rm -f -- "$$tmp"' EXIT; \
+			cp -- service/systemd/zdirstat-user.service "$$tmp"; \
+			chmod 644 "$$tmp"; \
+			mv -f -- "$$tmp" "$$target_user_unit"; \
+			trap - EXIT; \
+			printf 'Installed %s\n' "$$target_user_unit"; \
+		fi; \
+	fi; \
+	if [ -n "$$service_scope" ]; then \
+		if [ -z "$$run_as" ] && [ "$$service_scope" = "system" ] && [ -f "/etc/systemd/system/$${service_name}.service" ]; then \
+			existing_user=$$(sed -n 's/^User=//p' "/etc/systemd/system/$${service_name}.service" | head -n 1); \
+			if [ -n "$$existing_user" ]; then run_as="$$existing_user"; fi; \
+		fi; \
+		set -- scripts/service.sh --install="$$service_scope" --name="$$service_name" --prefix="$$prefix" --binary="$$target_binary"; \
+		if [ -n "$$run_as" ]; then set -- "$$@" --run-as="$$run_as"; fi; \
+		if [ -n "$$service_config" ]; then set -- "$$@" --config="$$service_config"; fi; \
+		sh "$$@"; \
+		if [ "$$start_service" = "1" ]; then \
+			sh scripts/service.sh --start --scope="$$service_scope" --name="$$service_name" --prefix="$$prefix"; \
+		fi; \
+	fi; \
+	printf '\nInstall prefix: %s\n' "$$prefix"; \
+	if [ -n "$$destdir" ]; then printf 'Staging DESTDIR: %s\n' "$$destdir"; fi; \
+	printf 'Primary targets:\n  %s\n' "$$target_binary"
 endif
 
 uninstall:
@@ -197,7 +278,50 @@ ifeq ($(UNAME_S),Windows_NT)
 	fi; \
 	rm -f "$$install_root/bin/zdirstat$(EXE)"
 else
-	sh scripts/uninstall.sh --prefix="$(PREFIX)" $(if $(DESTDIR),--destdir="$(DESTDIR)") $(if $(SERVICE),--service="$(SERVICE)")
+	@set -eu; \
+	prefix='$(PREFIX)'; \
+	destdir='$(DESTDIR)'; \
+	service_scope='$(SERVICE)'; \
+	service_name='$(SERVICE_NAME)'; \
+	case "$$prefix" in /*) ;; *) printf 'Error: PREFIX must be an absolute path: %s\n' "$$prefix" >&2; exit 1 ;; esac; \
+	case "$$prefix" in *[[:cntrl:]]*) printf 'Error: PREFIX cannot contain control characters.\n' >&2; exit 1 ;; esac; \
+	if [ -n "$$destdir" ]; then \
+		case "$$destdir" in *[[:cntrl:]]*) printf 'Error: DESTDIR cannot contain control characters.\n' >&2; exit 1 ;; esac; \
+	fi; \
+	prefix_clean=$${prefix%/}; \
+	destdir_clean=$${destdir%/}; \
+	install_root="$${destdir_clean}$${prefix_clean}"; \
+	target_binary="$${install_root}/bin/zdirstat"; \
+	systemd_system_dir="$${install_root}/lib/systemd/system"; \
+	systemd_user_dir="$${install_root}/lib/systemd/user"; \
+	target_system_unit="$${systemd_system_dir}/zdirstat.service"; \
+	target_user_unit="$${systemd_user_dir}/zdirstat.service"; \
+	if [ -n "$$service_scope" ]; then \
+		case "$$service_scope" in system|user) ;; *) printf 'Error: invalid SERVICE scope: %s (expected system or user)\n' "$$service_scope" >&2; exit 1 ;; esac; \
+		if [ -n "$$destdir" ]; then \
+			printf 'Error: SERVICE cannot be combined with DESTDIR.\n' >&2; \
+			exit 1; \
+		fi; \
+		set -- scripts/service.sh --remove --scope="$$service_scope" --name="$$service_name" --prefix="$$prefix"; \
+		if [ -x "$$target_binary" ]; then set -- "$$@" --control-binary="$$target_binary"; fi; \
+		sh "$$@"; \
+	fi; \
+	removed=0; \
+	for path in "$$target_binary" "$$target_system_unit" "$$target_user_unit"; do \
+		if [ -e "$$path" ] || [ -L "$$path" ]; then \
+			rm -f -- "$$path"; \
+			printf 'Removed %s\n' "$$path"; \
+			removed=1; \
+		fi; \
+	done; \
+	for dir in "$$systemd_system_dir" "$$systemd_user_dir" "$${install_root}/lib/systemd"; do \
+		if [ -d "$$dir" ]; then rmdir "$$dir" 2>/dev/null || true; fi; \
+	done; \
+	if [ "$$removed" -eq 0 ]; then \
+		printf 'Nothing to remove under %s\n' "$${install_root:-/}"; \
+	else \
+		printf 'Uninstall complete. Service configuration and index data were preserved.\n'; \
+	fi
 endif
 
 format:

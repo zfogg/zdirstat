@@ -973,7 +973,7 @@ fn validated_reinstall_preserves_equivalent_and_custom_toml() {
 
 #[cfg(unix)]
 #[test]
-fn install_and_uninstall_scripts_respect_prefix_arg_and_env() {
+fn make_install_and_uninstall_respect_prefix_arg_and_env() {
     use std::os::unix::fs::PermissionsExt;
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -982,12 +982,13 @@ fn install_and_uninstall_scripts_respect_prefix_arg_and_env() {
     fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // 1. --prefix CLI argument
+    // 1. PREFIX command-line argument
     let arg_prefix = temporary.path().join("arg-prefix");
-    let install = Command::new("sh")
-        .arg(root.join("scripts/install.sh"))
-        .arg(format!("--prefix={}", arg_prefix.display()))
-        .arg(format!("--binary={}", binary.display()))
+    let install = Command::new("make")
+        .current_dir(root)
+        .arg("install")
+        .arg(format!("PREFIX={}", arg_prefix.display()))
+        .arg(format!("BINARY={}", binary.display()))
         .output()
         .unwrap();
     assert!(
@@ -1008,10 +1009,10 @@ fn install_and_uninstall_scripts_respect_prefix_arg_and_env() {
                 .is_file()
         );
     }
-    let uninstall = Command::new("sh")
-        .arg(root.join("scripts/uninstall.sh"))
-        .arg("--prefix")
-        .arg(&arg_prefix)
+    let uninstall = Command::new("make")
+        .current_dir(root)
+        .arg("uninstall")
+        .arg(format!("PREFIX={}", arg_prefix.display()))
         .output()
         .unwrap();
     assert!(
@@ -1033,10 +1034,10 @@ fn install_and_uninstall_scripts_respect_prefix_arg_and_env() {
 
     // 2. PREFIX environment variable
     let env_prefix = temporary.path().join("env-prefix");
-    let install_env = Command::new("sh")
-        .arg(root.join("scripts/install.sh"))
-        .arg("--binary")
-        .arg(&binary)
+    let install_env = Command::new("make")
+        .current_dir(root)
+        .arg("install")
+        .arg(format!("BINARY={}", binary.display()))
         .env("PREFIX", &env_prefix)
         .output()
         .unwrap();
@@ -1046,8 +1047,9 @@ fn install_and_uninstall_scripts_respect_prefix_arg_and_env() {
         String::from_utf8_lossy(&install_env.stderr)
     );
     assert!(env_prefix.join("bin/zdirstat").is_file());
-    let uninstall_env = Command::new("sh")
-        .arg(root.join("scripts/uninstall.sh"))
+    let uninstall_env = Command::new("make")
+        .current_dir(root)
+        .arg("uninstall")
         .env("PREFIX", &env_prefix)
         .output()
         .unwrap();
